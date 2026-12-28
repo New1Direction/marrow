@@ -231,16 +231,22 @@ stage = pathlib.Path(sys.argv[1])
 ver = sys.argv[2]
 meta = tomllib.loads((stage / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 readme = (stage / "README.md").read_text(encoding="utf-8")
+lic = meta["license"] if isinstance(meta["license"], str) else meta["license"]["text"]
 lines = [
     "Metadata-Version: 2.1",
     f"Name: {meta['name']}",
     f"Version: {ver}",
     f"Summary: {meta['description']}",
-    f"License: {meta['license']['text']}",
+    f"License: {lic}",
     f"Requires-Python: {meta['requires-python']}",
     f"Keywords: {','.join(meta.get('keywords', []))}",
     "Description-Content-Type: text/markdown",
 ]
+for author in meta.get("authors", []):
+    if author.get("name"):
+        lines.append(f"Author: {author['name']}")
+for label, url in meta.get("urls", {}).items():
+    lines.append(f"Project-URL: {label}, {url}")
 for c in meta.get("classifiers", []):
     lines.append(f"Classifier: {c}")
 lines.append("")
