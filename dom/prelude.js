@@ -86,13 +86,15 @@ class EventTarget {
   dispatchEvent(ev) { if (!(ev instanceof Event)) throw new TypeError("parameter 1 is not of type 'Event'"); return fire(this, ev); }
 }
 // `onclick`-style properties: one listener slot each, kept in first-assignment order.
-const handlers = (proto, names) => { for (const n of names) Object.defineProperty(proto, 'on' + n, { configurable: true, enumerable: true,
+let HD = Object.create(null);
+const hDesc = n => HD[n] || (HD[n] = { configurable: true, enumerable: true,
   get() { return this[HANDLERS] && this[HANDLERS][n] || null; },
   set(f) {
     if (!this[HANDLERS]) Object.defineProperty(this, HANDLERS, { value: {} });
     const h = this[HANDLERS], fresh = !(n in h); h[n] = typeof f === 'function' ? f : null;
     if (fresh) this.addEventListener(n, function (ev) { const g = h[n]; if (!g) return; const r = n === 'error' && this === W ? g.call(this, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : g.call(this, ev); if (r === false) ev.preventDefault(); });
-  } }); };
+  } });
+const handlers = (proto, names) => { for (const n of names) Object.defineProperty(proto, 'on' + n, hDesc(n)); };
 const EVENTS = 'abort animationend animationstart auxclick beforeinput blur cancel change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop error focus focusin focusout input invalid keydown keypress keyup load loadend loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress readystatechange reset resize scroll select submit timeout toggle touchcancel touchend touchmove touchstart transitionend wheel'.split(' ');
 
 // ---- Nodes ----
@@ -259,12 +261,13 @@ for (const n of ['scrollTop', 'scrollLeft']) Object.defineProperty(Element.proto
 def(Element.prototype, childNode); def(Element.prototype, parentNode);
 const inline = (e, n, code) => { if (code === null) { e['on' + n] = null; return; } let f; try { f = new Function('event', code); } catch (x) { report(x); return; } e['on' + n] = f; };
 const upgrade = n => { for (const a of $.attrs(n[ID]).filter((x, i) => i % 2 === 0)) if (a.startsWith('on') && EVENTS.includes(a.slice(2))) inline(n, a.slice(2), n.getAttribute(a)); const C = registry.get($.name(n[ID])); if (C) construct(n, C); };
+let RS = Object.create(null), RB = Object.create(null), RU = Object.create(null);
 const reflect = (C, strs, bools = [], nums = []) => {
-  for (const k of strs) { const a = { htmlFor: 'for', className: 'class', httpEquiv: 'http-equiv', acceptCharset: 'accept-charset', tabIndex: 'tabindex' }[k] || k.toLowerCase(); Object.defineProperty(C.prototype, k, { get() { return this.getAttribute(a) || ''; }, set(v) { this.setAttribute(a, v); }, configurable: true, enumerable: true }); }
-  for (const k of bools) Object.defineProperty(C.prototype, k, { get() { return this.hasAttribute(k); }, set(v) { this.toggleAttribute(k, !!v); }, configurable: true, enumerable: true });
+  for (const k of strs) { const a = { htmlFor: 'for', className: 'class', httpEquiv: 'http-equiv', acceptCharset: 'accept-charset', tabIndex: 'tabindex' }[k] || k.toLowerCase(); Object.defineProperty(C.prototype, k, RS[a] || (RS[a] = { get() { return this.getAttribute(a) || ''; }, set(v) { this.setAttribute(a, v); }, configurable: true, enumerable: true })); }
+  for (const k of bools) Object.defineProperty(C.prototype, k, RB[k] || (RB[k] = { get() { return this.hasAttribute(k); }, set(v) { this.toggleAttribute(k, !!v); }, configurable: true, enumerable: true }));
   for (const [k, d] of nums) Object.defineProperty(C.prototype, k, { get() { const n = parseInt(this.getAttribute(k), 10); return isNaN(n) ? d : n; }, set(v) { this.setAttribute(k, v); }, configurable: true, enumerable: true });
 };
-const urls = (C, names) => { for (const k of names) Object.defineProperty(C.prototype, k, { get() { const v = this.getAttribute(k); if (v === null) return ''; try { return new URL(v, document.baseURI).href; } catch { return v; } }, set(v) { this.setAttribute(k, v); }, configurable: true, enumerable: true }); };
+const urls = (C, names) => { for (const k of names) Object.defineProperty(C.prototype, k, RU[k] || (RU[k] = { get() { const v = this.getAttribute(k); if (v === null) return ''; try { return new URL(v, document.baseURI).href; } catch { return v; } }, set(v) { this.setAttribute(k, v); }, configurable: true, enumerable: true })); };
 let focused = null;
 const focusTo = e => { if (focused === e) return; const old = focused; focused = e; if (old) { fire(old, new FocusEvent('blur')); fire(old, new FocusEvent('focusout', { bubbles: true })); } if (e) { fire(e, new FocusEvent('focus')); fire(e, new FocusEvent('focusin', { bubbles: true })); } };
 class HTMLElement extends Element {
@@ -423,18 +426,19 @@ def(Document.prototype, parentNode); handlers(Document.prototype, [...EVENTS, 'v
 const document = wrap(0);
 
 // ---- Navigation ----
-let entries = [{ url: $.url(), state: null }], at = 0;
+let entries = null, at = 0;
+const hist = () => entries || (entries = [{ url: $.url(), state: null }]);
 const go = (url, replace) => {
   let u; try { u = new URL(url, document.baseURI); } catch { throw new DOMException(`'${url}' is not a valid URL.`, 'SyntaxError'); }
   const now = new URL($.url());
-  if (u.hash && u.href.split('#')[0] === now.href.split('#')[0]) { if (u.href === now.href) return; const old = now.href; $.setUrl(u.href); if (replace) entries[at] = { url: u.href, state: null }; else { entries.length = ++at; entries.push({ url: u.href, state: null }); } setTimeout(() => fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: u.href })), 0); return; }
+  if (u.hash && u.href.split('#')[0] === now.href.split('#')[0]) { if (u.href === now.href) return; const old = now.href; $.setUrl(u.href); const e = hist(); if (replace) e[at] = { url: u.href, state: null }; else { e.length = ++at; e.push({ url: u.href, state: null }); } setTimeout(() => fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: u.href })), 0); return; }
   if (/^https?:$/.test(u.protocol)) $.navigate(u.href, !!replace, 'GET', '', '');
 };
 const location = {}; for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(location, k, { enumerable: true, get() { return new URL($.url())[k]; }, set(v) { const u = new URL($.url()); u[k] = v; go(u.href, false); } });
 Object.defineProperties(location, { href: { enumerable: true, get: () => $.url(), set: v => go(String(v), false) }, origin: { enumerable: true, get: () => new URL($.url()).origin }, assign: { value: v => go(String(v), false) }, replace: { value: v => go(String(v), true) }, reload: { value: () => $.navigate($.url(), true, 'GET', '', '') }, toString: { value: () => $.url() }, ancestorOrigins: { value: [] } });
-const change = (state, url, push) => { let href = $.url(); if (url !== undefined && url !== null) { const u = new URL(url, document.baseURI); if (u.origin !== location.origin) throw new DOMException(`A history state object with URL '${u.href}' cannot be created in a document with origin '${location.origin}'.`, 'SecurityError'); href = u.href; } state = structuredClone(state ?? null); if (push) { entries.length = ++at; entries.push({ url: href, state }); } else entries[at] = { url: href, state }; $.setUrl(href); };
-class History { get length() { return entries.length; } get state() { return entries[at].state; } get scrollRestoration() { return 'auto'; } set scrollRestoration(v) {} pushState(s, t, u) { change(s, u, true); } replaceState(s, t, u) { change(s, u, false); } back() { this.go(-1); } forward() { this.go(1); }
-  go(n = 0) { if (!n) return location.reload(); setTimeout(() => { const to = at + n; if (to < 0 || to >= entries.length) return; const old = $.url(); at = to; $.setUrl(entries[at].url); fire(W, new PopStateEvent('popstate', { state: entries[at].state })); if (old.split('#')[0] === entries[at].url.split('#')[0] && old !== entries[at].url) fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: entries[at].url })); }, 0); } }
+const change = (state, url, push) => { let href = $.url(); if (url !== undefined && url !== null) { const u = new URL(url, document.baseURI); if (u.origin !== location.origin) throw new DOMException(`A history state object with URL '${u.href}' cannot be created in a document with origin '${location.origin}'.`, 'SecurityError'); href = u.href; } state = structuredClone(state ?? null); const e = hist(); if (push) { e.length = ++at; e.push({ url: href, state }); } else e[at] = { url: href, state }; $.setUrl(href); };
+class History { get length() { return hist().length; } get state() { return hist()[at].state; } get scrollRestoration() { return 'auto'; } set scrollRestoration(v) {} pushState(s, t, u) { change(s, u, true); } replaceState(s, t, u) { change(s, u, false); } back() { this.go(-1); } forward() { this.go(1); }
+  go(n = 0) { if (!n) return location.reload(); setTimeout(() => { const e = hist(), to = at + n; if (to < 0 || to >= e.length) return; const old = $.url(); at = to; $.setUrl(e[at].url); fire(W, new PopStateEvent('popstate', { state: e[at].state })); if (old.split('#')[0] === e[at].url.split('#')[0] && old !== e[at].url) fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: e[at].url })); }, 0); } }
 
 // ---- Storage ----
 class Storage { getItem(k) { return $.storeGet(this._k, String(k)); } setItem(k, v) { if (!$.storeSet(this._k, String(k), String(v))) throw new DOMException('Setting the value exceeded the quota.', 'QuotaExceededError'); } removeItem(k) { $.storeRemove(this._k, String(k)); } clear() { $.storeKeys(this._k).forEach(k => $.storeRemove(this._k, k)); } key(i) { return $.storeKeys(this._k)[i] ?? null; } get length() { return $.storeKeys(this._k).length; } }
@@ -533,22 +537,29 @@ class TextEncoder { get encoding() { return 'utf-8'; } encode(s = '') { return n
 class TextDecoder { constructor(e = 'utf-8') { this.encoding = String(e).toLowerCase(); } decode(b) { if (b === undefined) return ''; const s = $.unutf8(b instanceof ArrayBuffer ? b._b : b); return s.startsWith('\uFEFF') ? s.slice(1) : s; } }
 expose({ ArrayBuffer, DataView, TextEncoder, TextDecoder });
 def(Response.prototype, { arrayBuffer() { return this._take().then(t => new TextEncoder().encode(t).buffer); } }); def(Blob.prototype, { arrayBuffer() { return Promise.resolve(new TextEncoder().encode(this._t).buffer); } });
-const lang = $.languages();
+let lang = null, frozenLang = null;
+const getLang = () => lang || (lang = $.languages(), frozenLang = Object.freeze(lang), lang);
 // Automation is declared, as the WebDriver specification asks: this is not a person's browser.
-const navigator = {}; for (const [k, v] of Object.entries({ userAgent: $.agent(), appName: 'Netscape', appVersion: $.agent().replace(/^Mozilla\//, ''), appCodeName: 'Mozilla', product: 'Gecko', platform: 'Linux x86_64', vendor: '', language: lang[0], languages: Object.freeze(lang), onLine: true, cookieEnabled: true, doNotTrack: null, webdriver: true, hardwareConcurrency: 1, maxTouchPoints: 0, plugins: [], mimeTypes: [] })) Object.defineProperty(navigator, k, { get: () => v, enumerable: true });
+const navigator = {}; for (const [k, v] of Object.entries({ userAgent: $.agent(), appName: 'Netscape', appVersion: $.agent().replace(/^Mozilla\//, ''), appCodeName: 'Mozilla', product: 'Gecko', platform: 'Linux x86_64', vendor: '', onLine: true, cookieEnabled: true, doNotTrack: null, webdriver: true, hardwareConcurrency: 1, maxTouchPoints: 0, plugins: [], mimeTypes: [] })) Object.defineProperty(navigator, k, { get: () => v, enumerable: true });
+Object.defineProperties(navigator, { language: { get: () => getLang()[0], enumerable: true }, languages: { get: () => (getLang(), frozenLang), enumerable: true } });
 def(navigator, { sendBeacon(u, b) { try { fetch(u, { method: 'POST', body: b, credentials: 'include', mode: 'no-cors' }).catch(() => {}); return true; } catch { return false; } }, javaEnabled: () => false, clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) } });
-const t0 = $.now(), view = $.viewport(), hex = n => { let s = ''; while (s.length < n) s += Math.floor(Math.random() * 16).toString(16); return s; };
+let view = null;
+const getView = () => view || (view = $.viewport());
+const hex = n => { let s = ''; while (s.length < n) s += Math.floor(Math.random() * 16).toString(16); return s; };
 class Navigator {} class Location {} class Screen {} Object.setPrototypeOf(navigator, Navigator.prototype); Object.setPrototypeOf(location, Location.prototype);
 Object.setPrototypeOf(W, EventTarget.prototype); handlers(W, [...EVENTS, 'hashchange', 'popstate', 'beforeunload', 'unload', 'message', 'storage', 'pagehide', 'pageshow', 'online', 'offline', 'unhandledrejection', 'DOMContentLoaded']);
 Object.defineProperty(W, 'location', { get: () => location, set: v => { location.href = v; }, enumerable: true });
-expose({ window: W, self: W, frames: W, parent: W, top: W, opener: null, length: 0, name: '', closed: false, document, navigator, history: new History(), localStorage: storage(0), sessionStorage: storage(1), customElements: new CustomElementRegistry(), screen: Object.assign(new Screen(), { width: view[0], height: view[1], availWidth: view[0], availHeight: view[1], colorDepth: 24, pixelDepth: 24 }), innerWidth: view[0], innerHeight: view[1], outerWidth: view[0], outerHeight: view[1], devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, isSecureContext: location.protocol === 'https:', origin: location.origin,
-  performance: { now: () => $.now() - t0, timeOrigin: t0, mark() {}, measure() {}, getEntriesByType: () => [], getEntriesByName: () => [], getEntries: () => [], clearMarks() {}, clearMeasures() {}, timing: { navigationStart: t0 } }, crypto: { randomUUID: () => { const h = $.uuid(); return h; }, getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = $.random32(); return a; } },
+const screen = new Screen();
+Object.defineProperties(screen, { width: { get: () => getView()[0], enumerable: true, configurable: true }, height: { get: () => getView()[1], enumerable: true, configurable: true }, availWidth: { get: () => getView()[0], enumerable: true, configurable: true }, availHeight: { get: () => getView()[1], enumerable: true, configurable: true }, colorDepth: { value: 24, writable: true, enumerable: true, configurable: true }, pixelDepth: { value: 24, writable: true, enumerable: true, configurable: true } });
+expose({ window: W, self: W, frames: W, parent: W, top: W, opener: null, length: 0, name: '', closed: false, document, navigator, history: new History(), localStorage: storage(0), sessionStorage: storage(1), customElements: new CustomElementRegistry(), screen, get innerWidth() { return getView()[0]; }, get innerHeight() { return getView()[1]; }, get outerWidth() { return getView()[0]; }, get outerHeight() { return getView()[1]; }, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, get isSecureContext() { return location.protocol === 'https:'; }, get origin() { return location.origin; },
+  performance: { now: () => $.now() - $.started(), get timeOrigin() { return $.started(); }, mark() {}, measure() {}, getEntriesByType: () => [], getEntriesByName: () => [], getEntries: () => [], clearMarks() {}, clearMeasures() {}, timing: { get navigationStart() { return $.started(); } } }, crypto: { randomUUID: () => { const h = $.uuid(); return h; }, getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = $.random32(); return a; } },
   fetch, Headers, Request, Response, FormData, Blob, File, AbortController, AbortSignal, XMLHttpRequest, MutationObserver, IntersectionObserver, ResizeObserver, PerformanceObserver, atob, btoa, CSS, DOMParser, DOMException, Storage, History, Navigator, Location, Screen, CustomElementRegistry,
   Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, HTMLMediaElement, Attr, DOMTokenList, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window: class Window {},
   getComputedStyle: e => new Proxy({ getPropertyValue(k) { return k === 'display' ? ($.visible(e[ID]) ? 'block' : 'none') : k === 'visibility' ? 'visible' : e.style ? e.style.getPropertyValue(k) : ''; } }, { get: (t, k) => k in t ? t[k] : typeof k === 'string' ? t.getPropertyValue(dash(k)) : undefined }),
-  matchMedia: q => Object.assign(new EventTarget(), { matches: /^\s*(all|screen)?\s*$/.test(q) || (m => !!m && view[0] >= +m[1])(/^\s*(?:screen and )?\(min-width:\s*(\d+)px\)\s*$/.exec(q)), media: q, onchange: null, addListener() {}, removeListener() {} }), getSelection: () => ({ rangeCount: 0, isCollapsed: true, anchorNode: null, focusNode: null, removeAllRanges() {}, addRange() {}, getRangeAt: () => document.createRange(), toString: () => '' }),
+  matchMedia: q => Object.assign(new EventTarget(), { matches: /^\s*(all|screen)?\s*$/.test(q) || (m => !!m && getView()[0] >= +m[1])(/^\s*(?:screen and )?\(min-width:\s*(\d+)px\)\s*$/.exec(q)), media: q, onchange: null, addListener() {}, removeListener() {} }), getSelection: () => ({ rangeCount: 0, isCollapsed: true, anchorNode: null, focusNode: null, removeAllRanges() {}, addRange() {}, getRangeAt: () => document.createRange(), toString: () => '' }),
   alert(m) { console.log('alert:', String(m)); }, confirm: m => { console.log('confirm:', String(m)); return true; }, prompt: () => null, print() {}, open: () => null, close() {}, stop() {}, focus() {}, blur() {}, scrollTo() {}, scrollBy() {}, scroll() {}, moveTo() {}, resizeTo() {}, reportError: report,
   postMessage(d, o) { const data = structuredClone(d), to = typeof o === 'string' ? o : o && o.targetOrigin; if (to && to !== '*' && to !== '/' && to !== location.origin) return; setTimeout(() => fire(W, new MessageEvent('message', { data, origin: location.origin, source: W })), 0); } }); void hex;
+HD = RS = RB = RU = null;
 
 // ---- What the engine calls ----
 const type = (e, v) => { e.focus(); const key = { bubbles: true, cancelable: true, key: v.slice(-1), composed: true }; fire(e, new KeyboardEvent('keydown', key)); if (e.isContentEditable && !('value' in e)) e.textContent = v; else { const P = e.localName === 'textarea' ? HTMLTextAreaElement : HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, v); } fire(e, new InputEvent('input', { bubbles: true, data: v, inputType: 'insertText', composed: true })); fire(e, new KeyboardEvent('keyup', key)); fire(e, new Event('change', { bubbles: true })); return true; };
