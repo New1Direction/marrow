@@ -10,7 +10,7 @@ echo "[jsengine_gate] 1/2 Running Pure-Blood marrow.js test suites (incl. jsengi
 blood test marrow.js
 
 echo "[jsengine_gate] 2/2 Running live marrowd end-to-end Phase 8 JS Engine verification..."
-MARROW="$PWD/build/marrow" MARROWD="$PWD/build/marrowd" node --input-type=module -e '
+MARROW="$PWD/build/marrow" MARROWD="$PWD/build/marrowd" node --input-type=module <<'NODE'
 import assert from "node:assert/strict";
 import { resolveBinaries, launchEngine } from "./bench/compare/lib/engines.mjs";
 
@@ -154,4 +154,4 @@ try {
 } finally {
   await h.stop();
 }
-'
+NODE

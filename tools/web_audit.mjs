@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Honest automated 50-site real-world open-web compatibility audit for Marrow.
+// Honest automated 100-site real-world open-web compatibility audit for Marrow.
+// Preserves the original 50 public sites (#1..#50) intact for exact apples-to-apples comparison
+// and adds 50 more diverse public sites (#51..#100).
 // Uses Marrow's honest default `Marrow/0.1` User-Agent (zero UA spoofing, zero CAPTCHA/challenge bypasses).
 // Records HTTP status, challenge flags, DOM readiness, console errors, and missing Web API buckets.
 import { spawn } from 'node:child_process';
@@ -80,10 +82,76 @@ const SITES = [
   { category: 'SaaS & Marketing', url: 'https://www.cloudflare.com/' },
   { category: 'SaaS & Marketing', url: 'https://supabase.com/' },
   { category: 'SaaS & Marketing', url: 'https://fly.io/' },
+
+  // ---- Expanded Cohort (#51..#100) ----
+
+  // 9. SaaS & Dev Docs (10)
+  { category: 'SaaS & Dev Docs', url: 'https://docs.github.com/en' },
+  { category: 'SaaS & Dev Docs', url: 'https://docs.docker.com/' },
+  { category: 'SaaS & Dev Docs', url: 'https://kubernetes.io/' },
+  { category: 'SaaS & Dev Docs', url: 'https://vite.dev/' },
+  { category: 'SaaS & Dev Docs', url: 'https://esbuild.github.io/' },
+  { category: 'SaaS & Dev Docs', url: 'https://bun.sh/' },
+  { category: 'SaaS & Dev Docs', url: 'https://deno.com/' },
+  { category: 'SaaS & Dev Docs', url: 'https://redis.io/' },
+  { category: 'SaaS & Dev Docs', url: 'https://www.postgresql.org/' },
+  { category: 'SaaS & Dev Docs', url: 'https://webpack.js.org/' },
+
+  // 10. E-Commerce & Retail (7)
+  { category: 'E-Commerce & Retail', url: 'https://www.shopify.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.ebay.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.etsy.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.ikea.com/us/en/' },
+  { category: 'E-Commerce & Retail', url: 'https://bandcamp.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://bookshop.org/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.target.com/' },
+
+  // 11. Global News & Science Media (7)
+  { category: 'News & Media', url: 'https://www.theverge.com/' },
+  { category: 'News & Media', url: 'https://techcrunch.com/' },
+  { category: 'News & Media', url: 'https://www.wired.com/' },
+  { category: 'News & Media', url: 'https://www.aljazeera.com/' },
+  { category: 'News & Media', url: 'https://www.nature.com/' },
+  { category: 'News & Media', url: 'https://www.economist.com/' },
+  { category: 'News & Media', url: 'https://www.reuters.com/' },
+
+  // 12. Developer Tools & Cloud (7)
+  { category: 'Dev Tools & Cloud', url: 'https://sentry.io/' },
+  { category: 'Dev Tools & Cloud', url: 'https://render.com/' },
+  { category: 'Dev Tools & Cloud', url: 'https://railway.com/' },
+  { category: 'Dev Tools & Cloud', url: 'https://neon.tech/' },
+  { category: 'Dev Tools & Cloud', url: 'https://www.figma.com/' },
+  { category: 'Dev Tools & Cloud', url: 'https://www.notion.so/' },
+  { category: 'Dev Tools & Cloud', url: 'https://planetscale.com/' },
+
+  // 13. Science, Gov & Education (7)
+  { category: 'Science & Gov', url: 'https://arxiv.org/' },
+  { category: 'Science & Gov', url: 'https://pubmed.ncbi.nlm.nih.gov/' },
+  { category: 'Science & Gov', url: 'https://www.nih.gov/' },
+  { category: 'Science & Gov', url: 'https://www.noaa.gov/' },
+  { category: 'Science & Gov', url: 'https://ocw.mit.edu/' },
+  { category: 'Science & Gov', url: 'https://www.khanacademy.org/' },
+  { category: 'Science & Gov', url: 'https://archive.org/' },
+
+  // 14. Open-Source Communities (6)
+  { category: 'OSS Communities', url: 'https://www.mozilla.org/en-US/' },
+  { category: 'OSS Communities', url: 'https://www.debian.org/' },
+  { category: 'OSS Communities', url: 'https://archlinux.org/' },
+  { category: 'OSS Communities', url: 'https://www.python.org/' },
+  { category: 'OSS Communities', url: 'https://www.rust-lang.org/' },
+  { category: 'OSS Communities', url: 'https://www.gnu.org/' },
+
+  // 15. Framework Demos & Web Components (6)
+  { category: 'Frameworks', url: 'https://lit.dev/' },
+  { category: 'Frameworks', url: 'https://www.solidjs.com/' },
+  { category: 'Frameworks', url: 'https://htmx.org/' },
+  { category: 'Frameworks', url: 'https://preactjs.com/' },
+  { category: 'Frameworks', url: 'https://alpinejs.dev/' },
+  { category: 'Frameworks', url: 'https://qwik.dev/' },
 ];
 
 function parseArgs(argv) {
-  const opts = { out: '', concurrency: 6, timeoutMs: 22000, limit: SITES.length };
+  const opts = { out: '', concurrency: 4, timeoutMs: 22000, limit: SITES.length };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--out' && argv[i + 1]) opts.out = argv[++i];
     else if (argv[i] === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(1, Math.min(12, Number(argv[++i]) || 6));
@@ -385,10 +453,12 @@ async function main() {
 
     await Promise.all(Array.from({ length: workers }, (_, i) => runWorker(i)));
     const summary = summarize(results);
+    const baseline50 = results.length >= 50 ? summarize(results.slice(0, 50)) : null;
     const report = {
       timestamp: new Date().toISOString(),
       user_agent: 'Marrow/0.1',
       tier: 2,
+      baseline_50_summary: baseline50,
       summary,
       results,
     };
@@ -396,7 +466,7 @@ async function main() {
     if (opts.out) {
       fs.writeFileSync(opts.out, JSON.stringify(report, null, 2) + '\n', 'utf8');
     }
-    console.log(JSON.stringify(summary, null, 2));
+    console.log(JSON.stringify({ baseline_50_summary: baseline50, summary }, null, 2));
   } finally {
     await cleanup();
   }

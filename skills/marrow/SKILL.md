@@ -21,7 +21,7 @@ marrow doctor --json [--strict] [--human] [--socket PATH] [--vault PATH] [--cdp-
 export MARROW_MASTER_KEY='at-least-16-chars-stored-safely'
 marrowd --socket /tmp/marrowd.sock --vault ~/.marrow/vault.db \
   [--listen HOST:PORT --tls-cert server.crt --tls-key server.key [--tls-client-ca ca.crt] (--auth-token-file tok.txt | MARROW_AUTH_TOKEN=...)] \
-  [--cdp-port 9222] [--metrics-port 9464] \
+  [--cdp-port 9222] [--metrics-port 9464] [--max-tab-heap-mb 96] \
   [--policy policy.json] [--sanitize-default] \
   [--max-checkpoints 64] [--max-checkpoint-mb 128] [--max-speculative 64] \
   [--tier3-bin PATH | --tier3-cdp WS_OR_HTTP_URL] [--auto-escalate] [--no-auto-demote] [--escalate-domains a.com,b.com] \
@@ -115,7 +115,7 @@ Minimize tokens and avoid polling loops by combining semantic locators, `--forma
    marrow open p1 https://example.com --require-visual --format markdown --main-only
    marrow screenshot p1 --out /tmp/page.png [--full-page] [--auto-escalate]
    ```
-   - Auto-escalation triggers on WebGL/canvas-heavy pages (`canvas_ui`), nested iframes exceeding Tier-2's depth-4 cap or inside cross-origin frames (`nested_iframe`), cross-origin/opaque `<script type="module">` child iframes (`module_iframe`), `application/pdf`, `challenge: true` bot checks, `--require-visual`, configured `--escalate-domains`, or `screenshot --auto-escalate`, while respecting Guardian session policies and speculative network policies. Same-origin nested iframes up to depth 4, same-origin child `<script type="module">`, `<dialog>` / Popover API, cooperative Web Workers, and Wasm SIMD128 run natively in Tier 2 with zero Chromium.
+   - Auto-escalation triggers on WebGL/canvas-heavy pages (`canvas_ui`), nested iframes exceeding Tier-2's depth-4 cap or inside cross-origin frames (`nested_iframe`), cross-origin/opaque `<script type="module">` child iframes (`module_iframe`), `application/pdf`, `challenge: true` bot checks, `--require-visual`, configured `--escalate-domains`, or `screenshot --auto-escalate`, while respecting Guardian session policies and speculative network policies. Pure-Blood RFC 7932 Brotli (`br`), adaptive per-tab JS heap (`96 -> 32 MiB`), 100%-html5lib parsing & React 18/19 SSR hydration fidelity, Custom Elements v1 + `attachInternals()` + Constructable `CSSStyleSheet`/`adoptedStyleSheets`, `URLPattern`, `CompressionStream`/`DecompressionStream`, circular ESM & ES2025 (Test262 99.10%), depth-4 nested/module iframes, `<dialog>`/Popover API, cooperative Web Workers, and Wasm SIMD128 all run natively in Tier 2 with zero Chromium.
    - Escalated Tier-3 tabs support full Tier-2 parity: `--sanitize` / `--untrusted-boundaries` / `--sanitize-default`, semantic locators (`role=`, `label=`, `placeholder=`, `text=`, `testid=` across open ShadowRoots & recursive same-origin iframes), `--format markdown|tables` (`--main-only`, password `"•••"` masking), `-i`, and `--diff` (including cross-tier Tier-2 -> Tier-3 diff).
    - Subsequent ordinary navigations automatically demote back to Tier 2 (`--auto-demote`, default on) and tear down the Tier-3 process to reclaim RAM.
    - Writes a mode-`0600` PNG file (or returns base64 when `--out` is omitted) while syncing cookies/storage with Marrow's encrypted vault.
@@ -295,7 +295,7 @@ Failed calls return structured diagnostics (in `error.data` on CLI/RPC, or JSON 
 
 - Run `bash tools/eval_bundle.sh --verify-offline` to verify all 40 committed `.marrowtrace` agent evaluation workflows (`eval/agent-eval/EVAL_REPORT.md`) 100% offline with zero network and zero Chromium.
 - Run `bash tools/ecosystem_gate.sh` to verify all 5 framework starter kits in `examples/`.
-- Multi-engine WebArena cost/token/latency/RAM proof (`Marrow` vs. `Lightpanda 1.0.11` vs. `Headless Chromium 161`) lives in `eval/agent-eval/COMPARE_REPORT.md`; 50-site honest-UA live open-web audit lives in `docs/web_audit.md`; head-to-head stress benchmarks live in `bench/compare/RESULTS.md`.
+- Multi-engine WebArena cost/token/latency/RAM proof (`Marrow` vs. `Lightpanda 1.0.11` vs. `Headless Chromium 161`) lives in `eval/agent-eval/COMPARE_REPORT.md`; 100-site honest-UA live open-web audit (42 verified gates, Test262 99.10%, html5lib 100%) lives in `docs/web_audit.md`; head-to-head stress benchmarks live in `bench/compare/RESULTS.md`.
 
 ## Tiers, Identity & Security
 
