@@ -1,0 +1,217 @@
+/// `marrow connect recodeing`: native Blood Recodeing connector speaking both Recodeing-compatible
+/// MCP JSON-RPC 2.0 and Recodeing NDJSON capability envelopes over stdio, backed by the shared
+/// `cli/connector.blood` schema, validation, redaction, approval summaries, and multiplexed bridge.
+namespace marrow.cli
+
+/// Emits the canonical Recodeing capability, tool, resource, and MCP configuration manifest.
+/// Never leaks secret CDP tokens or vault keys.
+pub fn recodeing_manifest_json(socket: str, cdp_file: str) -> str needs { std.sys.Fs } {
+    let cdp_present: bool = !cdp_file.is_empty() && (std.sys.Fs.read_text(cdp_file) catch { _ => "" }).len() > 0
+    let tool_rows: Vec<str> = connector_tools().map { t =>
+        "{\"name\":${cquote(t.name)},\"daemon_method\":${cquote(t.method)},\"description\":${cquote(t.about)},\"input_schema\":${t.schema},\"safety\":${t.safety.to_json()},\"annotations\":${t.safety.mcp_annotations_json()}}"
+    }
+    let out: str = "{\"schema_version\":\"marrow.recodeing.connector/v1\",\"name\":\"marrow\",\"version\":\"0.1.0\","
+    out.push(r##""transport":{"protocols":["mcp","ndjson"],"mcp_versions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25"],"stdio":{"command":"marrow","args":["connect","recodeing"],"env":{"MARROW_SOCKET":"${MARROW_SOCKET}","MARROW_CDP_FILE":"${MARROW_CDP_FILE}"}}},"##)
+    out.push(r##""recodeing_mcp_config":{"mcp":{"servers":{"marrow":{"command":"marrow","args":["connect","recodeing"],"env":{"MARROW_SOCKET":"${MARROW_SOCKET}"}}}}},"##)
+    out.push("\"discovery\":{\"socket\":${cquote(socket)},\"cdp_file\":${cquote(cdp_file)},\"cdp_available\":$cdp_present},")
+    out.push("\"security\":{\"secret_redaction\":true,\"vault_encrypted\":true,\"profile_isolated_default\":true,\"cookie_values_exposed\":false,\"proxy_credentials_exposed\":false,\"approval_summaries\":true},")
+    out.push("\"tools\":[${std.text.join(tool_rows, ",")}],")
+    out.push("\"resources\":[{\"uri\":\"marrow://stats\",\"name\":\"Marrow Daemon Stats\",\"mime_type\":\"application/json\",\"read_only\":true,\"secret_redacted\":true}],")
+    out.push("\"resource_templates\":[{\"uri_template\":\"marrow://profile/{id}/snapshot\",\"name\":\"Profile Page Snapshot\",\"mime_type\":\"application/json\",\"read_only\":true,\"secret_redacted\":true},{\"uri_template\":\"marrow://profile/{id}/console\",\"name\":\"Profile Console Log\",\"mime_type\":\"application/json\",\"read_only\":true,\"secret_redacted\":true}]}")
+    out
+}
+
+priv fn recodeing_discovery_json(socket: str, cdp_file: str) -> str needs { std.sys.Fs, marrow.net.Sys } {
+    let sock_fd: i32 = marrow.net.Sys.dial_unix(std.bytes.of_str(socket))
+    let sock_ok: bool = sock_fd >= 0
+    if sock_fd >= 0 { marrow.net.Sys.close(sock_fd) }
+    let cdp_ok: bool = !cdp_file.is_empty() && (try discover_cdp_endpoints(socket, cdp_file)).is_ok()
+    "{\"socket\":${cquote(socket)},\"socket_reachable\":$sock_ok,\"cdp_file\":${cquote(cdp_file)},\"cdp_available\":$cdp_ok}"
+}
+
+pub fn push_recodeing_call_reply(mut out: Vec<u8>, op: PendingOp, res: Result<str, Fault>) {
+    out.push_str("{\"id\":")
+    out.push_str(op.client_id)
+    out.push_str(",\"tool\":")
+    push_json_str_vec(mut out, op.tool_name)
+    out.push_str(",\"summary\":")
+    push_json_str_vec(mut out, op.summary)
+    out.push_str(",\"safety\":")
+    out.push_str(op.safety_json)
+    match res {
+        .Ok(raw) => {
+            let clean: str = redact_secrets(raw)
+            out.push_str(",\"ok\":true,\"result\":")
+            // Emit parsed JSON inline when valid, or quoted string fallback.
+            if (try std.json.decode_value_bytes(std.bytes.of_str(clean), 256)).is_ok() {
+                out.push_str(clean)
+            } else {
+                push_json_str_vec(mut out, clean)
+            }
+        },
+        .Err(e) => {
+            out.push_str(",\"ok\":false,\"error\":")
+            out.push_str(format_fault_diag(e))
+        },
+    }
+    out.push_str("}\n")
+}
+
+pub fn push_recodeing_resource_reply(mut out: Vec<u8>, op: PendingOp, res: Result<str, Fault>) {
+    out.push_str("{\"id\":")
+    out.push_str(op.client_id)
+    out.push_str(",\"uri\":")
+    push_json_str_vec(mut out, op.uri)
+    out.push_str(",\"read_only\":true,\"secret_redacted\":true")
+    match res {
+        .Ok(raw) => {
+            let clean: str = if op.is_console { redact_console_json(raw) } else { redact_secrets(raw) }
+            out.push_str(",\"ok\":true,\"result\":")
+            if (try std.json.decode_value_bytes(std.bytes.of_str(clean), 256)).is_ok() {
+                out.push_str(clean)
+            } else {
+                push_json_str_vec(mut out, clean)
+            }
+        },
+        .Err(e) => {
+            out.push_str(",\"ok\":false,\"error\":")
+            out.push_str(format_fault_diag(e))
+        },
+    }
+    out.push_str("}\n")
+}
+
+priv fn recodeing_ndjson_err(id: str, code: i64, message: str) -> str {
+    "{\"id\":$id,\"ok\":false,\"error\":{\"code\":$code,\"message\":${cquote(redact_secrets(message))}}}"
+}
+
+/// Handles one stdin line in Recodeing connector mode.
+/// Auto-detects JSON-RPC 2.0 (MCP + `recodeing/*` methods) vs Recodeing NDJSON (`{"op": ...}`).
+pub fn handle_recodeing_line(mut b: ConnectorBridge, line: str) needs { std.sys.Fs, marrow.net.Sys } {
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 128) catch { _ => {
+        b.emit_local("null", recodeing_ndjson_err("null", -32700, "invalid JSON"))
+        return
+    } }
+    // JSON-RPC 2.0 path: supports full MCP 2025-06-18 + Recodeing extensions.
+    if marrow.daemon.text_param(v, "jsonrpc") == "2.0" {
+        let method: str = marrow.daemon.text_param(v, "method")
+        if v.get_view("id") is .Some(iv) {
+            let id: str = iv.encode()
+            match method {
+                "recodeing/manifest" | "recodeing/capabilities" => {
+                    b.emit_local(id, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${recodeing_manifest_json(b.socket, b.cdp_file)}}")
+                    return
+                },
+                "recodeing/discover" => {
+                    b.emit_local(id, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${recodeing_discovery_json(b.socket, b.cdp_file)}}")
+                    return
+                },
+                "recodeing/summarize" => {
+                    let p: std.json.Value = if v.get_view("params") is .Some(pv) { pv.to_owned() } else { std.json.Value.Null }
+                    let tool: str = marrow.daemon.text_param(p, "name")
+                    if tool.is_empty() { tool = marrow.daemon.text_param(p, "tool") }
+                    let .Some(safety) = tool_safety(tool) else {
+                        b.emit_local(id, marrow.daemon.error_text(id, marrow.daemon.Failure { code: -32602, message: "unknown tool: $tool" }, false))
+                        return
+                    }
+                    let args: std.json.Value = if p.get_view("arguments") is .Some(av) { av.to_owned() } else { std.json.Value.Null }
+                    let summary: str = approval_summary(tool, args)
+                    b.emit_local(id, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tool\":${cquote(tool)},\"summary\":${cquote(summary)},\"safety\":${safety.to_json()}}}")
+                    return
+                },
+                "recodeing/shutdown" => {
+                    b.emit_now("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"shutdown\":true}}")
+                    b.stdin_open = false
+                    return
+                },
+                _ => {},
+            }
+        }
+        handle_mcp_value(mut b, v)
+        return
+    }
+
+    // Native Recodeing NDJSON bridge envelope (`{"id": ..., "op": "..."}`).
+    let op_name: str = marrow.daemon.text_param(v, "op")
+    let id: str = if v.get_view("id") is .Some(iv) { iv.encode() } else { "null" }
+    match op_name {
+        "ping" => b.emit_now("{\"id\":$id,\"ok\":true,\"pong\":true}"),
+        "manifest" => b.emit_local(id, "{\"id\":$id,\"ok\":true,\"manifest\":${recodeing_manifest_json(b.socket, b.cdp_file)}}"),
+        "discover" => b.emit_local(id, "{\"id\":$id,\"ok\":true,\"discovery\":${recodeing_discovery_json(b.socket, b.cdp_file)}}"),
+        "summarize" => {
+            let tool: str = marrow.daemon.text_param(v, "tool")
+            if tool.is_empty() { tool = marrow.daemon.text_param(v, "name") }
+            let .Some(safety) = tool_safety(tool) else {
+                b.emit_local(id, recodeing_ndjson_err(id, -32602, "unknown tool: $tool"))
+                return
+            }
+            let args: std.json.Value = if v.get_view("arguments") is .Some(av) { av.to_owned() } else { std.json.Value.Null }
+            let summary: str = approval_summary(tool, args)
+            b.emit_local(id, "{\"id\":$id,\"ok\":true,\"tool\":${cquote(tool)},\"summary\":${cquote(summary)},\"safety\":${safety.to_json()}}")
+        },
+        "call" => {
+            let tool: str = marrow.daemon.text_param(v, "tool")
+            if tool.is_empty() { tool = marrow.daemon.text_param(v, "name") }
+            let .Some(daemon_method) = tool_daemon_method(tool) else {
+                b.emit_local(id, recodeing_ndjson_err(id, -32602, "unknown tool: $tool"))
+                return
+            }
+            let .Some(safety) = tool_safety(tool) else {
+                b.emit_local(id, recodeing_ndjson_err(id, -32602, "unknown tool: $tool"))
+                return
+            }
+            let args: std.json.Value = if v.get_view("arguments") is .Some(av) { av.to_owned() } else { std.json.Value.Null }
+            let sent: str = validate_tool_args(tool, args) catch { e => {
+                b.emit_local(id, recodeing_ndjson_err(id, e.code, e.message))
+                return
+            } }
+            let summary: str = approval_summary(tool, args)
+            b.dispatch(daemon_method, sent, PendingOp {
+                client_id: id, kind: 2, uri: "", is_console: false,
+                tool_name: tool, summary, safety_json: safety.to_json(),
+            })
+        },
+        "resource" => {
+            let uri: str = marrow.daemon.text_param(v, "uri")
+            let .Some(target) = parse_resource_uri(uri) else {
+                b.emit_local(id, recodeing_ndjson_err(id, -32002, "unknown resource URI: $uri"))
+                return
+            }
+            match target {
+                .Stats => b.dispatch("stats", "{}", PendingOp {
+                    client_id: id, kind: 3, uri, is_console: false, tool_name: "", summary: "", safety_json: "",
+                }),
+                .ProfileSnapshot(pid) => b.dispatch("snapshot", "{\"profile\":${cquote(pid)}}", PendingOp {
+                    client_id: id, kind: 3, uri, is_console: false, tool_name: "", summary: "", safety_json: "",
+                }),
+                .ProfileConsole(pid) => b.dispatch("console", "{\"profile\":${cquote(pid)}}", PendingOp {
+                    client_id: id, kind: 3, uri, is_console: true, tool_name: "", summary: "", safety_json: "",
+                }),
+            }
+        },
+        "cancel" => {
+            let cid: str = if v.get_view("request_id") is .Some(r) { r.encode() }
+                else if v.get_view("requestId") is .Some(r) { r.encode() }
+                else { "" }
+            let cancelled: bool = if !cid.is_empty() { b.cancel_client_id(cid) } else { false }
+            if v.get_view("id").is_some() {
+                b.emit_now("{\"id\":$id,\"ok\":true,\"cancelled\":$cancelled}")
+            }
+        },
+        "shutdown" => {
+            b.emit_now("{\"id\":$id,\"ok\":true,\"shutdown\":true}")
+            b.stdin_open = false
+        },
+        _ => b.emit_local(id, recodeing_ndjson_err(id, -32601, "unknown op: $op_name")),
+    }
+}
+
+/// Entrypoint for `marrow connect recodeing [--manifest]`.
+pub fn recodeing_connect(socket: str, cdp_file: str, emit_manifest: bool) needs { std.sys.Fs, std.sys.Stdio, marrow.net.Sys } {
+    if emit_manifest {
+        let out: str = recodeing_manifest_json(socket, cdp_file)
+        std.sys.Stdio.write_out("$out\n") catch { _ => {} }
+        return
+    }
+    run_bridge(socket, cdp_file, BRIDGE_RECODEING)
+}

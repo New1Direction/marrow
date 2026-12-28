@@ -297,6 +297,8 @@ class ShadowRoot extends DocumentFragment {
   constructor() { illegal(); }
   get innerHTML() { return $.html(this[ID], false); }
   set innerHTML(v) { $.setHtml(this[ID], str(v)); }
+  elementFromPoint(x, y) { const e = document.elementFromPoint(x, y); return e && this.contains(e) ? e : null; }
+  elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e && this.contains(e); e = e.parentElement) out.push(e); return out; }
   get activeElement() { return focused && this.contains(focused) ? focused : null; }
   getAnimations() { return []; }
   getSelection() { return W.getSelection(); }
@@ -568,7 +570,7 @@ class Document extends Node {
   createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { const ok = n => (what >> (n.nodeType - 1) & 1) && (!filter || (typeof filter === 'function' ? filter(n) : filter.acceptNode(n)) === 1); return { root, currentNode: root, nextNode() { for (let i = $.following(this.currentNode[ID], root[ID]); i >= 0; i = $.following(i, root[ID])) { const n = wrap(i); if (ok(n)) return this.currentNode = n; } return null; } }; }
   createNodeIterator(r, w, f) { return this.createTreeWalker(r, w, f); }
   importNode(n, d) { return n.cloneNode(d); } adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
-  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } execCommand() { return false; } queryCommandSupported() { return false; }
+  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) out.push(e); return out; } execCommand() { return false; } queryCommandSupported() { return false; }
   write(...a) { const at = current && current.isConnected ? current : null, t = document.createElement('template'); t.innerHTML = a.join(''); if (at) at.after(t.content); else if (this.body) this.body.append(t.content); } writeln(...a) { this.write(...a, '\n'); } open() { return this; } close() {}
 }
 def(Document.prototype, parentNode); handlers(Document.prototype, [...EVENTS, 'visibilitychange', 'selectionchange', 'DOMContentLoaded']);
@@ -1130,7 +1132,7 @@ class Crypto {
 
 // ---- Lazy Intl & Extras (zero BootSnap / per-page cost until first accessed) ----
 lazy('Intl', () => (0, eval)($.intlSrc())($, getLang, def));
-for (const n of ['DOMImplementation', 'DOMParser', 'Range', 'Selection', 'CSSStyleSheet', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'XPathEvaluator', 'XPathResult', 'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']) Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = getExtras()[n]; Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
+for (const n of ['DOMImplementation', 'DOMParser', 'XMLSerializer', 'Range', 'Selection', 'CSSStyleSheet', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'XPathEvaluator', 'XPathResult', 'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']) Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = getExtras()[n]; Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
 const performance = {
   now: () => $.now() - $.started(), get timeOrigin() { return $.started(); },
   mark(n, o) { return getExtras().perfMark(n, o); },
