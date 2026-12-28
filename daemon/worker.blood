@@ -767,8 +767,14 @@ priv struct Lane {
     active: Vec<ActiveJob>
     local_tick: u64
     last_rss_ms: i64
+    cached_rss: u64
     evict_deficit: u64
     local_epoch: u64
+}
+
+priv fn Lane.effective_heap_cap(lane: Lane, hub: Hub, cfg: Config) -> u64 {
+    let live: u64 = hub.live_count.with { a => a.load(.Relaxed) }
+    adaptive_tab_heap(cfg.limits.heap, cfg.max_tab_heap, live, lane.cached_rss, cfg.max_rss)
 }
 
 /// Runs one worker lane until shutdown.
@@ -795,16 +801,18 @@ priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js
         }
     }
     if !dropped.is_empty() {
-        hub.meta.with_mutex { mut m => {
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
             for k in dropped { let _ = m.live.remove(k) }
+            m.live.len()
         } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
     }
     let _ = cfg
 }
 
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0, local_epoch: 0 }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, cached_rss: 0, evict_deficit: 0, local_epoch: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
         lane.sync_epoch(hub, cfg)
@@ -934,11 +942,24 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                 // Finished (and already started next waiting job if any).
             }
         }
-        // Periodically shed idle tabs if RSS exceeds max_rss (at most once every 50 ms, never per-RPC).
+        // Periodically refresh cached RSS, adapt idle tab heap ceilings, and shed idle tabs if RSS > max_rss.
         let now_ms: i64 = marrow.net.Sys.now_ms()
         if now_ms - lane.last_rss_ms >= 50 && lane.slots.len() > 0 {
             lane.last_rss_ms = now_ms
-            if marrow.vault.Sys.rss_bytes().to_u64() > cfg.max_rss {
+            let cur_rss: i64 = marrow.vault.Sys.rss_bytes()
+            lane.cached_rss = if cur_rss > 0 { cur_rss.to_u64() } else { 0 }
+            let eff_cap: u64 = lane.effective_heap_cap(hub, cfg)
+            let slot_keys: Vec<u64> = lane.slots.keys_view().to_vec()
+            for sk in slot_keys {
+                if lane.slots.remove(sk) is .Some(found) {
+                    let sl: LaneSlot = found
+                    if !sl.busy && (sl.tab.limits.heap > eff_cap + 1_048_576 || eff_cap > sl.tab.limits.heap + 1_048_576) {
+                        sl.tab.set_heap_cap(eff_cap)
+                    }
+                    lane.slots.insert(sk, sl)
+                }
+            }
+            if lane.cached_rss > cfg.max_rss {
                 for _k in 0..2u32 { if lane.evict_lru_local(hub, cfg) { trimmed = true } }
             }
         }
@@ -1262,11 +1283,13 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
     unregister_spec(hub, id)
     let dt: u64 = std.perf.now_ns() - t0
     if !force {
-        hub.meta.with_mutex { mut m => {
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
             let _ = m.live.remove(id)
             m.evictions += 1
             m.swapped(dt)
+            m.live.len()
         } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
     }
     true
 }
@@ -1419,10 +1442,12 @@ priv fn Lane.apply_install(mut lane: Lane, move inst0: InstallTab, hub: Hub, cfg
         s.last_wal_seq = lane.flush_if_dirty(tid, mut s.tab, hub, cfg, if inst.fanout_id != 0 { 0 } else { inst.conn }, move reply, s.last_wal_seq, false)
         s.used = ltick
         lane.slots.insert(tid, s)
-        hub.meta.with_mutex { mut m => {
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
             m.tick += 1
             m.live.insert(tid, LiveEntry { lane: lane.id, used: m.tick, url: cur_url.clone() })
+            m.live.len()
         } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
         if inst.speculative {
             hub.checkpoints.with_mutex { mut st => {
                 if st.spec_by_id.remove(tid) is .Some(se) {
@@ -1446,11 +1471,13 @@ priv fn Lane.apply_install(mut lane: Lane, move inst0: InstallTab, hub: Hub, cfg
     }
     let reply: str = if inst.conn == 0 || inst.fanout_id != 0 { "" } else { "{\"jsonrpc\":\"2.0\",\"id\":${inst.id},\"result\":$body}" }
     let wal_seq: u64 = lane.flush_if_dirty(tid, mut tab, hub, cfg, if inst.fanout_id != 0 { 0 } else { inst.conn }, move reply, 0, false)
-    hub.meta.with_mutex { mut m => {
+    let live_n: u64 = hub.meta.with_mutex { mut m => {
         m.tick += 1
         m.live.insert(tid, LiveEntry { lane: lane.id, used: m.tick, url: cur_url.clone() })
         m.mounts += 1
+        m.live.len()
     } }
+    hub.live_count.with { a => a.store(live_n, .Release) }
     if inst.speculative {
         hub.checkpoints.with_mutex { mut st => {
             if st.spec_by_id.remove(tid) is .Some(se) {
@@ -1524,11 +1551,13 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
                         let body: str = "{\"forked\":true,\"source\":${quoted(src_name)},\"profile\":${quoted(target_name)},\"speculative\":${if speculative { "true" } else { "false" }},\"net_policy\":${quoted(pol.as_str())},\"lane\":${lane.id},\"url\":${quoted(cur_url)},\"checkpoint_id\":${quoted(cid)},\"durable\":true}"
                         let reply: str = if job.conn == 0 || fanout_id != 0 { "" } else { reply_ok(job, body) }
                         let wal_seq: u64 = lane.flush_if_dirty(pid, mut tab, hub, cfg, if fanout_id != 0 { 0 } else { job.conn }, move reply, 0, false)
-                        hub.meta.with_mutex { mut m => {
+                        let live_n: u64 = hub.meta.with_mutex { mut m => {
                             m.tick += 1
                             m.live.insert(pid, LiveEntry { lane: lane.id, used: m.tick, url: cur_url.clone() })
                             m.mounts += 1
+                            m.live.len()
                         } }
+                        hub.live_count.with { a => a.store(live_n, .Release) }
                         if speculative {
                             hub.checkpoints.with_mutex { mut st => {
                                 if st.spec_by_id.remove(pid) is .Some(se) {
@@ -1614,7 +1643,11 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     if job.method == "checkpoint.discard_batch_item" {
         let discard_id: u64 = if job.params.get_view("discard_id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
         unregister_spec(hub, pid)
-        hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
+            let _ = m.live.remove(pid)
+            m.live.len()
+        } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         finish_discard_item(hub, cfg, discard_id)
         return
@@ -1720,7 +1753,9 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         }
     }
     let last_url: str = profile.last_url.clone()
-    let tab: marrow.dom.Tab = marrow.dom.Tab.new(profile, cfg.limits) catch { e => {
+    let mount_limits: marrow.dom.Limits = cfg.limits
+    mount_limits.heap = lane.effective_heap_cap(hub, cfg)
+    let tab: marrow.dom.Tab = marrow.dom.Tab.new(profile, mount_limits) catch { e => {
         rollback_failed_fork(job, hub, cfg)
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         let err: Failure = tab_failure(e)
@@ -1733,7 +1768,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     let local_cap: u64 = (cfg.max_workers + cfg.threads - 1) / cfg.threads
     let need_global_evict: bool = false
     let my_lane: u64 = lane.id
-    let cross_evict: Option<(u64, u64)> = hub.meta.with_mutex { mut m => {
+    let (cross_evict, live_after) = hub.meta.with_mutex { mut m => {
         m.tick += 1
         let t: u64 = m.tick
         let out: Option<(u64, u64)> = .None
@@ -1762,8 +1797,9 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         m.live.insert(pid, LiveEntry { lane: my_lane, used: t, url: last_url.clone() })
         m.mounts += 1
         m.swapped(std.perf.now_ns() - t0)
-        out
+        (out, m.live.len())
     } }
+    hub.live_count.with { a => a.store(live_after, .Release) }
     if need_global_evict {
         if lane.evict_lru_local(hub, cfg) { marrow.net.Sys.trim() } else { lane.evict_deficit += 1 }
     } else if cross_evict is .Some(ev) {
@@ -1783,6 +1819,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
+    s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
     let p: view std.json.Value = job.params
 
     // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
@@ -1813,7 +1850,11 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                 }
                 lane.close_heavy(pid)
                 s.tab.close()
-                hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+                let live_n: u64 = hub.meta.with_mutex { mut m => {
+                    let _ = m.live.remove(pid)
+                    m.live.len()
+                } }
+                hub.live_count.with { a => a.store(live_n, .Release) }
                 purge_cached_durable_cps(hub, pid)
                 hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
                 let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
@@ -1910,11 +1951,13 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         s.tab.close()
         unregister_spec(hub, pid)
         let dt: u64 = std.perf.now_ns() - t0
-        hub.meta.with_mutex { mut m => {
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
             let _ = m.live.remove(pid)
             m.evictions += 1
             m.swapped(dt)
+            m.live.len()
         } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
         hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         marrow.net.Sys.trim()
@@ -2024,7 +2067,11 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         lane.close_heavy(pid)
         s.tab.close()
         unregister_spec(hub, pid)
-        hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
+            let _ = m.live.remove(pid)
+            m.live.len()
+        } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
         hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         marrow.net.Sys.trim()
@@ -2453,6 +2500,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
+    s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
     let p: view std.json.Value = job.params
 
     // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
@@ -2483,7 +2531,11 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 }
                 lane.close_heavy(pid)
                 s.tab.close()
-                hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+                let live_n: u64 = hub.meta.with_mutex { mut m => {
+                    let _ = m.live.remove(pid)
+                    m.live.len()
+                } }
+                hub.live_count.with { a => a.store(live_n, .Release) }
                 purge_cached_durable_cps(hub, pid)
                 hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
                 let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
@@ -3546,7 +3598,13 @@ priv fn Lane.complete_job_ex(
         if !tok.is_empty() { hub.policy.with_mutex { mut st => st.drop_approval(tok) } }
     }
     s.tab.clear_policy()
+    let before_heap_b: u64 = s.tab.vm.h.bytes
+    let before_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
     s.tab.rest()
+    let after_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
+    if before_heap_b > s.tab.vm.h.bytes + 2_097_152 || before_slots_n > after_slots_n + 4096 {
+        marrow.net.Sys.trim()
+    }
     let replay_noflush: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
     if replay_noflush && !s.tab.speculative && !is_spec_id(pid) {
         let nc: u64 = s.tab.vm.page.jar.cookies.len()
@@ -3660,11 +3718,13 @@ priv fn Lane.complete_job_ex(
         s.tab.close()
         unregister_spec(hub, pid)
         let dt: u64 = std.perf.now_ns() - t0
-        hub.meta.with_mutex { mut m => {
+        let live_n: u64 = hub.meta.with_mutex { mut m => {
             let _ = m.live.remove(pid)
             m.evictions += 1
             m.swapped(dt)
+            m.live.len()
         } }
+        hub.live_count.with { a => a.store(live_n, .Release) }
         marrow.net.Sys.trim()
         return
     }

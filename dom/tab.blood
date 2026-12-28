@@ -30,6 +30,10 @@ pub struct Limits {
     /// Instructions one task may use before it is stopped.
     pub fuel: u64 = 400_000_000
     pub load_ms: i64 = 30_000
+    /// Bounded per-subresource fetch deadline (scripts, modules, fetch(), iframes, workers), ms.
+    pub subresource_ms: i64 = 4_000
+    /// Total subresource wait budget during page script-load and settle within `load_ms`, ms.
+    pub subresource_budget_ms: i64 = 10_000
     /// How long to let timers run on once the network is quiet.
     pub settle_ms: i64 = 1_500
     /// Enable the WebAssembly runtime (`--no-wasm` sets this to `false`).
@@ -798,12 +802,53 @@ priv fn Tab.create_init_worlds(mut t: Tab) {
     }
 }
 
+/// Effective per-subresource fetch timeout (never exceeds `load_ms`).
+pub fn Tab.subresource_timeout(t: Tab) -> i64 {
+    std.num.max(std.num.min(t.limits.subresource_ms, t.limits.load_ms), 100)
+}
+
+/// Effective total subresource budget within `open` (never exceeds `load_ms`).
+pub fn Tab.subresource_budget(t: Tab) -> i64 {
+    std.num.max(std.num.min(t.limits.subresource_budget_ms, t.limits.load_ms), t.subresource_timeout())
+}
+
+/// Dynamically updates this tab's JS heap ceiling across the main VM, cross-origin child
+/// iframe VMs, and cooperative Web Worker VMs.
+pub fn Tab.set_heap_cap(mut t: Tab, cap: u64) {
+    let eff: u64 = if cap < 1_048_576 { 1_048_576 } else { cap }
+    t.limits.heap = eff
+    t.vm.h.set_cap(eff)
+    for i in 0..t.frames.len() {
+        if std.mem.replace(mut t.frames[i].child_vm, .None) is .Some(m) {
+            let cvm: marrow.js.Vm = m
+            cvm.h.set_cap(eff)
+            t.frames[i].child_vm = .Some(cvm)
+        }
+    }
+    let wcap: u64 = t.worker_heap_cap()
+    for i in 0..t.workers.len() {
+        if std.mem.replace(mut t.workers[i].vm, .None) is .Some(m) {
+            let wvm: marrow.js.Vm = m
+            wvm.h.set_cap(wcap)
+            t.workers[i].vm = .Some(wvm)
+        }
+    }
+}
+
+/// Triggers incremental GC + dead-pool tail trimming when heap utilization passes 60%.
+priv fn Tab.relief_gc_if_needed(mut t: Tab) needs { marrow.js.Host } {
+    if t.awake && t.vm.h.should_relief_gc() {
+        t.vm.collect()
+        let _ = t.vm.h.trim_dead_pools()
+    }
+}
+
 priv fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host } {
     if t.init_scripts.is_empty() || t.halted { return }
     let list: Vec<(str, str, str)> = t.init_scripts.clone()
     for entry in list {
         if entry.1.trim().is_empty() { continue }
-        t.evaluate(entry.1, "marrow:init:${entry.0}")
+        t.evaluate(entry.1.clone(), "marrow:init:${entry.0}")
         if t.vm.page.nav.is_some() || t.halted { return }
     }
 }
@@ -835,15 +880,41 @@ pub fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
     }
 }
 
+/// Compiles and runs JS source, releasing raw source strings >= 1 KiB immediately after
+/// compilation and running relief GC when heap utilization passes 60%.
+priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
+    let source: str = source0
+    let unit: marrow.js.Unit = marrow.js.compile_source(source) catch {
+        se => {
+            let (line, col) = marrow.js.line_col(source, se.pos)
+            fail t.vm.error(marrow.js.E_SYNTAX, "${se.message} ($url:$line:$col)")
+        }
+    }
+    let keep_src: str = if source.len() < 1024 { source } else { "" }
+    source = ""
+    let code: u32 = t.vm.load_owned(move unit, url, keep_src)
+    keep_src = ""
+    let f: marrow.js.Val = t.vm.closure(code, marrow.js.NONE)
+    if t.vm.h.should_relief_gc() {
+        t.vm.roots.push(f)
+        t.vm.collect()
+        let _ = t.vm.h.trim_dead_pools()
+        let _ = try t.vm.roots.pop()
+    }
+    let global: marrow.js.Val = marrow.js.Val.obj_id(t.vm.r.global)
+    t.vm.call(f, global, [])?
+}
+
 /// Evaluates source text as one task.
-priv fn Tab.evaluate(mut t: Tab, source: str, url: str) needs { marrow.js.Host } {
+priv fn Tab.evaluate(mut t: Tab, move source: str, url: str) needs { marrow.js.Host } {
     if t.halted { return }
     t.vm.fuel = t.limits.fuel
-    let _ = t.vm.run_script(source, url) catch { e => {
+    let _ = t.eval_code(move source, url) catch { e => {
         t.failed(e)
         marrow.js.UNDEF
     } }
     t.microtasks()
+    t.relief_gc_if_needed()
 }
 
 // ---- Loading ----
@@ -1209,18 +1280,20 @@ priv fn Tab.run_scripts(mut t: Tab, list: Vec<u32>) needs { marrow.js.Host, marr
     let bodies: Map<u32, str> = Map.new()
     let mod_scripts: Map<u32, u32> = Map.new()
     t.prepare_scripts(list, mut now, mut later, mut mod_scripts)
-    let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
+    let until: i64 = marrow.net.Sys.now_ms() + t.subresource_budget()
     while t.script_flights() > 0 && marrow.net.Sys.now_ms() < until {
         t.client.pump(250, -1)
         t.land(mut bodies)
     }
+    if t.script_flights() > 0 { t.cancel_stalled_script_flights() }
     now.append_copy(later)
     for id in now {
         if mod_scripts.lookup(id) is .Some(mod_id) {
             t.run_module_script(id, mod_id)
         } else {
-            t.run_script(id, bodies)
+            t.run_script(id, mut bodies)
         }
+        t.relief_gc_if_needed()
         if t.vm.page.nav.is_some() { return }
     }
     let s: marrow.js.Val = t.vm.h.str("interactive")
@@ -1403,12 +1476,61 @@ priv fn Tab.script_flights(t: Tab) -> u64 {
     n
 }
 
-priv fn Tab.run_script(mut t: Tab, id: u32, bodies: Map<u32, str>) needs { marrow.js.Host } {
+/// Cancels any script/module flights still pending past the script subresource budget,
+/// logging a clean timeout message so stalled third-party hosts never block page load.
+priv fn Tab.cancel_stalled_script_flights(mut t: Tab) needs { marrow.net.Sys } {
+    if t.flights.is_empty() { return }
+    let kept: Vec<Flight> = []
+    for f in move std.mem.take(mut t.flights) {
+        if f.script != NIL || f.mod_id != marrow.js.NONE {
+            t.client.cancel(f.id)
+            t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+            t.vm.log.push("Subresource timed out (${scrub_origin_path(f.req.url)})")
+            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Script", "Subresource timed out") }
+            if f.mod_id != marrow.js.NONE {
+                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Subresource timed out (${scrub_origin_path(f.req.url)})")
+            }
+        } else {
+            kept.push(move f)
+        }
+    }
+    t.flights = kept
+}
+
+/// Cancels any subresource flights still pending past the page settle subresource budget.
+priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    for f in move std.mem.take(mut t.flights) {
+        t.client.cancel(f.id)
+        t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+        t.vm.log.push("Subresource timed out (${scrub_origin_path(f.req.url)})")
+        if !f.cdp_req_id.is_empty() {
+            let kind: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else { "Fetch" }
+            t.emit_net_fail(f.cdp_req_id, kind, "Subresource timed out")
+        }
+        if f.mod_id != marrow.js.NONE {
+            t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Subresource timed out (${scrub_origin_path(f.req.url)})")
+        } else if f.script == NIL {
+            t.fail_fetch_reason(f.call.id, "subresource timed out")
+        }
+    }
+    for ff in move std.mem.take(mut t.frame_flights) {
+        t.client.cancel(ff.net_id)
+        t.vm.page.effects.record_net(ff.req.method, ff.req.url, 0, true)
+        t.vm.log.push("Subresource timed out (${scrub_origin_path(ff.req.url)})")
+    }
+    for wf in move std.mem.take(mut t.worker_flights) {
+        t.client.cancel(wf.net_id)
+        t.vm.page.effects.record_net(wf.req.method, wf.req.url, 0, true)
+        t.vm.log.push("Subresource timed out (${scrub_origin_path(wf.req.url)})")
+    }
+}
+
+priv fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { marrow.js.Host } {
     let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
     let source: str = ""
     let url: str = t.vm.page.url.clone()
     if external {
-        let .Some(b) = bodies.lookup(id) else {
+        let .Some(b) = bodies.remove(id) else {
             let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
             return
         }
@@ -1416,7 +1538,7 @@ priv fn Tab.run_script(mut t: Tab, id: u32, bodies: Map<u32, str>) needs { marro
         if (try std.url.resolve(url, t.vm.page.dom.attr(id, "src") ?? "")).ok() is .Some(u) { url = u.text.clone() }
     } else { source = t.vm.page.dom.text_of(id) }
     let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
-    t.evaluate(source, url)
+    t.evaluate(move source, url)
     let _ = t.hook("current", [marrow.js.Val.int(-1)])
     if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.TRUE]) }
 }
@@ -1600,7 +1722,7 @@ priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, st
     let site: marrow.vault.Site = if site_between(t.vm.page.url, req.url) { .Same } else { .CrossResource }
     t.apply_extra_headers(mut req)
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, call.credentials && stage == 0)
-    let id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+    let id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
         if e is .PolicyBlocked(rule, pm, pu) {
             let su: str = scrub_origin_path(pu)
             let is_dry: bool = t.is_dry_run()
@@ -1667,10 +1789,18 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         let net_kind: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else { "Fetch" }
         let r: marrow.net.Response = t.client.take(id) catch { e => {
             t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
-            t.vm.log.push("Request to ${scrub_origin_path(f.req.url)} failed: $e")
-            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, net_kind, "$e") }
-            if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module ${scrub_origin_path(f.req.url)}: $e") }
-                else if f.script == NIL { t.fail_fetch(f.call.id) }
+            let is_to: bool = e == marrow.net.NetError.Timeout
+            if is_to {
+                t.vm.log.push("Subresource timed out (${scrub_origin_path(f.req.url)})")
+            } else {
+                t.vm.log.push("Request to ${scrub_origin_path(f.req.url)} failed: $e")
+            }
+            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, net_kind, if is_to { "Subresource timed out" } else { "$e" }) }
+            if f.mod_id != marrow.js.NONE {
+                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, if is_to { "Subresource timed out (${scrub_origin_path(f.req.url)})" } else { "Failed to fetch module ${scrub_origin_path(f.req.url)}: $e" })
+            } else if f.script == NIL {
+                t.fail_fetch_reason(f.call.id, if is_to { "subresource timed out" } else { "network error" })
+            }
             continue
         } }
         let own: str = t.vm.page.origin()
@@ -2130,7 +2260,11 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         let (f_busy, f_next) = t.frame_work_status(now)
         let (w_busy, w_next) = t.worker_work_status(now)
         if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() { quiet_since = now }
-        if now - began > t.limits.load_ms { return }
+        let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
+        if now - began > settle_budget {
+            t.cancel_stalled_subresources()
+            return
+        }
         let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - quiet_since <= t.limits.settle_ms)
@@ -2146,8 +2280,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         t.land_frame_flights()
         t.land_worker_flights()
         for k in bodies.keys_view().to_vec() {
-            t.run_script(k, bodies)
-            let _ = bodies.remove(k)
+            t.run_script(k, mut bodies)
         }
         t.pump_modules()
         t.deliver_stream_events()
@@ -2233,13 +2366,19 @@ priv fn Tab.inserted(mut t: Tab, id: u32) needs { marrow.js.Host, marrow.net.Sys
     }
     if !is_script_type(kind) || t.vm.page.dom.has_attr(id, "nomodule") { return }
     let src: str = t.vm.page.dom.attr(id, "src") ?? ""
-    if src.is_empty() { t.run_script(id, Map.new()) } else { t.request_script(id, src) }
+    if src.is_empty() {
+        let empty_bodies: Map<u32, str> = Map.new()
+        t.run_script(id, mut empty_bodies)
+    } else { t.request_script(id, src) }
 }
 
 /// Drops garbage before the tab waits for its next instruction. The collector's own trigger lets the
 /// heap double, which suits a running script but wastes memory across many idle tabs.
 pub fn Tab.rest(mut t: Tab) needs { marrow.js.Host } {
-    if t.awake && t.vm.h.bytes > t.vm.h.live + 196_608 { t.vm.collect() }
+    if t.awake {
+        if t.vm.h.bytes > t.vm.h.live + 196_608 { t.vm.collect() }
+        let _ = t.vm.h.trim_dead_pools()
+    }
 }
 
 // ---- What agents do ----
@@ -2371,7 +2510,7 @@ pub fn Tab.eval(mut t: Tab, source: str) -> str needs { marrow.js.Host, marrow.n
     t.wake()
     t.vm.fuel = t.limits.fuel
     let keep: u64 = t.vm.pinned.len()
-    let v: marrow.js.Val = t.vm.run_script(source, "marrow:eval") catch { e => {
+    let v: marrow.js.Val = t.eval_code(source.clone(), "marrow:eval") catch { e => {
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
         if e.fatal { t.halted = true }
         fail .Script(why)
@@ -2625,7 +2764,7 @@ pub fn Tab.start_eval(mut t: Tab, source: str) -> (AsyncRun, u64, marrow.js.Val)
     t.wake()
     t.vm.fuel = t.limits.fuel
     let keep: u64 = t.vm.pinned.len()
-    let v: marrow.js.Val = t.vm.run_script(source, "marrow:eval") catch { e => {
+    let v: marrow.js.Val = t.eval_code(source.clone(), "marrow:eval") catch { e => {
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
         if e.fatal && why != "Script cancelled" { t.halted = true }
         fail .Script(why)
@@ -2753,7 +2892,7 @@ priv fn Tab.commit_async_with_type(mut t: Tab, url: str, referrer: str, status: 
     r.bodies = Map.new()
     r.mod_scripts = Map.new()
     t.prepare_scripts(list, mut r.now_scripts, mut r.later_scripts, mut r.mod_scripts)
-    r.script_until = marrow.net.Sys.now_ms() + t.limits.load_ms
+    r.script_until = marrow.net.Sys.now_ms() + t.subresource_budget()
     r.stage = 2
 }
 
@@ -2816,14 +2955,16 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             let left: i64 = r.script_until - marrow.net.Sys.now_ms()
             return .Some(std.num.clamp(left, 1, 250))
         }
+        if t.script_flights() > 0 { t.cancel_stalled_script_flights() }
         r.now_scripts.append_copy(r.later_scripts)
         r.later_scripts.clear()
         for id in std.mem.take(mut r.now_scripts) {
             if r.mod_scripts.lookup(id) is .Some(mod_id) {
                 t.run_module_script(id, mod_id)
             } else {
-                t.run_script(id, r.bodies)
+                t.run_script(id, mut r.bodies)
             }
+            t.relief_gc_if_needed()
             if t.vm.page.nav.is_some() { break }
         }
         r.bodies = Map.new()
@@ -2900,8 +3041,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         t.land_frame_flights()
         t.land_worker_flights()
         for k in r.bodies.keys_view().to_vec() {
-            t.run_script(k, r.bodies)
-            let _ = r.bodies.remove(k)
+            t.run_script(k, mut r.bodies)
         }
         if t.vm.page.nav.is_some() || t.halted {
             r.stage = 0
@@ -2935,7 +3075,9 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         let (f_busy, f_next) = t.frame_work_status(now)
         let (w_busy, w_next) = t.worker_work_status(now)
         if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() { r.quiet_since = now }
-        if now - r.began > t.limits.load_ms {
+        let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
+        if now - r.began > settle_budget {
+            t.cancel_stalled_subresources()
             r.stage = 0
             continue
         }
@@ -3180,8 +3322,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
         t.land_frame_flights()
         t.land_worker_flights()
         for k in w.bodies.keys_view().to_vec() {
-            t.run_script(k, w.bodies)
-            let _ = w.bodies.remove(k)
+            t.run_script(k, mut w.bodies)
         }
         for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
         for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
