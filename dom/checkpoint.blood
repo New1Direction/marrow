@@ -1,5 +1,19 @@
 /// Complete live state checkpointing, restore, fork, and speculative network policy for `Tab`.
 ///
+/// ## Live vs Durable Checkpoints
+/// - **Live in-memory checkpoints (`durable: false`)**: capture full resting VM execution state
+///   including live JS heap (closures, lexical scopes, Map/Set, TypedArrays, generators, promises,
+///   ES modules), pending relative timers, WebAssembly linear memory/globals, DOM, `@eN` refs,
+///   cookies, and storage. Lives in daemon RAM with bounded LRU eviction (`--max-checkpoints` /
+///   `--max-checkpoint-mb`) and supports instant 1-to-N speculative fan-out across lanes.
+/// - **Durable encrypted on-disk checkpoints (`durable: true`)**: persist complete AES-256-GCM
+///   encrypted serializable web state into `vault.db` (`mode 0600`, bounded 16/profile LRU):
+///   exact URL, title, HTTP status, cookies, `localStorage`, `sessionStorage`, `IndexedDB`, and
+///   serialized live HTML including mutated form control values/checkedness/select options.
+///   Survives `SIGKILL` and full `marrowd` restarts cleanly without storing any plaintext secrets
+///   on disk (transient JS heap/timers/Wasm are not serialized on disk; the restored page wakes
+///   a clean JS runtime over the exact restored DOM/forms/cookies/storage/IDB).
+///
 /// ## Documented Checkpoint Boundary
 /// Checkpoints are captured strictly at **safe resting boundaries between turns**:
 /// - The JS VM has no active bytecode call frames (`vm.frames.is_empty()`), no transient operand
@@ -647,6 +661,243 @@ pub fn Tab.fork_live(mut t: Tab, new_profile_id: u64, speculative: bool, net_pol
     Tab.from_snap(new_profile_id, move snap, speculative, t.profile_id, net_policy)
 }
 
+// ---- Durable Serializable Checkpoint Capture & Restore (Survives SIGKILL / Restart) ----
+
+priv fn cp_escape_html(mut out: str, s: str, attribute: bool) {
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let r: str = if b[i] == '&' { "&amp;" }
+            else if b[i] == '<' && !attribute { "&lt;" }
+            else if b[i] == '>' && !attribute { "&gt;" }
+            else if b[i] == '"' && attribute { "&quot;" }
+            else if b[i] == 0xC2 && i + 1 < b.len() && b[i + 1] == 0xA0 { "&nbsp;" }
+            else { "" }
+        if r.is_empty() { continue }
+        out.push(s[from..i])
+        out.push(r)
+        from = if b[i] == 0xC2 { i + 2 } else { i + 1 }
+    }
+    out.push(s[from..])
+}
+
+priv fn Dom.write_html_live_forms(d: Dom, id: u32, mut out: str, depth: u32) {
+    if depth > 500 { return }
+    let n: view Node = d.nodes[id.to_u64()]
+    match n.kind {
+        TEXT => {
+            let raw: bool = n.parent != NIL && (match d.nodes[n.parent.to_u64()].name {
+                "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true,
+                _ => false,
+            })
+            if raw { out.push(n.text) } else { cp_escape_html(mut out, n.text, false) }
+        },
+        COMMENT => {
+            out.push("<!--")
+            out.push(n.text)
+            out.push("-->")
+        },
+        PI => {
+            out.push("<?")
+            out.push(n.name)
+            out.push(" ")
+            out.push(n.text)
+            out.push(">")
+        },
+        DOCTYPE => {
+            out.push("<!DOCTYPE ")
+            out.push(n.name)
+            out.push(">")
+        },
+        ELEMENT => {
+            let is_input: bool = n.ns == NS_HTML && n.name == "input"
+            let is_textarea: bool = n.ns == NS_HTML && n.name == "textarea"
+            let is_option: bool = n.ns == NS_HTML && n.name == "option"
+            out.push("<")
+            out.push(n.name)
+            let wrote_value: bool = false
+            let wrote_checked: bool = false
+            let wrote_selected: bool = false
+            for a in n.attrs {
+                if is_input && a.name == "value" && n.value.is_some() {
+                    if n.value is .Some(lv) {
+                        out.push(" value=\"")
+                        cp_escape_html(mut out, lv, true)
+                        out.push("\"")
+                        wrote_value = true
+                    }
+                    continue
+                }
+                if is_input && a.name == "checked" && n.checked.is_some() {
+                    if n.checked == .Some(true) {
+                        out.push(" checked=\"\"")
+                        wrote_checked = true
+                    }
+                    continue
+                }
+                if is_option && a.name == "selected" && n.checked.is_some() {
+                    if n.checked == .Some(true) {
+                        out.push(" selected=\"\"")
+                        wrote_selected = true
+                    }
+                    continue
+                }
+                out.push(" ")
+                out.push(a.name)
+                out.push("=\"")
+                cp_escape_html(mut out, a.value, true)
+                out.push("\"")
+            }
+            if is_input && !wrote_value {
+                if n.value is .Some(lv) {
+                    out.push(" value=\"")
+                    cp_escape_html(mut out, lv, true)
+                    out.push("\"")
+                }
+            }
+            if is_input && !wrote_checked && n.checked == .Some(true) {
+                out.push(" checked=\"\"")
+            }
+            if is_option && !wrote_selected && n.checked == .Some(true) {
+                out.push(" selected=\"\"")
+            }
+            out.push(">")
+            if n.ns == NS_HTML && is_void(n.name) { return }
+            if is_textarea {
+                if n.value is .Some(lv) {
+                    cp_escape_html(mut out, lv, false)
+                    out.push("</textarea>")
+                    return
+                }
+            }
+            for c in d.children(if n.content != NIL { n.content } else { id }) {
+                d.write_html_live_forms(c, mut out, depth + 1)
+            }
+            out.push("</")
+            out.push(n.name)
+            out.push(">")
+        },
+        _ => {
+            for c in d.children(id) { d.write_html_live_forms(c, mut out, depth + 1) }
+        },
+    }
+}
+
+/// Serializes the document DOM including live mutated form state (`<input>` values,
+/// checkbox/radio `.checked`, `<textarea>` values, and `<option>` `.selected`).
+pub fn Dom.html_with_form_state(d: Dom) -> str {
+    if d.nodes.is_empty() { return "" }
+    let out: str = ""
+    for c in d.children(0) { d.write_html_live_forms(c, mut out, 0) }
+    out
+}
+
+/// Captures complete serializable web state for AES-256-GCM durable persistence in `vault.db`.
+pub fn Tab.capture_durable(t: Tab, cp_id: str, label: str, created_ms: i64) -> marrow.vault.DurableCheckpoint {
+    let url: str = if t.vm.page.url != "about:blank" { t.vm.page.url.clone() } else { t.saved_url.clone() }
+    let title: str = t.page_title()
+    let status: u32 = if t.status == 0 { 200 } else { t.status }
+    let html: str = t.vm.page.dom.html_with_form_state()
+    marrow.vault.DurableCheckpoint {
+        cp_id: cp_id.clone(),
+        profile_id: t.profile_id,
+        label: label.clone(),
+        url,
+        title,
+        status,
+        content_type: t.vm.page.content_type.clone(),
+        proxy_uri: t.proxy_uri.clone(),
+        accept_language: t.who.accept_language.clone(),
+        timezone: t.timezone.clone(),
+        viewport_w: t.vm.page.viewport.0,
+        viewport_h: t.vm.page.viewport.1,
+        jar: clone_jar(t.vm.page.jar),
+        local_storage: clone_storage(t.vm.page.local),
+        session_storage: clone_storage(t.vm.page.session),
+        idb_storage: clone_storage(t.vm.page.idb),
+        html,
+        created_ms,
+    }
+}
+
+/// Restores a decrypted durable checkpoint onto `t` without re-executing `<script>` tags,
+/// restoring exact URL, DOM + live form state, cookies, localStorage, sessionStorage, and IndexedDB.
+pub fn Tab.restore_durable(mut t: Tab, move dcp: marrow.vault.DurableCheckpoint) needs { marrow.js.Host, marrow.net.Sys } {
+    for f in t.flights { t.client.cancel(f.id) }
+    t.flights.clear()
+    t.close_streams()
+    t.close_frames()
+    t.pending_mod_scripts.clear()
+    t.blocked_fetches.clear()
+    let old: marrow.js.Vm = std.mem.replace(mut t.vm, marrow.js.Vm.shell(t.limits.heap, t.limits.fuel))
+    old.close_wasm()
+    let page: Page = Page.blank()
+    page.jar = dcp.jar
+    page.local = dcp.local_storage
+    page.session = dcp.session_storage
+    page.idb = dcp.idb_storage
+    page.languages = languages_of(dcp.accept_language)
+    page.timezone = if dcp.timezone.is_empty() { "UTC" } else { dcp.timezone.clone() }
+    page.viewport = (if dcp.viewport_w > 0 { dcp.viewport_w } else { 1280 }, if dcp.viewport_h > 0 { dcp.viewport_h } else { 800 })
+    page.url = if dcp.url.is_empty() { "about:blank" } else { dcp.url.clone() }
+    page.started = marrow.net.Sys.det_now_ms()
+    page.content_type = if dcp.content_type.is_empty() { "text/html" } else { dcp.content_type.clone() }
+    if !dcp.html.is_empty() {
+        page.dom = parse(dcp.html, false)
+        // Mark captured scripts as already executed so restoring never clobbers DOM or fires side-effect fetches.
+        let n: u32 = page.dom.following(0, 0)
+        while n != NIL {
+            if page.dom.is(n, "script") { let _ = page.ran.insert(n) }
+            n = page.dom.following(n, 0)
+        }
+    }
+    page.dirty = !t.speculative
+    t.vm.page = page
+    t.vm.cdp_trace = t.cdp_active
+    t.hooks = marrow.js.UNDEF
+    t.awake = false
+    t.status = dcp.status
+    t.halted = false
+    t.page_gen += 1
+    if (try marrow.net.parse_proxy(dcp.proxy_uri)) is .Ok(px) {
+        t.who.proxy = px
+        t.proxy_uri = dcp.proxy_uri
+    }
+    if !dcp.accept_language.is_empty() { t.who.accept_language = dcp.accept_language }
+    if !dcp.timezone.is_empty() { t.timezone = dcp.timezone }
+    if t.speculative { t.saved_url = t.vm.page.url.clone() }
+    t.refs = Map.new()
+    t.by_ref.clear()
+    t.frame_refs = .None
+    t.by_ref_frame.clear()
+    t.last_snap_json = ""
+    t.last_snap_url = ""
+    t.last_snap_title = ""
+    t.last_snap_status = 0
+    t.last_snap_halted = false
+    t.last_snap_gen = 0
+    t.last_snap_ver = 0
+    t.last_snap_interactive = false
+    t.last_snap_sanitized = false
+    t.obj_groups = Map.new()
+    t.isolated_worlds.clear()
+    t.clear_policy()
+    if t.cdp_active && t.cdp_events.len() < 1000 {
+        t.cdp_events.push((CDP_DOM, "DOM.documentUpdated", "{}"))
+    }
+}
+
+/// Builds a fresh isolated `Tab` initialized from a decrypted durable checkpoint.
+pub fn Tab.from_durable(profile_id: u64, move dcp: marrow.vault.DurableCheckpoint, limits: Limits, speculative: bool, parent_profile: u64, net_policy: NetPolicy) -> Tab needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    let base: marrow.vault.Profile = marrow.vault.Profile.new(profile_id)
+    let tab: Tab = Tab.new(base, limits)?
+    tab.speculative = speculative
+    tab.parent_profile = parent_profile
+    tab.net_policy = net_policy
+    tab.restore_durable(move dcp)
+    tab
+}
+
 // ---- Unit tests ----
 
 test "NetPolicy allows only safe reads in ReadOnly and blocks all in Offline" {
@@ -929,5 +1180,71 @@ test "checkpoint and fork isolate live WebAssembly linear memory and mutable glo
             t.close()
         }
         assert marrow.js.wasm_live_c_objects() == before
+    }
+}
+
+test "durable checkpoint captures and restores URL, DOM, live form state, cookies, storage, and IDB without re-running scripts" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(7)
+            let t: Tab = Tab.new(p, Limits {})?
+            let html: str = """
+                <!doctype html>
+                <html><head><title>Durable Form</title></head>
+                <body>
+                  <div id="banner">from-html</div>
+                  <input id="user" type="text" value="default-user">
+                  <input id="agree" type="checkbox">
+                  <input id="optout" type="checkbox" checked>
+                  <textarea id="bio">old bio</textarea>
+                  <select id="tier"><option value="free" selected>Free</option><option value="pro">Pro</option></select>
+                  <script>
+                    window.__ranCount = (window.__ranCount || 0) + 1;
+                    document.getElementById('banner').textContent = 'script-booted-' + window.__ranCount;
+                    localStorage.setItem('ls_k', 'ls_secret_v1');
+                    sessionStorage.setItem('ss_k', 'ss_secret_v1');
+                    document.cookie = 'ck_k=ck_secret_v1; path=/';
+                  </script>
+                </body></html>
+                """
+            t.commit("https://durable.test/form?step=2", "", 200, html)
+            t.act("type", "#user", "ada-lovelace")?
+            t.act("click", "#agree", "")?
+            t.act("click", "#optout", "")?
+            t.act("type", "#bio", "typed & <escaped> bio")?
+            t.act("select", "#tier", "pro")?
+            let _ = t.eval("document.getElementById('banner').textContent = 'mutated-before-cp';")?
+            t.vm.page.idb.push(marrow.vault.StorageItem {
+                origin: "https://durable.test", key: "auth_db",
+                value: r##"{"v":1,"s":[{"n":"kv","kp":"id","ai":false,"nk":1,"ix":[],"r":[["k1",{"id":"k1","val":"idb_secret_v1"}]]}]}"##,
+            })
+
+            let dcp: marrow.vault.DurableCheckpoint = t.capture_durable("dcp_unit_1", "step2", 12345)
+            let encoded: Vec<u8> = marrow.vault.encode_durable_cp(dcp)
+            t.close()
+
+            // Restore into a brand new Tab (simulating post-SIGKILL cold restart)!
+            let p2: marrow.vault.Profile = marrow.vault.Profile.new(7)
+            let t2: Tab = Tab.new(p2, Limits {})?
+            let decoded: marrow.vault.DurableCheckpoint = marrow.vault.decode_durable_cp("dcp_unit_1", 7, 12345, move encoded) catch { _ => { assert false; return } }
+            t2.restore_durable(move decoded)
+
+            assert t2.vm.page.url == "https://durable.test/form?step=2"
+            assert t2.page_title() == "Durable Form"
+            // Script must NOT have re-run and overwritten #banner!
+            assert t2.eval("document.getElementById('banner').textContent")? == "\"mutated-before-cp\""
+            assert t2.eval("window.__ranCount || 0")? == "0"
+            assert t2.eval("document.getElementById('user').value")? == "\"ada-lovelace\""
+            assert t2.eval("document.getElementById('agree').checked")? == "true"
+            assert t2.eval("document.getElementById('optout').checked")? == "false"
+            assert t2.eval("document.getElementById('bio').value")? == "\"typed & <escaped> bio\""
+            assert t2.eval("document.getElementById('tier').value")? == "\"pro\""
+            assert t2.eval("localStorage.getItem('ls_k')")? == "\"ls_secret_v1\""
+            assert t2.eval("sessionStorage.getItem('ss_k')")? == "\"ss_secret_v1\""
+            assert t2.eval("document.cookie")? == "\"ck_k=ck_secret_v1\""
+            assert t2.vm.page.idb.len() == 1 && t2.vm.page.idb[0].value.contains("idb_secret_v1")
+            t2.close()
+        }
     }
 }

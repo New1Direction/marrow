@@ -20,6 +20,8 @@ pub struct Vault {
 }
 
 const MIN_MASTER_KEY: u64 = 16
+pub const MAX_DURABLE_CP_PER_PROFILE: u64 = 16
+pub const MAX_DURABLE_IDEM_PER_PROFILE: u64 = 64
 
 const SCHEMA: str = """
     PRAGMA journal_mode=WAL;
@@ -37,6 +39,28 @@ const SCHEMA: str = """
       viewport_h INTEGER NOT NULL,
       updated INTEGER NOT NULL,
       secret BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS checkpoints(
+      cp_id TEXT PRIMARY KEY,
+      profile_id INTEGER NOT NULL,
+      created_ms INTEGER NOT NULL,
+      last_used_ms INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      plain_bytes INTEGER NOT NULL,
+      meta_sealed BLOB NOT NULL,
+      blob_sealed BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_checkpoints_profile ON checkpoints(profile_id, last_used_ms ASC, seq ASC);
+    CREATE TABLE IF NOT EXISTS idempotency(
+      profile_id INTEGER NOT NULL,
+      key_hash TEXT NOT NULL,
+      method TEXT NOT NULL,
+      params_hash TEXT NOT NULL,
+      created_ms INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      reply_sealed BLOB NOT NULL,
+      PRIMARY KEY(profile_id, key_hash)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_idempotency_profile ON idempotency(profile_id, created_ms ASC, seq ASC);
     """
 
 priv fn db_error(db: DbHandle) -> VaultError needs { Sys } {
@@ -60,6 +84,14 @@ priv fn column(st: StmtHandle, col: i32) -> Vec<u8> needs { Sys } {
 }
 
 priv fn aad(id: u64) -> Vec<u8> { std.bytes.of_str("profile:$id") }
+
+priv fn cp_meta_aad(profile_id: u64, cp_id: str) -> Vec<u8> { std.bytes.of_str("cp-meta:$profile_id:$cp_id") }
+
+priv fn cp_blob_aad(profile_id: u64, cp_id: str) -> Vec<u8> { std.bytes.of_str("cp-blob:$profile_id:$cp_id") }
+
+priv fn idem_aad(profile_id: u64, key_hash: str, method: str, params_hash: str) -> Vec<u8> {
+    std.bytes.of_str("idem:$profile_id:$key_hash:$method:$params_hash")
+}
 
 priv fn seal(key: Vec<u8>, bound: Vec<u8>, plain: Vec<u8>) -> Vec<u8> needs { Sys } fails { VaultError } {
     let out: Vec<u8> = Vec.filled(plain.len() + 28, 0)
@@ -253,4 +285,200 @@ priv fn Vault.scalar(v: Vault, sql: str) -> u64 needs { Sys } fails { VaultError
 
 pub fn Vault.count(v: Vault) -> u64 needs { Sys } fails { VaultError } {
     v.scalar("SELECT COUNT(*) FROM profiles")?
+}
+
+/// Checks whether profile `id` exists in `profiles` without decrypting its secret blob.
+pub fn Vault.profile_exists(v: Vault, id: u64) -> bool needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT 1 FROM profiles WHERE id=?1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, id.to_i64()))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    rc == 1
+}
+
+/// Returns the smallest vaulted profile id strictly greater than `after`, in O(log N) via primary key.
+pub fn Vault.next_profile_id(v: Vault, after: u64) -> Option<u64> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT id FROM profiles WHERE id>?1 ORDER BY id ASC LIMIT 1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, after.to_i64()))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 1 { .Some(Sys.col_i64(st, 0).to_u64()) } else { .None }
+}
+
+// ---- AES-256-GCM Encrypted Durable Checkpoints (bounded 16/profile LRU) ----
+
+/// Encrypts a durable checkpoint's metadata and payload off the SQLite writer thread.
+/// Returns `(meta_sealed, blob_sealed, plain_bytes)`.
+pub fn seal_durable_cp(key: Vec<u8>, cp: DurableCheckpoint) -> (Vec<u8>, Vec<u8>, u64) needs { Sys } fails { VaultError } {
+    let meta_plain: Vec<u8> = encode_durable_cp_meta(cp.label, cp.url, cp.title)
+    let blob_plain: Vec<u8> = encode_durable_cp(cp)
+    let plain_bytes: u64 = blob_plain.len()
+    let meta_sealed: Vec<u8> = seal(key, cp_meta_aad(cp.profile_id, cp.cp_id), meta_plain)?
+    let blob_sealed: Vec<u8> = seal(key, cp_blob_aad(cp.profile_id, cp.cp_id), blob_plain)?
+    (meta_sealed, blob_sealed, plain_bytes)
+}
+
+/// Persists a pre-encrypted durable checkpoint inside the caller's active transaction (or standalone)
+/// and enforces the per-profile LRU cap of `MAX_DURABLE_CP_PER_PROFILE` (16).
+pub fn Vault.put_durable_cp_sealed(
+    v: Vault, cp_id: str, profile_id: u64, created_ms: i64, seq: u64,
+    plain_bytes: u64, meta_sealed: Vec<u8>, blob_sealed: Vec<u8>,
+) needs { Sys } fails { VaultError } {
+    let ins: StmtHandle = prepare(v.db, "INSERT OR REPLACE INTO checkpoints(cp_id,profile_id,created_ms,last_used_ms,seq,plain_bytes,meta_sealed,blob_sealed) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+    defer Sys.finalize(ins)
+    ok(v.db, Sys.bind_text(ins, 1, std.bytes.of_str(cp_id)))?
+    ok(v.db, Sys.bind_i64(ins, 2, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_i64(ins, 3, created_ms))?
+    ok(v.db, Sys.bind_i64(ins, 4, created_ms))?
+    ok(v.db, Sys.bind_i64(ins, 5, seq.to_i64()))?
+    ok(v.db, Sys.bind_i64(ins, 6, plain_bytes.to_i64()))?
+    ok(v.db, Sys.bind_blob(ins, 7, meta_sealed))?
+    ok(v.db, Sys.bind_blob(ins, 8, blob_sealed))?
+    ok(v.db, Sys.step(ins))?
+
+    // Enforce bounded per-profile LRU cap (16 durable checkpoints per profile).
+    let prune: StmtHandle = prepare(v.db, "DELETE FROM checkpoints WHERE profile_id=?1 AND cp_id NOT IN (SELECT cp_id FROM checkpoints WHERE profile_id=?1 ORDER BY last_used_ms DESC, seq DESC, cp_id DESC LIMIT ?2)")?
+    defer Sys.finalize(prune)
+    ok(v.db, Sys.bind_i64(prune, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_i64(prune, 2, MAX_DURABLE_CP_PER_PROFILE.to_i64()))?
+    ok(v.db, Sys.step(prune))?
+}
+
+/// Convenience helper: encrypts and persists a durable checkpoint in one transaction.
+pub fn Vault.save_durable_cp(v: Vault, cp: DurableCheckpoint, seq: u64) -> u64 needs { Sys } fails { VaultError } {
+    let (meta_s, blob_s, plain_b) = seal_durable_cp(v.key, cp)?
+    v.begin()?
+    errdefer v.rollback()
+    v.put_durable_cp_sealed(cp.cp_id, cp.profile_id, cp.created_ms, seq, plain_b, meta_s, blob_s)?
+    v.commit()?
+    plain_b
+}
+
+/// Returns `(profile_id, plain_bytes)` for a durable checkpoint without decrypting its payload.
+pub fn Vault.durable_cp_owner(v: Vault, cp_id: str) -> Option<(u64, u64)> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT profile_id,plain_bytes FROM checkpoints WHERE cp_id=?1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_text(st, 1, std.bytes.of_str(cp_id)))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 1 { .Some((Sys.col_i64(st, 0).to_u64(), Sys.col_i64(st, 1).to_u64())) } else { .None }
+}
+
+/// Loads and AES-256-GCM decrypts a durable checkpoint from `vault.db`.
+pub fn Vault.load_durable_cp(v: Vault, cp_id: str) -> Option<DurableCheckpoint> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT profile_id,created_ms,blob_sealed FROM checkpoints WHERE cp_id=?1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_text(st, 1, std.bytes.of_str(cp_id)))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 0 { return .None }
+    let profile_id: u64 = Sys.col_i64(st, 0).to_u64()
+    let created_ms: i64 = Sys.col_i64(st, 1)
+    let sealed: Vec<u8> = column(st, 2)
+    let .Some(plain) = unseal(v.key, cp_blob_aad(profile_id, cp_id), sealed) else { fail .Damaged(profile_id) }
+    let cp: DurableCheckpoint = decode_durable_cp(cp_id, profile_id, created_ms, move plain) catch { _ => fail .Damaged(profile_id) }
+    .Some(cp)
+}
+
+/// Lists durable checkpoints (decrypting only compact `meta_sealed`, never the DOM/cookie blob).
+pub fn Vault.list_durable_cps(v: Vault, filter_profile: Option<u64>) -> Vec<DurableCheckpointMeta> needs { Sys } fails { VaultError } {
+    let sql: str = if filter_profile.is_some() {
+        "SELECT cp_id,profile_id,created_ms,last_used_ms,plain_bytes,meta_sealed FROM checkpoints WHERE profile_id=?1 ORDER BY created_ms ASC, cp_id ASC"
+    } else {
+        "SELECT cp_id,profile_id,created_ms,last_used_ms,plain_bytes,meta_sealed FROM checkpoints ORDER BY created_ms ASC, cp_id ASC"
+    }
+    let st: StmtHandle = prepare(v.db, sql)?
+    defer Sys.finalize(st)
+    if filter_profile is .Some(pid) {
+        ok(v.db, Sys.bind_i64(st, 1, pid.to_i64()))?
+    }
+    let out: Vec<DurableCheckpointMeta> = []
+    loop {
+        let rc: i32 = Sys.step(st)
+        ok(v.db, rc)?
+        if rc == 0 { break }
+        let cp_id: str = std.text.from_utf8_lossy(column(st, 0))
+        let profile_id: u64 = Sys.col_i64(st, 1).to_u64()
+        let created_ms: i64 = Sys.col_i64(st, 2)
+        let last_used_ms: i64 = Sys.col_i64(st, 3)
+        let plain_bytes: u64 = Sys.col_i64(st, 4).to_u64()
+        let sealed_meta: Vec<u8> = column(st, 5)
+        let .Some(plain_meta) = unseal(v.key, cp_meta_aad(profile_id, cp_id), sealed_meta) else { fail .Damaged(profile_id) }
+        let (label, url, title) = decode_durable_cp_meta(move plain_meta) catch { _ => fail .Damaged(profile_id) }
+        out.push(DurableCheckpointMeta { cp_id, profile_id, label, url, title, plain_bytes, created_ms, last_used_ms })
+    }
+    out
+}
+
+/// Deletes a durable checkpoint from `vault.db`, returning its `plain_bytes` if it existed.
+pub fn Vault.delete_durable_cp(v: Vault, cp_id: str) -> Option<u64> needs { Sys } fails { VaultError } {
+    let info: Option<(u64, u64)> = v.durable_cp_owner(cp_id)?
+    let .Some((_pid, bytes)) = info else { return .None }
+    let st: StmtHandle = prepare(v.db, "DELETE FROM checkpoints WHERE cp_id=?1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_text(st, 1, std.bytes.of_str(cp_id)))?
+    ok(v.db, Sys.step(st))?
+    if Sys.db_changes(v.db) > 0 { .Some(bytes) } else { .None }
+}
+
+// ---- AES-256-GCM Encrypted Durable Idempotency Receipts (bounded 64/profile) ----
+
+/// Encrypts a completed idempotency reply JSON bound via GCM AAD to `(profile_id, key_hash, method, params_hash)`.
+pub fn seal_idem_reply(key: Vec<u8>, profile_id: u64, key_hash: str, method: str, params_hash: str, reply_json: str) -> Vec<u8> needs { Sys } fails { VaultError } {
+    seal(key, idem_aad(profile_id, key_hash, method, params_hash), std.bytes.of_str(reply_json))?
+}
+
+/// Persists a pre-encrypted idempotency receipt and enforces the bounded 64-key per-profile cap.
+pub fn Vault.put_idem_sealed(
+    v: Vault, profile_id: u64, key_hash: str, method: str, params_hash: str,
+    created_ms: i64, seq: u64, reply_sealed: Vec<u8>,
+) needs { Sys } fails { VaultError } {
+    let ins: StmtHandle = prepare(v.db, "INSERT OR REPLACE INTO idempotency(profile_id,key_hash,method,params_hash,created_ms,seq,reply_sealed) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
+    defer Sys.finalize(ins)
+    ok(v.db, Sys.bind_i64(ins, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_text(ins, 2, std.bytes.of_str(key_hash)))?
+    ok(v.db, Sys.bind_text(ins, 3, std.bytes.of_str(method)))?
+    ok(v.db, Sys.bind_text(ins, 4, std.bytes.of_str(params_hash)))?
+    ok(v.db, Sys.bind_i64(ins, 5, created_ms))?
+    ok(v.db, Sys.bind_i64(ins, 6, seq.to_i64()))?
+    ok(v.db, Sys.bind_blob(ins, 7, reply_sealed))?
+    ok(v.db, Sys.step(ins))?
+
+    // Enforce bounded 64 receipts per profile (oldest by timestamp then sequence evicted deterministically).
+    let prune: StmtHandle = prepare(v.db, "DELETE FROM idempotency WHERE profile_id=?1 AND key_hash NOT IN (SELECT key_hash FROM idempotency WHERE profile_id=?1 ORDER BY created_ms DESC, seq DESC, key_hash DESC LIMIT ?2)")?
+    defer Sys.finalize(prune)
+    ok(v.db, Sys.bind_i64(prune, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_i64(prune, 2, MAX_DURABLE_IDEM_PER_PROFILE.to_i64()))?
+    ok(v.db, Sys.step(prune))?
+}
+
+/// Encrypts with this vault's key and persists an idempotency receipt inside the active transaction.
+pub fn Vault.put_idem_plain(
+    v: Vault, profile_id: u64, key_hash: str, method: str, params_hash: str,
+    created_ms: i64, seq: u64, reply_json: str,
+) needs { Sys } fails { VaultError } {
+    let sealed: Vec<u8> = seal_idem_reply(v.key, profile_id, key_hash, method, params_hash, reply_json)?
+    v.put_idem_sealed(profile_id, key_hash, method, params_hash, created_ms, seq, sealed)?
+}
+
+/// Loads and AES-256-GCM decrypts an idempotency receipt for `(profile_id, key_hash)` if present.
+pub fn Vault.load_idem(v: Vault, profile_id: u64, key_hash: str) -> Option<DurableIdemEntry> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT method,params_hash,created_ms,reply_sealed FROM idempotency WHERE profile_id=?1 AND key_hash=?2")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_text(st, 2, std.bytes.of_str(key_hash)))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 0 { return .None }
+    let method: str = std.text.from_utf8_lossy(column(st, 0))
+    let params_hash: str = std.text.from_utf8_lossy(column(st, 1))
+    let created_ms: i64 = Sys.col_i64(st, 2)
+    let sealed: Vec<u8> = column(st, 3)
+    let .Some(plain) = unseal(v.key, idem_aad(profile_id, key_hash, method, params_hash), sealed) else { fail .Damaged(profile_id) }
+    .Some(DurableIdemEntry {
+        profile_id, key_hash: key_hash.clone(), method, params_hash,
+        reply_json: std.text.from_utf8_lossy(plain), created_ms,
+    })
 }

@@ -136,7 +136,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: 
         }
         if draining > 0 {
             let busy: u64 = hub.active.with { a => a.load(.Relaxed) } + hub.queued.with { a => a.load(.Relaxed) } + hub.in_flight.with { a => a.load(.Relaxed) }
-            let wal_busy: bool = hub.wal.with_mutex { mut x => !x.items.is_empty() || !x.creates.is_empty() || !x.target_creates.is_empty() }
+            let wal_busy: bool = hub.wal.with_mutex { mut x => !x.items.is_empty() || !x.creates.is_empty() || !x.target_creates.is_empty() || !x.lease_creates.is_empty() || !x.cp_deletes.is_empty() || !x.cp_writes.is_empty() || !x.idem_writes.is_empty() }
             if (busy == 0 && !wal_busy) || marrow.net.Sys.now_ms() - draining > 5000 { break }
         }
     }
@@ -459,7 +459,44 @@ pub fn speculative_blocked_failure(policy: str, method: str, url: str) -> Failur
 }
 
 priv fn checkpoint_meta_json(m: CheckpointMeta) -> str {
-    "{\"checkpoint_id\":${quoted(m.checkpoint_id)},\"profile\":${quoted(m.profile)},\"label\":${quoted(m.label)},\"url\":${quoted(m.url)},\"bytes\":${m.bytes},\"created_ms\":${m.created_ms}}"
+    "{\"checkpoint_id\":${quoted(m.checkpoint_id)},\"profile\":${quoted(m.profile)},\"label\":${quoted(m.label)},\"url\":${quoted(m.url)},\"bytes\":${m.bytes},\"created_ms\":${m.created_ms},\"durable\":${if m.durable { "true" } else { "false" }}}"
+}
+
+priv fn check_or_reserve_idem_durable(
+    reader: marrow.vault.Vault, hub: Hub, cfg: Config, profile: u64,
+    idem_key: str, method: str, hash: str, conn: u64, id: str,
+) -> IdemCheck needs { marrow.net.Sys, marrow.vault.Sys } {
+    let chk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(profile, idem_key, method, hash, conn, id) }
+    if !(chk is .Proceed) { return chk }
+    if is_spec_id(profile) || hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 { return .Proceed }
+    let kh: str = idem_key_hash(profile, idem_key)
+    let dur_opt: Option<marrow.vault.DurableIdemEntry> = (try reader.load_idem(profile, kh)).ok() ?? .None
+    let .Some(dur) = dur_opt else { return .Proceed }
+    let waiters: Vec<IdemWaiter> = hub.idem.with_mutex { mut st => {
+        st.hydrate_durable(profile, idem_key, dur.method, dur.params_hash, dur.reply_json)
+    } }
+    if dur.method == method && dur.params_hash == hash {
+        if !waiters.is_empty() {
+            let dedup: str = inject_deduplicated(dur.reply_json)
+            hub.outbox.with_mutex { mut out => {
+                for w in waiters {
+                    if w.conn != 0 { out.push((w.conn, "{\"jsonrpc\":\"2.0\",\"id\":${w.id},\"result\":$dedup}")) }
+                }
+            } }
+            marrow.net.Sys.event_set(cfg.wake)
+        }
+        return .Hit { result_json: dur.reply_json, persisted_seq: 0 }
+    }
+    if !waiters.is_empty() {
+        let err: Failure = idempotency_conflict_error(profile, idem_key, method, dur.method, false)
+        hub.outbox.with_mutex { mut out => {
+            for w in waiters {
+                if w.conn != 0 { out.push((w.conn, error_text(w.id, err, false))) }
+            }
+        } }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+    .Conflict { original_method: dur.method, in_flight: false }
 }
 
 priv fn need_profile(p: std.json.Value) -> u64 fails { Failure } { profile_param(p) ?? { fail Failure { code: -32602, message: "profile is required, as a number or \"p<number>\"" } } }
@@ -631,8 +668,136 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             out.push(",\"live\":$is_live}")
             .Some(out)
         },
+        "lease.acquire" => {
+            let pool: str = parse_pool_name(params)?
+            let has_pool: bool = !text_param(params, "pool").trim().is_empty()
+            let owner: str = parse_lease_owner(params)?
+            let ttl_ms: u64 = parse_lease_ttl(params, DEFAULT_LEASE_TTL_MS)?
+            let auto_create: bool = if params.get_view("auto_create") is .Some(v) { v.as_bool() ?? false } else { false }
+            let tok: str = mint_lease_token()
+            let now_mono: i64 = marrow.net.Sys.now_ms()
+            let has_prof: bool = match params.get_view("profile") {
+                .Some(pv) => !(pv is .Null) && (pv.as_u64().is_some() || !(pv.as_str() ?? "").trim().is_empty()),
+                .None => false,
+            }
+            if has_prof {
+                let pid: u64 = profile_param(params) ?? { fail Failure { code: -32602, message: "profile must be a positive vaulted profile id (e.g. p1)" } }
+                if pid == 0 || is_spec_id(pid) { fail Failure { code: -32602, message: "cannot lease a speculative or zero profile" } }
+                let exists: bool = reader.profile_exists(pid) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+                if !exists { fail Failure { code: -32001, message: "no such profile: $pid" } }
+                let (res, cnt) = hub.leases.with_mutex { mut st => {
+                    let r: Result<LeaseEntry, Failure> = st.acquire_specific(pid, pool, has_pool, owner, ttl_ms, tok, now_mono)
+                    (r, st.active.len())
+                } }
+                hub.lease_active.with { a => a.store(cnt, .Release) }
+                match res {
+                    .Ok(entry) => return .Some(format_lease_acquired(entry, now_mono)),
+                    .Err(f) => fail f,
+                }
+            }
+            let (pool_res, cnt) = hub.leases.with_mutex { mut st => {
+                if st.acquire_from_pool_members(pool, owner, ttl_ms, tok, now_mono) is .Some(entry) {
+                    let ok_r: Result<Option<LeaseEntry>, Failure> = .Ok(.Some(entry))
+                    return (ok_r, st.active.len())
+                }
+                match st.acquire_unassigned_vaulted(reader, pool, owner, ttl_ms, tok, now_mono) {
+                    .Ok(.Some(entry)) => {
+                        let ok_r: Result<Option<LeaseEntry>, Failure> = .Ok(.Some(entry))
+                        (ok_r, st.active.len())
+                    },
+                    .Ok(.None) => {
+                        let r: Result<Option<LeaseEntry>, Failure> = if auto_create {
+                            .Ok(.None)
+                        } else {
+                            .Err(st.pool_exhausted_failure(pool, now_mono))
+                        }
+                        (r, st.active.len())
+                    },
+                    .Err(f) => {
+                        let er: Result<Option<LeaseEntry>, Failure> = .Err(f)
+                        (er, st.active.len())
+                    },
+                }
+            } }
+            hub.lease_active.with { a => a.store(cnt, .Release) }
+            match pool_res {
+                .Ok(.Some(entry)) => .Some(format_lease_acquired(entry, now_mono)),
+                .Ok(.None) => {
+                    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+                    hub.wal.with_mutex { mut w => w.lease_creates.push(LeaseCreateReq {
+                        conn, id: id.clone(), pool, owner, ttl_ms, token: tok, now_s, started_ms: req_start,
+                    }) }
+                    marrow.net.Sys.event_set(cfg.wal_wake)
+                    .None
+                },
+                .Err(f) => fail f,
+            }
+        },
+        "lease.renew" => {
+            let pid: u64 = need_profile(params)?
+            if pid == 0 || is_spec_id(pid) { fail Failure { code: -32602, message: "profile must be a vaulted profile id" } }
+            let tok: str = extract_lease_token_arg(params)
+            if tok.is_empty() { fail Failure { code: -32602, message: "token is required" } }
+            let new_ttl: Option<u64> = match params.get_view("ttl_ms") {
+                .Some(v) => if v is .Null { .None } else { .Some(parse_lease_ttl(params, DEFAULT_LEASE_TTL_MS)?) },
+                .None => .None,
+            }
+            let now_mono: i64 = marrow.net.Sys.now_ms()
+            let (res, cnt) = hub.leases.with_mutex { mut st => {
+                let r: Result<LeaseEntry, Failure> = st.renew(pid, tok, new_ttl, now_mono)
+                (r, st.active.len())
+            } }
+            hub.lease_active.with { a => a.store(cnt, .Release) }
+            match res {
+                .Ok(entry) => .Some(format_lease_renewed(entry, now_mono)),
+                .Err(f) => fail f,
+            }
+        },
+        "lease.release" => {
+            let pid: u64 = need_profile(params)?
+            if pid == 0 || is_spec_id(pid) { fail Failure { code: -32602, message: "profile must be a vaulted profile id" } }
+            let tok: str = extract_lease_token_arg(params)
+            if tok.is_empty() { fail Failure { code: -32602, message: "token is required" } }
+            let do_evict: bool = if params.get_view("evict") is .Some(v) { v.as_bool() ?? false } else { false }
+            let now_mono: i64 = marrow.net.Sys.now_ms()
+            let (res, cnt) = hub.leases.with_mutex { mut st => {
+                let r: Result<str, Failure> = st.release(pid, tok, now_mono)
+                (r, st.active.len())
+            } }
+            hub.lease_active.with { a => a.store(cnt, .Release) }
+            let rel_pool: str = match res {
+                .Ok(p) => p,
+                .Err(f) => fail f,
+            }
+            if !do_evict {
+                return .Some("{\"ok\":true,\"released\":true,\"evicted\":false,\"profile\":\"p$pid\",\"pool\":${quoted(rel_pool)}}")
+            }
+            let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(pid) }
+            if !is_live {
+                return .Some("{\"ok\":true,\"released\":true,\"evicted\":false,\"profile\":\"p$pid\",\"pool\":${quoted(rel_pool)}}")
+            }
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"pool\":${quoted(rel_pool)}}"), 16) catch { _ => std.json.Value.Null }
+            let lane_id: u64 = lane_for(pid, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+                conn, id: id.clone(), method: "lease.release_evict", profile: pid, params: p_val, cdp: false, started_ms: req_start,
+            }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            .None
+        },
+        "lease.list" => {
+            let pool_filter: str = if !text_param(params, "pool").trim().is_empty() { parse_pool_name(params)? } else { "" }
+            let now_mono: i64 = marrow.net.Sys.now_ms()
+            let (rows, cnt) = hub.leases.with_mutex { mut st => {
+                let r: Vec<LeasePublic> = st.list(pool_filter, now_mono)
+                (r, st.active.len())
+            } }
+            hub.lease_active.with { a => a.store(cnt, .Release) }
+            .Some(format_lease_list(rows))
+        },
         "fetch" => {
             let (profile, _pname) = need_profile_ex(hub, params)?
+            hub.check_lease(profile, params)?
             let url: str = text_param(params, "url")
             if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
             if is_spec_id(profile) {
@@ -645,9 +810,10 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 if !policy.allows(eff_m) { fail speculative_blocked_failure(policy.as_str(), eff_m, url) }
             }
             let idem_key: str = validate_idem_key(params)?
+            let idem_hash: str = ""
             if !idem_key.is_empty() {
-                let hash: str = canonical_params_hash(profile, method, params)
-                let chk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(profile, idem_key, method, hash, conn, id) }
+                idem_hash = canonical_params_hash(profile, method, params)
+                let chk: IdemCheck = check_or_reserve_idem_durable(reader, hub, cfg, profile, idem_key, method, idem_hash, conn, id)
                 match chk {
                     .Proceed => {},
                     .Coalesced => return .None,
@@ -682,12 +848,17 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         },
         "checkpoint.create" => {
             let (profile, pname) = need_profile_ex(hub, params)?
+            hub.check_lease(profile, params)?
+            let durable: bool = if params.get_view("durable") is .Some(v) { v.as_bool() ?? false } else { false }
+            if durable && is_spec_id(profile) {
+                fail speculative_blocked_failure("speculative", "VAULT_WRITE", "vault://checkpoints")
+            }
             if !is_spec_id(profile) {
                 let live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
                 if !live { let _ = reader.load(profile) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
             }
             let label: str = text_param(params, "label")
-            let p_str: str = "{\"profile\":${quoted(pname)},\"label\":${quoted(label)}}"
+            let p_str: str = "{\"profile\":${quoted(pname)},\"label\":${quoted(label)},\"durable\":${if durable { "true" } else { "false" }}}"
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => params.clone() }
             let lane_id: u64 = lane_for(profile, cfg.threads)
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
@@ -701,16 +872,38 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             let filter_name: str = ""
             if params.get_view("profile").is_some() {
                 if resolve_profile_field(hub, params, "profile") is .Some((fid, fnm)) {
+                    hub.check_lease(fid, params)?
                     filter_pid = .Some(fid)
                     filter_name = fnm
                 } else {
                     filter_name = text_param(params, "profile")
                 }
             }
+            let db_filter: Option<u64> = match filter_pid {
+                .Some(fid) => if is_spec_id(fid) { .Some(0) } else { .Some(fid) },
+                .None => .None,
+            }
+            let dur_rows: Vec<marrow.vault.DurableCheckpointMeta> = if db_filter == .Some(0) {
+                []
+            } else {
+                reader.list_durable_cps(db_filter) catch { _ => [] }
+            }
             let out: str = hub.checkpoints.with_mutex { mut st => {
                 let rows: Vec<CheckpointMeta> = []
+                let seen_ids: Set<str> = Set.new()
+                for d in dur_rows {
+                    let pname: str = "p${d.profile_id}"
+                    if !filter_name.is_empty() && filter_pid.is_none() && pname != filter_name { continue }
+                    let _ = seen_ids.insert(d.cp_id.clone())
+                    rows.push(CheckpointMeta {
+                        checkpoint_id: d.cp_id.clone(), profile_id: d.profile_id, profile: pname,
+                        label: d.label.clone(), url: d.url.clone(), bytes: d.plain_bytes, created_ms: d.created_ms, durable: true,
+                    })
+                }
                 for k in st.entries.keys_view() {
                     let .Some(e) = st.entries.get_view(k) else { continue }
+                    if seen_ids.contains(e.meta.checkpoint_id) { continue }
+                    if e.meta.durable { continue }
                     if filter_pid is .Some(fid) {
                         if e.meta.profile_id != fid && e.meta.profile != filter_name { continue }
                     } else if !filter_name.is_empty() && e.meta.profile != filter_name {
@@ -719,7 +912,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                     rows.push(CheckpointMeta {
                         checkpoint_id: e.meta.checkpoint_id.clone(), profile_id: e.meta.profile_id,
                         profile: e.meta.profile.clone(), label: e.meta.label.clone(),
-                        url: e.meta.url.clone(), bytes: e.meta.bytes, created_ms: e.meta.created_ms,
+                        url: e.meta.url.clone(), bytes: e.meta.bytes, created_ms: e.meta.created_ms, durable: e.meta.durable,
                     })
                 }
                 rows.sort_by { a, b =>
@@ -738,17 +931,32 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         "checkpoint.delete" => {
             let cid: str = text_param(params, "checkpoint_id")
             if cid.is_empty() { fail Failure { code: -32602, message: "checkpoint_id is required" } }
-            let freed: Option<u64> = hub.checkpoints.with_mutex { mut st => st.delete(cid) }
-            let .Some(bytes) = freed else { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
+            let mem_owner: Option<u64> = hub.checkpoints.with_mutex { mut st => {
+                if st.entries.get_view(cid) is .Some(e) { .Some(e.meta.profile_id) } else { .None }
+            } }
+            let db_owner: Option<(u64, u64)> = (try reader.durable_cp_owner(cid)).ok() ?? .None
+            if mem_owner is .Some(pid) { hub.check_lease(pid, params)? }
+            else if db_owner is .Some((pid, _)) { hub.check_lease(pid, params)? }
+            let freed_mem: Option<u64> = hub.checkpoints.with_mutex { mut st => st.delete(cid) }
+            if db_owner.is_some() {
+                hub.wal.with_mutex { mut w => w.cp_deletes.push(WalCpDelete {
+                    conn, id: id.clone(), cp_id: cid, mem_freed: freed_mem ?? 0, started_ms: req_start,
+                }) }
+                marrow.net.Sys.event_set(cfg.wal_wake)
+                return .None
+            }
+            let .Some(bytes) = freed_mem else { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
             marrow.net.Sys.trim()
-            .Some("{\"deleted\":true,\"checkpoint_id\":${quoted(cid)},\"freed_bytes\":$bytes}")
+            .Some("{\"deleted\":true,\"checkpoint_id\":${quoted(cid)},\"freed_bytes\":$bytes,\"durable\":false}")
         },
         "checkpoint.restore" => {
             let (profile, pname) = need_profile_ex(hub, params)?
+            hub.check_lease(profile, params)?
             let cid: str = text_param(params, "checkpoint_id")
             if cid.is_empty() { fail Failure { code: -32602, message: "checkpoint_id is required" } }
-            let exists: bool = hub.checkpoints.with_mutex { mut st => st.entries.contains(cid) }
-            if !exists { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
+            let exists_mem: bool = hub.checkpoints.with_mutex { mut st => st.entries.contains(cid) }
+            let exists_db: bool = if exists_mem { true } else { ((try reader.durable_cp_owner(cid)).ok() ?? .None).is_some() }
+            if !exists_mem && !exists_db { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
             if !is_spec_id(profile) {
                 let live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
                 if !live { let _ = reader.load(profile) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
@@ -763,18 +971,18 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         },
         "checkpoint.fork" => {
             let (src_id, src_name) = need_profile_ex(hub, params)?
+            hub.check_lease(src_id, params)?
             let cid: str = text_param(params, "checkpoint_id")
-            let speculative: bool = if params.get_view("speculative") is .Some(b) { b.as_bool() ?? false } else { false }
-            let pol_raw: str = text_param(params, "net_policy")
-            let net_policy: marrow.dom.NetPolicy = if pol_raw.is_empty() {
-                if speculative { .ReadOnly } else { .Live }
-            } else {
-                marrow.dom.NetPolicy.parse(pol_raw) ?? { fail Failure { code: -32602, message: "net_policy must be readonly, offline, or live" } }
+            let has_count: bool = match params.get_view("count") {
+                .Some(cv) => !(cv is .Null),
+                .None => false,
             }
-            let into_raw: str = if number_param(params, "into") is .Some(n) { "p$n" } else { text_param(params, "into") }
+            let pol_raw: str = text_param(params, "policy")
+            if pol_raw.is_empty() { pol_raw = text_param(params, "net_policy") }
             if !cid.is_empty() {
-                let exists: bool = hub.checkpoints.with_mutex { mut st => st.entries.contains(cid) }
-                if !exists { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
+                let exists_mem: bool = hub.checkpoints.with_mutex { mut st => st.entries.contains(cid) }
+                let exists_db: bool = if exists_mem { true } else { ((try reader.durable_cp_owner(cid)).ok() ?? .None).is_some() }
+                if !exists_mem && !exists_db { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
             } else if !is_spec_id(src_id) {
                 let live: bool = hub.meta.with_mutex { mut m => m.live.contains(src_id) }
                 if !live { let _ = reader.load(src_id) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
@@ -782,6 +990,88 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 let exists: bool = hub.checkpoints.with_mutex { mut st => st.spec_by_id.contains(src_id) }
                 if !exists { fail Failure { code: -32001, message: "no such speculative profile: $src_name" } }
             }
+            // 1-to-N Speculative Fan-Out mode when `"count"` is supplied (1..=32, readonly|offline).
+            if has_count {
+                let fan_n: u64 = number_param(params, "count") ?? { fail Failure { code: -32602, message: "count must be an integer between 1 and 32" } }
+                if fan_n == 0 || fan_n > 32 { fail Failure { code: -32602, message: "count must be between 1 and 32" } }
+                if !text_param(params, "into").is_empty() {
+                    fail Failure { code: -32602, message: "cannot specify both count and into" }
+                }
+                let net_policy: marrow.dom.NetPolicy = if pol_raw.is_empty() {
+                    .ReadOnly
+                } else {
+                    marrow.dom.NetPolicy.parse(pol_raw) ?? { fail Failure { code: -32602, message: "policy must be readonly or offline" } }
+                }
+                if net_policy == .Live {
+                    fail Failure { code: -32602, message: "speculative fan-out policy must be readonly or offline" }
+                }
+                let pol_s: str = net_policy.as_str()
+                let now_ms: i64 = marrow.net.Sys.unix_ms()
+                let res: Result<(u64, Vec<(u64, str, u64)>), str> = hub.checkpoints.with_mutex { mut st => {
+                    if st.spec_by_id.len() + fan_n > st.max_speculative {
+                        return .Err("speculative branch limit reached (${st.max_speculative})")
+                    }
+                    let fid: u64 = st.next_fanout_id
+                    st.next_fanout_id += 1
+                    let branches: Vec<(str, u64)> = []
+                    let spec_ids: Vec<u64> = []
+                    let targets: Vec<(u64, str, u64)> = []
+                    for _i in 0..fan_n {
+                        let seq: u64 = st.next_spec_seq
+                        st.next_spec_seq += 1
+                        let tname: str = "spec_$seq"
+                        let sid: u64 = SPEC_BASE + seq
+                        let ln: u64 = lane_for(sid, cfg.threads)
+                        st.spec_by_name.insert(tname.clone(), sid)
+                        st.spec_by_id.insert(sid, SpecEntry {
+                            id: sid, name: tname.clone(), parent_id: src_id, parent_name: src_name.clone(),
+                            lane: ln, net_policy, created_ms: now_ms, pending: true,
+                        })
+                        branches.push((tname.clone(), ln))
+                        spec_ids.push(sid)
+                        targets.push((sid, tname, ln))
+                    }
+                    st.fanouts.insert(fid, FanoutBatch {
+                        conn, id: id.clone(), parent_name: src_name.clone(), checkpoint_id: cid.clone(),
+                        policy: pol_s.clone(), branches, spec_ids, remaining: fan_n, started_ms: req_start,
+                    })
+                    .Ok((fid, targets))
+                } }
+                let (fanout_id, targets) = match res {
+                    .Err(msg) => fail Failure { code: -32014, message: msg },
+                    .Ok(pair) => pair,
+                }
+                hub.spec_count.with { a => { let _ = a.fetch_add(fan_n, .Relaxed) } }
+                if !cid.is_empty() {
+                    for tgt in targets {
+                        let p_str: str = "{\"checkpoint_id\":${quoted(cid)},\"source\":${quoted(src_name)},\"target_name\":${quoted(tgt.1)},\"parent_id\":$src_id,\"speculative\":true,\"net_policy\":${quoted(pol_s)},\"fanout_id\":$fanout_id}"
+                        let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+                        hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        hub.lanes[tgt.2].with_mutex { mut box => box.jobs.push_back(Job {
+                            conn: 0, id: "", method: "checkpoint.install_from_cp", profile: tgt.0, params: p_val, cdp: false,
+                        }) }
+                        marrow.net.Sys.event_set(cfg.lane_wakes[tgt.2])
+                    }
+                } else {
+                    let p_str: str = "{\"fanout_id\":$fanout_id,\"source\":${quoted(src_name)},\"net_policy\":${quoted(pol_s)}}"
+                    let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+                    let lane_id: u64 = lane_for(src_id, cfg.threads)
+                    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+                        conn, id: id.clone(), method: "checkpoint.fork_fanout", profile: src_id, params: p_val, cdp: false, started_ms: req_start,
+                    }) }
+                    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+                }
+                return .None
+            }
+            // Single-branch fork (100% backwards-compatible).
+            let speculative: bool = if params.get_view("speculative") is .Some(b) { b.as_bool() ?? false } else { false }
+            let net_policy: marrow.dom.NetPolicy = if pol_raw.is_empty() {
+                if speculative { .ReadOnly } else { .Live }
+            } else {
+                marrow.dom.NetPolicy.parse(pol_raw) ?? { fail Failure { code: -32602, message: "net_policy must be readonly, offline, or live" } }
+            }
+            let into_raw: str = if number_param(params, "into") is .Some(n) { "p$n" } else { text_param(params, "into") }
             let target_id: u64 = 0
             let target_name: str = ""
             if speculative {
@@ -825,6 +1115,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             } else {
                 if into_raw.is_empty() { fail Failure { code: -32602, message: "into target profile is required for non-speculative fork" } }
                 let tid: u64 = parse_vault_profile_str(into_raw) ?? { fail Failure { code: -32602, message: "non-speculative fork target must be a vaulted profile (e.g. p2)" } }
+                hub.check_lease(tid, params)?
                 let _ = reader.load(tid) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
                 target_id = tid
                 target_name = "p$tid"
@@ -862,6 +1153,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             if parent_id == 0 || is_spec_id(parent_id) {
                 fail Failure { code: -32602, message: "promote target must be a vaulted profile (pass --into pN)" }
             }
+            hub.check_lease(parent_id, params)?
             let _ = reader.load(parent_id) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
             let p_str: str = "{\"parent_id\":$parent_id,\"source\":${quoted(spec_name)}}"
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
@@ -874,8 +1166,11 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         "checkpoint.discard" => {
             let (spec_id, spec_name) = need_profile_ex(hub, params)?
             if !is_spec_id(spec_id) { fail Failure { code: -32602, message: "$spec_name is not a speculative profile" } }
-            let exists: bool = hub.checkpoints.with_mutex { mut st => st.spec_by_id.contains(spec_id) }
-            if !exists { fail Failure { code: -32001, message: "no such speculative profile: $spec_name" } }
+            let par_opt: Option<u64> = hub.checkpoints.with_mutex { mut st => {
+                if st.spec_by_id.get_view(spec_id) is .Some(se) { .Some(se.parent_id) } else { .None }
+            } }
+            let .Some(par_id) = par_opt else { fail Failure { code: -32001, message: "no such speculative profile: $spec_name" } }
+            let _ = par_id
             let p_str: str = "{\"name\":${quoted(spec_name)}}"
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
             let lane_id: u64 = lane_for(spec_id, cfg.threads)
@@ -885,12 +1180,53 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             routes.insert(id.clone(), lane_id.to_i64())
             .None
         },
+        "checkpoint.discard_all" => {
+            let parent_pair: Option<(u64, str)> = resolve_profile_field(hub, params, "parent")
+            let (parent_id, parent_name) = parent_pair ?? (resolve_profile_field(hub, params, "profile") ?? {
+                fail Failure { code: -32602, message: "parent (or profile) is required for checkpoint.discard_all" }
+            })
+            hub.check_lease(parent_id, params)?
+            let (did, targets) = hub.checkpoints.with_mutex { mut st => {
+                let found: Vec<(u64, str, u64)> = []
+                for sid in st.spec_by_id.keys_view() {
+                    let .Some(se) = st.spec_by_id.get_view(sid) else { continue }
+                    if se.parent_id == parent_id {
+                        found.push((sid, se.name.clone(), se.lane))
+                    }
+                }
+                if found.is_empty() { return (0u64, found) }
+                found.sort_by { a, b => a.0.cmp(b.0) }
+                let names: Vec<str> = []
+                for f in found { names.push(f.1.clone()) }
+                let batch_id: u64 = st.next_discard_id
+                st.next_discard_id += 1
+                st.discards.insert(batch_id, DiscardAllBatch {
+                    conn, id: id.clone(), parent_name: parent_name.clone(),
+                    branches: names, remaining: found.len(), started_ms: req_start,
+                })
+                (batch_id, found)
+            } }
+            if did == 0 {
+                return .Some("{\"ok\":true,\"parent\":${quoted(parent_name)},\"discarded\":0,\"branches\":[]}")
+            }
+            for tgt in targets {
+                let p_str: str = "{\"discard_id\":$did,\"name\":${quoted(tgt.1)}}"
+                let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+                hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.lanes[tgt.2].with_mutex { mut box => box.jobs.push_back(Job {
+                    conn: 0, id: "", method: "checkpoint.discard_batch_item", profile: tgt.0, params: p_val, cdp: false,
+                }) }
+                marrow.net.Sys.event_set(cfg.lane_wakes[tgt.2])
+            }
+            .None
+        },
         "policy.set" => {
             let has_profile: bool = params.get_view("profile").is_some()
             let target_pid: u64 = 0
             let target_pname: str = ""
             if has_profile {
                 let (pid, pname) = need_profile_ex(hub, params)?
+                hub.check_lease(pid, params)?
                 target_pid = pid
                 target_pname = pname
             }
@@ -911,6 +1247,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         "policy.get" => {
             if params.get_view("profile").is_some() {
                 let (pid, pname) = need_profile_ex(hub, params)?
+                hub.check_lease(pid, params)?
                 let body: str = hub.policy.with_mutex { mut st => {
                     if st.per_profile.get_view(pid) is .Some(pp) {
                         "{\"scope\":\"profile\",\"profile\":${quoted(pname)},\"has_override\":true,\"policy\":${pp.to_json()}}"
@@ -942,6 +1279,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             }
             if params.get_view("profile").is_some() {
                 let (pid, pname) = need_profile_ex(hub, params)?
+                hub.check_lease(pid, params)?
                 let active_now: bool = hub.policy.with_mutex { mut st => {
                     st.clear_profile(pid)
                     st.is_active()
@@ -958,6 +1296,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         },
         "open" | "snapshot" | "act" | "preview" | "eval" | "wait" | "console" | "html" | "screenshot" | "evict" | "auth.mint" => {
             let (profile, _pname) = need_profile_ex(hub, params)?
+            hub.check_lease(profile, params)?
             if (method == "open" || method == "auth.mint") && text_param(params, "url").is_empty() {
                 fail Failure { code: -32602, message: "url is required" }
             }
@@ -971,9 +1310,10 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             }
             let supports_idem: bool = method == "open" || method == "act" || method == "eval" || method == "wait" || method == "evict"
             let idem_key: str = if supports_idem { validate_idem_key(params)? } else { "" }
+            let idem_hash: str = ""
             if !idem_key.is_empty() {
-                let hash: str = canonical_params_hash(profile, method, params)
-                let chk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(profile, idem_key, method, hash, conn, id) }
+                idem_hash = canonical_params_hash(profile, method, params)
+                let chk: IdemCheck = check_or_reserve_idem_durable(reader, hub, cfg, profile, idem_key, method, idem_hash, conn, id)
                 match chk {
                     .Proceed => {},
                     .Coalesced => return .None,
@@ -1012,6 +1352,13 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 if !is_live {
                     let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("", "", 0)
                     let res: str = format_result_with_effects("{\"evicted\":false}", eff, false, false, 0, true)
+                    if !idem_key.is_empty() && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0 {
+                        let kh: str = idem_key_hash(profile, idem_key)
+                        let err_wire: str = error_text(id, Failure { code: -32001, message: "idempotency persistence failed" }, false)
+                        let (seq, res2) = hub.enqueue_wal_split_idem(cfg, .None, conn, id, false, "", res, "", err_wire, profile, idem_key, kh, method, idem_hash, marrow.net.Sys.unix_ms())
+                        hub.idem_finish_ok(cfg, profile, idem_key, res2, seq)
+                        return .None
+                    }
                     hub.idem_finish_ok(cfg, profile, idem_key, res, 0)
                     return .Some(res)
                 }

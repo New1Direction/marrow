@@ -5,7 +5,7 @@
 //     100% read-only, zero leaked master key or CDP token, mode_ok=false detection on 0644
 //     vault/socket/cdp_file, short master key check)
 //  3. Progressive MCP profiles (`--profile core` 5 tools, `--profile standard` 11 tools,
-//     `--profile full` 21 tools, `MARROW_MCP_PROFILE=core`, CLI precedence, invalid profile exit 2,
+//     `--profile full` 25 tools, `MARROW_MCP_PROFILE=core`, CLI precedence, invalid profile exit 2,
 //     measured >=65% byte/token reduction on core vs full, `marrow://tools/catalog` resource read,
 //     and on-demand `tools/call` working under `--profile core`)
 //  4. `docs/install.sh` end-to-end against a local HTTP server serving real `marrow`+`marrowd`
@@ -375,12 +375,12 @@ const siteSrv = http.createServer((req, res) => {
   const coreReductionPct = +(((1 - coreBytes / fullBytes) * 100).toFixed(2));
   const stdReductionPct = +(((1 - stdBytes / fullBytes) * 100).toFixed(2));
 
-  check('mcp --profile full & default return 21 tools identically', [
+  check('mcp --profile full & default return 25 tools identically', [
     mcpFull.code,
     fullTools.length,
     defaultTools.length,
     mcpFull.lines[1] === mcpDefault.lines[1],
-  ], [0, 21, 21, true]);
+  ], [0, 25, 25, true]);
 
   const wantCoreNames = ['open', 'snapshot', 'act', 'wait', 'fetch'];
   const wantStdNames = [
@@ -418,7 +418,7 @@ const siteSrv = http.createServer((req, res) => {
     catJson.profiles.standard.length,
     catJson.profiles.full.length,
     catJson.tools.length,
-  ], [true, true, 'core', true, 5, 11, 21, 21]);
+  ], [true, true, 'core', true, 5, 11, 25, 25]);
 
   const callCreate = coreCreateMsg.result;
   const callStats = coreStatsMsg.result;
