@@ -1,0 +1,1262 @@
+/// Pure-Blood WHATWG `URLPattern` parser, compiler, and bounded-step matcher.
+///
+/// Supports constructor strings (with optional `baseURL`), structured `URLPatternInit`
+/// dictionaries (`protocol`, `username`, `password`, `hostname`, `port`, `pathname`,
+/// `search`, `hash`), literal segments, `:name` named groups, `:name(regex)` custom groups,
+/// `*` wildcards, `(regex)` unnamed groups, `{...}` explicit grouping, `?`/`*`/`+` modifiers,
+/// `ignoreCase`, and `.test()` / `.exec()` with full group extraction.
+namespace marrow.dom
+
+pub struct UrlPatternError {
+    pub msg: str
+}
+
+pub struct UrlPatternSpec {
+    pub protocol: str
+    pub username: str
+    pub password: str
+    pub hostname: str
+    pub port: str
+    pub pathname: str
+    pub search: str
+    pub hash: str
+    pub ignore_case: bool
+    pub has_regexp_groups: bool
+}
+
+pub struct UrlCompMatch {
+    pub input: str
+    pub groups: Vec<(str, Option<str>)>
+}
+
+pub struct UrlPatternMatch {
+    pub protocol: UrlCompMatch
+    pub username: UrlCompMatch
+    pub password: UrlCompMatch
+    pub hostname: UrlCompMatch
+    pub port: UrlCompMatch
+    pub pathname: UrlCompMatch
+    pub search: UrlCompMatch
+    pub hash: UrlCompMatch
+}
+
+// ---- Pattern Tokenizer & Part AST ----
+
+// Part kinds:
+// 0 = FixedText (value = literal)
+// 1 = SegmentWildcard (default `:name` -> `[^delim]+?`)
+// 2 = FullWildcard (`*` -> `.*`)
+// 3 = Regexp (`:name(re)` or `(re)`)
+// Modifiers: 0 = none, 1 = optional (`?`), 2 = zero-or-more (`*`), 3 = one-or-more (`+`)
+priv struct PatPart {
+    kind: u8
+    value: str
+    name: str
+    prefix: str
+    suffix: str
+    modifier: u8
+    has_group: bool
+}
+
+priv struct CompiledComp {
+    parts: Vec<PatPart>
+    delim: u8
+    case_fold: bool
+    has_regexp: bool
+}
+
+priv fn escape_pattern_str(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for c in b {
+        if c == '+' || c == '*' || c == '?' || c == ':' || c == '{' || c == '}' || c == '(' || c == ')' || c == '\\' {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+}
+
+priv fn is_ident_part(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_special_scheme(s: str) -> bool {
+    let low: str = marrow.vault.ascii_lower(s)
+    low == "http" || low == "https" || low == "ws" || low == "wss" || low == "ftp" || low == "file"
+}
+
+priv fn default_port_of(proto: str) -> str {
+    match marrow.vault.ascii_lower(proto) {
+        "http" | "ws" => "80",
+        "https" | "wss" => "443",
+        "ftp" => "21",
+        _ => "",
+    }
+}
+
+priv fn split_userinfo(ui: str) -> (str, str) {
+    if ui.is_empty() { return ("", "") }
+    if (try ui.find(":")).ok() is .Some(c) {
+        return (ui[0..c].clone(), ui[c + 1..].clone())
+    }
+    (ui.clone(), "")
+}
+
+priv fn base_dir_path(path: str) -> str {
+    let b: [u8] = path
+    let i: u64 = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return path[0..i + 1].clone() }
+    }
+    "/"
+}
+
+// ---- Constructor String Parser (WHATWG URLPattern §2.3) ----
+
+priv struct ParsedCtorStr {
+    protocol: Option<str>
+    username: Option<str>
+    password: Option<str>
+    hostname: Option<str>
+    port: Option<str>
+    pathname: Option<str>
+    search: Option<str>
+    hash: Option<str>
+}
+
+/// Scans forward from `start` until a depth-0 occurrence of any terminator or end of string.
+priv fn scan_until_sep(b: [u8], start: u64, stop_slash: bool, stop_q: bool, stop_hash: bool, stop_at: bool, stop_colon: bool) -> u64 {
+    let i: u64 = start
+    let paren: i32 = 0
+    let brace: i32 = 0
+    let brack: i32 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '\\' && i + 1 < b.len() { i += 2; continue }
+        if c == '(' { paren += 1; i += 1; continue }
+        if c == ')' && paren > 0 { paren -= 1; i += 1; continue }
+        if c == '{' { brace += 1; i += 1; continue }
+        if c == '}' && brace > 0 { brace -= 1; i += 1; continue }
+        if c == '[' { brack += 1; i += 1; continue }
+        if c == ']' && brack > 0 { brack -= 1; i += 1; continue }
+        if paren == 0 && brace == 0 && brack == 0 {
+            if stop_slash && c == '/' { break }
+            if stop_q && c == '?' { break }
+            if stop_hash && c == '#' { break }
+            if stop_at && c == '@' { break }
+            if stop_colon && c == ':' { break }
+        }
+        i += 1
+    }
+    i
+}
+
+/// True if the `?` at `pos` inside pathname is a pattern modifier (preceded by `:name`, `)`, `}`, or `*`)
+/// rather than the start of the query/search component (per WHATWG URLPattern §2.3).
+priv fn is_pathname_q_modifier(b: [u8], start: u64, pos: u64) -> bool {
+    if pos <= start { return false }
+    let prev: u8 = b[pos - 1]
+    if prev == ')' || prev == '}' || prev == '*' {
+        // Ensure it wasn't escaped.
+        if pos >= start + 2 && b[pos - 2] == '\\' { return false }
+        return true
+    }
+    // Check if preceded by a `:name` token.
+    if is_ident_part(prev) {
+        let k: u64 = pos
+        while k > start && is_ident_part(b[k - 1]) { k -= 1 }
+        if k > start && b[k - 1] == ':' && !(k >= start + 2 && b[k - 2] == '\\') {
+            return true
+        }
+    }
+    false
+}
+
+/// Scans pathname from `start` until depth-0 search `?` (respecting modifiers!) or `#`.
+priv fn scan_pathname_end(b: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    let paren: i32 = 0
+    let brace: i32 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '\\' && i + 1 < b.len() { i += 2; continue }
+        if c == '(' { paren += 1; i += 1; continue }
+        if c == ')' && paren > 0 { paren -= 1; i += 1; continue }
+        if c == '{' { brace += 1; i += 1; continue }
+        if c == '}' && brace > 0 { brace -= 1; i += 1; continue }
+        if paren == 0 && brace == 0 {
+            if c == '#' { break }
+            if c == '?' && !is_pathname_q_modifier(b, start, i) { break }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn parse_ctor_string(input: str, has_base: bool) -> ParsedCtorStr fails { UrlPatternError } {
+    let res: ParsedCtorStr = ParsedCtorStr {
+        protocol: .None, username: .None, password: .None, hostname: .None,
+        port: .None, pathname: .None, search: .None, hash: .None,
+    }
+    let b: [u8] = input
+    let n: u64 = b.len()
+    let pos: u64 = 0
+
+    // 1. Check for protocol prefix (`<proto>:`) unless starting with `/`, `?`, `#`, or `:` (named group).
+    let has_proto: bool = false
+    if pos < n && b[pos] != '/' && b[pos] != '?' && b[pos] != '#' && b[pos] != ':' {
+        let sep: u64 = scan_until_sep(b, pos, true, true, true, false, true)
+        if sep < n && b[sep] == ':' && sep > pos {
+            let cand: str = input[pos..sep].clone()
+            let followed_by_slashes: bool = sep + 2 < n && b[sep + 1] == '/' && b[sep + 2] == '/'
+            if followed_by_slashes || !has_base || is_special_scheme(cand) || cand == "*" || cand == "data" || cand == "blob" || cand == "mailto" || cand == "about" {
+                res.protocol = .Some(cand)
+                pos = sep + 1
+                has_proto = true
+            }
+        }
+    }
+
+    if !has_proto && !has_base {
+        fail UrlPatternError { msg: "Relative URLPattern requires a baseURL" }
+    }
+
+    // 2. Check for authority (`//...`).
+    let has_authority: bool = false
+    if pos + 1 < n && b[pos] == '/' && b[pos + 1] == '/' {
+        has_authority = true
+        pos += 2
+        let auth_end: u64 = scan_until_sep(b, pos, true, true, true, false, false)
+        let auth: str = input[pos..auth_end].clone()
+        pos = auth_end
+        let ab: [u8] = auth
+        let at_idx: u64 = scan_until_sep(ab, 0, false, false, false, true, false)
+        let hostport: str = auth.clone()
+        if at_idx < ab.len() && ab[at_idx] == '@' {
+            let uinfo: str = auth[0..at_idx].clone()
+            hostport = auth[at_idx + 1..].clone()
+            let ub: [u8] = uinfo
+            let ucol: u64 = scan_until_sep(ub, 0, false, false, false, false, true)
+            if ucol < ub.len() && ub[ucol] == ':' {
+                res.username = .Some(uinfo[0..ucol].clone())
+                res.password = .Some(uinfo[ucol + 1..].clone())
+            } else {
+                res.username = .Some(uinfo)
+            }
+        }
+        let hpb: [u8] = hostport
+        let pcol: u64 = scan_until_sep(hpb, 0, false, false, false, false, true)
+        if pcol < hpb.len() && hpb[pcol] == ':' {
+            res.hostname = .Some(hostport[0..pcol].clone())
+            res.port = .Some(hostport[pcol + 1..].clone())
+        } else {
+            res.hostname = .Some(hostport)
+            res.port = .Some("")
+        }
+    }
+
+    // 3. Pathname (if present before `?` or `#`).
+    if pos < n && b[pos] != '#' {
+        if b[pos] == '?' && (!has_authority && !has_proto) {
+            // Starts directly with `?search` (relative to baseURL).
+        } else if b[pos] == '?' {
+            // Authority followed directly by `?search`: pathname defaults to `/`.
+            res.pathname = .Some("/")
+        } else {
+            let pe: u64 = scan_pathname_end(b, pos)
+            res.pathname = .Some(input[pos..pe].clone())
+            pos = pe
+        }
+    } else if has_authority {
+        res.pathname = .Some("/")
+    }
+
+    // 4. Search (`?...`).
+    if pos < n && b[pos] == '?' {
+        pos += 1
+        let se: u64 = scan_until_sep(b, pos, false, false, true, false, false)
+        res.search = .Some(input[pos..se].clone())
+        pos = se
+    }
+
+    // 5. Hash (`#...`).
+    if pos < n && b[pos] == '#' {
+        pos += 1
+        res.hash = .Some(input[pos..n].clone())
+    }
+
+    res
+}
+
+// ---- Pattern Compiler (WHATWG URLPattern §3) ----
+
+priv fn compile_component(pattern: str, delim: u8, case_fold: bool) -> CompiledComp fails { UrlPatternError } {
+    let b: [u8] = pattern
+    let n: u64 = b.len()
+    let parts: Vec<PatPart> = []
+    let next_unnamed: u32 = 0
+    let seen_names: Set<str> = Set.new()
+    let has_regexp: bool = false
+    let pending_fixed: str = ""
+    let i: u64 = 0
+
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\\' {
+            if i + 1 >= n { fail UrlPatternError { msg: "Trailing escape in URLPattern" } }
+            pending_fixed.push(pattern[i + 1..i + 2])
+            i += 2
+            continue
+        }
+        if c == '{' {
+            // Explicit grouping `{prefix<part>suffix}mod` or `{fixed}mod`.
+            if !pending_fixed.is_empty() {
+                parts.push(PatPart { kind: 0, value: pending_fixed, name: "", prefix: "", suffix: "", modifier: 0, has_group: false })
+                pending_fixed = ""
+            }
+            i += 1
+            let pre: str = ""
+            let suf: str = ""
+            let inner_kind: u8 = 0
+            let inner_val: str = ""
+            let inner_name: str = ""
+            let has_inner_part: bool = false
+            while i < n && b[i] != '}' {
+                if b[i] == '\\' && i + 1 < n {
+                    if has_inner_part { suf.push(pattern[i + 1..i + 2]) } else { pre.push(pattern[i + 1..i + 2]) }
+                    i += 2
+                    continue
+                }
+                if !has_inner_part && (b[i] == ':' || b[i] == '(' || b[i] == '*') {
+                    let (pk, pv, pn, hr, ni) = parse_group_atom(pattern, b, i, mut next_unnamed, mut seen_names)?
+                    inner_kind = pk
+                    inner_val = pv
+                    inner_name = pn
+                    if hr { has_regexp = true }
+                    has_inner_part = true
+                    i = ni
+                    continue
+                }
+                if has_inner_part { suf.push(pattern[i..i + 1]) } else { pre.push(pattern[i..i + 1]) }
+                i += 1
+            }
+            if i >= n || b[i] != '}' { fail UrlPatternError { msg: "Unclosed '{' in URLPattern" } }
+            i += 1
+            let m: u8 = 0
+            if i < n {
+                if b[i] == '?' { m = 1; i += 1 }
+                else if b[i] == '*' { m = 2; i += 1 }
+                else if b[i] == '+' { m = 3; i += 1 }
+            }
+            if has_inner_part {
+                parts.push(PatPart { kind: inner_kind, value: inner_val, name: inner_name, prefix: pre, suffix: suf, modifier: m, has_group: true })
+            } else {
+                parts.push(PatPart { kind: 0, value: pre, name: "", prefix: "", suffix: "", modifier: m, has_group: false })
+            }
+            continue
+        }
+        if c == '}' {
+            fail UrlPatternError { msg: "Unexpected '}' in URLPattern" }
+        }
+        if c == ':' || c == '(' || c == '*' {
+            // Pull trailing delimiter char from `pending_fixed` into `prefix` per WHATWG URLPattern §3.2!
+            let pre: str = ""
+            if delim != 0 && !pending_fixed.is_empty() && pending_fixed.byte(pending_fixed.len() - 1) == delim {
+                pre = pending_fixed[pending_fixed.len() - 1..].clone()
+                pending_fixed = pending_fixed[0..pending_fixed.len() - 1].clone()
+            }
+            if !pending_fixed.is_empty() {
+                parts.push(PatPart { kind: 0, value: pending_fixed, name: "", prefix: "", suffix: "", modifier: 0, has_group: false })
+                pending_fixed = ""
+            }
+            let (pk, pv, pn, hr, ni) = parse_group_atom(pattern, b, i, mut next_unnamed, mut seen_names)?
+            if hr { has_regexp = true }
+            i = ni
+            let m: u8 = 0
+            if i < n {
+                if b[i] == '?' { m = 1; i += 1 }
+                else if b[i] == '*' { m = 2; i += 1 }
+                else if b[i] == '+' { m = 3; i += 1 }
+            }
+            parts.push(PatPart { kind: pk, value: pv, name: pn, prefix: pre, suffix: "", modifier: m, has_group: true })
+            continue
+        }
+        if c == '?' || c == '+' {
+            // Standalone modifier applied to last character or error.
+            if pending_fixed.is_empty() { fail UrlPatternError { msg: "Unexpected modifier in URLPattern" } }
+            let last_ch: str = pending_fixed[pending_fixed.len() - 1..].clone()
+            pending_fixed = pending_fixed[0..pending_fixed.len() - 1].clone()
+            if !pending_fixed.is_empty() {
+                parts.push(PatPart { kind: 0, value: pending_fixed, name: "", prefix: "", suffix: "", modifier: 0, has_group: false })
+                pending_fixed = ""
+            }
+            let m: u8 = if c == '?' { 1 } else { 3 }
+            parts.push(PatPart { kind: 0, value: last_ch, name: "", prefix: "", suffix: "", modifier: m, has_group: false })
+            i += 1
+            continue
+        }
+        pending_fixed.push(pattern[i..i + 1])
+        i += 1
+    }
+    if !pending_fixed.is_empty() {
+        parts.push(PatPart { kind: 0, value: pending_fixed, name: "", prefix: "", suffix: "", modifier: 0, has_group: false })
+    }
+    CompiledComp { parts, delim, case_fold, has_regexp }
+}
+
+priv fn parse_group_atom(pattern: str, b: [u8], pos: u64, mut next_unnamed: u32, mut seen_names: Set<str>) -> (u8, str, str, bool, u64) fails { UrlPatternError } {
+    let n: u64 = b.len()
+    let c: u8 = b[pos]
+    if c == '*' {
+        let nm: str = "${next_unnamed}"
+        next_unnamed += 1
+        return (2, "", nm, false, pos + 1)
+    }
+    if c == ':' {
+        let i: u64 = pos + 1
+        if i >= n || !is_ident_start(b[i]) { fail UrlPatternError { msg: "Invalid group name after ':' in URLPattern" } }
+        let start: u64 = i
+        while i < n && is_ident_part(b[i]) { i += 1 }
+        let nm: str = pattern[start..i].clone()
+        if !seen_names.insert(nm.clone()) { fail UrlPatternError { msg: "Duplicate group name '$nm' in URLPattern" } }
+        if i < n && b[i] == '(' {
+            let (re, end_i) = read_paren_regexp(pattern, b, i)?
+            return (3, re, nm, true, end_i)
+        }
+        return (1, "", nm, false, i)
+    }
+    if c == '(' {
+        let (re, end_i) = read_paren_regexp(pattern, b, pos)?
+        let nm: str = "${next_unnamed}"
+        next_unnamed += 1
+        return (3, re, nm, true, end_i)
+    }
+    fail UrlPatternError { msg: "Invalid pattern atom" }
+}
+
+priv fn read_paren_regexp(pattern: str, b: [u8], open_at: u64) -> (str, u64) fails { UrlPatternError } {
+    let n: u64 = b.len()
+    let depth: u32 = 1
+    let in_class: bool = false
+    let i: u64 = open_at + 1
+    while i < n && depth > 0 {
+        let c: u8 = b[i]
+        if c == '\\' {
+            if i + 1 >= n { fail UrlPatternError { msg: "Invalid escape in URLPattern regexp" } }
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == ']' { in_class = false }
+        } else {
+            if c == '[' { in_class = true }
+            else if c == '(' { depth += 1 }
+            else if c == ')' { depth -= 1 }
+        }
+        i += 1
+    }
+    if depth != 0 { fail UrlPatternError { msg: "Unclosed '(' in URLPattern" } }
+    let body: str = pattern[open_at + 1..i - 1].clone()
+    if body.is_empty() { fail UrlPatternError { msg: "Empty regexp group in URLPattern" } }
+    (body, i)
+}
+
+// ---- Pure-Blood Bounded-Step Regex Subset Matcher (for `:name(re)` and `(re)`) ----
+
+priv fn eq_byte(a: u8, b: u8, fold: bool) -> bool {
+    if a == b { return true }
+    if !fold { return false }
+    let la: u8 = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+    let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+    la == lb
+}
+
+priv fn match_char_class(re: [u8], pos: u64, ch: u8, fold: bool) -> (bool, u64) {
+    let i: u64 = pos + 1
+    let neg: bool = false
+    if i < re.len() && re[i] == '^' { neg = true; i += 1 }
+    let hit: bool = false
+    while i < re.len() && re[i] != ']' {
+        let lo: u8 = re[i]
+        let is_esc_cls: bool = false
+        if lo == '\\' && i + 1 < re.len() {
+            let e: u8 = re[i + 1]
+            if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' {
+                is_esc_cls = true
+                if match_esc_atom(e, ch) { hit = true }
+                i += 2
+                continue
+            }
+            lo = e
+            i += 2
+        } else {
+            i += 1
+        }
+        if !is_esc_cls && i + 1 < re.len() && re[i] == '-' && re[i + 1] != ']' {
+            i += 1
+            let hi: u8 = re[i]
+            if hi == '\\' && i + 1 < re.len() { hi = re[i + 1]; i += 2 } else { i += 1 }
+            let tc: u8 = if fold && ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+            let tlo: u8 = if fold && lo >= 'A' && lo <= 'Z' { lo + 32 } else { lo }
+            let thi: u8 = if fold && hi >= 'A' && hi <= 'Z' { hi + 32 } else { hi }
+            if tc >= tlo && tc <= thi { hit = true }
+        } else if !is_esc_cls {
+            if eq_byte(lo, ch, fold) { hit = true }
+        }
+    }
+    let end_p: u64 = if i < re.len() { i + 1 } else { re.len() }
+    (if neg { !hit } else { hit }, end_p)
+}
+
+priv fn match_esc_atom(e: u8, ch: u8) -> bool {
+    match e {
+        'd' => ch >= '0' && ch <= '9',
+        'D' => !(ch >= '0' && ch <= '9'),
+        'w' => (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_',
+        'W' => !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'),
+        's' => ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 12,
+        'S' => !(ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 12),
+        _ => ch == e,
+    }
+}
+
+priv fn find_re_paren_end(re: [u8], open_at: u64) -> u64 {
+    let depth: u32 = 1
+    let in_cls: bool = false
+    let i: u64 = open_at + 1
+    while i < re.len() && depth > 0 {
+        let c: u8 = re[i]
+        if c == '\\' && i + 1 < re.len() { i += 2; continue }
+        if in_cls { if c == ']' { in_cls = false } }
+        else {
+            if c == '[' { in_cls = true }
+            else if c == '(' { depth += 1 }
+            else if c == ')' { depth -= 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+/// Splits top-level `|` alternatives within `re[from..to]`.
+priv fn split_re_alts(re: [u8], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let depth: u32 = 0
+    let in_cls: bool = false
+    let start: u64 = from
+    let i: u64 = from
+    while i < to {
+        let c: u8 = re[i]
+        if c == '\\' && i + 1 < to { i += 2; continue }
+        if in_cls { if c == ']' { in_cls = false } }
+        else {
+            if c == '[' { in_cls = true }
+            else if c == '(' { depth += 1 }
+            else if c == ')' && depth > 0 { depth -= 1 }
+            else if c == '|' && depth == 0 {
+                out.push((start, i))
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    out.push((start, to))
+    out
+}
+
+/// Matches `re[r0..r1]` against `inp[s0..s1]` completely (exact span match), bounded by `budget`.
+priv fn match_re_exact(re: [u8], r0: u64, r1: u64, inp: [u8], s0: u64, s1: u64, fold: bool, mut budget: u32) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    let alts: Vec<(u64, u64)> = split_re_alts(re, r0, r1)
+    if alts.len() > 1 {
+        for alt in alts {
+            if match_re_seq(re, alt.0, alt.1, inp, s0, s1, fold, mut budget) { return true }
+        }
+        return false
+    }
+    match_re_seq(re, r0, r1, inp, s0, s1, fold, mut budget)
+}
+
+priv fn parse_re_quant(re: [u8], pos: u64, r1: u64) -> (u64, u64, bool, u64) {
+    if pos >= r1 { return (1, 1, false, pos) }
+    let c: u8 = re[pos]
+    let min_c: u64 = 1
+    let max_c: u64 = 1
+    let next: u64 = pos
+    if c == '?' { min_c = 0; max_c = 1; next = pos + 1 }
+    else if c == '*' { min_c = 0; max_c = 1_000_000; next = pos + 1 }
+    else if c == '+' { min_c = 1; max_c = 1_000_000; next = pos + 1 }
+    else if c == '{' {
+        let j: u64 = pos + 1
+        let a: u64 = 0
+        let saw_a: bool = false
+        while j < r1 && re[j] >= '0' && re[j] <= '9' {
+            a = a * 10 + (re[j] - '0').to_u64()
+            saw_a = true
+            j += 1
+        }
+        if saw_a && j < r1 && re[j] == '}' {
+            min_c = a; max_c = a; next = j + 1
+        } else if saw_a && j < r1 && re[j] == ',' {
+            j += 1
+            let b_val: u64 = 0
+            let saw_b: bool = false
+            while j < r1 && re[j] >= '0' && re[j] <= '9' {
+                b_val = b_val * 10 + (re[j] - '0').to_u64()
+                saw_b = true
+                j += 1
+            }
+            if j < r1 && re[j] == '}' {
+                min_c = a
+                max_c = if saw_b { b_val } else { 1_000_000 }
+                next = j + 1
+            }
+        }
+    }
+    let lazy: bool = false
+    if next > pos && next < r1 && re[next] == '?' {
+        lazy = true
+        next += 1
+    }
+    (min_c, max_c, lazy, next)
+}
+
+priv fn match_re_seq(re: [u8], r0: u64, r1: u64, inp: [u8], s0: u64, s1: u64, fold: bool, mut budget: u32) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    if r0 >= r1 { return s0 == s1 }
+    let c: u8 = re[r0]
+    if c == '(' {
+        let end_p: u64 = find_re_paren_end(re, r0)
+        let inner_start: u64 = r0 + 1
+        if inner_start + 1 < end_p && re[inner_start] == '?' && re[inner_start + 1] == ':' {
+            inner_start += 2
+        }
+        let inner_end: u64 = if end_p > r0 + 1 { end_p - 1 } else { inner_start }
+        let (min_c, max_c, _lazy, next_r) = parse_re_quant(re, end_p, r1)
+        return match_re_group_repeat(re, inner_start, inner_end, next_r, r1, inp, s0, s1, fold, min_c, max_c, 0, mut budget)
+    }
+    // Single-character atom (literal, escape, `.`, or `[...]`).
+    let atom_end: u64 = if c == '\\' && r0 + 1 < r1 { r0 + 2 }
+        else if c == '[' {
+            let (_ok, ep) = match_char_class(re, r0, 0, fold)
+            ep
+        } else { r0 + 1 }
+    let (min_c, max_c, lazy, next_r) = parse_re_quant(re, atom_end, r1)
+    if min_c == 1 && max_c == 1 {
+        if s0 >= s1 { return false }
+        if !match_single_re_atom(re, r0, inp[s0], fold) { return false }
+        return match_re_seq(re, next_r, r1, inp, s0 + 1, s1, fold, mut budget)
+    }
+    let max_fit: u64 = 0
+    while max_fit < max_c && s0 + max_fit < s1 && match_single_re_atom(re, r0, inp[s0 + max_fit], fold) {
+        max_fit += 1
+    }
+    if max_fit < min_c { return false }
+    if lazy {
+        for cnt in min_c..max_fit + 1 {
+            if match_re_seq(re, next_r, r1, inp, s0 + cnt, s1, fold, mut budget) { return true }
+        }
+    } else {
+        let cnt: u64 = max_fit
+        loop {
+            if match_re_seq(re, next_r, r1, inp, s0 + cnt, s1, fold, mut budget) { return true }
+            if cnt <= min_c { break }
+            cnt -= 1
+        }
+    }
+    false
+}
+
+priv fn match_re_group_repeat(
+    re: [u8], g0: u64, g1: u64, next_r: u64, r1: u64,
+    inp: [u8], s0: u64, s1: u64, fold: bool,
+    min_c: u64, max_c: u64, done: u64, mut budget: u32,
+) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    if done >= min_c {
+        if match_re_seq(re, next_r, r1, inp, s0, s1, fold, mut budget) { return true }
+    }
+    if done >= max_c { return false }
+    // Try matching one repetition of group across lengths 1..(s1 - s0) (and 0 if done == 0).
+    let max_len: u64 = s1 - s0
+    let k: u64 = max_len
+    while k >= 1 {
+        if match_re_exact(re, g0, g1, inp, s0, s0 + k, fold, mut budget) {
+            if match_re_group_repeat(re, g0, g1, next_r, r1, inp, s0 + k, s1, fold, min_c, max_c, done + 1, mut budget) {
+                return true
+            }
+        }
+        k -= 1
+    }
+    false
+}
+
+priv fn match_single_re_atom(re: [u8], r0: u64, ch: u8, fold: bool) -> bool {
+    let c: u8 = re[r0]
+    if c == '.' { return ch != '\n' && ch != '\r' }
+    if c == '\\' && r0 + 1 < re.len() {
+        let e: u8 = re[r0 + 1]
+        if e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S' { return match_esc_atom(e, ch) }
+        return eq_byte(e, ch, fold)
+    }
+    if c == '[' {
+        let (ok, _ep) = match_char_class(re, r0, ch, fold)
+        return ok
+    }
+    eq_byte(c, ch, fold)
+}
+
+// ---- Component Part-Sequence Matcher ----
+
+priv fn bytes_match_at(inp: [u8], pos: u64, lit: str, fold: bool) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len() > inp.len() { return false }
+    for k in 0..lb.len() {
+        if !eq_byte(inp[pos + k], lb[k], fold) { return false }
+    }
+    true
+}
+
+priv fn part_body_matches(part: PatPart, delim: u8, inp: [u8], from: u64, to: u64, fold: bool, mut budget: u32) -> bool {
+    match part.kind {
+        0 => {
+            let lb: [u8] = part.value
+            if to - from != lb.len() { return false }
+            bytes_match_at(inp, from, part.value, fold)
+        },
+        1 => {
+            // SegmentWildcard: 1+ bytes not containing `delim`.
+            if to <= from { return false }
+            if delim != 0 {
+                for k in from..to { if inp[k] == delim { return false } }
+            }
+            true
+        },
+        2 => true, // FullWildcard (`.*`)
+        3 => {
+            let rb: [u8] = part.value
+            match_re_exact(rb, 0, rb.len(), inp, from, to, fold, mut budget)
+        },
+        _ => false,
+    }
+}
+
+/// Matches a repeated (`*` or `+`) group with separator `prefix` (e.g. `/:path+` -> `/a/b/c` captures `a/b/c`).
+priv fn match_part_repeat(
+    comp: CompiledComp, pi: u64, inp: [u8], pos: u64,
+    mut caps: Vec<(str, Option<str>)>, mut budget: u32,
+) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    let p: view PatPart = comp.parts[pi]
+    let pre_len: u64 = p.prefix.len()
+    let suf_len: u64 = p.suffix.len()
+    let n: u64 = inp.len()
+
+    // Case 0 occurrences (only for `*` modifier == 2).
+    if p.modifier == 2 {
+        let mark: u64 = caps.len()
+        if p.has_group { caps.push((p.name.clone(), .None)) }
+        if match_parts_from(comp, pi + 1, inp, pos, mut caps, mut budget) { return true }
+        while caps.len() > mark { let _ = try caps.pop() }
+    }
+
+    // 1+ occurrences: prefix must appear once before the captured value, suffix once after;
+    // within the captured value, multiple segments are joined by `prefix` (if non-empty) or concatenated.
+    if !bytes_match_at(inp, pos, p.prefix, comp.case_fold) { return false }
+    let val_start: u64 = pos + pre_len
+    if val_start > n { return false }
+
+    // Greedy or minimal span scan from `val_start`..`n - suf_len`.
+    let max_end: u64 = if n >= suf_len { n - suf_len } else { return false }
+    let end_p: u64 = max_end
+    while end_p >= val_start {
+        if bytes_match_at(inp, end_p, p.suffix, comp.case_fold) {
+            if check_repeated_segments(p, comp.delim, inp, val_start, end_p, comp.case_fold, mut budget) {
+                let mark: u64 = caps.len()
+                if p.has_group {
+                    let captured: str = std.text.from_utf8_lossy(inp[val_start..end_p])
+                    caps.push((p.name.clone(), .Some(captured)))
+                }
+                if match_parts_from(comp, pi + 1, inp, end_p + suf_len, mut caps, mut budget) { return true }
+                while caps.len() > mark { let _ = try caps.pop() }
+            }
+        }
+        if end_p == val_start { break }
+        end_p -= 1
+    }
+    false
+}
+
+priv fn check_repeated_segments(p: PatPart, delim: u8, inp: [u8], from: u64, to: u64, fold: bool, mut budget: u32) -> bool {
+    if p.kind == 2 { return true } // `*` repeated still matches anything
+    if p.kind == 0 {
+        // Fixed literal repeated 1+ times.
+        let lb: [u8] = p.value
+        if lb.is_empty() { return from == to }
+        if to <= from || (to - from) % lb.len() != 0 { return false }
+        let at: u64 = from
+        while at < to {
+            if !bytes_match_at(inp, at, p.value, fold) { return false }
+            at += lb.len()
+        }
+        return true
+    }
+    let sep: str = if !p.prefix.is_empty() { p.prefix.clone() } else if delim != 0 { std.text.from_utf8_lossy([delim]) } else { "" }
+    if sep.len() == 1 {
+        let sb: u8 = sep.byte(0)
+        let seg_start: u64 = from
+        let k: u64 = from
+        while k <= to {
+            if k == to || inp[k] == sb {
+                if !part_body_matches(p, delim, inp, seg_start, k, fold, mut budget) { return false }
+                seg_start = k + 1
+            }
+            k += 1
+        }
+        return true
+    }
+    part_body_matches(p, delim, inp, from, to, fold, mut budget)
+}
+
+priv fn match_parts_from(
+    comp: CompiledComp, pi: u64, inp: [u8], pos: u64,
+    mut caps: Vec<(str, Option<str>)>, mut budget: u32,
+) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    if pi >= comp.parts.len() { return pos == inp.len() }
+    let p: view PatPart = comp.parts[pi]
+    let n: u64 = inp.len()
+
+    // Modifier `*` (2) or `+` (3)
+    if p.modifier == 2 || p.modifier == 3 {
+        return match_part_repeat(comp, pi, inp, pos, mut caps, mut budget)
+    }
+
+    // Fixed literal part
+    if p.kind == 0 {
+        let matched: bool = bytes_match_at(inp, pos, p.value, comp.case_fold)
+        if matched {
+            if match_parts_from(comp, pi + 1, inp, pos + p.value.len(), mut caps, mut budget) { return true }
+        }
+        if p.modifier == 1 {
+            return match_parts_from(comp, pi + 1, inp, pos, mut caps, mut budget)
+        }
+        return false
+    }
+
+    // Single group part (mandatory modifier==0 or optional modifier==1).
+    let pre_len: u64 = p.prefix.len()
+    let suf_len: u64 = p.suffix.len()
+    if bytes_match_at(inp, pos, p.prefix, comp.case_fold) {
+        let val_start: u64 = pos + pre_len
+        if p.kind == 1 {
+            // SegmentWildcard: non-greedy 1+ chars up to next delimiter (or end).
+            let max_end: u64 = val_start
+            while max_end < n && (comp.delim == 0 || inp[max_end] != comp.delim) { max_end += 1 }
+            // Try spans from shortest to longest (lazy `+?`) or longest if trailing suffix needs it.
+            let end_p: u64 = val_start + 1
+            while end_p <= max_end {
+                if end_p + suf_len <= n && bytes_match_at(inp, end_p, p.suffix, comp.case_fold) {
+                    let mark: u64 = caps.len()
+                    let captured: str = std.text.from_utf8_lossy(inp[val_start..end_p])
+                    caps.push((p.name.clone(), .Some(captured)))
+                    if match_parts_from(comp, pi + 1, inp, end_p + suf_len, mut caps, mut budget) { return true }
+                    while caps.len() > mark { let _ = try caps.pop() }
+                }
+                end_p += 1
+            }
+        } else if p.kind == 2 {
+            // FullWildcard (`.*`): greedy longest-first.
+            let max_end: u64 = if n >= suf_len { n - suf_len } else { val_start }
+            let end_p: u64 = max_end
+            loop {
+                if end_p >= val_start && end_p + suf_len <= n && bytes_match_at(inp, end_p, p.suffix, comp.case_fold) {
+                    let mark: u64 = caps.len()
+                    let captured: str = std.text.from_utf8_lossy(inp[val_start..end_p])
+                    caps.push((p.name.clone(), .Some(captured)))
+                    if match_parts_from(comp, pi + 1, inp, end_p + suf_len, mut caps, mut budget) { return true }
+                    while caps.len() > mark { let _ = try caps.pop() }
+                }
+                if end_p <= val_start { break }
+                end_p -= 1
+            }
+        } else if p.kind == 3 {
+            // Custom regexp group: try longest-first from `n - suf_len` down to `val_start`.
+            let max_end: u64 = if n >= suf_len { n - suf_len } else { val_start }
+            let end_p: u64 = max_end
+            loop {
+                if end_p >= val_start && end_p + suf_len <= n && bytes_match_at(inp, end_p, p.suffix, comp.case_fold) {
+                    if part_body_matches(p, comp.delim, inp, val_start, end_p, comp.case_fold, mut budget) {
+                        let mark: u64 = caps.len()
+                        let captured: str = std.text.from_utf8_lossy(inp[val_start..end_p])
+                        caps.push((p.name.clone(), .Some(captured)))
+                        if match_parts_from(comp, pi + 1, inp, end_p + suf_len, mut caps, mut budget) { return true }
+                        while caps.len() > mark { let _ = try caps.pop() }
+                    }
+                }
+                if end_p <= val_start { break }
+                end_p -= 1
+            }
+        }
+    }
+
+    // Optional group absent (`?`): emit `(name, .None)` and continue at `pos`.
+    if p.modifier == 1 {
+        let mark: u64 = caps.len()
+        if p.has_group { caps.push((p.name.clone(), .None)) }
+        if match_parts_from(comp, pi + 1, inp, pos, mut caps, mut budget) { return true }
+        while caps.len() > mark { let _ = try caps.pop() }
+    }
+    false
+}
+
+priv fn match_component(pattern: str, delim: u8, case_fold: bool, input: str) -> Option<UrlCompMatch> {
+    let comp: CompiledComp = compile_component(pattern, delim, case_fold) catch { _ => return .None }
+    let inp: Vec<u8> = std.bytes.of_str(input)
+    let caps: Vec<(str, Option<str>)> = []
+    let budget: u32 = 60_000
+    if !match_parts_from(comp, 0, inp, 0, mut caps, mut budget) { return .None }
+    .Some(UrlCompMatch { input: input.clone(), groups: caps })
+}
+
+// ---- Spec Construction & Matching Public API ----
+
+priv fn clean_proto(s: str) -> str {
+    let out: str = s.trim().clone()
+    if out.ends_with(":") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn clean_search(s: str) -> str {
+    if s.starts_with("?") { s[1..].clone() } else { s.clone() }
+}
+
+priv fn clean_hash(s: str) -> str {
+    if s.starts_with("#") { s[1..].clone() } else { s.clone() }
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+/// Normalizes a `URLPattern` from either a constructor string or structured component dictionary.
+pub fn url_pattern_build(
+    is_str_input: bool,
+    str_input: str,
+    init_protocol: Option<str>,
+    init_username: Option<str>,
+    init_password: Option<str>,
+    init_hostname: Option<str>,
+    init_port: Option<str>,
+    init_pathname: Option<str>,
+    init_search: Option<str>,
+    init_hash: Option<str>,
+    base_url: Option<str>,
+    ignore_case: bool,
+) -> UrlPatternSpec fails { UrlPatternError } {
+    let p_proto: Option<str> = clone_opt_str(init_protocol)
+    let p_user: Option<str> = clone_opt_str(init_username)
+    let p_pass: Option<str> = clone_opt_str(init_password)
+    let p_host: Option<str> = clone_opt_str(init_hostname)
+    let p_port: Option<str> = clone_opt_str(init_port)
+    let p_path: Option<str> = clone_opt_str(init_pathname)
+    let p_search: Option<str> = clone_opt_str(init_search)
+    let p_hash: Option<str> = clone_opt_str(init_hash)
+
+    if is_str_input {
+        let parsed: ParsedCtorStr = parse_ctor_string(str_input, base_url.is_some())?
+        p_proto = parsed.protocol
+        p_user = parsed.username
+        p_pass = parsed.password
+        p_host = parsed.hostname
+        p_port = parsed.port
+        p_path = parsed.pathname
+        p_search = parsed.search
+        p_hash = parsed.hash
+    }
+
+    let base_parsed: Option<std.url.Url> = match base_url {
+        .Some(bu) => {
+            let u: std.url.Url = std.url.parse(bu) catch { _ => fail UrlPatternError { msg: "Invalid baseURL '$bu'" } }
+            .Some(u)
+        },
+        .None => .None,
+    }
+
+    // Default value for unspecified components: `""` for string init trailing parts, `"*"` for dict init.
+    let proto: str = "*"
+    let user: str = "*"
+    let pass: str = "*"
+    let host: str = "*"
+    let port: str = "*"
+    let path: str = "*"
+    let search: str = if is_str_input { "" } else { "*" }
+    let hash: str = if is_str_input { "" } else { "*" }
+
+    if base_parsed is .Some(bu) {
+        let bp_port: str = match bu.port { .Some(pn) => "$pn", .None => "" }
+        if p_proto.is_none() {
+            proto = escape_pattern_str(bu.scheme)
+            if p_host.is_none() {
+                host = escape_pattern_str(bu.host)
+                if p_port.is_none() {
+                    port = escape_pattern_str(bp_port)
+                    if p_path.is_none() {
+                        path = escape_pattern_str(bu.path)
+                        if p_search.is_none() {
+                            search = escape_pattern_str(bu.query ?? "")
+                            if p_hash.is_none() {
+                                hash = escape_pattern_str(bu.fragment ?? "")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if p_proto is .Some(v) { proto = clean_proto(v) }
+    if p_user is .Some(v) { user = v.clone() }
+    if p_pass is .Some(v) { pass = v.clone() }
+    if p_host is .Some(v) { host = v.clone() }
+    if p_port is .Some(v) { port = v.clone() }
+    if p_path is .Some(v) {
+        if !v.starts_with("/") && p_proto.is_none() && p_host.is_none() && p_port.is_none() {
+            if base_parsed is .Some(bu) {
+                path = "${escape_pattern_str(base_dir_path(bu.path))}$v"
+            } else {
+                path = v.clone()
+            }
+        } else {
+            path = v.clone()
+        }
+    }
+    if p_search is .Some(v) { search = clean_search(v) }
+    if p_hash is .Some(v) { hash = clean_hash(v) }
+
+    // Normalize default port for known protocols (e.g. https:443 -> "").
+    let dp: str = default_port_of(proto)
+    if !dp.is_empty() && port == dp { port = "" }
+    // Lowercase literal protocol & hostname (only outside regex groups) or handle via case-insensitive matching.
+    // Validate every component compiles cleanly and compute `has_regexp_groups`.
+    let c_proto: CompiledComp = compile_component(proto, 0, true)?
+    let c_user: CompiledComp = compile_component(user, 0, false)?
+    let c_pass: CompiledComp = compile_component(pass, 0, false)?
+    let c_host: CompiledComp = compile_component(host, '.', true)?
+    let c_port: CompiledComp = compile_component(port, 0, false)?
+    let c_path: CompiledComp = compile_component(path, '/', ignore_case)?
+    let c_search: CompiledComp = compile_component(search, 0, ignore_case)?
+    let c_hash: CompiledComp = compile_component(hash, 0, ignore_case)?
+    let has_re: bool = c_proto.has_regexp || c_user.has_regexp || c_pass.has_regexp
+        || c_host.has_regexp || c_port.has_regexp || c_path.has_regexp
+        || c_search.has_regexp || c_hash.has_regexp
+
+    UrlPatternSpec {
+        protocol: proto, username: user, password: pass, hostname: host,
+        port, pathname: path, search, hash,
+        ignore_case, has_regexp_groups: has_re,
+    }
+}
+
+/// Evaluates `spec` against a URL string (with optional `base_url`) or structured URL input dict.
+pub fn url_pattern_exec(
+    spec: UrlPatternSpec,
+    is_str_input: bool,
+    str_input: str,
+    in_protocol: Option<str>,
+    in_username: Option<str>,
+    in_password: Option<str>,
+    in_hostname: Option<str>,
+    in_port: Option<str>,
+    in_pathname: Option<str>,
+    in_search: Option<str>,
+    in_hash: Option<str>,
+    base_url: Option<str>,
+) -> Option<UrlPatternMatch> {
+    let v_proto: str = ""
+    let v_user: str = ""
+    let v_pass: str = ""
+    let v_host: str = ""
+    let v_port: str = ""
+    let v_path: str = ""
+    let v_search: str = ""
+    let v_hash: str = ""
+
+    if is_str_input {
+        let u_opt: Option<std.url.Url> = match base_url {
+            .Some(bu) => (try std.url.resolve(bu, str_input)).ok(),
+            .None => (try std.url.parse(str_input)).ok(),
+        }
+        let .Some(u) = u_opt else { return .None }
+        v_proto = u.scheme.clone()
+        let (uu, up) = split_userinfo(u.userinfo)
+        v_user = uu
+        v_pass = up
+        v_host = u.host.clone()
+        v_port = match u.port { .Some(pn) => "$pn", .None => "" }
+        let dp: str = default_port_of(v_proto)
+        if !dp.is_empty() && v_port == dp { v_port = "" }
+        v_path = u.path.clone()
+        v_search = u.query ?? ""
+        v_hash = u.fragment ?? ""
+    } else {
+        // Structured URLPatternInit input.
+        if base_url is .Some(bu) {
+            let .Some(u) = (try std.url.parse(bu)).ok() else { return .None }
+            if in_protocol.is_none() {
+                v_proto = u.scheme.clone()
+                if in_username.is_none() && in_password.is_none() && in_hostname.is_none() && in_port.is_none() && in_pathname.is_none() && in_search.is_none() && in_hash.is_none() {
+                    let (uu, up) = split_userinfo(u.userinfo)
+                    v_user = uu
+                    v_pass = up
+                }
+                if in_hostname.is_none() {
+                    v_host = u.host.clone()
+                    if in_port.is_none() {
+                        v_port = match u.port { .Some(pn) => "$pn", .None => "" }
+                        if in_pathname.is_none() {
+                            v_path = u.path.clone()
+                            if in_search.is_none() {
+                                v_search = u.query ?? ""
+                                if in_hash.is_none() {
+                                    v_hash = u.fragment ?? ""
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if in_protocol is .Some(v) { v_proto = clean_proto(v) }
+        if in_username is .Some(v) { v_user = v.clone() }
+        if in_password is .Some(v) { v_pass = v.clone() }
+        if in_hostname is .Some(v) { v_host = v.clone() }
+        if in_port is .Some(v) { v_port = v.clone() }
+        if in_pathname is .Some(v) { v_path = v.clone() }
+        if in_search is .Some(v) { v_search = clean_search(v) }
+        if in_hash is .Some(v) { v_hash = clean_hash(v) }
+        let dp: str = default_port_of(v_proto)
+        if !dp.is_empty() && v_port == dp { v_port = "" }
+    }
+
+    let .Some(m_proto) = match_component(spec.protocol, 0, true, v_proto) else { return .None }
+    let .Some(m_user) = match_component(spec.username, 0, false, v_user) else { return .None }
+    let .Some(m_pass) = match_component(spec.password, 0, false, v_pass) else { return .None }
+    let .Some(m_host) = match_component(spec.hostname, '.', true, v_host) else { return .None }
+    let .Some(m_port) = match_component(spec.port, 0, false, v_port) else { return .None }
+    let .Some(m_path) = match_component(spec.pathname, '/', spec.ignore_case, v_path) else { return .None }
+    let .Some(m_search) = match_component(spec.search, 0, spec.ignore_case, v_search) else { return .None }
+    let .Some(m_hash) = match_component(spec.hash, 0, spec.ignore_case, v_hash) else { return .None }
+
+    .Some(UrlPatternMatch {
+        protocol: m_proto, username: m_user, password: m_pass, hostname: m_host,
+        port: m_port, pathname: m_path, search: m_search, hash: m_hash,
+    })
+}
+
+// ---- Native bridge dispatch for `$.urlPattern(op, ...)` ----
+// op 0: build(isStr, strInput, parts8Arr, baseUrlOpt, ignoreCase) -> [proto..hash, hasRegExpGroups] (throws TypeError on invalid)
+// op 1: match(specParts8Arr, ignoreCase, isStr, strInput, inParts8Arr, baseUrlOpt, wantExec) -> bool | null | flatExecArray
+
+priv fn arr_opt_str(mut vm: marrow.js.Vm, arr: marrow.js.Val, idx: u64) -> Option<str> {
+    if !arr.is_obj() { return .None }
+    let elems: view Vec<marrow.js.Val> = vm.h.objs[arr.id().to_u64()].elems
+    if idx >= elems.len() { return .None }
+    let v: marrow.js.Val = elems[idx]
+    if v.is_nullish() { return .None }
+    .Some(vm.show(v))
+}
+
+priv fn push_comp_match(mut vm: marrow.js.Vm, mut out: Vec<marrow.js.Val>, m: UrlCompMatch) {
+    out.push(vm.h.str(m.input))
+    let pairs: Vec<marrow.js.Val> = []
+    for g in m.groups {
+        pairs.push(vm.h.str(g.0))
+        match g.1 {
+            .Some(v) => pairs.push(vm.h.str(v)),
+            .None => pairs.push(marrow.js.UNDEF),
+        }
+    }
+    out.push(vm.new_array(pairs))
+}
+
+@inline(never)
+pub fn url_pattern_native(mut vm: marrow.js.Vm, op: u32, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    match op {
+        0 => {
+            let is_str: bool = vm.truthy(vm.arg(args, 1))
+            let str_in: str = if is_str { text_at(mut vm, args, 2) } else { "" }
+            let parts: marrow.js.Val = vm.arg(args, 3)
+            let base: Option<str> = if vm.arg(args, 4).is_nullish() { .None } else { .Some(text_at(mut vm, args, 4)) }
+            let ic: bool = vm.truthy(vm.arg(args, 5))
+            let spec: UrlPatternSpec = url_pattern_build(
+                is_str, str_in,
+                arr_opt_str(mut vm, parts, 0), arr_opt_str(mut vm, parts, 1),
+                arr_opt_str(mut vm, parts, 2), arr_opt_str(mut vm, parts, 3),
+                arr_opt_str(mut vm, parts, 4), arr_opt_str(mut vm, parts, 5),
+                arr_opt_str(mut vm, parts, 6), arr_opt_str(mut vm, parts, 7),
+                base, ic,
+            ) catch { e => fail vm.type_error("Invalid URLPattern: ${e.msg}") }
+            vm.new_array([
+                vm.h.str(spec.protocol), vm.h.str(spec.username), vm.h.str(spec.password), vm.h.str(spec.hostname),
+                vm.h.str(spec.port), vm.h.str(spec.pathname), vm.h.str(spec.search), vm.h.str(spec.hash),
+                marrow.js.Val.of_bool(spec.has_regexp_groups),
+            ])
+        },
+        1 => {
+            let sp: marrow.js.Val = vm.arg(args, 1)
+            let ic: bool = vm.truthy(vm.arg(args, 2))
+            let is_str: bool = vm.truthy(vm.arg(args, 3))
+            let str_in: str = if is_str { text_at(mut vm, args, 4) } else { "" }
+            let in_p: marrow.js.Val = vm.arg(args, 5)
+            let base: Option<str> = if vm.arg(args, 6).is_nullish() { .None } else { .Some(text_at(mut vm, args, 6)) }
+            let want_exec: bool = vm.truthy(vm.arg(args, 7))
+            let spec: UrlPatternSpec = UrlPatternSpec {
+                protocol: arr_opt_str(mut vm, sp, 0) ?? "*",
+                username: arr_opt_str(mut vm, sp, 1) ?? "*",
+                password: arr_opt_str(mut vm, sp, 2) ?? "*",
+                hostname: arr_opt_str(mut vm, sp, 3) ?? "*",
+                port: arr_opt_str(mut vm, sp, 4) ?? "*",
+                pathname: arr_opt_str(mut vm, sp, 5) ?? "*",
+                search: arr_opt_str(mut vm, sp, 6) ?? "*",
+                hash: arr_opt_str(mut vm, sp, 7) ?? "*",
+                ignore_case: ic,
+                has_regexp_groups: false,
+            }
+            let hit: Option<UrlPatternMatch> = url_pattern_exec(
+                spec, is_str, str_in,
+                arr_opt_str(mut vm, in_p, 0), arr_opt_str(mut vm, in_p, 1),
+                arr_opt_str(mut vm, in_p, 2), arr_opt_str(mut vm, in_p, 3),
+                arr_opt_str(mut vm, in_p, 4), arr_opt_str(mut vm, in_p, 5),
+                arr_opt_str(mut vm, in_p, 6), arr_opt_str(mut vm, in_p, 7),
+                base,
+            )
+            if !want_exec {
+                return marrow.js.Val.of_bool(hit.is_some())
+            }
+            let .Some(m) = hit else { return marrow.js.NULL }
+            let out: Vec<marrow.js.Val> = []
+            push_comp_match(mut vm, mut out, m.protocol)
+            push_comp_match(mut vm, mut out, m.username)
+            push_comp_match(mut vm, mut out, m.password)
+            push_comp_match(mut vm, mut out, m.hostname)
+            push_comp_match(mut vm, mut out, m.port)
+            push_comp_match(mut vm, mut out, m.pathname)
+            push_comp_match(mut vm, mut out, m.search)
+            push_comp_match(mut vm, mut out, m.hash)
+            vm.new_array(out)
+        },
+        _ => marrow.js.UNDEF,
+    }
+}
