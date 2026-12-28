@@ -13,6 +13,7 @@
 #include <openssl/aead.h>
 #include <openssl/digest.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/hkdf.h>
 #include <openssl/mem.h>
 #include <malloc.h>
@@ -169,6 +170,31 @@ int32_t mw_derive_key(const uint8_t *secret, size_t secret_len, const uint8_t *s
                   sizeof(info) - 1);
     ERR_clear_error();
     return ok ? 0 : -1;
+}
+
+int32_t mw_pbkdf2_sha256(const uint8_t *pass, size_t pass_len, const uint8_t *salt,
+                         size_t salt_len, uint32_t iterations, uint8_t *out, size_t out_len) {
+    if (pass == NULL || salt == NULL || out == NULL || pass_len == 0 || salt_len < 16 ||
+        iterations < 10000 || iterations > 5000000 || out_len != 32) {
+        return -1;
+    }
+    int ok = PKCS5_PBKDF2_HMAC((const char *)pass, pass_len, salt, salt_len, iterations,
+                               EVP_sha256(), out_len, out);
+    ERR_clear_error();
+    return ok == 1 ? 0 : -1;
+}
+
+int32_t mw_consttime_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
+    if (a == NULL || b == NULL || a_len == 0 || b_len == 0) return 0;
+    uint8_t ha[SHA256_DIGEST_LENGTH];
+    uint8_t hb[SHA256_DIGEST_LENGTH];
+    SHA256(a, a_len, ha);
+    SHA256(b, b_len, hb);
+    int digest_diff = CRYPTO_memcmp(ha, hb, SHA256_DIGEST_LENGTH);
+    size_t len_diff = a_len ^ b_len;
+    OPENSSL_cleanse(ha, sizeof ha);
+    OPENSSL_cleanse(hb, sizeof hb);
+    return (digest_diff == 0 && len_diff == 0) ? 1 : 0;
 }
 
 void mw_sha1(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {

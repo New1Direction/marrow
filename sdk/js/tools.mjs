@@ -42,6 +42,43 @@ export const TOOL_CATALOG = Object.freeze([
     safety: { read_only: true, idempotent: true, network_access: false, tier: 'vault', profile_isolated: true, destructive: false, effect: 'read_only' },
   },
   {
+    name: 'profile_export',
+    method: 'profile.export',
+    description: 'Export an isolated profile (cookies, localStorage, sessionStorage, IndexedDB, and optional durable checkpoints) to an AES-256-GCM encrypted .marrowprofile bundle using an independent passphrase env var.',
+    takesProfile: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        profile: PROFILE_PROP,
+        out: { type: 'string', description: 'Destination file path for the mode-0600 .marrowprofile bundle' },
+        passphrase_env: { type: 'string', description: 'Env var holding the export passphrase (>= 16 chars, default MARROW_BUNDLE_KEY)' },
+        include_checkpoints: { type: 'boolean', description: 'Include durable encrypted checkpoints belonging to the profile' },
+        no_proxy: { type: 'boolean', description: 'Strip proxy URI/credentials from the exported bundle' },
+        lease_token: LEASE_TOKEN_PROP,
+      },
+      required: ['profile'],
+    },
+    safety: { read_only: true, idempotent: true, network_access: false, tier: 'vault', profile_isolated: true, destructive: false, effect: 'read_only' },
+  },
+  {
+    name: 'profile_import',
+    method: 'profile.import',
+    description: 'Verify and import an AES-256-GCM encrypted .marrowprofile bundle into this daemon\'s encrypted vault (re-encrypted under the local master key).',
+    takesProfile: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the .marrowprofile encrypted bundle file' },
+        as: { type: 'string', description: 'Optional target profile id (e.g. p2); omit to allocate a new profile id' },
+        passphrase_env: { type: 'string', description: 'Env var holding the import passphrase (>= 16 chars, default MARROW_BUNDLE_KEY)' },
+        overwrite: { type: 'boolean', description: 'Allow overwriting an existing target profile' },
+        lease_token: LEASE_TOKEN_PROP,
+      },
+      required: ['path'],
+    },
+    safety: { read_only: false, idempotent: false, network_access: false, tier: 'vault', profile_isolated: true, destructive: false, effect: 'non_idempotent_effect' },
+  },
+  {
     name: 'open',
     method: 'open',
     description: 'Open a URL in a profile. Returns an a11y snapshot (whose @eN refs work with act), clean CommonMark markdown, or structured tables.',

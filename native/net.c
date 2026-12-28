@@ -148,6 +148,60 @@ int32_t mw_listen_tcp(uint32_t port) {
     return fd;
 }
 
+int32_t mw_listen_tcp_addr(const uint8_t *host, size_t host_len, uint32_t port) {
+    if (port == 0 || port > 65535) return -EINVAL;
+    char s[256];
+    if (!cstr(host, host_len, s, sizeof s)) return -EINVAL;
+    /* Strip optional IPv6 brackets, e.g. "[::1]". */
+    const char *h = s;
+    char unbracket[256];
+    size_t slen = strlen(s);
+    if (slen >= 3 && s[0] == '[' && s[slen - 1] == ']') {
+        memcpy(unbracket, s + 1, slen - 2);
+        unbracket[slen - 2] = 0;
+        h = unbracket;
+    }
+    struct sockaddr_storage ss = {0};
+    socklen_t len = 0;
+    struct sockaddr_in *v4 = (struct sockaddr_in *)&ss;
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&ss;
+    if (inet_pton(AF_INET, h, &v4->sin_addr) == 1) {
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons((uint16_t)port);
+        len = sizeof *v4;
+    } else if (inet_pton(AF_INET6, h, &v6->sin6_addr) == 1) {
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons((uint16_t)port);
+        len = sizeof *v6;
+    } else {
+        struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE}, *res = NULL;
+        char pstr[16];
+        snprintf(pstr, sizeof pstr, "%u", (unsigned)port);
+        if (getaddrinfo(h, pstr, &hints, &res) != 0 || res == NULL) return -EINVAL;
+        struct addrinfo *pick = res;
+        for (struct addrinfo *a = res; a != NULL; a = a->ai_next) {
+            if (a->ai_family == AF_INET) { pick = a; break; }
+        }
+        if (pick->ai_addrlen > sizeof ss) {
+            freeaddrinfo(res);
+            return -EINVAL;
+        }
+        memcpy(&ss, pick->ai_addr, pick->ai_addrlen);
+        len = pick->ai_addrlen;
+        freeaddrinfo(res);
+    }
+    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (bind(fd, (struct sockaddr *)&ss, len) != 0 || listen(fd, 1024) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    return fd;
+}
+
 int32_t mw_port(int32_t fd) {
     struct sockaddr_in a;
     socklen_t n = sizeof a;
@@ -358,6 +412,197 @@ void mw_tls_free(uint64_t t) {
     ERR_clear_error();
 }
 
+static void write_tls_err(uint8_t *out, size_t cap, const char *fallback) {
+    if (out == NULL || cap == 0) return;
+    const char *m = ERR_reason_error_string(ERR_peek_last_error());
+    if (m == NULL || m[0] == 0) m = fallback;
+    size_t n = strlen(m);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, m, n);
+    out[n] = 0;
+}
+
+uint64_t mw_tls_server_ctx_new(const uint8_t *cert, size_t cert_n,
+                               const uint8_t *key, size_t key_n,
+                               const uint8_t *client_ca, size_t ca_n,
+                               uint8_t *err_out, size_t err_cap) {
+    char cert_p[4096], key_p[4096], ca_p[4096];
+    if (!cstr(cert, cert_n, cert_p, sizeof cert_p) || !cstr(key, key_n, key_p, sizeof key_p)) {
+        write_tls_err(err_out, err_cap, "invalid TLS cert or key path");
+        return 0;
+    }
+    if (ca_n > 0 && !cstr(client_ca, ca_n, ca_p, sizeof ca_p)) {
+        write_tls_err(err_out, err_cap, "invalid TLS client CA path");
+        return 0;
+    }
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (ctx == NULL) {
+        write_tls_err(err_out, err_cap, "SSL_CTX_new failed");
+        ERR_clear_error();
+        return 0;
+    }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+                          SSL_MODE_RELEASE_BUFFERS);
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_p) != 1) {
+        write_tls_err(err_out, err_cap, "cannot load --tls-cert file");
+        SSL_CTX_free(ctx);
+        ERR_clear_error();
+        return 0;
+    }
+    if (SSL_CTX_use_PrivateKey_file(ctx, key_p, SSL_FILETYPE_PEM) != 1) {
+        write_tls_err(err_out, err_cap, "cannot load --tls-key file");
+        SSL_CTX_free(ctx);
+        ERR_clear_error();
+        return 0;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+        write_tls_err(err_out, err_cap, "TLS private key does not match certificate");
+        SSL_CTX_free(ctx);
+        ERR_clear_error();
+        return 0;
+    }
+    if (ca_n > 0) {
+        if (SSL_CTX_load_verify_locations(ctx, ca_p, NULL) != 1) {
+            write_tls_err(err_out, err_cap, "cannot load --tls-client-ca file");
+            SSL_CTX_free(ctx);
+            ERR_clear_error();
+            return 0;
+        }
+        STACK_OF(X509_NAME) *names = SSL_load_client_CA_file(ca_p);
+        if (names == NULL) {
+            write_tls_err(err_out, err_cap, "cannot parse client CA subjects from --tls-client-ca");
+            SSL_CTX_free(ctx);
+            ERR_clear_error();
+            return 0;
+        }
+        SSL_CTX_set_client_CA_list(ctx, names);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    }
+    ERR_clear_error();
+    return (uint64_t)(uintptr_t)ctx;
+}
+
+void mw_tls_server_ctx_free(uint64_t ctx) {
+    if (ctx != 0) SSL_CTX_free((SSL_CTX *)(uintptr_t)ctx);
+    ERR_clear_error();
+}
+
+uint64_t mw_tls_accept(uint64_t ctx, int32_t fd) {
+    if (ctx == 0 || fd < 0) return 0;
+    ERR_clear_error();
+    SSL *ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx);
+    if (ssl == NULL) {
+        ERR_clear_error();
+        return 0;
+    }
+    if (SSL_set_fd(ssl, fd) != 1) {
+        SSL_free(ssl);
+        ERR_clear_error();
+        return 0;
+    }
+    SSL_set_accept_state(ssl);
+    return (uint64_t)(uintptr_t)ssl;
+}
+
+uint64_t mw_tls_rpc_client_new(int32_t fd, const uint8_t *host, size_t host_n,
+                               const uint8_t *ca_file, size_t ca_n,
+                               const uint8_t *cert_file, size_t cert_n,
+                               const uint8_t *key_file, size_t key_n,
+                               uint8_t *err_out, size_t err_cap) {
+    char hbuf[256], ca_p[4096], cert_p[4096], key_p[4096];
+    if (fd < 0 || !cstr(host, host_n, hbuf, sizeof hbuf)) {
+        write_tls_err(err_out, err_cap, "invalid remote host");
+        return 0;
+    }
+    if (ca_n > 0 && !cstr(ca_file, ca_n, ca_p, sizeof ca_p)) {
+        write_tls_err(err_out, err_cap, "invalid --tls-ca path");
+        return 0;
+    }
+    if ((cert_n > 0) != (key_n > 0)) {
+        write_tls_err(err_out, err_cap, "--tls-client-cert and --tls-client-key must both be set");
+        return 0;
+    }
+    if (cert_n > 0 && (!cstr(cert_file, cert_n, cert_p, sizeof cert_p) ||
+                       !cstr(key_file, key_n, key_p, sizeof key_p))) {
+        write_tls_err(err_out, err_cap, "invalid client certificate or key path");
+        return 0;
+    }
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx == NULL) {
+        write_tls_err(err_out, err_cap, "SSL_CTX_new failed");
+        return 0;
+    }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+                          SSL_MODE_RELEASE_BUFFERS);
+    if (ca_n > 0) {
+        if (SSL_CTX_load_verify_locations(ctx, ca_p, NULL) != 1) {
+            write_tls_err(err_out, err_cap, "cannot load --tls-ca file");
+            SSL_CTX_free(ctx);
+            ERR_clear_error();
+            return 0;
+        }
+    } else {
+        const char *env = getenv("SSL_CERT_FILE");
+        if (env == NULL || SSL_CTX_load_verify_locations(ctx, env, NULL) != 1) {
+            (void)SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt", NULL);
+        }
+    }
+    if (cert_n > 0) {
+        if (SSL_CTX_use_certificate_chain_file(ctx, cert_p) != 1) {
+            write_tls_err(err_out, err_cap, "cannot load --tls-client-cert file");
+            SSL_CTX_free(ctx);
+            ERR_clear_error();
+            return 0;
+        }
+        if (SSL_CTX_use_PrivateKey_file(ctx, key_p, SSL_FILETYPE_PEM) != 1) {
+            write_tls_err(err_out, err_cap, "cannot load --tls-client-key file");
+            SSL_CTX_free(ctx);
+            ERR_clear_error();
+            return 0;
+        }
+        if (SSL_CTX_check_private_key(ctx) != 1) {
+            write_tls_err(err_out, err_cap, "client TLS private key does not match certificate");
+            SSL_CTX_free(ctx);
+            ERR_clear_error();
+            return 0;
+        }
+    }
+    SSL *ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx); /* SSL holds its own reference to ctx */
+    if (ssl == NULL) {
+        write_tls_err(err_out, err_cap, "SSL_new failed");
+        ERR_clear_error();
+        return 0;
+    }
+    unsigned char addr[16];
+    const char *v_host = hbuf;
+    char unbracket_h[256];
+    size_t hlen = strlen(hbuf);
+    if (hlen >= 3 && hbuf[0] == '[' && hbuf[hlen - 1] == ']') {
+        memcpy(unbracket_h, hbuf + 1, hlen - 2);
+        unbracket_h[hlen - 2] = 0;
+        v_host = unbracket_h;
+    }
+    int is_ip = inet_pton(AF_INET, v_host, addr) == 1 || inet_pton(AF_INET6, v_host, addr) == 1;
+    int ok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), v_host) == 1
+                   : SSL_set_tlsext_host_name(ssl, v_host) == 1 && SSL_set1_host(ssl, v_host) == 1;
+    ok = ok && SSL_set_fd(ssl, fd) == 1;
+    if (!ok) {
+        write_tls_err(err_out, err_cap, "failed configuring TLS hostname/socket");
+        SSL_free(ssl);
+        ERR_clear_error();
+        return 0;
+    }
+    SSL_set_connect_state(ssl);
+    ERR_clear_error();
+    return (uint64_t)(uintptr_t)ssl;
+}
+
 /* A counting semaphore: each post lets one waiter through. */
 int32_t mw_sem_new(void) { return eventfd(0, EFD_SEMAPHORE | EFD_CLOEXEC); }
 void mw_sem_post(int32_t fd) { mw_event_set(fd); }
@@ -420,6 +665,19 @@ int32_t mw_open_read(const uint8_t *path, size_t n) {
     if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
     int fd = open(pbuf, O_RDONLY | O_CLOEXEC);
     return fd < 0 ? -errno : fd;
+}
+
+int32_t mw_open_read_nofollow(const uint8_t *path, size_t n) {
+    char pbuf[4096];
+    if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
+    int fd = open(pbuf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    return fd;
 }
 
 int32_t mw_open_write_private(const uint8_t *path, size_t n, int32_t append) {

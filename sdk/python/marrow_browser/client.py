@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 import json
@@ -10,8 +11,11 @@ import os
 from pathlib import Path
 import queue
 import secrets
+import select
 import shutil
 import socket
+import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -134,6 +138,118 @@ def _has_spawn_config(opts: dict[str, Any]) -> bool:
     return any(opts.get(k) not in (None, False, []) for k in keys)
 
 
+def _parse_remote_address(raw: str) -> tuple[str, int]:
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("remote address must be non-empty HOST:PORT")
+    if s.startswith("tls://"):
+        s = s[6:]
+    elif s.startswith("https://"):
+        s = s[8:]
+    s = s.rstrip("/")
+    if s.startswith("["):
+        rb = s.find("]")
+        if rb <= 1 or rb + 2 >= len(s) or s[rb + 1] != ":":
+            raise ValueError(f"invalid remote address: {raw}")
+        host = s[1:rb]
+        port_s = s[rb + 2 :]
+    else:
+        if s.count(":") != 1:
+            raise ValueError(f"invalid remote address: {raw}")
+        host, port_s = s.split(":", 1)
+    try:
+        port = int(port_s)
+    except ValueError as exc:
+        raise ValueError(f"invalid remote port in {raw}") from exc
+    if not host or port < 1 or port > 65535:
+        raise ValueError(f"invalid remote address: {raw}")
+    return host, port
+
+
+def _read_file_nofollow(file_path: str | os.PathLike[str]) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(file_path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"not a regular file: {file_path}")
+        chunks: list[bytes] = []
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _write_file_private_nofollow(file_path: str | os.PathLike[str], data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(file_path), flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        view = memoryview(data)
+        off = 0
+        while off < len(data):
+            n = os.write(fd, view[off:])
+            if n <= 0:
+                raise OSError("short write")
+            off += n
+    finally:
+        os.close(fd)
+
+
+def _build_ssl_context(
+    tls_ca: str | os.PathLike[str] | None,
+    tls_client_cert: str | os.PathLike[str] | None,
+    tls_client_key: str | os.PathLike[str] | None,
+) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    if tls_ca:
+        ca_s = os.fspath(tls_ca)
+        if "-----BEGIN " in ca_s:
+            ctx.load_verify_locations(cadata=ca_s)
+        else:
+            ctx.load_verify_locations(cafile=ca_s)
+    else:
+        ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    if tls_client_cert or tls_client_key:
+        if not tls_client_cert or not tls_client_key:
+            raise MarrowError(-1, "tls_client_cert and tls_client_key must both be provided for mTLS")
+        ctx.load_cert_chain(certfile=os.fspath(tls_client_cert), keyfile=os.fspath(tls_client_key))
+    return ctx
+
+
+def _resolve_remote_config(opts: dict[str, Any]) -> dict[str, Any] | None:
+    env = opts["env"] if opts["env"] is not None else os.environ
+    explicit_remote = opts.get("remote")
+    env_remote = env.get("MARROW_REMOTE") if not opts.get("socket") else None
+    remote = explicit_remote or env_remote
+    if not remote:
+        return None
+    tok = opts.get("auth_token")
+    tok_file = opts.get("auth_token_file") or env.get("MARROW_AUTH_TOKEN_FILE")
+    if tok is None and tok_file:
+        tok = _read_file_nofollow(tok_file).decode("utf-8").strip()
+    if tok is None:
+        tok = env.get("MARROW_AUTH_TOKEN", "").strip()
+    return {
+        "remote": str(remote).strip(),
+        "tls_ca": opts.get("tls_ca") or env.get("MARROW_TLS_CA"),
+        "tls_client_cert": opts.get("tls_client_cert") or env.get("MARROW_TLS_CLIENT_CERT"),
+        "tls_client_key": opts.get("tls_client_key") or env.get("MARROW_TLS_CLIENT_KEY"),
+        "tls_servername": opts.get("tls_servername"),
+        "auth_token": str(tok) if tok is not None else "",
+    }
+
+
 def _probe_unix_socket(socket_path: str) -> bool:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -195,6 +311,13 @@ class Marrow:
         self,
         socket: str | None = None,
         *,
+        remote: str | None = None,
+        tls_ca: str | os.PathLike[str] | None = None,
+        tls_client_cert: str | os.PathLike[str] | None = None,
+        tls_client_key: str | os.PathLike[str] | None = None,
+        tls_servername: str | None = None,
+        auth_token: str | None = None,
+        auth_token_file: str | os.PathLike[str] | None = None,
         spawn: bool | str | None = None,
         managed: bool = False,
         vault: str | None = None,
@@ -226,6 +349,13 @@ class Marrow:
     ) -> None:
         self._opts: dict[str, Any] = {
             "socket": socket,
+            "remote": remote,
+            "tls_ca": tls_ca,
+            "tls_client_cert": tls_client_cert,
+            "tls_client_key": tls_client_key,
+            "tls_servername": tls_servername,
+            "auth_token": auth_token,
+            "auth_token_file": auth_token_file,
             "spawn": spawn,
             "managed": managed,
             "vault": vault,
@@ -259,6 +389,10 @@ class Marrow:
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._is_tls_sock: bool = False
+        self._tls_out_buf: bytearray = bytearray()
+        self._tls_wake_r: socket.socket | None = None
+        self._tls_wake_w: socket.socket | None = None
         self._reader_thread: threading.Thread | None = None
         self._pending: dict[int, _PendingCall] = {}
         self._next_id: int = 1
@@ -280,7 +414,14 @@ class Marrow:
 
     @property
     def socket_path(self) -> str:
+        rc = _resolve_remote_config(self._opts)
+        if rc is not None:
+            return f"tls://{rc['remote']}"
         return self._socket_path or resolve_socket_path(self._opts["socket"], self._opts["env"])
+
+    @property
+    def is_remote(self) -> bool:
+        return _resolve_remote_config(self._opts) is not None
 
     @property
     def socket_connect_count(self) -> int:
@@ -315,6 +456,10 @@ class Marrow:
     def _ensure_connected_locked(self) -> None:
         o = self._opts
         env = o["env"] if o["env"] is not None else os.environ
+        remote_cfg = _resolve_remote_config(o)
+        if remote_cfg is not None:
+            self._dial_remote_locked(remote_cfg)
+            return
         explicit_socket = o["socket"] or env.get("MARROW_SOCKET")
 
         if self._proc is not None and self._proc.poll() is None and self._socket_path:
@@ -427,6 +572,221 @@ class Marrow:
         self._teardown_managed(grace_s=1.0)
         raise MarrowError(-1, f"Timed out waiting for marrowd socket at {sock_path}")
 
+    def _dial_remote_locked(self, cfg: dict[str, Any]) -> None:
+        host, port = _parse_remote_address(cfg["remote"])
+        try:
+            ctx = _build_ssl_context(cfg["tls_ca"], cfg["tls_client_cert"], cfg["tls_client_key"])
+        except (OSError, ssl.SSLError) as exc:
+            raise MarrowError(
+                ErrorCode.NETWORK_ERROR,
+                f"TLS configuration error for {cfg['remote']}: {exc}",
+                {"remote": cfg["remote"]},
+            ) from exc
+        server_hostname = cfg["tls_servername"] or host
+        raw_sock: socket.socket | None = None
+        tls_sock: ssl.SSLSocket | None = None
+        try:
+            raw_sock = socket.create_connection((host, port), timeout=10.0)
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+            tls_sock.settimeout(10.0)
+        except (OSError, ssl.SSLError) as exc:
+            if tls_sock is not None:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+            elif raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+            raise MarrowError(
+                ErrorCode.NETWORK_ERROR,
+                f"TLS connection to {cfg['remote']} failed: {exc}",
+                {"remote": cfg["remote"]},
+            ) from exc
+
+        leftover = bytearray()
+        if cfg["auth_token"]:
+            auth_id = self._next_req_id()
+            auth_wire = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": auth_id,
+                        "method": "auth.bearer",
+                        "params": {"token": cfg["auth_token"]},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            try:
+                tls_sock.sendall(auth_wire)
+                while True:
+                    nl = leftover.find(0x0A)
+                    if nl >= 0:
+                        raw_line = bytes(leftover[:nl])
+                        del leftover[: nl + 1]
+                        break
+                    chunk = tls_sock.recv(16384)
+                    if not chunk:
+                        raise MarrowError(ErrorCode.UNAUTHORIZED, "marrowd closed connection during auth.bearer")
+                    leftover.extend(chunk)
+                msg = json.loads(raw_line.decode("utf-8"))
+                if isinstance(msg, dict) and msg.get("error"):
+                    e = msg["error"]
+                    raise MarrowError(
+                        int(e.get("code", ErrorCode.UNAUTHORIZED)),
+                        str(e.get("message", "unauthorized")),
+                        e.get("data"),
+                        "auth.bearer",
+                    )
+            except MarrowError:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+                raise
+            except (OSError, ssl.SSLError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+                raise MarrowError(ErrorCode.NETWORK_ERROR, f"TLS auth handshake failed: {exc}") from exc
+
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+        wake_w.setblocking(False)
+        tls_sock.setblocking(False)
+
+        self._sock = tls_sock
+        self._is_tls_sock = True
+        self._tls_out_buf = bytearray()
+        self._tls_wake_r = wake_r
+        self._tls_wake_w = wake_w
+        self._socket_connect_count += 1
+        t = threading.Thread(
+            target=self._tls_io_loop,
+            args=(tls_sock, wake_r, leftover),
+            name="marrow-tls-io",
+            daemon=True,
+        )
+        self._reader_thread = t
+        t.start()
+
+    def _wake_tls_loop(self) -> None:
+        w = self._tls_wake_w
+        if w is not None:
+            try:
+                w.send(b"\x01")
+            except OSError:
+                pass
+
+    def _tls_io_loop(
+        self,
+        sock: ssl.SSLSocket,
+        wake_r: socket.socket,
+        initial_buf: bytearray,
+    ) -> None:
+        inp = bytearray(initial_buf)
+        want_read = False
+        want_write = False
+        try:
+            while not self._closed:
+                # 1. Drain any already-buffered lines.
+                while True:
+                    nl = inp.find(0x0A)
+                    if nl < 0:
+                        break
+                    raw_line = bytes(inp[:nl])
+                    del inp[: nl + 1]
+                    if raw_line:
+                        self._dispatch_line(raw_line)
+
+                # 2. Flush queued outbound TLS bytes on this exclusive I/O thread.
+                want_read = False
+                want_write = False
+                while True:
+                    with self._write_lock:
+                        if not self._tls_out_buf:
+                            break
+                        chunk = bytes(self._tls_out_buf[:65536])
+                    try:
+                        sent = sock.send(chunk)
+                    except ssl.SSLWantReadError:
+                        want_read = True
+                        break
+                    except ssl.SSLWantWriteError:
+                        want_write = True
+                        break
+                    if sent <= 0:
+                        return
+                    with self._write_lock:
+                        del self._tls_out_buf[:sent]
+
+                # 3. Drain available inbound TLS bytes (including ssl.pending() records).
+                while True:
+                    try:
+                        data = sock.recv(65536)
+                    except ssl.SSLWantReadError:
+                        break
+                    except ssl.SSLWantWriteError:
+                        want_write = True
+                        break
+                    if not data:
+                        return
+                    inp.extend(data)
+                    while True:
+                        nl = inp.find(0x0A)
+                        if nl < 0:
+                            break
+                        raw_line = bytes(inp[:nl])
+                        del inp[: nl + 1]
+                        if raw_line:
+                            self._dispatch_line(raw_line)
+
+                with self._write_lock:
+                    has_out = len(self._tls_out_buf) > 0
+                if has_out and not want_write and not want_read:
+                    continue
+
+                rlist = [wake_r, sock]
+                wlist = [sock] if (has_out or want_write) else []
+                try:
+                    rd, _, _ = select.select(rlist, wlist, [], 0.25)
+                except (OSError, ValueError):
+                    break
+                if wake_r in rd:
+                    try:
+                        while wake_r.recv(1024):
+                            pass
+                    except OSError:
+                        pass
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            if self._sock is sock:
+                self._sock = None
+                self._is_tls_sock = False
+            try:
+                sock.close()
+            except OSError:
+                pass
+            for ws in (self._tls_wake_r, self._tls_wake_w):
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except OSError:
+                        pass
+            self._tls_wake_r = None
+            self._tls_wake_w = None
+            self._fail_all_pending(MarrowError(-1, "Marrow remote TLS socket closed"))
+
     def _dial_locked(self, socket_path: str) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -435,6 +795,7 @@ class Marrow:
             sock.close()
             raise
         self._sock = sock
+        self._is_tls_sock = False
         self._socket_connect_count += 1
         t = threading.Thread(target=self._reader_loop, args=(sock,), name="marrow-rpc-reader", daemon=True)
         self._reader_thread = t
@@ -530,8 +891,13 @@ class Marrow:
             + "\n"
         ).encode("utf-8")
         try:
-            with self._write_lock:
-                sock.sendall(payload)
+            if self._is_tls_sock:
+                with self._write_lock:
+                    self._tls_out_buf.extend(payload)
+                self._wake_tls_loop()
+            else:
+                with self._write_lock:
+                    sock.sendall(payload)
         except OSError:
             pass
 
@@ -568,8 +934,13 @@ class Marrow:
         ).encode("utf-8")
 
         try:
-            with self._write_lock:
-                sock.sendall(wire)
+            if self._is_tls_sock:
+                with self._write_lock:
+                    self._tls_out_buf.extend(wire)
+                self._wake_tls_loop()
+            else:
+                with self._write_lock:
+                    sock.sendall(wire)
         except OSError as exc:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
@@ -619,14 +990,102 @@ class Marrow:
     def get_profile(self, profile: str | int, *, timeout_ms: int | None = None) -> dict[str, Any]:
         return self.call("profile.get", {"profile": str(profile)}, timeout_ms=timeout_ms)
 
+    def export_profile(
+        self,
+        profile: str | int,
+        *,
+        out: str | os.PathLike[str] | None = None,
+        passphrase: str | None = None,
+        passphrase_env: str = "MARROW_BUNDLE_KEY",
+        include_checkpoints: bool = False,
+        no_proxy: bool = False,
+        lease_token: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        env = self._opts["env"] if self._opts["env"] is not None else os.environ
+        direct_pass = passphrase if passphrase is not None else env.get(passphrase_env)
+        params: dict[str, Any] = {"profile": str(profile)}
+        is_rem = self.is_remote
+        if not is_rem and out is not None:
+            params["out"] = os.path.abspath(os.fspath(out))
+        if direct_pass:
+            params["passphrase"] = direct_pass
+        else:
+            params["passphrase_env"] = passphrase_env
+        if include_checkpoints:
+            params["include_checkpoints"] = True
+        if no_proxy:
+            params["no_proxy"] = True
+        if lease_token:
+            params["lease_token"] = lease_token
+        res = self.call("profile.export", params, timeout_ms=timeout_ms)
+        if is_rem and out is not None and isinstance(res, dict) and isinstance(res.get("bundle_b64"), str):
+            dest = os.path.abspath(os.fspath(out))
+            raw = base64.b64decode(res["bundle_b64"])
+            _write_file_private_nofollow(dest, raw)
+            clean = dict(res)
+            clean.pop("bundle_b64", None)
+            clean["path"] = dest
+            clean["bytes"] = len(raw)
+            return clean
+        return res
+
+    def import_profile(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        bundle_b64: str | None = None,
+        as_profile: str | int | None = None,
+        passphrase: str | None = None,
+        passphrase_env: str = "MARROW_BUNDLE_KEY",
+        overwrite: bool = False,
+        lease_token: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        env = self._opts["env"] if self._opts["env"] is not None else os.environ
+        direct_pass = passphrase if passphrase is not None else env.get(passphrase_env)
+        params: dict[str, Any] = {}
+        if bundle_b64 is not None:
+            params["bundle_b64"] = bundle_b64
+        elif path is not None:
+            abs_p = os.path.abspath(os.fspath(path))
+            if self.is_remote:
+                params["bundle_b64"] = base64.b64encode(_read_file_nofollow(abs_p)).decode("ascii")
+            else:
+                params["path"] = abs_p
+        if as_profile is not None:
+            params["as"] = str(as_profile)
+        if direct_pass:
+            params["passphrase"] = direct_pass
+        else:
+            params["passphrase_env"] = passphrase_env
+        if overwrite:
+            params["overwrite"] = True
+        if lease_token:
+            params["lease_token"] = lease_token
+        return self.call("profile.import", params, timeout_ms=timeout_ms)
+
     def stats(self, *, timeout_ms: int | None = None) -> dict[str, Any]:
         return self.call("stats", {}, timeout_ms=timeout_ms)
 
     def doctor(self, *, strict: bool = False, timeout_ms: int = 15000) -> dict[str, Any]:
-        """Run `marrow [--socket PATH] doctor --json` read-only without auto-spawning marrowd."""
-        env = self._opts["env"] if self._opts["env"] is not None else os.environ
+        """Run `marrow [--socket PATH | --remote HOST:PORT ...] doctor --json` read-only without auto-spawning marrowd."""
+        env = dict(self._opts["env"] if self._opts["env"] is not None else os.environ)
         cli_bin = resolve_cli_binary(self._opts["marrow_bin"], env)
-        args = [cli_bin, "--socket", self.socket_path, "doctor", "--json"]
+        rc = _resolve_remote_config(self._opts)
+        if rc is not None:
+            args = [cli_bin, "--remote", rc["remote"]]
+            if rc["tls_ca"] and "-----BEGIN " not in os.fspath(rc["tls_ca"]):
+                args.extend(["--tls-ca", os.fspath(rc["tls_ca"])])
+            if rc["tls_client_cert"]:
+                args.extend(["--tls-client-cert", os.fspath(rc["tls_client_cert"])])
+            if rc["tls_client_key"]:
+                args.extend(["--tls-client-key", os.fspath(rc["tls_client_key"])])
+            if rc["auth_token"]:
+                env["MARROW_AUTH_TOKEN"] = rc["auth_token"]
+            args.extend(["doctor", "--json"])
+        else:
+            args = [cli_bin, "--socket", self.socket_path, "doctor", "--json"]
         if strict:
             args.append("--strict")
         try:
@@ -634,7 +1093,7 @@ class Marrow:
                 args,
                 capture_output=True,
                 text=True,
-                env=dict(env),
+                env=env,
                 timeout=(timeout_ms / 1000.0) if timeout_ms > 0 else None,
             )
         except subprocess.TimeoutExpired as exc:
@@ -1161,9 +1620,10 @@ class Marrow:
 
     def close(self, *, grace_ms: int = 3000) -> None:
         self._closed = True
+        self._wake_tls_loop()
         sock = self._sock
         self._sock = None
-        if sock is not None:
+        if sock is not None and not self._is_tls_sock:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -1176,6 +1636,11 @@ class Marrow:
         self._reader_thread = None
         if reader is not None and reader.is_alive() and reader is not threading.current_thread():
             reader.join(timeout=2.0)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
         self._fail_all_pending(MarrowError(ErrorCode.CANCELLED, "Marrow client closed", {"cancelled": True}))
         self._teardown_managed(grace_s=grace_ms / 1000.0)
 

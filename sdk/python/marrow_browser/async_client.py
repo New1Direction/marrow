@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping
 import json
 import os
 import secrets
 import shutil
+import socket
+import ssl
 import tempfile
 import time
 from typing import Any, Callable
@@ -16,8 +19,13 @@ from typing import Any, Callable
 from .client import (
     DEFAULT_SOCKET,
     _build_daemon_args,
+    _build_ssl_context,
     _has_spawn_config,
     _parse_doctor_output,
+    _parse_remote_address,
+    _read_file_nofollow,
+    _resolve_remote_config,
+    _write_file_private_nofollow,
     resolve_cli_binary,
     resolve_daemon_binary,
     resolve_socket_path,
@@ -51,6 +59,13 @@ class AsyncMarrow:
         self,
         socket: str | None = None,
         *,
+        remote: str | None = None,
+        tls_ca: str | os.PathLike[str] | None = None,
+        tls_client_cert: str | os.PathLike[str] | None = None,
+        tls_client_key: str | os.PathLike[str] | None = None,
+        tls_servername: str | None = None,
+        auth_token: str | None = None,
+        auth_token_file: str | os.PathLike[str] | None = None,
         spawn: bool | str | None = None,
         managed: bool = False,
         vault: str | None = None,
@@ -82,6 +97,13 @@ class AsyncMarrow:
     ) -> None:
         self._opts: dict[str, Any] = {
             "socket": socket,
+            "remote": remote,
+            "tls_ca": tls_ca,
+            "tls_client_cert": tls_client_cert,
+            "tls_client_key": tls_client_key,
+            "tls_servername": tls_servername,
+            "auth_token": auth_token,
+            "auth_token_file": auth_token_file,
             "spawn": spawn,
             "managed": managed,
             "vault": vault,
@@ -136,7 +158,14 @@ class AsyncMarrow:
 
     @property
     def socket_path(self) -> str:
+        rc = _resolve_remote_config(self._opts)
+        if rc is not None:
+            return f"tls://{rc['remote']}"
         return self._socket_path or resolve_socket_path(self._opts["socket"], self._opts["env"])
+
+    @property
+    def is_remote(self) -> bool:
+        return _resolve_remote_config(self._opts) is not None
 
     @property
     def socket_connect_count(self) -> int:
@@ -179,6 +208,10 @@ class AsyncMarrow:
     async def _ensure_connected_locked(self) -> None:
         o = self._opts
         env = o["env"] if o["env"] is not None else os.environ
+        remote_cfg = _resolve_remote_config(o)
+        if remote_cfg is not None:
+            await self._dial_remote_locked(remote_cfg)
+            return
         explicit_socket = o["socket"] or env.get("MARROW_SOCKET")
 
         if self._proc is not None and self._proc.returncode is None and self._socket_path:
@@ -292,6 +325,85 @@ class AsyncMarrow:
 
         await self._teardown_managed(grace_s=1.0)
         raise MarrowError(-1, f"Timed out waiting for marrowd socket at {sock_path}")
+
+    async def _dial_remote_locked(self, cfg: dict[str, Any]) -> None:
+        host, port = _parse_remote_address(cfg["remote"])
+        try:
+            ctx = _build_ssl_context(cfg["tls_ca"], cfg["tls_client_cert"], cfg["tls_client_key"])
+        except (OSError, ssl.SSLError) as exc:
+            raise MarrowError(
+                ErrorCode.NETWORK_ERROR,
+                f"TLS configuration error for {cfg['remote']}: {exc}",
+                {"remote": cfg["remote"]},
+            ) from exc
+        server_hostname = cfg["tls_servername"] or host
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, ssl=ctx, server_hostname=server_hostname),
+                timeout=10.0,
+            )
+            raw_sock = writer.get_extra_info("socket")
+            if raw_sock is not None:
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+        except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
+            raise MarrowError(
+                ErrorCode.NETWORK_ERROR,
+                f"TLS connection to {cfg['remote']} failed: {exc}",
+                {"remote": cfg["remote"]},
+            ) from exc
+
+        if cfg["auth_token"]:
+            auth_id = self._next_id
+            self._next_id += 1
+            auth_wire = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": auth_id,
+                        "method": "auth.bearer",
+                        "params": {"token": cfg["auth_token"]},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            try:
+                writer.write(auth_wire)
+                await writer.drain()
+                raw_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                if not raw_line:
+                    raise MarrowError(ErrorCode.UNAUTHORIZED, "marrowd closed connection during auth.bearer")
+                msg = json.loads(raw_line.decode("utf-8"))
+                if isinstance(msg, dict) and msg.get("error"):
+                    e = msg["error"]
+                    raise MarrowError(
+                        int(e.get("code", ErrorCode.UNAUTHORIZED)),
+                        str(e.get("message", "unauthorized")),
+                        e.get("data"),
+                        "auth.bearer",
+                    )
+            except MarrowError:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+                raise
+            except (OSError, ssl.SSLError, asyncio.TimeoutError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+                raise MarrowError(ErrorCode.NETWORK_ERROR, f"TLS auth handshake failed: {exc}") from exc
+
+        self._reader = reader
+        self._writer = writer
+        self._socket_connect_count += 1
+        self._reader_task = asyncio.create_task(self._reader_loop(reader, writer))
 
     async def _dial_locked(self, socket_path: str) -> None:
         reader, writer = await asyncio.open_unix_connection(socket_path)
@@ -465,14 +577,102 @@ class AsyncMarrow:
     async def get_profile(self, profile: str | int, *, timeout_ms: int | None = None) -> dict[str, Any]:
         return await self.call("profile.get", {"profile": str(profile)}, timeout_ms=timeout_ms)
 
+    async def export_profile(
+        self,
+        profile: str | int,
+        *,
+        out: str | os.PathLike[str] | None = None,
+        passphrase: str | None = None,
+        passphrase_env: str = "MARROW_BUNDLE_KEY",
+        include_checkpoints: bool = False,
+        no_proxy: bool = False,
+        lease_token: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        env = self._opts["env"] if self._opts["env"] is not None else os.environ
+        direct_pass = passphrase if passphrase is not None else env.get(passphrase_env)
+        params: dict[str, Any] = {"profile": str(profile)}
+        is_rem = self.is_remote
+        if not is_rem and out is not None:
+            params["out"] = os.path.abspath(os.fspath(out))
+        if direct_pass:
+            params["passphrase"] = direct_pass
+        else:
+            params["passphrase_env"] = passphrase_env
+        if include_checkpoints:
+            params["include_checkpoints"] = True
+        if no_proxy:
+            params["no_proxy"] = True
+        if lease_token:
+            params["lease_token"] = lease_token
+        res = await self.call("profile.export", params, timeout_ms=timeout_ms)
+        if is_rem and out is not None and isinstance(res, dict) and isinstance(res.get("bundle_b64"), str):
+            dest = os.path.abspath(os.fspath(out))
+            raw = base64.b64decode(res["bundle_b64"])
+            _write_file_private_nofollow(dest, raw)
+            clean = dict(res)
+            clean.pop("bundle_b64", None)
+            clean["path"] = dest
+            clean["bytes"] = len(raw)
+            return clean
+        return res
+
+    async def import_profile(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        bundle_b64: str | None = None,
+        as_profile: str | int | None = None,
+        passphrase: str | None = None,
+        passphrase_env: str = "MARROW_BUNDLE_KEY",
+        overwrite: bool = False,
+        lease_token: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        env = self._opts["env"] if self._opts["env"] is not None else os.environ
+        direct_pass = passphrase if passphrase is not None else env.get(passphrase_env)
+        params: dict[str, Any] = {}
+        if bundle_b64 is not None:
+            params["bundle_b64"] = bundle_b64
+        elif path is not None:
+            abs_p = os.path.abspath(os.fspath(path))
+            if self.is_remote:
+                params["bundle_b64"] = base64.b64encode(_read_file_nofollow(abs_p)).decode("ascii")
+            else:
+                params["path"] = abs_p
+        if as_profile is not None:
+            params["as"] = str(as_profile)
+        if direct_pass:
+            params["passphrase"] = direct_pass
+        else:
+            params["passphrase_env"] = passphrase_env
+        if overwrite:
+            params["overwrite"] = True
+        if lease_token:
+            params["lease_token"] = lease_token
+        return await self.call("profile.import", params, timeout_ms=timeout_ms)
+
     async def stats(self, *, timeout_ms: int | None = None) -> dict[str, Any]:
         return await self.call("stats", {}, timeout_ms=timeout_ms)
 
     async def doctor(self, *, strict: bool = False, timeout_ms: int = 15000) -> dict[str, Any]:
-        """Run `marrow [--socket PATH] doctor --json` read-only without auto-spawning marrowd."""
-        env = self._opts["env"] if self._opts["env"] is not None else os.environ
+        """Run `marrow [--socket PATH | --remote HOST:PORT ...] doctor --json` read-only without auto-spawning marrowd."""
+        env = dict(self._opts["env"] if self._opts["env"] is not None else os.environ)
         cli_bin = resolve_cli_binary(self._opts["marrow_bin"], env)
-        args = ["--socket", self.socket_path, "doctor", "--json"]
+        rc = _resolve_remote_config(self._opts)
+        if rc is not None:
+            args = ["--remote", rc["remote"]]
+            if rc["tls_ca"] and "-----BEGIN " not in os.fspath(rc["tls_ca"]):
+                args.extend(["--tls-ca", os.fspath(rc["tls_ca"])])
+            if rc["tls_client_cert"]:
+                args.extend(["--tls-client-cert", os.fspath(rc["tls_client_cert"])])
+            if rc["tls_client_key"]:
+                args.extend(["--tls-client-key", os.fspath(rc["tls_client_key"])])
+            if rc["auth_token"]:
+                env["MARROW_AUTH_TOKEN"] = rc["auth_token"]
+            args.extend(["doctor", "--json"])
+        else:
+            args = ["--socket", self.socket_path, "doctor", "--json"]
         if strict:
             args.append("--strict")
         try:
@@ -482,7 +682,7 @@ class AsyncMarrow:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=dict(env),
+                env=env,
             )
             timeout_s = (timeout_ms / 1000.0) if timeout_ms > 0 else None
             out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)

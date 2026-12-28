@@ -418,17 +418,18 @@ pub fn net_text(e: marrow.net.NetError) -> str {
 pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
     let WalArg { vault, hub, cfg } = move arg
     loop {
-        let (creates, target_creates, lease_creates, cp_deletes, cp_writes, idem_writes, items, stopping) = hub.wal.with_mutex { mut w => {
+        let (creates, target_creates, lease_creates, imports, cp_deletes, cp_writes, idem_writes, items, stopping) = hub.wal.with_mutex { mut w => {
             let c: Vec<CreateReq> = std.mem.take(mut w.creates)
             let tc: Vec<CreateTargetReq> = std.mem.take(mut w.target_creates)
             let lc: Vec<LeaseCreateReq> = std.mem.take(mut w.lease_creates)
+            let im: Vec<WalImportReq> = std.mem.take(mut w.imports)
             let cd: Vec<WalCpDelete> = std.mem.take(mut w.cp_deletes)
             let cw: Vec<WalCpWrite> = std.mem.take(mut w.cp_writes)
             let iw: Vec<WalIdemWrite> = std.mem.take(mut w.idem_writes)
             let it: Vec<WalItem> = std.mem.take(mut w.items)
-            (c, tc, lc, cd, cw, iw, it, w.stopping)
+            (c, tc, lc, im, cd, cw, iw, it, w.stopping)
         } }
-        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && items.is_empty() {
+        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && items.is_empty() {
             if stopping { break }
             let ev: Vec<u8> = [1]
             let _ = marrow.net.Sys.poll([cfg.wal_wake], mut ev, 1000)
@@ -477,6 +478,34 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                             replies.push((req.conn, error_text(req.id, f, false)))
                         },
                     }
+                },
+                .Err(e) => {
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: vault_text(e) }, false)))
+                },
+            }
+        }
+        for req in imports {
+            let n_cookies: u64 = req.profile.jar.cookies.len()
+            let n_local: u64 = req.profile.local_storage.len()
+            let n_session: u64 = req.profile.session_storage.len()
+            let n_idb: u64 = req.profile.idb_storage.len()
+            let seq_base: u64 = hub.wal.with_mutex { mut w => {
+                let s: u64 = w.next_seq
+                w.next_seq += 1 + req.checkpoints.len()
+                s
+            } }
+            let res: Result<(u64, bool, bool, Vec<str>), marrow.vault.VaultError> = try vault.import_profile(
+                req.target_id, req.overwrite, req.profile, req.checkpoints, req.now_s, seq_base,
+            )
+            hub.observe_duration(cfg, req.started_ms)
+            match res {
+                .Ok((pid, created, overwritten, cp_ids)) => {
+                    hub.wal_commits.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    if created { hub.meta.with_mutex { mut m => m.vaulted += 1 } }
+                    let cp_rows: Vec<str> = cp_ids.map { cid => quoted(cid) }
+                    let body: str = "{\"ok\":true,\"profile\":\"p$pid\",\"created\":$created,\"overwritten\":$overwritten,\"cookies\":$n_cookies,\"local_storage_keys\":$n_local,\"session_storage_keys\":$n_session,\"idb_databases\":$n_idb,\"checkpoints\":${cp_ids.len()},\"checkpoint_ids\":[${std.text.join(cp_rows, ",")}],\"no_proxy\":${req.no_proxy},\"sha256\":${quoted(req.bundle_sha256)}}"
+                    replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
                 },
                 .Err(e) => {
                     hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
@@ -1590,6 +1619,59 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         finish_discard_item(hub, cfg, discard_id)
         return
     }
+    if job.method == "profile.export" {
+        let prof_res: Result<marrow.vault.Profile, marrow.vault.VaultError> = try lane.reader.load(pid)
+        match prof_res {
+            .Err(e) => {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.observe_duration(cfg, job.started_ms)
+                let msg: str = reply_error(job, Failure { code: -32001, message: vault_text(e) })
+                hub.reply(cfg, job.conn, move msg)
+            },
+            .Ok(prof) => {
+                let res: Result<str, Failure> = execute_profile_export(lane.reader, pid, prof, job.params, job.secret)
+                hub.observe_duration(cfg, job.started_ms)
+                match res {
+                    .Ok(body) => {
+                        let msg: str = reply_ok(job, body)
+                        hub.reply(cfg, job.conn, move msg)
+                    },
+                    .Err(f) => {
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        let msg: str = reply_error(job, f)
+                        hub.reply(cfg, job.conn, move msg)
+                    },
+                }
+            },
+        }
+        return
+    }
+    if job.method == "profile.import" {
+        let dec_res: Result<(marrow.vault.PortableBundle, str), Failure> = decode_profile_import(job.params, job.secret)
+        match dec_res {
+            .Err(f) => {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.observe_duration(cfg, job.started_ms)
+                let msg: str = reply_error(job, f)
+                hub.reply(cfg, job.conn, move msg)
+            },
+            .Ok((bundle, sha)) => {
+                let overwrite: bool = bool_param(job.params, "overwrite", false)
+                let tid_opt: Option<u64> = if pid > 0 { .Some(pid) } else { .None }
+                if pid > 0 && overwrite {
+                    purge_cached_durable_cps(hub, pid)
+                }
+                let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+                hub.wal.with_mutex { mut w => w.imports.push(WalImportReq {
+                    conn: job.conn, id: job.id.clone(), target_id: tid_opt, overwrite,
+                    profile: bundle.profile, checkpoints: bundle.checkpoints,
+                    bundle_sha256: sha, no_proxy: bundle.no_proxy, now_s, started_ms: job.started_ms,
+                }) }
+                marrow.net.Sys.event_set(cfg.wal_wake)
+            },
+        }
+        return
+    }
     // Speculative profiles never live in SQLite: either wait for in-flight live-fork install or fail cleanly.
     if is_spec_id(pid) {
         let pending: bool = hub.checkpoints.with_mutex { mut st => {
@@ -1702,6 +1784,60 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
     let p: view std.json.Value = job.params
+
+    // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
+    // and flushes dirty tab state durably via `complete_job` before replying.
+    if job.method == "profile.export" {
+        let prof: marrow.vault.Profile = s.tab.to_profile()
+        let res: Result<str, Failure> = execute_profile_export(lane.reader, pid, prof, job.params, job.secret)
+        lane.slots.insert(pid, s)
+        lane.complete_job(job, res, hub, cfg)
+        return
+    }
+    // Portable encrypted import overwriting a currently mounted profile: verify AES-256-GCM first,
+    // fail closed without disturbing live state on error, else drop stale tab and commit atomically.
+    if job.method == "profile.import" {
+        let overwrite: bool = bool_param(p, "overwrite", false)
+        let dec_res: Result<(marrow.vault.PortableBundle, str), Failure> = decode_profile_import(job.params, job.secret)
+        match dec_res {
+            .Err(f) => {
+                lane.slots.insert(pid, s)
+                lane.complete_job(job, .Err(f), hub, cfg)
+                return
+            },
+            .Ok((bundle, sha)) => {
+                if !overwrite {
+                    lane.slots.insert(pid, s)
+                    lane.complete_job(job, .Err(Failure { code: -32001, message: "profile p$pid already exists (pass --overwrite to replace it)" }), hub, cfg)
+                    return
+                }
+                lane.close_heavy(pid)
+                s.tab.close()
+                hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+                purge_cached_durable_cps(hub, pid)
+                hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+                hub.wal.with_mutex { mut w => w.imports.push(WalImportReq {
+                    conn: job.conn, id: job.id.clone(), target_id: .Some(pid), overwrite: true,
+                    profile: bundle.profile, checkpoints: bundle.checkpoints,
+                    bundle_sha256: sha, no_proxy: bundle.no_proxy, now_s, started_ms: job.started_ms,
+                }) }
+                marrow.net.Sys.event_set(cfg.wal_wake)
+                if !s.waiting.is_empty() {
+                    let requeue: std.VecDeque<Job> = s.waiting
+                    hub.lanes[lane.id].with_mutex { mut box => {
+                        while requeue.pop_front() is .Some(wj) {
+                            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                            box.jobs.push_back(move wj)
+                        }
+                    } }
+                    marrow.net.Sys.event_set(cfg.lane_wakes[lane.id])
+                }
+                marrow.net.Sys.trim()
+                return
+            },
+        }
+    }
 
     // Evict, lease release+evict, or discard speculative branch: instant teardown (never writes speculative state to SQLite).
     if job.method == "evict" || job.method == "checkpoint.discard" || job.method == "checkpoint.discard_batch_item" || job.method == "lease.release_evict" {
@@ -2318,6 +2454,60 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
     let p: view std.json.Value = job.params
+
+    // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
+    // and flushes dirty tab state durably via `complete_job` before replying.
+    if job.method == "profile.export" {
+        let prof: marrow.vault.Profile = s.tab.to_profile()
+        let res: Result<str, Failure> = execute_profile_export(lane.reader, pid, prof, job.params, job.secret)
+        lane.slots.insert(pid, s)
+        lane.complete_job(job, res, hub, cfg)
+        return
+    }
+    // Portable encrypted import overwriting a currently mounted profile: verify AES-256-GCM first,
+    // fail closed without disturbing live state on error, else drop stale tab and commit atomically.
+    if job.method == "profile.import" {
+        let overwrite: bool = bool_param(p, "overwrite", false)
+        let dec_res: Result<(marrow.vault.PortableBundle, str), Failure> = decode_profile_import(job.params, job.secret)
+        match dec_res {
+            .Err(f) => {
+                lane.slots.insert(pid, s)
+                lane.complete_job(job, .Err(f), hub, cfg)
+                return
+            },
+            .Ok((bundle, sha)) => {
+                if !overwrite {
+                    lane.slots.insert(pid, s)
+                    lane.complete_job(job, .Err(Failure { code: -32001, message: "profile p$pid already exists (pass --overwrite to replace it)" }), hub, cfg)
+                    return
+                }
+                lane.close_heavy(pid)
+                s.tab.close()
+                hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+                purge_cached_durable_cps(hub, pid)
+                hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+                hub.wal.with_mutex { mut w => w.imports.push(WalImportReq {
+                    conn: job.conn, id: job.id.clone(), target_id: .Some(pid), overwrite: true,
+                    profile: bundle.profile, checkpoints: bundle.checkpoints,
+                    bundle_sha256: sha, no_proxy: bundle.no_proxy, now_s, started_ms: job.started_ms,
+                }) }
+                marrow.net.Sys.event_set(cfg.wal_wake)
+                if !s.waiting.is_empty() {
+                    let requeue: std.VecDeque<Job> = s.waiting
+                    hub.lanes[lane.id].with_mutex { mut box => {
+                        while requeue.pop_front() is .Some(wj) {
+                            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                            box.jobs.push_back(move wj)
+                        }
+                    } }
+                    marrow.net.Sys.event_set(cfg.lane_wakes[lane.id])
+                }
+                marrow.net.Sys.trim()
+                return
+            },
+        }
+    }
     // Tier-3 unified dispatch when this profile is currently mounted on Tier 3.
     if !lane.heavy.is_empty() && job.method != "cdp" && job.method != "cdp_init_nav" && lane.heavy.remove(pid) is .Some(hfound) {
         let hs: HeavySession = hfound
@@ -3567,6 +3757,84 @@ priv fn heavy(mut t: marrow.dom.Tab, url: str) -> str needs { marrow.js.Host, ma
     }
     t.commit(page.url, "", page.status, d.html(0, false))
     t.snapshot()
+}
+
+priv fn purge_cached_durable_cps(hub: Hub, pid: u64) needs { marrow.js.WasmSys } {
+    hub.checkpoints.with_mutex { mut st => {
+        let drop_ids: Vec<str> = []
+        for k in st.entries.keys_view() {
+            if st.entries.get_view(k) is .Some(e) {
+                if e.meta.durable && e.meta.profile_id == pid { drop_ids.push(k.clone()) }
+            }
+        }
+        for cid in drop_ids { let _ = st.delete(cid) }
+    } }
+}
+
+priv fn execute_profile_export(
+    reader: marrow.vault.Vault, pid: u64, prof: marrow.vault.Profile,
+    params: std.json.Value, passphrase: str,
+) -> Result<str, Failure> needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
+    let out_path: str = text_param(params, "out")
+    let include_cps: bool = bool_param(params, "include_checkpoints", false)
+    let no_proxy: bool = bool_param(params, "no_proxy", false)
+    let cps: Vec<marrow.vault.DurableCheckpoint> = if include_cps {
+        let loaded: Result<Vec<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try reader.load_all_durable_cps(pid)
+        match loaded {
+            .Ok(v) => v,
+            .Err(e) => return .Err(Failure { code: -32001, message: vault_text(e) }),
+        }
+    } else {
+        []
+    }
+    let n_cookies: u64 = prof.jar.cookies.len()
+    let n_local: u64 = prof.local_storage.len()
+    let n_session: u64 = prof.session_storage.len()
+    let n_idb: u64 = prof.idb_storage.len()
+    let n_cps: u64 = cps.len()
+    let now_ms: i64 = marrow.net.Sys.unix_ms()
+    let bundle_res: Result<Vec<u8>, marrow.vault.PortableError> = try marrow.vault.seal_portable_bundle(prof, cps, passphrase, now_ms, no_proxy)
+    let bundle: Vec<u8> = match bundle_res {
+        .Ok(b) => b,
+        .Err(e) => return .Err(Failure { code: -32001, message: marrow.vault.portable_error_text(e) }),
+    }
+    let sha: str = marrow.net.sha256_hex(bundle)
+    let n_bytes: u64 = bundle.len()
+    if !out_path.is_empty() {
+        let rc: i32 = HeavySys.write_file_private(std.bytes.of_str(out_path), bundle)
+        if rc != 0 {
+            return .Err(Failure { code: -32001, message: if rc == -40 { "refusing to write portable bundle to symlink $out_path" } else { "cannot write portable bundle to $out_path (errno ${-rc})" } })
+        }
+        return .Ok("{\"ok\":true,\"profile\":\"p$pid\",\"path\":${quoted(out_path)},\"bytes\":$n_bytes,\"cookies\":$n_cookies,\"local_storage_keys\":$n_local,\"session_storage_keys\":$n_session,\"idb_databases\":$n_idb,\"checkpoints\":$n_cps,\"no_proxy\":$no_proxy,\"sha256\":${quoted(sha)}}")
+    }
+    let b64: str = marrow.net.base64(bundle)
+    .Ok("{\"ok\":true,\"profile\":\"p$pid\",\"path\":\"\",\"bytes\":$n_bytes,\"cookies\":$n_cookies,\"local_storage_keys\":$n_local,\"session_storage_keys\":$n_session,\"idb_databases\":$n_idb,\"checkpoints\":$n_cps,\"no_proxy\":$no_proxy,\"sha256\":${quoted(sha)},\"bundle_b64\":${quoted(b64)}}")
+}
+
+priv fn decode_profile_import(
+    params: std.json.Value, passphrase: str,
+) -> Result<(marrow.vault.PortableBundle, str), Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
+    let src_path: str = text_param(params, "path")
+    let b64: str = text_param(params, "bundle_b64")
+    let raw: Vec<u8> = if !b64.is_empty() {
+        let .Some(dec) = marrow.net.base64_decode(b64) else {
+            return .Err(Failure { code: -32602, message: "invalid base64 portable profile bundle" })
+        }
+        dec
+    } else if !src_path.is_empty() {
+        match read_file_nofollow(src_path, marrow.vault.MAX_PORTABLE_BUNDLE_BYTES) {
+            .Ok(b) => b,
+            .Err(m) => return .Err(Failure { code: -32001, message: m }),
+        }
+    } else {
+        return .Err(Failure { code: -32602, message: "profile.import requires path or bundle_b64" })
+    }
+    let sha: str = marrow.net.sha256_hex(raw)
+    let opened: Result<marrow.vault.PortableBundle, marrow.vault.PortableError> = try marrow.vault.open_portable_bundle(raw, passphrase)
+    match opened {
+        .Ok(b) => .Ok((b, sha)),
+        .Err(e) => .Err(Failure { code: -32001, message: marrow.vault.portable_error_text(e) }),
+    }
 }
 
 /// Renders a page that reports what it was asked for, with a script that must not run here.

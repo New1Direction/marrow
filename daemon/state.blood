@@ -20,6 +20,8 @@ pub struct Job {
     pub want_effects: bool = false
     /// Monotonic start timestamp (ms) recorded ONLY when `cfg.metrics_port != 0` (0 when disabled).
     pub started_ms: i64 = 0
+    /// In-memory secret (e.g. portable export/import passphrase); never serialized to logs or replies.
+    pub secret: str = ""
 }
 
 /// A Tier 1 request, run by the fetcher without any page.
@@ -363,10 +365,25 @@ pub struct CreateTargetReq {
     pub init_cookies: Vec<marrow.vault.Cookie> = []
 }
 
+/// A `profile.import` request executed atomically on the single SQLite WAL writer thread.
+pub struct WalImportReq {
+    pub conn: u64
+    pub id: str
+    pub target_id: Option<u64>
+    pub overwrite: bool
+    pub profile: marrow.vault.Profile
+    pub checkpoints: Vec<marrow.vault.DurableCheckpoint>
+    pub bundle_sha256: str
+    pub no_proxy: bool
+    pub now_s: i64
+    pub started_ms: i64 = 0
+}
+
 pub struct WalInbox {
     pub creates: Vec<CreateReq>
     pub target_creates: Vec<CreateTargetReq>
     pub lease_creates: Vec<LeaseCreateReq>
+    pub imports: Vec<WalImportReq>
     pub cp_deletes: Vec<WalCpDelete>
     pub cp_writes: Vec<WalCpWrite>
     pub idem_writes: Vec<WalIdemWrite>
@@ -376,7 +393,7 @@ pub struct WalInbox {
 }
 
 pub fn WalInbox.new() -> WalInbox {
-    WalInbox { creates: [], target_creates: [], lease_creates: [], cp_deletes: [], cp_writes: [], idem_writes: [], items: [], next_seq: 1, stopping: false }
+    WalInbox { creates: [], target_creates: [], lease_creates: [], imports: [], cp_deletes: [], cp_writes: [], idem_writes: [], items: [], next_seq: 1, stopping: false }
 }
 
 pub struct FetchInbox {
@@ -545,6 +562,119 @@ pub struct Config {
     pub sanitize_default: bool = false
     /// Optional initial JSON policy file loaded via `marrowd --policy FILE`.
     pub policy_path: str = ""
+    /// Optional remote TLS RPC bind address (`--listen HOST:PORT`). Empty = local Unix socket only.
+    pub listen_addr: str = ""
+    /// Required Bearer auth token (>= 24 chars) when `listen_addr` is set; NEVER logged.
+    pub auth_token: str = ""
+    /// True when `--tls-client-ca` is set for strict mutual TLS client certificate verification.
+    pub mtls_enabled: bool = false
+}
+
+pub const AUTH_ERR_CODE: i64 = -32019
+
+/// Structured fail-closed unauthorized error (never includes any token material).
+pub fn unauthorized_failure(message: str) -> Failure {
+    Failure {
+        code: AUTH_ERR_CODE,
+        message: message.clone(),
+        data: "{\"reason\":\"unauthorized\",\"http_status\":401}",
+    }
+}
+
+/// Parses `HOST:PORT`, `[IPv6]:PORT`, or optional `tls://` / `https://` prefixed remote addresses.
+pub fn parse_host_port(raw: str) -> Option<(str, u32)> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() || s.len() > 260 { return .None }
+    if s.starts_with("tls://") { s = s[6..].clone() }
+    else if s.starts_with("https://") { s = s[8..].clone() }
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    let host: str = ""
+    let port_s: str = ""
+    if s.starts_with("[") {
+        let rb: u64 = (try s.find("]")).ok() ?? { return .None }
+        if rb <= 1 || rb + 2 >= s.len() || s.byte(rb + 1) != ':' { return .None }
+        host = s[1..rb].clone()
+        port_s = s[rb + 2..].clone()
+    } else {
+        let b: [u8] = s
+        let last_c: Option<u64> = .None
+        let colons: u64 = 0
+        for i in 0..b.len() {
+            if b[i] == ':' {
+                last_c = .Some(i)
+                colons += 1
+            }
+        }
+        if colons != 1 { return .None }
+        let .Some(c) = last_c else { return .None }
+        host = s[0..c].clone()
+        port_s = s[c + 1..].clone()
+    }
+    if host.is_empty() || port_s.is_empty() { return .None }
+    for i in 0..host.len() {
+        let ch: u8 = host.byte(i)
+        if ch <= 0x20 || ch == 0x7F || ch == '/' { return .None }
+    }
+    let port: u64 = (try std.num.parse_u64(port_s)).ok() ?? { return .None }
+    if port == 0 || port > 65535 { return .None }
+    .Some((host, port.to_u32()))
+}
+
+/// Reads a regular file without following symlinks (`O_NOFOLLOW`), bounded by `max_bytes`.
+pub fn read_file_nofollow(path: str, max_bytes: u64) -> Result<Vec<u8>, str> needs { marrow.net.Sys } {
+    let fd: i32 = marrow.net.Sys.open_read_nofollow(std.bytes.of_str(path))
+    if fd < 0 {
+        return .Err(if fd == -40 { "refusing to read symlink at $path" } else { "cannot open $path for reading (errno ${-fd})" })
+    }
+    defer marrow.net.Sys.close(fd)
+    let out: Vec<u8> = Vec.with_capacity(4096)
+    let buf: Vec<u8> = Vec.filled(16384, 0)
+    loop {
+        let n: i64 = marrow.net.Sys.fd_read(fd, mut buf)
+        if n == 0 { break }
+        if n == -4 { continue }
+        if n < 0 { return .Err("error reading $path (errno ${-n})") }
+        let got: u64 = n.to_u64()
+        if out.len() + got > max_bytes { return .Err("file $path exceeds maximum allowed size ($max_bytes bytes)") }
+        out.push_bytes(buf.view_of()[0..got])
+    }
+    .Ok(out)
+}
+
+/// Extracts a null-terminated C error string from a scratch buffer.
+pub fn tls_err_from_buf(buf: Vec<u8>, fallback: str) -> str {
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 { end += 1 }
+    if end == 0 { fallback.clone() } else { std.text.from_utf8_lossy(buf.view_of()[0..end]) }
+}
+
+test "parse_host_port, unauthorized_failure, and constant-time equality" {
+    assert parse_host_port("127.0.0.1:8443") == .Some(("127.0.0.1", 8443))
+    assert parse_host_port("tls://127.0.0.1:8443") == .Some(("127.0.0.1", 8443))
+    assert parse_host_port("https://worker.internal:9443/") == .Some(("worker.internal", 9443))
+    assert parse_host_port("[::1]:8443") == .Some(("::1", 8443))
+    assert parse_host_port("0.0.0.0:443") == .Some(("0.0.0.0", 443))
+    assert parse_host_port("").is_none()
+    assert parse_host_port("127.0.0.1:0").is_none()
+    assert parse_host_port("127.0.0.1:70000").is_none()
+    assert parse_host_port("127.0.0.1").is_none()
+    assert parse_host_port(":8443").is_none()
+    assert parse_host_port("bad host:8443").is_none()
+
+    let uf: Failure = unauthorized_failure("unauthorized")
+    assert uf.code == AUTH_ERR_CODE && uf.code == -32019
+    assert uf.data.contains("\"reason\":\"unauthorized\"") && uf.data.contains("\"http_status\":401")
+
+    provide { marrow.vault.Sys } {
+        let tok: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let same: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let diff_last: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcdee")
+        let shorter: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcde")
+        assert marrow.vault.Sys.consttime_eq(tok, same) == 1
+        assert marrow.vault.Sys.consttime_eq(tok, diff_last) == 0
+        assert marrow.vault.Sys.consttime_eq(tok, shorter) == 0
+        assert marrow.vault.Sys.consttime_eq([], []) == 0
+    }
 }
 
 /// Shared handles passed to every daemon thread.

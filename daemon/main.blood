@@ -5,6 +5,8 @@ const USAGE: str = """
     usage: marrowd [--socket PATH] [--vault PATH] [--max-workers N] [--threads N]
                    [--max-rss-mb N] [--js-heap-mb N] [--settle-ms N] [--cdp-port N]
                    [--metrics-port N] [--max-checkpoints N] [--max-checkpoint-mb N] [--max-speculative N]
+                   [--listen HOST:PORT --tls-cert FILE --tls-key FILE [--tls-client-ca FILE]
+                    (--auth-token-file FILE | MARROW_AUTH_TOKEN=...)]
                    [--tier3-bin PATH] [--tier3-cdp WS_OR_HTTP_URL] [--no-wasm]
                    [--auto-escalate] [--auto-demote | --no-auto-demote]
                    [--escalate-domains HOST1,HOST2]
@@ -12,8 +14,11 @@ const USAGE: str = """
                    [--record TAPE.jsonl] [--replay TAPE.jsonl] [--replay-seed N]
 
     MARROW_MASTER_KEY must hold the vault key (16 characters or more).
-    Optional env vars: MARROW_TIER3_BIN, MARROW_TIER3_CDP, MARROW_AUTO_ESCALATE=1,
-                       MARROW_AUTO_DEMOTE=0|1, MARROW_ESCALATE_DOMAINS, MARROW_NO_WASM=1, MARROW_REPLAY_SEED.
+    Remote --listen is strictly fail-closed: requires TLS (--tls-cert + --tls-key) AND a Bearer
+    auth token (--auth-token-file mode 0600 or MARROW_AUTH_TOKEN >= 24 chars). Optional --tls-client-ca enables mTLS.
+    Optional env vars: MARROW_AUTH_TOKEN, MARROW_BUNDLE_KEY, MARROW_TIER3_BIN, MARROW_TIER3_CDP,
+                       MARROW_AUTO_ESCALATE=1, MARROW_AUTO_DEMOTE=0|1, MARROW_ESCALATE_DOMAINS,
+                       MARROW_NO_WASM=1, MARROW_REPLAY_SEED.
     """
 
 priv fn flag(args: Vec<str>, name: str, default: u64) -> u64 fails { Failure } {
@@ -69,15 +74,74 @@ priv fn known(args: Vec<str>) fails { Failure } {
             if i + 1 < args.len() && is_bool_token(args[i + 1]) { i += 2 } else { i += 1 }
             continue
         }
-        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--max-rss-mb", "--js-heap-mb", "--settle-ms", "--cdp-port", "--metrics-port", "--max-checkpoints", "--max-checkpoint-mb", "--max-speculative", "--tier3-bin", "--tier3-cdp", "--escalate-domains", "--policy", "--record", "--replay", "--replay-seed"]
+        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--max-rss-mb", "--js-heap-mb", "--settle-ms", "--cdp-port", "--metrics-port", "--max-checkpoints", "--max-checkpoint-mb", "--max-speculative", "--listen", "--tls-cert", "--tls-key", "--tls-client-ca", "--auth-token-file", "--tier3-bin", "--tier3-cdp", "--escalate-domains", "--policy", "--record", "--replay", "--replay-seed"]
         if !names.contains(args[i]) { fail Failure { code: 2, message: "unknown option: ${args[i]}" } }
         if i + 1 >= args.len() { fail Failure { code: 2, message: "${args[i]} needs a value" } }
         i += 2
     }
 }
 
+priv fn is_private_mode(mode: i32) -> bool {
+    mode >= 0 && (mode & 0o7177) == 0 && (mode & 0o600) != 0
+}
+
+priv fn validate_auth_token(tok: str) fails { Failure } {
+    if tok.is_empty() {
+        fail Failure { code: 2, message: "--listen requires --auth-token-file (mode 0600) or MARROW_AUTH_TOKEN (>= 24 characters)" }
+    }
+    if tok.len() < 24 {
+        fail Failure { code: 2, message: "remote RPC auth token must be at least 24 characters" }
+    }
+    for i in 0..tok.len() {
+        let ch: u8 = tok.byte(i)
+        if ch < 0x20 || ch == 0x7F {
+            fail Failure { code: 2, message: "remote RPC auth token must not contain control characters" }
+        }
+    }
+}
+
 priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Threads, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } fails { Failure } {
     known(args)?
+    let listen_addr: str = option(args, "--listen", "").trim().clone()
+    let tls_cert: str = option(args, "--tls-cert", "")
+    let tls_key: str = option(args, "--tls-key", "")
+    let tls_client_ca: str = option(args, "--tls-client-ca", "")
+    let auth_token_file: str = option(args, "--auth-token-file", "")
+    let auth_token: str = ""
+    let listen_host: str = ""
+    let listen_port: u32 = 0
+    let mtls_enabled: bool = !tls_client_ca.is_empty()
+    if listen_addr.is_empty() {
+        if !tls_cert.is_empty() || !tls_key.is_empty() || !tls_client_ca.is_empty() || !auth_token_file.is_empty() {
+            fail Failure { code: 2, message: "--tls-cert, --tls-key, --tls-client-ca, and --auth-token-file require --listen HOST:PORT" }
+        }
+    } else {
+        let (lh, lp) = parse_host_port(listen_addr) ?? {
+            fail Failure { code: 2, message: "--listen must be HOST:PORT (or [IPv6]:PORT) with port 1..65535" }
+        }
+        listen_host = lh
+        listen_port = lp
+        if tls_cert.is_empty() || tls_key.is_empty() {
+            fail Failure { code: 2, message: "--listen requires both --tls-cert and --tls-key (fail-closed: plaintext remote RPC is forbidden)" }
+        }
+        if !auth_token_file.is_empty() {
+            let fmode: i32 = marrow.vault.Sys.file_mode(std.bytes.of_str(auth_token_file))
+            if fmode < 0 {
+                fail Failure { code: 2, message: "cannot read --auth-token-file $auth_token_file" }
+            }
+            if !is_private_mode(fmode) {
+                fail Failure { code: 2, message: "--auth-token-file $auth_token_file has overly permissive mode; require 0600" }
+            }
+            let raw_b: Vec<u8> = match read_file_nofollow(auth_token_file, 4096) {
+                .Ok(b) => b,
+                .Err(m) => fail Failure { code: 2, message: m },
+            }
+            auth_token = std.text.from_utf8_lossy(raw_b).trim().clone()
+        } else {
+            auth_token = (std.sys.Env.var("MARROW_AUTH_TOKEN") ?? "").trim().clone()
+        }
+        validate_auth_token(auth_token)?
+    }
     let key: str = std.sys.Env.var("MARROW_MASTER_KEY") ?? { fail Failure { code: 2, message: "MARROW_MASTER_KEY is not set" } }
     marrow.net.Sys.init()
     let _ = marrow.vault.Sys.umask_private()
@@ -189,14 +253,38 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         auto_escalate, auto_demote, escalate_domains,
         max_checkpoints, max_checkpoint_bytes, max_speculative,
         replay_locked, record_path: record_path.clone(), sanitize_default, policy_path: policy_path.clone(),
+        listen_addr: listen_addr.clone(), auth_token: auth_token.clone(), mtls_enabled,
+    }
+    let tls_ctx: u64 = 0
+    let tls_listener: i32 = -1
+    if !cfg.listen_addr.is_empty() {
+        let err_buf: Vec<u8> = Vec.filled(256, 0)
+        tls_ctx = marrow.net.Sys.tls_server_ctx_new(
+            std.bytes.of_str(tls_cert), std.bytes.of_str(tls_key), std.bytes.of_str(tls_client_ca), mut err_buf,
+        )
+        if tls_ctx == 0 {
+            let msg: str = tls_err_from_buf(err_buf, "failed to initialize BoringSSL TLS server context")
+            marrow.vault.Vault.close(move vault)
+            fail Failure { code: 1, message: "TLS server initialization failed: $msg" }
+        }
+        tls_listener = marrow.net.Sys.listen_tcp_addr(std.bytes.of_str(listen_host), listen_port)
+        if tls_listener < 0 {
+            marrow.net.Sys.tls_server_ctx_free(tls_ctx)
+            marrow.vault.Vault.close(move vault)
+            fail Failure { code: 1, message: "cannot listen on ${cfg.listen_addr} (errno ${-tls_listener})" }
+        }
     }
     let listener: i32 = marrow.net.Sys.listen_unix(std.bytes.of_str(cfg.socket))
     if listener < 0 {
+        if tls_listener >= 0 { marrow.net.Sys.close(tls_listener) }
+        if tls_ctx != 0 { marrow.net.Sys.tls_server_ctx_free(tls_ctx) }
         marrow.vault.Vault.close(move vault)
         fail Failure { code: 1, message: if listener == -98 { "another marrowd is already listening on ${cfg.socket}" } else { "cannot listen on ${cfg.socket} (errno ${-listener})" } }
     }
     let cdp: i32 = if cfg.cdp_port == 0 { -1 } else { marrow.net.Sys.listen_tcp(cfg.cdp_port) }
     if cfg.cdp_port != 0 && cdp < 0 {
+        if tls_listener >= 0 { marrow.net.Sys.close(tls_listener) }
+        if tls_ctx != 0 { marrow.net.Sys.tls_server_ctx_free(tls_ctx) }
         marrow.net.Sys.close(listener)
         marrow.vault.Vault.close(move vault)
         fail Failure { code: 1, message: "cannot listen on CDP port ${cfg.cdp_port}" }
@@ -204,6 +292,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     let metrics_fd: i32 = if cfg.metrics_port == 0 { -1 } else { marrow.net.Sys.listen_tcp(cfg.metrics_port) }
     if cfg.metrics_port != 0 && metrics_fd < 0 {
         if cdp >= 0 { marrow.net.Sys.close(cdp) }
+        if tls_listener >= 0 { marrow.net.Sys.close(tls_listener) }
+        if tls_ctx != 0 { marrow.net.Sys.tls_server_ctx_free(tls_ctx) }
         marrow.net.Sys.close(listener)
         marrow.vault.Vault.close(move vault)
         fail Failure { code: 1, message: "cannot listen on metrics port ${cfg.metrics_port}" }
@@ -211,6 +301,9 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     let stop: i32 = marrow.net.Sys.event_new()
     marrow.net.Sys.stop_on_signal(stop)
     std.sys.Stdio.eprintln("marrowd: listening on ${cfg.socket}, $vaulted profiles, up to $max_workers live tabs ($n_lanes lanes)")
+    if tls_listener >= 0 {
+        std.sys.Stdio.eprintln("marrowd: remote TLS RPC listening on tls://${cfg.listen_addr} (auth=bearer, mtls=${cfg.mtls_enabled})")
+    }
     if metrics_fd >= 0 {
         std.sys.Stdio.eprintln("marrowd: loopback metrics listening on http://127.0.0.1:${cfg.metrics_port}/metrics")
     }
@@ -285,7 +378,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         }
     }
 
-    reactor(LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, metrics_fd, stop)
+    reactor(LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, metrics_fd, tls_listener, tls_ctx, stop)
 
     // Shut down lanes and fetcher first so every live dirty tab is flushed to the WAL writer.
     hub.fetches.with_mutex { mut box => box.stopping = true }
@@ -313,6 +406,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     Shared.release(move prelude)
     Hub.release(move hub)
     marrow.net.Sys.close(listener)
+    if tls_listener >= 0 { marrow.net.Sys.close(tls_listener) }
+    if tls_ctx != 0 { marrow.net.Sys.tls_server_ctx_free(tls_ctx) }
     if cdp >= 0 { marrow.net.Sys.close(cdp) }
     if metrics_fd >= 0 { marrow.net.Sys.close(metrics_fd) }
     std.sys.Fs.remove(cfg.socket) catch { _ => {} }

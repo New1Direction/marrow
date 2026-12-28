@@ -44,6 +44,43 @@ TOOL_CATALOG: tuple[dict[str, Any], ...] = (
         "safety": {"read_only": True, "idempotent": True, "network_access": False, "tier": "vault", "profile_isolated": True, "destructive": False},
     },
     {
+        "name": "profile_export",
+        "method": "profile.export",
+        "description": "Export an isolated profile (cookies, localStorage, sessionStorage, IndexedDB, and optional durable checkpoints) to an AES-256-GCM encrypted .marrowprofile bundle using an independent passphrase env var.",
+        "takes_profile": True,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "profile": _PROFILE_PROP,
+                "out": {"type": "string", "description": "Destination file path for the mode-0600 .marrowprofile bundle"},
+                "passphrase_env": {"type": "string", "description": "Env var holding the export passphrase (>= 16 chars, default MARROW_BUNDLE_KEY)"},
+                "include_checkpoints": {"type": "boolean", "description": "Include durable encrypted checkpoints belonging to the profile"},
+                "no_proxy": {"type": "boolean", "description": "Strip proxy URI/credentials from the exported bundle"},
+                "lease_token": _LEASE_TOKEN_PROP,
+            },
+            "required": ["profile"],
+        },
+        "safety": {"read_only": True, "idempotent": True, "network_access": False, "tier": "vault", "profile_isolated": True, "destructive": False},
+    },
+    {
+        "name": "profile_import",
+        "method": "profile.import",
+        "description": "Verify and import an AES-256-GCM encrypted .marrowprofile bundle into this daemon's encrypted vault (re-encrypted under the local master key).",
+        "takes_profile": False,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the .marrowprofile encrypted bundle file"},
+                "as": {"type": "string", "description": "Optional target profile id (e.g. p2); omit to allocate a new profile id"},
+                "passphrase_env": {"type": "string", "description": "Env var holding the import passphrase (>= 16 chars, default MARROW_BUNDLE_KEY)"},
+                "overwrite": {"type": "boolean", "description": "Allow overwriting an existing target profile"},
+                "lease_token": _LEASE_TOKEN_PROP,
+            },
+            "required": ["path"],
+        },
+        "safety": {"read_only": False, "idempotent": False, "network_access": False, "tier": "vault", "profile_isolated": True, "destructive": False},
+    },
+    {
         "name": "open",
         "method": "open",
         "description": "Open a URL in a profile. Returns an a11y snapshot (whose @eN refs work with act), clean CommonMark markdown, or structured tables.",

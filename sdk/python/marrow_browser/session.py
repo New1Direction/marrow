@@ -397,6 +397,29 @@ class Session:
     def profile_info(self, *, timeout_ms: int | None = None) -> dict[str, Any]:
         return self.client.get_profile(self.profile, timeout_ms=timeout_ms)
 
+    def export_profile(
+        self,
+        *,
+        out: str | Any | None = None,
+        passphrase: str | None = None,
+        passphrase_env: str = "MARROW_BUNDLE_KEY",
+        include_checkpoints: bool = False,
+        no_proxy: bool = False,
+        lease_token: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        tok = lease_token if lease_token is not None else self._lease_token
+        return self.client.export_profile(
+            self.profile,
+            out=out,
+            passphrase=passphrase,
+            passphrase_env=passphrase_env,
+            include_checkpoints=include_checkpoints,
+            no_proxy=no_proxy,
+            lease_token=tok,
+            timeout_ms=timeout_ms,
+        )
+
     def policy_set(
         self,
         policy: dict[str, Any],
@@ -831,6 +854,29 @@ class AsyncSession:
 
     async def profile_info(self, *, timeout_ms: int | None = None) -> dict[str, Any]:
         return await self.client.get_profile(self.profile, timeout_ms=timeout_ms)
+
+    async def export_profile(
+        self,
+        *,
+        out: str | Any | None = None,
+        passphrase: str | None = None,
+        passphrase_env: str = "MARROW_BUNDLE_KEY",
+        include_checkpoints: bool = False,
+        no_proxy: bool = False,
+        lease_token: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        tok = lease_token if lease_token is not None else self._lease_token
+        return await self.client.export_profile(
+            self.profile,
+            out=out,
+            passphrase=passphrase,
+            passphrase_env=passphrase_env,
+            include_checkpoints=include_checkpoints,
+            no_proxy=no_proxy,
+            lease_token=tok,
+            timeout_ms=timeout_ms,
+        )
 
     async def policy_set(
         self,

@@ -74,6 +74,8 @@ priv enum ParsedLine {
 
 priv struct BatchState {
     sock_fd: i32
+    sock_tls: u64
+    sock_tls_want: u8
     in_fd: i32
     in_owned: bool
     in_open: bool
@@ -307,8 +309,8 @@ priv fn format_err_line(id_raw: str, seq: u64, status: str, elapsed_ms: i64, cod
     out
 }
 
-/// Sends one synchronous control RPC over an already-connected Unix socket (zero extra connections).
-priv fn sync_rpc(fd: i32, did: u64, method: str, params: str, mut inp: Vec<u8>, mut inp_at: u64, mut buf: Vec<u8>) -> str needs { marrow.net.Sys } fails { Fault } {
+/// Sends one synchronous control RPC over an already-connected Unix or TLS socket (zero extra connections).
+priv fn sync_rpc(fd: i32, tls: u64, did: u64, method: str, params: str, mut inp: Vec<u8>, mut inp_at: u64, mut buf: Vec<u8>) -> str needs { marrow.net.Sys } fails { Fault } {
     let req: Vec<u8> = Vec.with_capacity(64 + method.len() + params.len())
     req.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     req.push_u64(did)
@@ -317,17 +319,7 @@ priv fn sync_rpc(fd: i32, did: u64, method: str, params: str, mut inp: Vec<u8>, 
     req.push_str("\",\"params\":")
     req.push_str(params)
     req.push_str("}\n")
-    let at: u64 = 0
-    while at < req.len() {
-        let n: i64 = marrow.net.Sys.send(fd, req.view_of()[at..])
-        if n > 0 { at += n.to_u64() }
-        else if n == -11 {
-            let ev: Vec<u8> = [2]
-            let _ = marrow.net.Sys.poll([fd], mut ev, 1000)
-        } else if n != -4 {
-            fail Fault { code: -1, message: "lost connection to marrowd during $method" }
-        }
-    }
+    write_all_transport(fd, tls, req.view_of())?
     loop {
         if find_nl(inp, inp_at) is .Some(end) {
             let line: str = std.text.from_utf8_lossy(inp.view_of()[inp_at..end])
@@ -343,14 +335,8 @@ priv fn sync_rpc(fd: i32, did: u64, method: str, params: str, mut inp: Vec<u8>, 
             if rid != .Some(did) { continue }
             return match res { .Ok(v) => v, .Err(e) => fail e }
         }
-        let n: i64 = marrow.net.Sys.recv(fd, mut buf)
-        if n > 0 { inp.push_bytes(buf.view_of()[0..n.to_u64()]) }
-        else if n == -11 {
-            let ev: Vec<u8> = [1]
-            let _ = marrow.net.Sys.poll([fd], mut ev, 1000)
-        } else if n != -4 {
-            fail Fault { code: -1, message: "marrowd closed connection during $method" }
-        }
+        let n: i64 = read_chunk_transport(fd, tls, mut buf)?
+        inp.push_bytes(buf.view_of()[0..n.to_u64()])
     }
 }
 
@@ -724,8 +710,13 @@ priv fn BatchState.check_timeouts(mut s: BatchState) needs { marrow.net.Sys } {
 }
 
 priv fn BatchState.drop_sock(mut s: BatchState, why: str) needs { marrow.net.Sys } {
+    if s.sock_tls != 0 {
+        marrow.net.Sys.tls_free(s.sock_tls)
+        s.sock_tls = 0
+    }
     if s.sock_fd >= 0 { marrow.net.Sys.close(s.sock_fd) }
     s.sock_fd = -1
+    s.sock_tls_want = 0
     s.sock_inp.clear()
     s.sock_inp_at = 0
     s.sock_out.clear()
@@ -747,7 +738,19 @@ priv fn BatchState.drop_sock(mut s: BatchState, why: str) needs { marrow.net.Sys
 
 priv fn BatchState.flush_sock(mut s: BatchState) needs { marrow.net.Sys } {
     while s.sock_fd >= 0 && s.sock_out_at < s.sock_out.len() {
-        let n: i64 = marrow.net.Sys.send(s.sock_fd, s.sock_out.view_of()[s.sock_out_at..s.sock_out.len()])
+        let slice: [u8] = s.sock_out.view_of()[s.sock_out_at..s.sock_out.len()]
+        if s.sock_tls != 0 {
+            let n: i64 = marrow.net.Sys.tls_write(s.sock_tls, slice)
+            if n > 0 {
+                s.sock_out_at += n.to_u64()
+                continue
+            }
+            if n == -1 { s.sock_tls_want = s.sock_tls_want | 1; return }
+            if n == -2 { s.sock_tls_want = s.sock_tls_want | 2; return }
+            s.drop_sock("lost the TLS connection to marrowd")
+            return
+        }
+        let n: i64 = marrow.net.Sys.send(s.sock_fd, slice)
         if n > 0 {
             s.sock_out_at += n.to_u64()
             continue
@@ -765,6 +768,17 @@ priv fn BatchState.flush_sock(mut s: BatchState) needs { marrow.net.Sys } {
 priv fn BatchState.read_sock(mut s: BatchState) needs { marrow.net.Sys } {
     if s.sock_fd < 0 { return }
     for _i in 0..32u32 {
+        if s.sock_tls != 0 {
+            let n: i64 = marrow.net.Sys.tls_read(s.sock_tls, mut s.read_buf)
+            if n > 0 {
+                s.sock_inp.push_bytes(s.read_buf.view_of()[0..n.to_u64()])
+                continue
+            }
+            if n == -1 { break }
+            if n == -2 { s.sock_tls_want = s.sock_tls_want | 2; break }
+            s.drop_sock("marrowd closed the TLS connection")
+            return
+        }
         let n: i64 = marrow.net.Sys.recv(s.sock_fd, mut s.read_buf)
         if n > 0 {
             s.sock_inp.push_bytes(s.read_buf.view_of()[0..n.to_u64()])
@@ -862,6 +876,10 @@ priv fn fail_stderr(e: Fault) -> u8 needs { std.sys.Stdio } {
 
 /// Runs the streaming JSONL batch executor.
 pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, marrow.net.Sys, marrow.daemon.HeavySys } {
+    batch_target(RpcTarget.unix(socket), args)
+}
+
+pub fn batch_target(target: RpcTarget, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, marrow.net.Sys, marrow.daemon.HeavySys } {
     let opts: BatchOpts = parse_opts(args) catch { e => return fail_stderr(e) }
     if opts.help {
         std.sys.Stdio.write_out("$BATCH_USAGE\n") catch { _ => {} }
@@ -870,11 +888,9 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
     let rec_abs: str = abs_path(opts.record_path)
     let rpl_abs: str = abs_path(opts.replay_path)
 
-    // Open single persistent Unix socket to marrowd.
-    let sock_fd: i32 = marrow.net.Sys.dial_unix(std.bytes.of_str(socket))
-    if sock_fd < 0 {
-        return fail_stderr(Fault { code: -1, message: "cannot reach marrowd at $socket; start it with: MARROW_MASTER_KEY=... marrowd" })
-    }
+    // Open single persistent Unix or authenticated TLS socket to marrowd.
+    let rpc_init: Rpc = Rpc.connect_target(target) catch { e => return fail_stderr(e) }
+    let (sock_fd, sock_tls, sock_inp, sock_inp_at, next_did) = rpc_init.into_raw()
     let _ = marrow.net.Sys.set_nonblock(sock_fd)
 
     // Open input and output file descriptors.
@@ -883,6 +899,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
     if !opts.input_path.is_empty() {
         in_fd = marrow.net.Sys.open_read(std.bytes.of_str(opts.input_path))
         if in_fd < 0 {
+            if sock_tls != 0 { marrow.net.Sys.tls_free(sock_tls) }
             marrow.net.Sys.close(sock_fd)
             return fail_stderr(Fault { code: 1, message: "cannot open input file: ${opts.input_path}" })
         }
@@ -894,6 +911,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
         out_fd = marrow.net.Sys.open_write_private(std.bytes.of_str(opts.output_path), 0)
         if out_fd < 0 {
             if in_owned { marrow.net.Sys.close(in_fd) }
+            if sock_tls != 0 { marrow.net.Sys.tls_free(sock_tls) }
             marrow.net.Sys.close(sock_fd)
             return fail_stderr(Fault { code: 1, message: "cannot create output file: ${opts.output_path}" })
         }
@@ -915,10 +933,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
     let stop_fd: i32 = marrow.net.Sys.event_new()
     marrow.net.Sys.stop_on_signal(stop_fd)
 
-    let sock_inp: Vec<u8> = Vec.with_capacity(16384)
-    let sock_inp_at: u64 = 0
     let read_buf: Vec<u8> = Vec.filled(16384, 0)
-    let next_did: u64 = 1
     let det_elapsed: bool = false
     let record_mode: bool = !rec_abs.is_empty()
     let replay_mode: bool = !rpl_abs.is_empty()
@@ -932,17 +947,17 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
             } else {
                 "{\"base_unix_ms\":${marrow.net.Sys.unix_ms()}}"
             }
-            let _ = sync_rpc(sock_fd, next_did, "replay.start_record", p, mut sock_inp, mut sock_inp_at, mut read_buf)?
+            let _ = sync_rpc(sock_fd, sock_tls, next_did, "replay.start_record", p, mut sock_inp, mut sock_inp_at, mut read_buf)?
             next_did += 1
             det_elapsed = true
         } else if replay_mode {
             let qp: str = ""
             marrow.dom.json_str(mut qp, rpl_abs)
-            let _ = sync_rpc(sock_fd, next_did, "replay.start_replay", "{\"path\":$qp}", mut sock_inp, mut sock_inp_at, mut read_buf)?
+            let _ = sync_rpc(sock_fd, sock_tls, next_did, "replay.start_replay", "{\"path\":$qp}", mut sock_inp, mut sock_inp_at, mut read_buf)?
             next_did += 1
             det_elapsed = true
         } else {
-            let info: str = sync_rpc(sock_fd, next_did, "replay.info", "{}", mut sock_inp, mut sock_inp_at, mut read_buf)?
+            let info: str = sync_rpc(sock_fd, sock_tls, next_did, "replay.info", "{}", mut sock_inp, mut sock_inp_at, mut read_buf)?
             next_did += 1
             if info.contains("\"mode\":2") { det_elapsed = true }
         }
@@ -953,13 +968,14 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
         if in_owned { marrow.net.Sys.close(in_fd) }
         if out_owned { marrow.net.Sys.close(out_fd) }
         marrow.net.Sys.close(stop_fd)
+        if sock_tls != 0 { marrow.net.Sys.tls_free(sock_tls) }
         marrow.net.Sys.close(sock_fd)
         return fail_stderr(e)
     }
 
     let sha_ctx: u64 = if record_mode { marrow.net.Sys.sha256_new() } else { 0 }
     let s: BatchState = BatchState {
-        sock_fd, in_fd, in_owned, in_open: true, in_eof_checked_tape: false,
+        sock_fd, sock_tls, sock_tls_want: 0, in_fd, in_owned, in_open: true, in_eof_checked_tape: false,
         out_fd, out_owned, out_orig_fl, in_orig_fl, stop_fd,
         in_buf: Vec.with_capacity(16384), in_at: 0,
         sock_inp, sock_inp_at,
@@ -1042,7 +1058,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
         if s.sock_fd >= 0 {
             sock_idx = fds.len().to_i32()
             fds.push(s.sock_fd)
-            events.push(1 | (if s.sock_out_at < s.sock_out.len() { 2 } else { 0 }))
+            events.push(1 | (if s.sock_out_at < s.sock_out.len() { 2 } else { 0 }) | s.sock_tls_want)
         }
         let out_idx: i32 = -1
         if s.out_at < s.out_buf.len() {
@@ -1066,8 +1082,9 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
         }
         if sock_idx >= 0 && events[sock_idx.to_u64()] != 0 {
             let ev: u8 = events[sock_idx.to_u64()]
-            if ev & 2 != 0 { s.flush_sock() }
-            if ev & 1 != 0 { s.read_sock() }
+            s.sock_tls_want = 0
+            if ev & 2 != 0 || s.sock_tls != 0 { s.flush_sock() }
+            if ev & 1 != 0 || s.sock_tls != 0 { s.read_sock() }
         }
         if out_idx >= 0 && events[out_idx.to_u64()] != 0 {
             if !s.flush_out() { break }
@@ -1101,7 +1118,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
         if s.sock_fd >= 0 {
             let qp: str = ""
             marrow.dom.json_str(mut qp, rec_abs)
-            let stop_res: Result<str, Fault> = try sync_rpc(s.sock_fd, s.next_did, "replay.stop_record", "{\"path\":$qp}", mut s.sock_inp, mut s.sock_inp_at, mut s.read_buf)
+            let stop_res: Result<str, Fault> = try sync_rpc(s.sock_fd, s.sock_tls, s.next_did, "replay.stop_record", "{\"path\":$qp}", mut s.sock_inp, mut s.sock_inp_at, mut s.read_buf)
             s.next_did += 1
             match stop_res {
                 .Ok(_) => {
@@ -1113,7 +1130,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
             }
         }
     } else if replay_mode && s.sock_fd >= 0 {
-        let _ = try sync_rpc(s.sock_fd, s.next_did, "replay.stop_replay", "{}", mut s.sock_inp, mut s.sock_inp_at, mut s.read_buf)
+        let _ = try sync_rpc(s.sock_fd, s.sock_tls, s.next_did, "replay.stop_replay", "{}", mut s.sock_inp, mut s.sock_inp_at, mut s.read_buf)
     }
     if s.sha_ctx != 0 { marrow.net.Sys.sha256_free(s.sha_ctx) }
 
@@ -1124,6 +1141,7 @@ pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Std
     if s.in_owned { marrow.net.Sys.close(s.in_fd) }
     if s.out_owned { marrow.net.Sys.close(s.out_fd) }
     marrow.net.Sys.close(s.stop_fd)
+    if s.sock_tls != 0 { marrow.net.Sys.tls_free(s.sock_tls) }
     if s.sock_fd >= 0 { marrow.net.Sys.close(s.sock_fd) }
 
     match final_err {

@@ -423,6 +423,126 @@ pub fn Vault.delete_durable_cp(v: Vault, cp_id: str) -> Option<u64> needs { Sys 
     if Sys.db_changes(v.db) > 0 { .Some(bytes) } else { .None }
 }
 
+/// Loads and AES-256-GCM decrypts every durable checkpoint belonging to `profile_id`.
+pub fn Vault.load_all_durable_cps(v: Vault, profile_id: u64) -> Vec<DurableCheckpoint> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT cp_id,created_ms,blob_sealed FROM checkpoints WHERE profile_id=?1 ORDER BY created_ms ASC, seq ASC, cp_id ASC")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, profile_id.to_i64()))?
+    let out: Vec<DurableCheckpoint> = []
+    loop {
+        let rc: i32 = Sys.step(st)
+        ok(v.db, rc)?
+        if rc == 0 { break }
+        let cp_id: str = std.text.from_utf8_lossy(column(st, 0))
+        let created_ms: i64 = Sys.col_i64(st, 1)
+        let sealed: Vec<u8> = column(st, 2)
+        let .Some(plain) = unseal(v.key, cp_blob_aad(profile_id, cp_id), sealed) else { fail .Damaged(profile_id) }
+        let cp: DurableCheckpoint = decode_durable_cp(cp_id, profile_id, created_ms, move plain) catch { _ => fail .Damaged(profile_id) }
+        out.push(cp)
+    }
+    out
+}
+
+priv fn mint_import_cp_id() -> str needs { Sys } {
+    let raw: Vec<u8> = Vec.filled(6, 0)
+    let _ = Sys.random(mut raw)
+    let hex: Vec<u8> = Vec.with_capacity(12)
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    "dcp_${std.text.from_utf8_lossy(hex)}"
+}
+
+/// Atomically imports a decrypted portable profile (and optional durable checkpoints) into this
+/// vault, re-encrypting every secret under this vault's own derived key and target profile AAD.
+/// Returns `(target_profile_id, created, overwritten, imported_checkpoint_ids)`.
+pub fn Vault.import_profile(
+    v: Vault, target_id_opt: Option<u64>, overwrite: bool,
+    prof_in: Profile, cps_in: Vec<DurableCheckpoint>, now_s: i64, wal_seq: u64,
+) -> (u64, bool, bool, Vec<str>) needs { Sys } fails { VaultError } {
+    v.begin()?
+    errdefer v.rollback()
+
+    let tid: u64 = 0
+    let created: bool = false
+    let overwritten: bool = false
+    match target_id_opt {
+        .Some(want) => {
+            if want == 0 { fail .Sqlite("target profile id must be positive") }
+            tid = want
+            let exists: bool = v.profile_exists(tid)?
+            if exists {
+                if !overwrite { fail .Sqlite("profile p$tid already exists (pass --overwrite to replace it)") }
+                overwritten = true
+            } else {
+                created = true
+            }
+        },
+        .None => {
+            tid = v.scalar("SELECT COALESCE(MAX(id),0) FROM profiles")? + 1
+            created = true
+        },
+    }
+
+    let p: Profile = Profile {
+        id: tid,
+        proxy_uri: prof_in.proxy_uri.clone(),
+        accept_language: prof_in.accept_language.clone(),
+        timezone: prof_in.timezone.clone(),
+        viewport_w: prof_in.viewport_w,
+        viewport_h: prof_in.viewport_h,
+        jar: Jar { cookies: prof_in.jar.cookies.clone() },
+        local_storage: prof_in.local_storage.clone(),
+        session_storage: prof_in.session_storage.clone(),
+        idb_storage: prof_in.idb_storage.clone(),
+        last_url: prof_in.last_url.clone(),
+    }
+    if overwritten {
+        v.write(v.upd, p, now_s)?
+        let del_cp: StmtHandle = prepare(v.db, "DELETE FROM checkpoints WHERE profile_id=?1")?
+        defer Sys.finalize(del_cp)
+        ok(v.db, Sys.bind_i64(del_cp, 1, tid.to_i64()))?
+        ok(v.db, Sys.step(del_cp))?
+    } else {
+        v.write(v.ins, p, now_s)?
+    }
+
+    let cp_ids: Vec<str> = []
+    let seq_i: u64 = wal_seq
+    for cp in cps_in {
+        let use_id: str = cp.cp_id.clone()
+        if use_id.is_empty() { use_id = mint_import_cp_id() }
+        if v.durable_cp_owner(use_id)? is .Some((owner_pid, _)) {
+            if owner_pid != tid { use_id = mint_import_cp_id() }
+        }
+        let rebound: DurableCheckpoint = DurableCheckpoint {
+            cp_id: use_id.clone(),
+            profile_id: tid,
+            label: cp.label.clone(),
+            url: cp.url.clone(),
+            title: cp.title.clone(),
+            status: cp.status,
+            content_type: cp.content_type.clone(),
+            proxy_uri: cp.proxy_uri.clone(),
+            accept_language: cp.accept_language.clone(),
+            timezone: cp.timezone.clone(),
+            viewport_w: cp.viewport_w,
+            viewport_h: cp.viewport_h,
+            jar: Jar { cookies: cp.jar.cookies.clone() },
+            local_storage: cp.local_storage.clone(),
+            session_storage: cp.session_storage.clone(),
+            idb_storage: cp.idb_storage.clone(),
+            html: cp.html.clone(),
+            created_ms: cp.created_ms,
+        }
+        let (meta_s, blob_s, plain_b) = seal_durable_cp(v.key, rebound)?
+        v.put_durable_cp_sealed(use_id, tid, cp.created_ms, seq_i, plain_b, meta_s, blob_s)?
+        seq_i += 1
+        cp_ids.push(use_id)
+    }
+
+    v.commit()?
+    (tid, created, overwritten, cp_ids)
+}
+
 // ---- AES-256-GCM Encrypted Durable Idempotency Receipts (bounded 64/profile) ----
 
 /// Encrypts a completed idempotency reply JSON bound via GCM AAD to `(profile_id, key_hash, method, params_hash)`.
