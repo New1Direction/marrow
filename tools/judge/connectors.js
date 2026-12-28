@@ -267,13 +267,13 @@ const stopDaemon = async () => {
   const authMintTool = tlRes.result.tools.find(t => t.name === 'auth_mint');
   const leaseAcqTool = tlRes.result.tools.find(t => t.name === 'lease_acquire');
   const leaseListTool = tlRes.result.tools.find(t => t.name === 'lease_list');
-  check('mcp tools/list 25 tools with annotations', [
+  check('mcp tools/list 27 tools with annotations', [
     tlRes.result.tools.length,
     Boolean(snapTool && snapTool.annotations.readOnlyHint === true && snapTool.annotations.idempotentHint === true),
     Boolean(actTool && actTool.annotations.readOnlyHint === false && actTool.annotations.openWorldHint === true),
     Boolean(authMintTool && authMintTool.annotations.readOnlyHint === false && authMintTool.annotations.idempotentHint === false && authMintTool.annotations.openWorldHint === true),
     Boolean(leaseAcqTool && leaseAcqTool.annotations.readOnlyHint === false && leaseListTool && leaseListTool.annotations.readOnlyHint === true),
-  ], [25, true, true, true, true]);
+  ], [27, true, true, true, true]);
 
   mcp.send({ jsonrpc: '2.0', id: 3, method: 'resources/list' });
   mcp.send({ jsonrpc: '2.0', id: 4, method: 'resources/templates/list' });
@@ -383,7 +383,7 @@ const stopDaemon = async () => {
     rcManifest && rcManifest.discovery.cdp_file,
     rcManifest && rcManifest.discovery.cdp_available,
     rcManifestRes.out.includes(cdpToken),
-  ], [0, 'marrow.recodeing.connector/v1', 25, sock, sock + '.cdp', true, false]);
+  ], [0, 'marrow.recodeing.connector/v1', 27, sock, sock + '.cdp', true, false]);
 
   // Verify exact safety annotations parity between binary --manifest and connectors/recodeing/manifest.json!
   const safetyMatch = rcManifest.tools.length === staticManifest.tools.length && rcManifest.tools.every((t, idx) => {

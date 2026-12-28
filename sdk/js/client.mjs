@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { createTools } from './tools.mjs';
 
@@ -34,6 +35,7 @@ export const ERROR_CODES = Object.freeze({
   POLICY_BLOCKED: -32016,
   APPROVAL_REQUIRED: -32017,
   PROFILE_LEASED: -32018,
+  UNAUTHORIZED: -32019,
   TIER3_ERROR: -32020,
   AUTH_MINT_TIMEOUT: -32022,
   CANCELLED: -32800,
@@ -81,6 +83,10 @@ export class MarrowError extends Error {
 
   get isProfileLeased() {
     return this.code === ERROR_CODES.PROFILE_LEASED;
+  }
+
+  get isUnauthorized() {
+    return this.code === ERROR_CODES.UNAUTHORIZED;
   }
 }
 
@@ -153,6 +159,71 @@ function callTransportOpts(opts, extraTimeoutGraceMs = 0) {
 
 function normalizeNetPolicy(opts = {}) {
   return firstDefined(opts.netPolicy, opts.net_policy, opts.policy);
+}
+
+function parseRemoteAddress(raw) {
+  let s = String(raw || '').trim();
+  if (!s) throw new RangeError('remote address must be non-empty HOST:PORT');
+  if (s.startsWith('tls://')) s = s.slice(6);
+  else if (s.startsWith('https://')) s = s.slice(8);
+  while (s.endsWith('/')) s = s.slice(0, -1);
+  let host;
+  let portStr;
+  if (s.startsWith('[')) {
+    const rb = s.indexOf(']');
+    if (rb <= 1 || s[rb + 1] !== ':') {
+      throw new RangeError(`invalid remote address: ${raw}`);
+    }
+    host = s.slice(1, rb);
+    portStr = s.slice(rb + 2);
+  } else {
+    const idx = s.lastIndexOf(':');
+    if (idx <= 0 || s.indexOf(':') !== idx) {
+      throw new RangeError(`invalid remote address: ${raw}`);
+    }
+    host = s.slice(0, idx);
+    portStr = s.slice(idx + 1);
+  }
+  const port = Number(portStr);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new RangeError(`invalid remote address: ${raw}`);
+  }
+  return { host, port };
+}
+
+function loadPemInput(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (Buffer.isBuffer(val)) return val;
+  const s = String(val);
+  if (s.includes('-----BEGIN ')) return s;
+  return fs.readFileSync(s);
+}
+
+function writeFilePrivateNoFollow(filePath, data) {
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_TRUNC |
+    (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(filePath, flags, 0o600);
+  try {
+    try { fs.fchmodSync(fd, 0o600); } catch {}
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readFileNoFollow(filePath) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(filePath, flags);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error(`not a regular file: ${filePath}`);
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -481,6 +552,13 @@ export class MarrowSession {
     return this.client.getProfile(this.profile, opts);
   }
 
+  exportProfile(opts = {}) {
+    return this.client.exportProfile(this.profile, {
+      ...opts,
+      leaseToken: firstDefined(opts.leaseToken, opts.lease_token, this._leaseToken),
+    });
+  }
+
   policySet(policy, opts = {}) {
     const params = { profile: this.profile, policy };
     this._attachLease(params, opts);
@@ -660,7 +738,37 @@ export class MarrowClient {
   }
 
   get socketPath() {
+    if (this._remoteConfig()) return `tls://${this._remoteConfig().remote}`;
     return this._socketPath || resolveSocketPath(this._options);
+  }
+
+  get isRemote() {
+    return Boolean(this._remoteConfig());
+  }
+
+  _remoteConfig() {
+    const o = this._options;
+    const env = o.env || process.env;
+    const explicitRemote = o.remote;
+    const envRemote = !o.socket ? env.MARROW_REMOTE : undefined;
+    const remote = firstDefined(explicitRemote, envRemote);
+    if (!remote) return null;
+    const authTokenFile = firstDefined(o.authTokenFile, o.auth_token_file, env.MARROW_AUTH_TOKEN_FILE);
+    let authToken = firstDefined(o.authToken, o.auth_token);
+    if (authToken === undefined && authTokenFile) {
+      authToken = readFileNoFollow(authTokenFile).toString('utf8').trim();
+    }
+    if (authToken === undefined && env.MARROW_AUTH_TOKEN) {
+      authToken = String(env.MARROW_AUTH_TOKEN).trim();
+    }
+    return {
+      remote: String(remote).trim(),
+      tlsCa: firstDefined(o.tlsCa, o.tls_ca, env.MARROW_TLS_CA),
+      tlsClientCert: firstDefined(o.tlsClientCert, o.tls_client_cert, env.MARROW_TLS_CLIENT_CERT),
+      tlsClientKey: firstDefined(o.tlsClientKey, o.tls_client_key, env.MARROW_TLS_CLIENT_KEY),
+      tlsServername: firstDefined(o.tlsServername, o.tls_servername),
+      authToken: authToken !== undefined ? String(authToken) : '',
+    };
   }
 
   get socketConnectCount() {
@@ -713,6 +821,11 @@ export class MarrowClient {
   async _ensureConnected() {
     const o = this._options;
     const env = o.env || process.env;
+    const remoteCfg = this._remoteConfig();
+    if (remoteCfg) {
+      await this._dialRemote(remoteCfg);
+      return;
+    }
     const explicitSocket = o.socket || env.MARROW_SOCKET || null;
 
     if (this._child && !this._childExited && this._socketPath) {
@@ -869,6 +982,83 @@ export class MarrowClient {
     });
   }
 
+  _dialRemote(cfg) {
+    const { host, port } = parseRemoteAddress(cfg.remote);
+    const tlsOpts = {
+      host,
+      port,
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.2',
+    };
+    const ca = loadPemInput(cfg.tlsCa);
+    if (ca) tlsOpts.ca = ca;
+    const cert = loadPemInput(cfg.tlsClientCert);
+    const key = loadPemInput(cfg.tlsClientKey);
+    if (cert || key) {
+      if (!cert || !key) {
+        return Promise.reject(new MarrowError(-1, 'tlsClientCert and tlsClientKey must both be provided for mTLS'));
+      }
+      tlsOpts.cert = cert;
+      tlsOpts.key = key;
+    }
+    if (cfg.tlsServername) {
+      tlsOpts.servername = cfg.tlsServername;
+    } else if (!net.isIP(host)) {
+      tlsOpts.servername = host;
+    }
+
+    return new Promise((resolve, reject) => {
+      const sock = tls.connect(tlsOpts);
+      let settled = false;
+
+      const onInitialError = err => {
+        if (!settled) {
+          settled = true;
+          try { sock.destroy(); } catch {}
+          reject(new MarrowError(
+            ERROR_CODES.NETWORK_ERROR,
+            `TLS connection to ${cfg.remote} failed: ${err.message}`,
+            { remote: cfg.remote, code: err.code },
+          ));
+        }
+      };
+
+      sock.once('error', onInitialError);
+      sock.once('secureConnect', async () => {
+        settled = true;
+        sock.off('error', onInitialError);
+        try { sock.setNoDelay(true); } catch {}
+        this._sock = sock;
+        this._lineChunks = [];
+        this._socketConnectCount += 1;
+
+        sock.on('data', chunk => this._onData(chunk));
+        sock.on('error', err => {
+          this._rejectAllPending(new MarrowError(-1, `Marrow TLS socket error: ${err.message}`));
+        });
+        sock.on('close', () => {
+          if (this._sock === sock) {
+            this._sock = null;
+            this._lineChunks = [];
+          }
+          this._rejectAllPending(new MarrowError(-1, 'Marrow remote TLS socket closed'));
+        });
+
+        if (cfg.authToken) {
+          try {
+            await this._sendRpcOnConnectedSocket('auth.bearer', { token: cfg.authToken }, { timeoutMs: 10000 });
+          } catch (authErr) {
+            this._sock = null;
+            try { sock.destroy(); } catch {}
+            reject(authErr);
+            return;
+          }
+        }
+        resolve();
+      });
+    });
+  }
+
   _dial(socketPath) {
     return new Promise((resolve, reject) => {
       const sock = net.createConnection(socketPath);
@@ -991,6 +1181,11 @@ export class MarrowClient {
       );
     }
 
+    return this._sendRpcOnConnectedSocket(method, params, opts);
+  }
+
+  _sendRpcOnConnectedSocket(method, params = {}, opts = {}) {
+    const signal = opts && opts.signal;
     const id = this._nextId++;
     const wire = JSON.stringify({
       jsonrpc: '2.0',
@@ -1093,19 +1288,92 @@ export class MarrowClient {
     return this.call('profile.get', { profile: String(profile) }, callTransportOpts(opts));
   }
 
+  async exportProfile(profile, opts = {}) {
+    const env = this._options.env || process.env;
+    const outPath = firstDefined(opts.out, opts.path);
+    const passEnv = firstDefined(opts.passphraseEnv, opts.passphrase_env) || 'MARROW_BUNDLE_KEY';
+    const directPass = firstDefined(opts.passphrase, env[passEnv]);
+    const params = { profile: String(profile) };
+    const isRem = this.isRemote;
+    if (!isRem && outPath) params.out = path.resolve(String(outPath));
+    if (directPass) params.passphrase = String(directPass);
+    else params.passphrase_env = passEnv;
+    pickDefined(params, [
+      ['include_checkpoints', firstDefined(opts.includeCheckpoints, opts.include_checkpoints)],
+      ['no_proxy', firstDefined(opts.noProxy, opts.no_proxy)],
+      ['lease_token', firstDefined(opts.leaseToken, opts.lease_token)],
+    ]);
+    const res = await this.call('profile.export', params, callTransportOpts(opts));
+    if (isRem && outPath && res && typeof res.bundle_b64 === 'string') {
+      const dest = path.resolve(String(outPath));
+      const buf = Buffer.from(res.bundle_b64, 'base64');
+      writeFilePrivateNoFollow(dest, buf);
+      const clean = { ...res, path: dest, bytes: buf.length };
+      delete clean.bundle_b64;
+      return clean;
+    }
+    return res;
+  }
+
+  importProfile(fileOrOpts, maybeOpts = {}) {
+    const opts = typeof fileOrOpts === 'string'
+      ? { ...maybeOpts, path: fileOrOpts }
+      : { ...(fileOrOpts || {}), ...(maybeOpts || {}) };
+    const env = this._options.env || process.env;
+    const srcPath = firstDefined(opts.path, opts.file);
+    const passEnv = firstDefined(opts.passphraseEnv, opts.passphrase_env) || 'MARROW_BUNDLE_KEY';
+    const directPass = firstDefined(opts.passphrase, env[passEnv]);
+    const params = {};
+    if (opts.bundle_b64 || opts.bundleB64) {
+      params.bundle_b64 = firstDefined(opts.bundleB64, opts.bundle_b64);
+    } else if (srcPath) {
+      const abs = path.resolve(String(srcPath));
+      if (this.isRemote) {
+        params.bundle_b64 = readFileNoFollow(abs).toString('base64');
+      } else {
+        params.path = abs;
+      }
+    }
+    if (directPass) params.passphrase = String(directPass);
+    else params.passphrase_env = passEnv;
+    pickDefined(params, [
+      ['as', firstDefined(opts.as, opts.profile) !== undefined ? String(firstDefined(opts.as, opts.profile)) : undefined],
+      ['overwrite', opts.overwrite],
+      ['lease_token', firstDefined(opts.leaseToken, opts.lease_token)],
+    ]);
+    return this.call('profile.import', params, callTransportOpts(opts));
+  }
+
   stats(opts = {}) {
     return this.call('stats', {}, callTransportOpts(opts));
   }
 
   /**
-   * Runs `marrow [--socket PATH] doctor --json` read-only without auto-spawning `marrowd`.
+   * Runs `marrow [--socket PATH | --remote HOST:PORT ...] doctor --json` read-only without auto-spawning `marrowd`.
    */
   doctor(opts = {}) {
     const cliBin = resolveCliBinary(this._options);
-    const sock = this.socketPath;
-    const args = ['--socket', sock, 'doctor', '--json'];
+    const remoteCfg = this._remoteConfig();
+    const baseEnv = this._options.env || process.env;
+    const env = { ...baseEnv };
+    let args;
+    if (remoteCfg) {
+      args = ['--remote', remoteCfg.remote];
+      if (typeof remoteCfg.tlsCa === 'string' && !remoteCfg.tlsCa.includes('-----BEGIN ')) {
+        args.push('--tls-ca', remoteCfg.tlsCa);
+      }
+      if (typeof remoteCfg.tlsClientCert === 'string' && !remoteCfg.tlsClientCert.includes('-----BEGIN ')) {
+        args.push('--tls-client-cert', remoteCfg.tlsClientCert);
+      }
+      if (typeof remoteCfg.tlsClientKey === 'string' && !remoteCfg.tlsClientKey.includes('-----BEGIN ')) {
+        args.push('--tls-client-key', remoteCfg.tlsClientKey);
+      }
+      if (remoteCfg.authToken) env.MARROW_AUTH_TOKEN = remoteCfg.authToken;
+      args.push('doctor', '--json');
+    } else {
+      args = ['--socket', this.socketPath, 'doctor', '--json'];
+    }
     if (opts.strict) args.push('--strict');
-    const env = this._options.env || process.env;
     const timeoutMs = firstDefined(opts.timeoutMs, 15000);
 
     return new Promise((resolve, reject) => {

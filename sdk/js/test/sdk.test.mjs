@@ -564,7 +564,7 @@ async function run() {
     const stdTools = marrow.asTools({ profile: 'standard' });
     const fullTools = marrow.asTools({ profile: 'full' });
     check(
-      'asTools profiles expose exact counts (core=5, standard=11, full=25)',
+      'asTools profiles expose exact counts (core=5, standard=11, full=27)',
       [coreTools.openai.length, coreTools.anthropic.length, Object.keys(coreTools.vercel).length, stdTools.openai.length, fullTools.openai.length],
       [5, 5, 5, 11, TOOL_PROFILES.full.length],
     );

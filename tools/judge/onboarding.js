@@ -375,12 +375,12 @@ const siteSrv = http.createServer((req, res) => {
   const coreReductionPct = +(((1 - coreBytes / fullBytes) * 100).toFixed(2));
   const stdReductionPct = +(((1 - stdBytes / fullBytes) * 100).toFixed(2));
 
-  check('mcp --profile full & default return 25 tools identically', [
+  check('mcp --profile full & default return 27 tools identically', [
     mcpFull.code,
     fullTools.length,
     defaultTools.length,
     mcpFull.lines[1] === mcpDefault.lines[1],
-  ], [0, 25, 25, true]);
+  ], [0, 27, 27, true]);
 
   const wantCoreNames = ['open', 'snapshot', 'act', 'wait', 'fetch'];
   const wantStdNames = [
@@ -418,7 +418,7 @@ const siteSrv = http.createServer((req, res) => {
     catJson.profiles.standard.length,
     catJson.profiles.full.length,
     catJson.tools.length,
-  ], [true, true, 'core', true, 5, 11, 25, 25]);
+  ], [true, true, 'core', true, 5, 11, 27, 27]);
 
   const callCreate = coreCreateMsg.result;
   const callStats = coreStatsMsg.result;

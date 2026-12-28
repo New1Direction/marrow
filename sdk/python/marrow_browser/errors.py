@@ -26,6 +26,7 @@ class ErrorCode(IntEnum):
     POLICY_BLOCKED = -32016
     APPROVAL_REQUIRED = -32017
     PROFILE_LEASED = -32018
+    UNAUTHORIZED = -32019
     TIER3_ERROR = -32020
     AUTH_MINT_TIMEOUT = -32022
     CANCELLED = -32800
@@ -84,6 +85,10 @@ class MarrowError(Exception):
     @property
     def is_profile_leased(self) -> bool:
         return self.code == ErrorCode.PROFILE_LEASED
+
+    @property
+    def is_unauthorized(self) -> bool:
+        return self.code == ErrorCode.UNAUTHORIZED
 
     def __repr__(self) -> str:
         return (

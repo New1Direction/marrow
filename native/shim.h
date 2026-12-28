@@ -30,6 +30,11 @@ int64_t  mw_open(const uint8_t *key, size_t key_len, const uint8_t *aad, size_t 
 /* Derives the 32-byte vault key from an arbitrary-length master secret. */
 int32_t  mw_derive_key(const uint8_t *secret, size_t secret_len, const uint8_t *salt,
                        size_t salt_len, uint8_t *out, size_t out_len);
+/* PBKDF2-HMAC-SHA256 for portable profile bundle encryption (never shares vault master key). */
+int32_t  mw_pbkdf2_sha256(const uint8_t *pass, size_t pass_len, const uint8_t *salt,
+                          size_t salt_len, uint32_t iterations, uint8_t *out, size_t out_len);
+/* Constant-time secret equality (SHA-256 + CRYPTO_memcmp, no length or prefix timing leak). */
+int32_t  mw_consttime_eq(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len);
 int32_t  mw_random(uint8_t *out, size_t n);
 /* SHA-1 for the WebSocket handshake only; it protects nothing. */
 void     mw_sha1(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
@@ -56,6 +61,7 @@ int32_t  mw_dial(const uint8_t *ip, size_t ip_len, uint32_t port);
 int32_t  mw_dial_unix(const uint8_t *path, size_t path_len);
 int32_t  mw_listen_unix(const uint8_t *path, size_t path_len);
 int32_t  mw_listen_tcp(uint32_t port);          /* loopback only */
+int32_t  mw_listen_tcp_addr(const uint8_t *host, size_t host_len, uint32_t port);
 int32_t  mw_port(int32_t fd);
 int32_t  mw_accept(int32_t fd);
 int32_t  mw_sock_error(int32_t fd);
@@ -84,6 +90,18 @@ int64_t  mw_tls_write(uint64_t t, const uint8_t *p, size_t n);
 int32_t  mw_tls_is_h2(uint64_t t);
 size_t   mw_tls_error(uint64_t t, uint8_t *out, size_t cap);
 void     mw_tls_free(uint64_t t);
+/* Server-side BoringSSL TLS/mTLS context & RPC client TLS/mTLS helper. */
+uint64_t mw_tls_server_ctx_new(const uint8_t *cert, size_t cert_n,
+                               const uint8_t *key, size_t key_n,
+                               const uint8_t *client_ca, size_t ca_n,
+                               uint8_t *err_out, size_t err_cap);
+void     mw_tls_server_ctx_free(uint64_t ctx);
+uint64_t mw_tls_accept(uint64_t ctx, int32_t fd);
+uint64_t mw_tls_rpc_client_new(int32_t fd, const uint8_t *host, size_t host_n,
+                               const uint8_t *ca_file, size_t ca_n,
+                               const uint8_t *cert_file, size_t cert_n,
+                               const uint8_t *key_file, size_t key_n,
+                               uint8_t *err_out, size_t err_cap);
 void     mw_trim(void);
 void     mw_low_memory(void);
 void     mw_private_output(void);
@@ -95,6 +113,7 @@ void     mw_stop_on_signal(int32_t fd);
 
 /* Streaming file descriptors & flag helpers for JSONL batch I/O. */
 int32_t  mw_open_read(const uint8_t *path, size_t path_len);
+int32_t  mw_open_read_nofollow(const uint8_t *path, size_t path_len);
 int32_t  mw_open_write_private(const uint8_t *path, size_t path_len, int32_t append);
 int32_t  mw_fd_getfl(int32_t fd);
 int32_t  mw_fd_setfl(int32_t fd, int32_t flags);

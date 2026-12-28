@@ -5,6 +5,8 @@ namespace marrow.daemon
 priv enum Kind {
     /// Newline-delimited JSON-RPC on the Unix socket.
     Rpc
+    /// Authenticated TLS JSON-RPC (persistent stream or HTTP/1.1 POST /rpc).
+    TlsRpc
     /// An HTTP request on the CDP port, before any upgrade.
     Http
     WebSocket
@@ -36,14 +38,30 @@ priv struct Conn {
     ws_close_sent: bool
     /// Active RPC request routes: encoded request id -> `-1` (fetcher) or `>= 0` (lane id).
     routes: Map<str, i64>
+    /// Opaque BoringSSL `SSL*` handle (0 for plain local sockets).
+    tls: u64 = 0
+    /// True until server-side TLS (and optional mTLS) handshake completes.
+    tls_handshaking: bool = false
+    /// Extra poll mask requested by BoringSSL (`1` = WANT_READ, `2` = WANT_WRITE).
+    tls_want: u8 = 0
+    /// Always true on private `0600` Unix socket; false until Bearer auth succeeds on `TlsRpc`.
+    authed: bool = true
+    /// True for single-request HTTP/1.1 `POST /rpc` over TLS.
+    tls_http_mode: bool = false
+    /// Monotonic connection timestamps (ms) for TLS handshake, auth, and idle timeouts.
+    created_ms: i64 = 0
+    last_active_ms: i64 = 0
 }
 
 const MAX_LINE: u64 = 8_388_608
 const MAX_CONNS: u64 = 4096
 /// A client that stops reading is dropped before its backlog grows past this.
 const MAX_BACKLOG: u64 = 67_108_864
+const TLS_HANDSHAKE_TIMEOUT_MS: i64 = 10_000
+const TLS_AUTH_TIMEOUT_MS: i64 = 15_000
+const TLS_IDLE_TIMEOUT_MS: i64 = 300_000
 
-pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: i32) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_listener: i32, tls_ctx: u64, stop: i32) needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     let hub: view Hub = w.hub
     let cfg: view Config = w.cfg
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => {
@@ -64,16 +82,32 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: 
         fds.push(stop)
         fds.push(cdp)
         fds.push(metrics_fd)
+        fds.push(tls_listener)
         events.push(if draining == 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
         events.push(1)
         events.push(1)
         events.push(if cdp >= 0 && draining == 0 { 1 } else { 0 })
         events.push(if metrics_fd >= 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
+        events.push(if tls_listener >= 0 && draining == 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
+        let has_tls_conns: bool = false
         for c in conns {
             fds.push(c.fd)
-            events.push((if c.closing || c.out.len() - c.out_at > MAX_BACKLOG { 0 } else { 1 }) | (if c.out_at < c.out.len() { 2 } else { 0 }))
+            if c.tls != 0 {
+                has_tls_conns = true
+                if c.tls_handshaking {
+                    events.push(if c.tls_want != 0 { c.tls_want } else { 1 })
+                } else {
+                    let want_r: u8 = if c.closing || c.out.len() - c.out_at > MAX_BACKLOG { 0 } else { 1 }
+                    let want_w: u8 = if c.out_at < c.out.len() { 2 } else { 0 }
+                    events.push(want_r | want_w | c.tls_want)
+                }
+            } else {
+                events.push((if c.closing || c.out.len() - c.out_at > MAX_BACKLOG { 0 } else { 1 }) | (if c.out_at < c.out.len() { 2 } else { 0 }))
+            }
         }
-        let _ = marrow.net.Sys.poll(fds, mut events, if draining > 0 { 20 } else { -1 })
+        let poll_ms: i32 = if draining > 0 { 20 } else if has_tls_conns { 500 } else { -1 }
+        let _ = marrow.net.Sys.poll(fds, mut events, poll_ms)
+        let loop_now: i64 = if has_tls_conns || tls_listener >= 0 { marrow.net.Sys.now_ms() } else { 0 }
         if events[1] != 0 { marrow.net.Sys.event_clear(cfg.wake) }
         if events[2] != 0 && draining == 0 {
             // Let running jobs finish, briefly; dirty state is flushed before replies and on exit.
@@ -82,10 +116,31 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: 
             hub.meta.with_mutex { mut m => m.stopping = true }
         }
         for i in 0..conns.len() {
-            let e: u8 = events[i + 5]
-            if e & 1 != 0 { conns[i].read(mut read_buf) }
-            if conns[i].inp_at < conns[i].inp.len() && (draining == 0 || conns[i].kind == Kind.Metrics) {
-                conns[i].handle(reader, hub, cfg, draining > 0)
+            let e: u8 = events[i + 6]
+            if conns[i].tls != 0 && conns[i].tls_handshaking {
+                if e != 0 { conns[i].step_tls_handshake(loop_now) }
+            } else {
+                if conns[i].tls != 0 {
+                    let want: u8 = conns[i].tls_want
+                    if (e & (1 | want)) != 0 {
+                        conns[i].tls_want = 0
+                        conns[i].read(mut read_buf, loop_now)
+                    }
+                } else if e & 1 != 0 {
+                    conns[i].read(mut read_buf, loop_now)
+                }
+                if conns[i].inp_at < conns[i].inp.len() && (draining == 0 || conns[i].kind == Kind.Metrics) {
+                    conns[i].handle(reader, hub, cfg, draining > 0)
+                }
+            }
+            if conns[i].tls != 0 && conns[i].fd >= 0 {
+                if conns[i].tls_handshaking && loop_now - conns[i].created_ms > TLS_HANDSHAKE_TIMEOUT_MS {
+                    conns[i].shut()
+                } else if !conns[i].authed && loop_now - conns[i].created_ms > TLS_AUTH_TIMEOUT_MS {
+                    conns[i].shut()
+                } else if conns[i].authed && conns[i].pending == 0 && conns[i].out_at == conns[i].out.len() && loop_now - conns[i].last_active_ms > TLS_IDLE_TIMEOUT_MS {
+                    conns[i].shut()
+                }
             }
         }
         let replies: Vec<(u64, str)> = hub.outbox.with_mutex { mut out => std.mem.take(mut out) }
@@ -108,7 +163,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: 
                 }
             }
         }
-        for c in mut conns { c.write() }
+        for c in mut conns { c.write(loop_now) }
         let i: u64 = 0
         while i < conns.len() {
             if conns[i].fd >= 0 {
@@ -134,9 +189,34 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: 
                 next += 1
             }
         }
+        if tls_listener >= 0 && events[5] != 0 && tls_ctx != 0 {
+            let acc_now: i64 = marrow.net.Sys.now_ms()
+            loop {
+                if conns.len() >= MAX_CONNS { break }
+                let fd: i32 = marrow.net.Sys.accept(tls_listener)
+                if fd < 0 { break }
+                let ssl: u64 = marrow.net.Sys.tls_accept(tls_ctx, fd)
+                if ssl == 0 {
+                    marrow.net.Sys.close(fd)
+                    continue
+                }
+                let nc: Conn = Conn {
+                    id: next, fd, kind: Kind.TlsRpc, inp: [], inp_at: 0, out: [], out_at: 0,
+                    pending: 0, closing: false, profile: 0, ws_browser: false,
+                    ws_frag_op: 0, ws_frag_buf: [], ws_close_sent: false,
+                    routes: Map.new(), tls: ssl, tls_handshaking: true, tls_want: 1,
+                    authed: false, tls_http_mode: false, created_ms: acc_now, last_active_ms: acc_now,
+                }
+                nc.step_tls_handshake(acc_now)
+                if nc.fd >= 0 {
+                    conns.push(nc)
+                    next += 1
+                }
+            }
+        }
         if draining > 0 {
             let busy: u64 = hub.active.with { a => a.load(.Relaxed) } + hub.queued.with { a => a.load(.Relaxed) } + hub.in_flight.with { a => a.load(.Relaxed) }
-            let wal_busy: bool = hub.wal.with_mutex { mut x => !x.items.is_empty() || !x.creates.is_empty() || !x.target_creates.is_empty() || !x.lease_creates.is_empty() || !x.cp_deletes.is_empty() || !x.cp_writes.is_empty() || !x.idem_writes.is_empty() }
+            let wal_busy: bool = hub.wal.with_mutex { mut x => !x.items.is_empty() || !x.creates.is_empty() || !x.target_creates.is_empty() || !x.lease_creates.is_empty() || !x.imports.is_empty() || !x.cp_deletes.is_empty() || !x.cp_writes.is_empty() || !x.idem_writes.is_empty() }
             if (busy == 0 && !wal_busy) || marrow.net.Sys.now_ms() - draining > 5000 { break }
         }
     }
@@ -146,13 +226,56 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: 
 }
 
 priv fn Conn.shut(mut c: Conn) needs { marrow.net.Sys } {
+    if c.tls != 0 {
+        marrow.net.Sys.tls_free(c.tls)
+        c.tls = 0
+    }
     if c.fd >= 0 { marrow.net.Sys.close(c.fd) }
     c.fd = -1
 }
 
-priv fn Conn.read(mut c: Conn, mut buf: Vec<u8>) needs { marrow.net.Sys } {
+priv fn Conn.step_tls_handshake(mut c: Conn, now_ms: i64) needs { marrow.net.Sys } {
+    if c.tls == 0 || c.fd < 0 { return }
+    let rc: i32 = marrow.net.Sys.tls_step(c.tls)
+    if rc == 0 {
+        c.tls_handshaking = false
+        c.tls_want = 0
+        c.last_active_ms = now_ms
+        return
+    }
+    if rc == 1 {
+        c.tls_want = 1
+        return
+    }
+    if rc == 2 {
+        c.tls_want = 2
+        return
+    }
+    c.shut()
+}
+
+priv fn Conn.read(mut c: Conn, mut buf: Vec<u8>, now_ms: i64) needs { marrow.net.Sys } {
     for _i in 0..16u32 {
         if c.fd < 0 { return }
+        if c.tls != 0 {
+            let n: i64 = marrow.net.Sys.tls_read(c.tls, mut buf)
+            if n > 0 {
+                c.last_active_ms = now_ms
+                c.inp.push_bytes(buf.view_of()[0..n.to_u64()])
+                if c.inp.len() - c.inp_at > MAX_LINE + 65536 { return }
+                continue
+            }
+            if n == -1 { return }
+            if n == -2 {
+                c.tls_want = c.tls_want | 2
+                return
+            }
+            if n == 0 {
+                c.closing = true
+                return
+            }
+            return c.shut()
+        }
         let n: i64 = marrow.net.Sys.recv(c.fd, mut buf)
         if n > 0 {
             c.inp.push_bytes(buf.view_of()[0..n.to_u64()])
@@ -167,9 +290,28 @@ priv fn Conn.read(mut c: Conn, mut buf: Vec<u8>) needs { marrow.net.Sys } {
     }
 }
 
-priv fn Conn.write(mut c: Conn) needs { marrow.net.Sys } {
+priv fn Conn.write(mut c: Conn, now_ms: i64) needs { marrow.net.Sys } {
+    if c.tls != 0 && c.tls_handshaking { return }
     while c.fd >= 0 && c.out_at < c.out.len() {
-        let n: i64 = marrow.net.Sys.send(c.fd, c.out.view_of()[c.out_at..std.num.min(c.out_at + 262144, c.out.len())])
+        let slice: [u8] = c.out.view_of()[c.out_at..std.num.min(c.out_at + 262144, c.out.len())]
+        if c.tls != 0 {
+            let n: i64 = marrow.net.Sys.tls_write(c.tls, slice)
+            if n > 0 {
+                c.last_active_ms = now_ms
+                c.out_at += n.to_u64()
+                continue
+            }
+            if n == -1 {
+                c.tls_want = c.tls_want | 1
+                return
+            }
+            if n == -2 {
+                c.tls_want = c.tls_want | 2
+                return
+            }
+            return c.shut()
+        }
+        let n: i64 = marrow.net.Sys.send(c.fd, slice)
         if n > 0 {
             c.out_at += n.to_u64()
             continue
@@ -210,9 +352,14 @@ priv fn reply_id_token(text: str) -> Option<str> {
 /// Queues one command reply in this connection's framing.
 priv fn Conn.reply(mut c: Conn, text: str) {
     if c.pending > 0 { c.pending -= 1 }
-    if c.kind == Kind.Rpc && !c.routes.is_empty() {
+    if (c.kind == Kind.Rpc || c.kind == Kind.TlsRpc) && !c.routes.is_empty() {
         if reply_id_token(text) is .Some(rid) { let _ = c.routes.remove(rid) }
         if c.pending == 0 { c.routes.clear() }
+    }
+    if c.tls_http_mode {
+        c.out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text")
+        c.closing = true
+        return
     }
     if c.kind == Kind.WebSocket {
         if c.out.len() - c.out_at > MAX_BACKLOG {
@@ -262,39 +409,224 @@ priv fn find_byte(b: Vec<u8>, from: u64, want: u8) -> Option<u64> {
     .None
 }
 
-priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config, is_draining: bool) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
-    match c.kind {
-        .Rpc => {
-            loop {
-                let nl: Option<u64> = find_byte(c.inp, c.inp_at, 10)
-                let .Some(at) = nl else {
-                    if c.inp.len() - c.inp_at > MAX_LINE {
-                        c.pending += 1
-                        c.reply(error_text("null", Failure { code: -32600, message: "message exceeds 8 MiB" }, false))
-                        c.inp.clear()
-                        c.inp_at = 0
-                        c.closing = true
-                    }
-                    break
-                }
-                let end: u64 = if at > c.inp_at && c.inp[at - 1] == 13 { at - 1 } else { at }
-                let from: u64 = c.inp_at
-                c.inp_at = at + 1
-                if end == from { continue }
-                let line: Vec<u8> = c.inp.slice(from, end)
-                c.pending += 1
-                let conn: u64 = c.id
-                let now: Option<str> = receive(reader, hub, cfg, conn, line, mut c.routes)
-                if now is .Some(text) { c.reply(text) }
+priv fn looks_like_http_req(inp: Vec<u8>, from: u64) -> bool {
+    let rem: u64 = inp.len() - from
+    if rem == 0 { return false }
+    let b0: u8 = inp[from]
+    if b0 == '{' || b0 == '[' || b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\n' { return false }
+    (b0 >= 'A' && b0 <= 'Z')
+}
+
+priv fn Conn.tls_http_err(mut c: Conn, status: str, extra_hdr: str, body: str) {
+    c.out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json; charset=UTF-8\r\n${extra_hdr}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    c.closing = true
+    c.inp.clear()
+    c.inp_at = 0
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b: [u8] = s
+    for ch in b {
+        if ch < '0' || ch > '9' { return false }
+    }
+    true
+}
+
+priv fn valid_http_header_name(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let b: [u8] = raw
+    for ch in b {
+        if ch <= 32 || ch >= 127 || ch == ':' { return false }
+    }
+    true
+}
+
+priv fn Conn.handle_tls_http(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config) needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+    if c.inp_at > 0 {
+        c.inp.drop_front(c.inp_at)
+        c.inp_at = 0
+    }
+    let head_end: u64 = 0
+    for i in 3..std.num.max(c.inp.len(), 3) {
+        if c.inp[i] == 10 && c.inp[i - 1] == 13 && c.inp[i - 2] == 10 && c.inp[i - 3] == 13 && head_end == 0 {
+            head_end = i + 1
+        }
+    }
+    if head_end == 0 {
+        if c.inp.len() > 16384 {
+            c.tls_http_err("431 Request Header Fields Too Large", "", error_text("null", Failure { code: -32600, message: "headers too large" }, false))
+        }
+        return
+    }
+    let head: str = std.text.from_utf8_lossy(c.inp.view_of()[0..head_end])
+    let lines: Vec<str> = head.split("\r\n")
+    let first: Vec<str> = lines[0].split(" ")
+    if first.len() != 3 || (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") {
+        return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "invalid HTTP request line" }, false))
+    }
+    let http_method: str = first[0].clone()
+    let raw_target: str = first[1].clone()
+    let q_at: u64 = (try raw_target.find("?")).ok() ?? raw_target.len()
+    let target_path: str = raw_target[0..q_at].clone()
+    let auth_hdr: str = ""
+    let has_auth: bool = false
+    let content_len: u64 = 0
+    let has_cl: bool = false
+    for i in 1..lines.len() {
+        let line: str = lines[i]
+        if line.is_empty() { continue }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "obsolete line folding is forbidden" }, false))
+        }
+        let .Some(at) = (try line.find(":")).ok() else {
+            return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "malformed HTTP header" }, false))
+        }
+        let raw_name: str = line[0..at]
+        if !valid_http_header_name(raw_name) {
+            return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "invalid HTTP header name" }, false))
+        }
+        let name: str = marrow.vault.ascii_lower(raw_name)
+        let val: str = line[at + 1..].trim().clone()
+        if name == "transfer-encoding" {
+            return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "Transfer-Encoding is not supported" }, false))
+        } else if name == "content-length" {
+            if has_cl {
+                return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "duplicate Content-Length header" }, false))
             }
-            if c.inp_at == c.inp.len() {
+            if !is_ascii_digits(val) {
+                return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "invalid Content-Length" }, false))
+            }
+            let .Some(cl) = (try std.num.parse_u64(val)).ok() else {
+                return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "invalid Content-Length" }, false))
+            }
+            content_len = cl
+            has_cl = true
+        } else if name == "authorization" {
+            if has_auth {
+                return c.tls_http_err("400 Bad Request", "", error_text("null", Failure { code: -32600, message: "duplicate Authorization header" }, false))
+            }
+            auth_hdr = val
+            has_auth = true
+        }
+    }
+    if http_method != "POST" {
+        return c.tls_http_err("405 Method Not Allowed", "Allow: POST\r\n", error_text("null", Failure { code: -32600, message: "only POST /rpc is supported" }, false))
+    }
+    if target_path != "/rpc" {
+        return c.tls_http_err("404 Not Found", "", error_text("null", Failure { code: -32601, message: "unknown endpoint (use POST /rpc)" }, false))
+    }
+    // Check Bearer auth in constant time BEFORE reading/parsing body or executing anything!
+    let bearer_tok: str = ""
+    if auth_hdr.len() > 7 && marrow.vault.ascii_lower(auth_hdr[0..7]) == "bearer " {
+        bearer_tok = auth_hdr[7..].trim().clone()
+    }
+    let ok_auth: bool = !cfg.auth_token.is_empty() && !bearer_tok.is_empty() &&
+        marrow.vault.Sys.consttime_eq(std.bytes.of_str(bearer_tok), std.bytes.of_str(cfg.auth_token)) == 1
+    if !ok_auth {
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        let body_err: str = error_text("null", unauthorized_failure("unauthorized"), false)
+        return c.tls_http_err("401 Unauthorized", "WWW-Authenticate: Bearer realm=\"marrowd\"\r\n", body_err)
+    }
+    if !has_cl {
+        return c.tls_http_err("411 Length Required", "", error_text("null", Failure { code: -32600, message: "Content-Length is required" }, false))
+    }
+    if content_len > MAX_LINE {
+        return c.tls_http_err("413 Payload Too Large", "", error_text("null", Failure { code: -32600, message: "message exceeds 8 MiB" }, false))
+    }
+    if c.inp.len() < head_end + content_len { return }
+    let body: Vec<u8> = c.inp.slice(head_end, head_end + content_len)
+    c.inp.clear()
+    c.inp_at = 0
+    c.authed = true
+    c.tls_http_mode = true
+    c.pending += 1
+    let conn: u64 = c.id
+    let now: Option<str> = receive(reader, hub, cfg, conn, true, body, mut c.routes)
+    if now is .Some(text) { c.reply(text) }
+}
+
+priv fn Conn.handle_rpc_lines(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config, require_auth: bool) needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+    loop {
+        if c.closing { break }
+        if require_auth && !c.authed && looks_like_http_req(c.inp, c.inp_at) {
+            c.handle_tls_http(reader, hub, cfg)
+            return
+        }
+        let nl: Option<u64> = find_byte(c.inp, c.inp_at, 10)
+        let .Some(at) = nl else {
+            if c.inp.len() - c.inp_at > MAX_LINE {
+                c.pending += 1
+                c.reply(error_text("null", Failure { code: -32600, message: "message exceeds 8 MiB" }, false))
                 c.inp.clear()
                 c.inp_at = 0
-            } else if c.inp_at >= 4096 {
-                c.inp.drop_front(c.inp_at)
-                c.inp_at = 0
+                c.closing = true
             }
-        },
+            break
+        }
+        let end: u64 = if at > c.inp_at && c.inp[at - 1] == 13 { at - 1 } else { at }
+        let from: u64 = c.inp_at
+        c.inp_at = at + 1
+        if end == from { continue }
+        let line: Vec<u8> = c.inp.slice(from, end)
+        if require_auth && !c.authed {
+            let v: std.json.Value = std.json.decode_value_bytes(line, 32) catch { _ => {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                c.pending += 1
+                c.reply(error_text("null", unauthorized_failure("unauthorized: invalid auth frame"), false))
+                c.inp.clear()
+                c.inp_at = 0
+                c.closing = true
+                break
+            } }
+            let id: str = id_text(v.get_view("id")) ?? "null"
+            let method: str = text_param(v, "method")
+            if method != "auth.bearer" {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                c.pending += 1
+                c.reply(error_text(id, unauthorized_failure("unauthorized: authenticate with auth.bearer first"), false))
+                c.inp.clear()
+                c.inp_at = 0
+                c.closing = true
+                break
+            }
+            let p_tok: str = ""
+            if v.get_view("params") is .Some(pv) { p_tok = text_param(pv, "token") }
+            let ok_tok: bool = !cfg.auth_token.is_empty() && !p_tok.is_empty() &&
+                marrow.vault.Sys.consttime_eq(std.bytes.of_str(p_tok), std.bytes.of_str(cfg.auth_token)) == 1
+            if !ok_tok {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                c.pending += 1
+                c.reply(error_text(id, unauthorized_failure("unauthorized: invalid bearer token"), false))
+                c.inp.clear()
+                c.inp_at = 0
+                c.closing = true
+                break
+            }
+            c.authed = true
+            c.pending += 1
+            c.reply("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"ok\":true,\"authenticated\":true,\"mtls\":${cfg.mtls_enabled}}}")
+            continue
+        }
+        c.pending += 1
+        let conn: u64 = c.id
+        let is_remote: bool = c.kind == Kind.TlsRpc
+        let now: Option<str> = receive(reader, hub, cfg, conn, is_remote, line, mut c.routes)
+        if now is .Some(text) { c.reply(text) }
+    }
+    if c.inp_at == c.inp.len() {
+        c.inp.clear()
+        c.inp_at = 0
+    } else if c.inp_at >= 4096 {
+        c.inp.drop_front(c.inp_at)
+        c.inp_at = 0
+    }
+}
+
+priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config, is_draining: bool) needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+    match c.kind {
+        .Rpc => c.handle_rpc_lines(reader, hub, cfg, false),
+        .TlsRpc => c.handle_rpc_lines(reader, hub, cfg, true),
         .Http => {
             if c.inp_at > 0 {
                 c.inp.drop_front(c.inp_at)
@@ -368,7 +700,7 @@ priv fn parse_target_id(s: str) -> Option<u64> {
 }
 
 /// Validates one JSON-RPC request. Returns an immediate reply, or routes work to a lane/WAL/fetcher.
-priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, line: Vec<u8>, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_remote: bool, line: Vec<u8>, mut routes: Map<str, i64>) -> Option<str> needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     let req_start: i64 = if cfg.metrics_port != 0 { marrow.net.Sys.now_ms() } else { 0 }
     hub.requests_total.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
     let v: std.json.Value = std.json.decode_value_bytes(line, 64) catch { _ => {
@@ -396,7 +728,7 @@ priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, li
         }
         params = p.to_owned()
     }
-    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, id, method, params, req_start, mut routes)
+    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, is_remote, id, method, params, req_start, mut routes)
     match r {
         .Ok(.Some(text)) => {
             hub.observe_duration(cfg, req_start)
@@ -501,8 +833,67 @@ priv fn check_or_reserve_idem_durable(
 
 priv fn need_profile(p: std.json.Value) -> u64 fails { Failure } { profile_param(p) ?? { fail Failure { code: -32602, message: "profile is required, as a number or \"p<number>\"" } } }
 
-priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value, req_start: i64, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } fails { Failure } {
+priv fn valid_env_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let b: [u8] = name
+    let c0: u8 = b[0]
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false }
+    for ch in b {
+        if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') { return false }
+    }
+    true
+}
+
+priv fn has_remote_path_arg(params: std.json.Value, field: str) -> bool {
+    match params.get_view(field) {
+        .None => false,
+        .Some(v) => match v {
+            .Null => false,
+            .Str(s) => !s.is_empty(),
+            _ => true,
+        },
+    }
+}
+
+priv fn valid_bundle_env_name(name: str) -> bool {
+    valid_env_name(name) && name.starts_with("MARROW_BUNDLE_") && name.len() > 14
+}
+
+priv fn resolve_bundle_passphrase(params: std.json.Value, is_remote: bool) -> str needs { std.sys.Env } fails { Failure } {
+    if is_remote && has_remote_path_arg(params, "passphrase_env") {
+        fail Failure { code: -32602, message: "passphrase_env is forbidden on remote TLS connections; supply passphrase directly from the client" }
+    }
+    let direct: str = text_param(params, "passphrase")
+    let pass: str = if !direct.is_empty() {
+        direct
+    } else {
+        if is_remote {
+            fail Failure { code: -32602, message: "bundle passphrase must be supplied directly on remote TLS connections (at least 16 characters)" }
+        }
+        let env_name: str = text_param(params, "passphrase_env").trim().clone()
+        if env_name.is_empty() { env_name = "MARROW_BUNDLE_KEY" }
+        if !valid_bundle_env_name(env_name) {
+            fail Failure { code: -32602, message: "passphrase_env must be MARROW_BUNDLE_KEY or start with MARROW_BUNDLE_" }
+        }
+        std.sys.Env.var(env_name) ?? ""
+    }
+    if pass.len() < marrow.vault.MIN_BUNDLE_PASSPHRASE {
+        fail Failure { code: -32602, message: "bundle passphrase must be at least 16 characters (set MARROW_BUNDLE_KEY or --passphrase-env)" }
+    }
+    pass
+}
+
+priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_remote: bool, id: str, method: str, params: std.json.Value, req_start: i64, mut routes: Map<str, i64>) -> Option<str> needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } fails { Failure } {
     match method {
+        "auth.bearer" => {
+            if !cfg.auth_token.is_empty() {
+                let p_tok: str = text_param(params, "token")
+                if p_tok.is_empty() || marrow.vault.Sys.consttime_eq(std.bytes.of_str(p_tok), std.bytes.of_str(cfg.auth_token)) != 1 {
+                    fail unauthorized_failure("unauthorized: invalid bearer token")
+                }
+            }
+            .Some("{\"ok\":true,\"authenticated\":true,\"mtls\":${cfg.mtls_enabled}}")
+        },
         "stats" => .Some(hub.stats(cfg)),
         "cancel" => {
             let cancel_all: bool = if params.get_view("all") is .Some(b) { b.as_bool() ?? false } else { false }
@@ -568,6 +959,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             .Some("{\"ok\":true,\"seed\":$seed,\"base_unix_ms\":$base_unix}")
         },
         "replay.stop_record" => {
+            if is_remote { fail Failure { code: -32602, message: "replay.stop_record is forbidden on remote TLS connections" } }
             let dest: str = text_param(params, "path")
             if dest.is_empty() { dest = cfg.record_path.clone() }
             if dest.is_empty() { fail Failure { code: -32602, message: "path is required" } }
@@ -580,6 +972,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             .Some("{\"ok\":true,\"fixtures\":$n,\"path\":$qpath}")
         },
         "replay.start_replay" => {
+            if is_remote { fail Failure { code: -32602, message: "replay.start_replay is forbidden on remote TLS connections" } }
             let tape: str = text_param(params, "path")
             if tape.is_empty() { fail Failure { code: -32602, message: "path is required" } }
             let hdr: marrow.net.TapeHeader = marrow.net.replay_load_and_arm(tape) catch { e => fail Failure { code: -32010, message: net_text(e) } }
@@ -667,6 +1060,84 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             marrow.dom.json_str(mut out, last_url)
             out.push(",\"live\":$is_live}")
             .Some(out)
+        },
+        "profile.export" => {
+            let (pid, _pname) = need_profile_ex(hub, params)?
+            if is_spec_id(pid) {
+                fail speculative_blocked_failure("speculative", "PROFILE_EXPORT", "vault://profile")
+            }
+            if is_remote && (has_remote_path_arg(params, "out") || has_remote_path_arg(params, "path")) {
+                fail Failure { code: -32602, message: "server-side out/path is forbidden on remote TLS connections; omit out to receive bundle_b64" }
+            }
+            hub.check_lease(pid, params)?
+            let passphrase: str = resolve_bundle_passphrase(params, is_remote)?
+            let out_path: str = text_param(params, "out")
+            if out_path.is_empty() { out_path = text_param(params, "path") }
+            let inc_cp: bool = if params.get_view("include_checkpoints") is .Some(v) { v.as_bool() ?? false } else { false }
+            let no_proxy: bool = if params.get_view("no_proxy") is .Some(v) { v.as_bool() ?? false } else { false }
+            let live: bool = hub.meta.with_mutex { mut m => m.live.contains(pid) }
+            if !live {
+                let exists: bool = reader.profile_exists(pid) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+                if !exists { fail Failure { code: -32001, message: "no such profile: $pid" } }
+            }
+            let p_str: str = "{\"out\":${quoted(out_path)},\"include_checkpoints\":${if inc_cp { "true" } else { "false" }},\"no_proxy\":${if no_proxy { "true" } else { "false" }}}"
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+            let lane_id: u64 = lane_for(pid, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+                conn, id: id.clone(), method: "profile.export", profile: pid, params: p_val,
+                cdp: false, started_ms: req_start, secret: passphrase,
+            }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            routes.insert(id.clone(), lane_id.to_i64())
+            .None
+        },
+        "profile.import" => {
+            if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+                fail Failure { code: -32005, message: "cannot import profiles while daemon is in offline replay mode" }
+            }
+            if is_remote && (has_remote_path_arg(params, "path") || has_remote_path_arg(params, "file")) {
+                fail Failure { code: -32602, message: "server-side path/file is forbidden on remote TLS connections; supply bundle_b64 instead" }
+            }
+            let src_path: str = text_param(params, "path")
+            if src_path.is_empty() { src_path = text_param(params, "file") }
+            let bundle_b64: str = text_param(params, "bundle_b64")
+            if src_path.is_empty() && bundle_b64.is_empty() {
+                fail Failure { code: -32602, message: "profile.import requires path (or bundle_b64)" }
+            }
+            let overwrite: bool = if params.get_view("overwrite") is .Some(v) { v.as_bool() ?? false } else { false }
+            let target_pid: u64 = 0
+            let has_as: bool = match params.get_view("as") {
+                .Some(v) => !(v is .Null) && (v.as_u64().is_some() || !(v.as_str() ?? "").trim().is_empty()),
+                .None => false,
+            }
+            let has_prof_f: bool = !has_as && match params.get_view("profile") {
+                .Some(v) => !(v is .Null) && (v.as_u64().is_some() || !(v.as_str() ?? "").trim().is_empty()),
+                .None => false,
+            }
+            if has_as || has_prof_f {
+                let fld: str = if has_as { "as" } else { "profile" }
+                let (tid, _tn) = resolve_profile_field(hub, params, fld) ?? {
+                    fail Failure { code: -32602, message: "$fld must be a positive vaulted profile id (e.g. p2)" }
+                }
+                if is_spec_id(tid) {
+                    fail speculative_blocked_failure("speculative", "PROFILE_IMPORT", "vault://profile")
+                }
+                hub.check_lease(tid, params)?
+                target_pid = tid
+            }
+            let passphrase: str = resolve_bundle_passphrase(params, is_remote)?
+            let p_str: str = "{\"path\":${quoted(src_path)},\"bundle_b64\":${quoted(bundle_b64)},\"target_id\":$target_pid,\"overwrite\":${if overwrite { "true" } else { "false" }}}"
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+            let lane_id: u64 = if target_pid > 0 { lane_for(target_pid, cfg.threads) } else { 0 }
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+                conn, id: id.clone(), method: "profile.import", profile: target_pid, params: p_val,
+                cdp: false, started_ms: req_start, secret: passphrase,
+            }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            routes.insert(id.clone(), lane_id.to_i64())
+            .None
         },
         "lease.acquire" => {
             let pool: str = parse_pool_name(params)?
@@ -1296,6 +1767,9 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         },
         "open" | "snapshot" | "act" | "preview" | "eval" | "wait" | "console" | "html" | "screenshot" | "evict" | "auth.mint" => {
             let (profile, _pname) = need_profile_ex(hub, params)?
+            if method == "screenshot" && is_remote && (has_remote_path_arg(params, "out") || has_remote_path_arg(params, "path")) {
+                fail Failure { code: -32602, message: "server-side screenshot out path is forbidden on remote TLS connections; omit out to receive inline image data" }
+            }
             hub.check_lease(profile, params)?
             if (method == "open" || method == "auth.mint") && text_param(params, "url").is_empty() {
                 fail Failure { code: -32602, message: "url is required" }
@@ -2177,4 +2651,24 @@ priv fn receive_cdp(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64
         conn, id, method: "cdp", profile: target_profile, params: v, cdp: true, cdp_session: session_id,
     }) }
     marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+}
+
+test "bundle env allowlist and HTTP header framing helpers" {
+    assert(valid_bundle_env_name("MARROW_BUNDLE_KEY"))
+    assert(valid_bundle_env_name("MARROW_BUNDLE_PROD_1"))
+    assert(!valid_bundle_env_name("MARROW_BUNDLE_"))
+    assert(!valid_bundle_env_name("MARROW_MASTER_KEY"))
+    assert(!valid_bundle_env_name("MARROW_AUTH_TOKEN"))
+    assert(!valid_bundle_env_name("HOME"))
+    assert(!valid_bundle_env_name("MARROW_BUNDLE_BAD-NAME"))
+    assert(is_ascii_digits("0"))
+    assert(is_ascii_digits("123456"))
+    assert(!is_ascii_digits(""))
+    assert(!is_ascii_digits("+10"))
+    assert(!is_ascii_digits("10, 10"))
+    assert(valid_http_header_name("Content-Length"))
+    assert(valid_http_header_name("Authorization"))
+    assert(!valid_http_header_name(""))
+    assert(!valid_http_header_name("Content-Length "))
+    assert(!valid_http_header_name(" Host"))
 }

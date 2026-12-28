@@ -1,8 +1,27 @@
-/// Talks to `marrowd` over its socket. The command line and the MCP server share this.
+/// Talks to `marrowd` over its local Unix socket or a remote authenticated TLS + Bearer endpoint.
+/// The command line, batch runner, doctor, trace, and MCP/Recodeing bridges share this.
 namespace marrow.cli
 
+pub struct RpcTarget {
+    pub socket: str
+    pub remote: str = ""
+    pub tls_ca: str = ""
+    pub tls_client_cert: str = ""
+    pub tls_client_key: str = ""
+    pub auth_token: str = ""
+}
+
+pub fn RpcTarget.unix(path: str) -> RpcTarget {
+    RpcTarget { socket: path.clone() }
+}
+
+pub fn RpcTarget.is_remote(t: RpcTarget) -> bool {
+    !t.remote.trim().is_empty()
+}
+
 pub struct Rpc {
-    fd: i32
+    pub fd: i32
+    pub tls: u64
     inp: Vec<u8>
     inp_at: u64
     buf: Vec<u8>
@@ -15,20 +34,151 @@ pub struct Fault {
     pub data: str = ""
 }
 
+priv fn wait_fd(fd: i32, event: u8, timeout_ms: i32) needs { marrow.net.Sys } {
+    let ev: Vec<u8> = [event]
+    let _ = marrow.net.Sys.poll([fd], mut ev, timeout_ms)
+}
+
+priv fn write_all_transport(fd: i32, tls: u64, data: [u8]) needs { marrow.net.Sys } fails { Fault } {
+    let at: u64 = 0
+    while at < data.len() {
+        if tls != 0 {
+            let n: i64 = marrow.net.Sys.tls_write(tls, data[at..])
+            if n > 0 { at += n.to_u64() }
+            else if n == -1 { wait_fd(fd, 1, 1000) }
+            else if n == -2 { wait_fd(fd, 2, 1000) }
+            else { fail Fault { code: -1, message: "lost the TLS connection to marrowd" } }
+        } else {
+            let n: i64 = marrow.net.Sys.send(fd, data[at..])
+            if n > 0 { at += n.to_u64() }
+            else if n == -11 { wait_fd(fd, 2, 1000) }
+            else if n != -4 { fail Fault { code: -1, message: "lost the connection to marrowd" } }
+        }
+    }
+}
+
+priv fn read_chunk_transport(fd: i32, tls: u64, mut buf: Vec<u8>) -> i64 needs { marrow.net.Sys } fails { Fault } {
+    loop {
+        if tls != 0 {
+            let n: i64 = marrow.net.Sys.tls_read(tls, mut buf)
+            if n > 0 { return n }
+            if n == -1 { wait_fd(fd, 1, 1000); continue }
+            if n == -2 { wait_fd(fd, 2, 1000); continue }
+            fail Fault { code: -1, message: "marrowd closed the TLS connection" }
+        } else {
+            let n: i64 = marrow.net.Sys.recv(fd, mut buf)
+            if n > 0 { return n }
+            if n == -11 { wait_fd(fd, 1, 1000); continue }
+            if n == -4 { continue }
+            fail Fault { code: -1, message: "marrowd closed the connection" }
+        }
+    }
+}
+
+/// Connects to either a local Unix socket or a remote BoringSSL TLS + Bearer endpoint.
+pub fn Rpc.connect_target(target: RpcTarget) -> Rpc needs { marrow.net.Sys } fails { Fault } {
+    if !target.is_remote() {
+        return Rpc.connect(target.socket)?
+    }
+    let (host, port) = marrow.daemon.parse_host_port(target.remote) ?? {
+        fail Fault { code: 2, message: "invalid --remote address '${target.remote}' (expected HOST:PORT)" }
+    }
+    let ip_buf: Vec<u8> = Vec.filled(64, 0)
+    let ip_n: i64 = marrow.net.Sys.resolve(std.bytes.of_str(host), mut ip_buf)
+    if ip_n <= 0 {
+        fail Fault { code: -32010, message: "cannot resolve remote host '$host'" }
+    }
+    let ip: str = std.text.from_utf8_lossy(ip_buf.view_of()[0..ip_n.to_u64()])
+    let fd: i32 = marrow.net.Sys.dial(std.bytes.of_str(ip), port)
+    if fd < 0 {
+        fail Fault { code: -32010, message: "cannot connect to remote marrowd at ${target.remote} (errno ${-fd})" }
+    }
+    // Complete non-blocking TCP connect with bounded timeout.
+    let deadline: i64 = marrow.net.Sys.now_ms() + 10_000
+    loop {
+        let left: i64 = deadline - marrow.net.Sys.now_ms()
+        if left <= 0 {
+            marrow.net.Sys.close(fd)
+            fail Fault { code: -32010, message: "timed out connecting to remote marrowd at ${target.remote}" }
+        }
+        let ev: Vec<u8> = [2]
+        let rc: i32 = marrow.net.Sys.poll([fd], mut ev, std.num.min(left, 500).to_i32())
+        if rc > 0 && ev[0] != 0 {
+            let so_err: i32 = marrow.net.Sys.sock_error(fd)
+            if so_err != 0 {
+                marrow.net.Sys.close(fd)
+                fail Fault { code: -32010, message: "cannot reach remote marrowd at ${target.remote} (errno ${-so_err})" }
+            }
+            break
+        }
+    }
+    let err_buf: Vec<u8> = Vec.filled(256, 0)
+    let tls: u64 = marrow.net.Sys.tls_rpc_client_new(
+        fd, std.bytes.of_str(host), std.bytes.of_str(target.tls_ca),
+        std.bytes.of_str(target.tls_client_cert), std.bytes.of_str(target.tls_client_key),
+        mut err_buf,
+    )
+    if tls == 0 {
+        let emsg: str = marrow.daemon.tls_err_from_buf(err_buf, "TLS client initialization failed")
+        marrow.net.Sys.close(fd)
+        fail Fault { code: -32010, message: "TLS error: $emsg" }
+    }
+    // Drive BoringSSL TLS handshake (verifying server CA + hostname/IP + optional mTLS client cert).
+    loop {
+        let rc: i32 = marrow.net.Sys.tls_step(tls)
+        if rc == 0 { break }
+        if rc == 1 || rc == 2 {
+            let left: i64 = deadline - marrow.net.Sys.now_ms()
+            if left <= 0 {
+                marrow.net.Sys.tls_free(tls)
+                marrow.net.Sys.close(fd)
+                fail Fault { code: -32010, message: "TLS handshake timed out with ${target.remote}" }
+            }
+            wait_fd(fd, rc.to_u8(), std.num.min(left, 500).to_i32())
+            continue
+        }
+        let te_buf: Vec<u8> = Vec.filled(256, 0)
+        let te_n: u64 = marrow.net.Sys.tls_error(tls, mut te_buf)
+        let emsg: str = if te_n > 0 { std.text.from_utf8_lossy(te_buf.view_of()[0..te_n]) } else { "TLS handshake failed" }
+        marrow.net.Sys.tls_free(tls)
+        marrow.net.Sys.close(fd)
+        fail Fault { code: -32010, message: "TLS handshake failed: $emsg" }
+    }
+
+    let rpc: Rpc = Rpc { fd, tls, inp: [], inp_at: 0, buf: Vec.filled(16384, 0), next: 1 }
+    if !target.auth_token.is_empty() {
+        let qtok: str = ""
+        marrow.dom.json_str(mut qtok, target.auth_token)
+        let auth_res: Result<str, Fault> = try rpc.call("auth.bearer", "{\"token\":$qtok}")
+        match auth_res {
+            .Ok(_) => {},
+            .Err(e) => {
+                rpc.close()
+                fail e
+            },
+        }
+    }
+    rpc
+}
+
 pub fn Rpc.connect(path: str) -> Rpc needs { marrow.net.Sys } fails { Fault } {
     let fd: i32 = marrow.net.Sys.dial_unix(std.bytes.of_str(path))
     if fd < 0 { fail Fault { code: -1, message: "cannot reach marrowd at $path; start it with: MARROW_MASTER_KEY=... marrowd" } }
-    Rpc { fd, inp: [], inp_at: 0, buf: Vec.filled(16384, 0), next: 1 }
+    Rpc { fd, tls: 0, inp: [], inp_at: 0, buf: Vec.filled(16384, 0), next: 1 }
 }
 
 pub fn Rpc.close(mut r: Rpc) needs { marrow.net.Sys } {
+    if r.tls != 0 {
+        marrow.net.Sys.tls_free(r.tls)
+        r.tls = 0
+    }
     if r.fd >= 0 { marrow.net.Sys.close(r.fd) }
     r.fd = -1
 }
 
-priv fn wait(fd: i32, event: u8) needs { marrow.net.Sys } {
-    let ev: Vec<u8> = [event]
-    let _ = marrow.net.Sys.poll([fd], mut ev, 1000)
+/// Transfers ownership of an authenticated `(fd, tls, leftover_inp)` to a streaming client.
+pub fn Rpc.into_raw(move r: Rpc) -> (i32, u64, Vec<u8>, u64, u64) {
+    (r.fd, r.tls, r.inp, r.inp_at, r.next)
 }
 
 /// Sends one request and returns the raw JSON of its result.
@@ -43,11 +193,7 @@ pub fn Rpc.call(mut r: Rpc, method: str, params: str) -> str needs { marrow.net.
     line.push_str("\",\"params\":")
     line.push_str(params)
     line.push_str("}\n")
-    let at: u64 = 0
-    while at < line.len() {
-        let n: i64 = marrow.net.Sys.send(r.fd, line.view_of()[at..])
-        if n > 0 { at += n.to_u64() } else if n == -11 { wait(r.fd, 2) } else if n != -4 { fail Fault { code: -1, message: "lost the connection to marrowd" } }
-    }
+    write_all_transport(r.fd, r.tls, line.view_of())?
     loop {
         let nl: Option<u64> = find_nl(r.inp, r.inp_at)
         if nl is .Some(end) {
@@ -63,8 +209,8 @@ pub fn Rpc.call(mut r: Rpc, method: str, params: str) -> str needs { marrow.net.
             let (_rid, res) = parse_daemon_reply(text)
             return match res { .Ok(v) => v, .Err(e) => fail e }
         }
-        let n: i64 = marrow.net.Sys.recv(r.fd, mut r.buf)
-        if n > 0 { r.inp.push_bytes(r.buf.view_of()[0..n.to_u64()]) } else if n == -11 { wait(r.fd, 1) } else if n != -4 { fail Fault { code: -1, message: "marrowd closed the connection" } }
+        let n: i64 = read_chunk_transport(r.fd, r.tls, mut r.buf)?
+        r.inp.push_bytes(r.buf.view_of()[0..n.to_u64()])
     }
 }
 

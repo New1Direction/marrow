@@ -1,0 +1,443 @@
+/// End-to-end encrypted portable profile bundle format (`.marrowprofile`).
+///
+/// Wire format (every metadata field and secret lives inside AES-256-GCM ciphertext):
+///   Bytes  0..8   : Magic `"MRWPROF\0"`
+///   Bytes  8..10  : Format version (u16 LE = 1)
+///   Byte   10     : KDF id (u8 = 1: PBKDF2-HMAC-SHA256)
+///   Byte   11     : Flags (bit 0 = includes durable checkpoints, bit 1 = proxy stripped)
+///   Bytes 12..16  : PBKDF2 iterations (u32 LE = 100_000; accepted range 10_000..=2_000_000)
+///   Bytes 16..32  : Random 16-byte per-export salt
+///   Bytes 32..end : AES-256-GCM sealed payload (`12B random nonce || ciphertext || 16B tag`)
+///                   with AAD = header[0..32].
+///
+/// Never reuses or exposes the vault's master key: caller supplies an independent export
+/// passphrase (>= 16 chars) so a single profile moves across pods with zero shared vault keys.
+namespace marrow.vault
+
+pub const MIN_BUNDLE_PASSPHRASE: u64 = 16
+pub const BUNDLE_HEADER_LEN: u64 = 32
+pub const BUNDLE_FORMAT_VER: u16 = 1
+pub const BUNDLE_KDF_PBKDF2_SHA256: u8 = 1
+pub const BUNDLE_DEFAULT_ITERATIONS: u32 = 100_000
+pub const BUNDLE_MIN_ITERATIONS: u32 = 10_000
+pub const BUNDLE_MAX_ITERATIONS: u32 = 2_000_000
+pub const BUNDLE_FLAG_CHECKPOINTS: u8 = 1
+pub const BUNDLE_FLAG_NO_PROXY: u8 = 2
+pub const MAX_PORTABLE_BUNDLE_BYTES: u64 = 67_108_864
+
+@derive(Show)
+pub enum PortableError {
+    WeakPassphrase
+    InvalidFormat(str)
+    AuthFailed
+    CryptoFailed(str)
+}
+
+pub struct PortableBundle {
+    pub source_profile_id: u64
+    pub exported_ms: i64
+    pub no_proxy: bool
+    pub profile: Profile
+    pub checkpoints: Vec<DurableCheckpoint>
+}
+
+priv fn put_bytes_u32(mut out: std.bytes.Bytes, data: Vec<u8>) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn put_str_u32(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv struct BufReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn BufReader.u8(mut r: BufReader) -> u8 fails { Corrupt } {
+    if r.pos >= r.data.len() { fail Corrupt {} }
+    r.pos += 1
+    r.data[r.pos - 1]
+}
+
+priv fn BufReader.u32(mut r: BufReader) -> u32 fails { Corrupt } {
+    let n: u32 = 0
+    for i in 0..4u32 { n = n | (r.u8()?.to_u32() << (i * 8)) }
+    n
+}
+
+priv fn BufReader.u64(mut r: BufReader) -> u64 fails { Corrupt } {
+    let lo: u64 = r.u32()?.to_u64()
+    let hi: u64 = r.u32()?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn BufReader.i64(mut r: BufReader) -> i64 fails { Corrupt } {
+    r.u64()?.to_i64()
+}
+
+priv fn BufReader.bytes(mut r: BufReader) -> Vec<u8> fails { Corrupt } {
+    let n: u64 = r.u32()?.to_u64()
+    if n > r.data.len() - r.pos { fail Corrupt {} }
+    let start: u64 = r.pos
+    r.pos += n
+    r.data.slice(start, start + n)
+}
+
+priv fn BufReader.text(mut r: BufReader) -> str fails { Corrupt } {
+    let n: u64 = r.u32()?.to_u64()
+    if n > r.data.len() - r.pos { fail Corrupt {} }
+    let start: u64 = r.pos
+    r.pos += n
+    std.text.from_utf8_slice(r.data.view_of()[start..start + n]) catch { _ => fail Corrupt {} }
+}
+
+priv fn clone_profile_for_export(p: Profile, no_proxy: bool) -> Profile {
+    Profile {
+        id: p.id,
+        proxy_uri: if no_proxy { "" } else { p.proxy_uri.clone() },
+        accept_language: p.accept_language.clone(),
+        timezone: p.timezone.clone(),
+        viewport_w: p.viewport_w,
+        viewport_h: p.viewport_h,
+        jar: Jar { cookies: p.jar.cookies.clone() },
+        local_storage: p.local_storage.clone(),
+        session_storage: p.session_storage.clone(),
+        idb_storage: p.idb_storage.clone(),
+        last_url: p.last_url.clone(),
+    }
+}
+
+priv fn clone_cp_for_export(cp: DurableCheckpoint, no_proxy: bool) -> DurableCheckpoint {
+    DurableCheckpoint {
+        cp_id: cp.cp_id.clone(),
+        profile_id: cp.profile_id,
+        label: cp.label.clone(),
+        url: cp.url.clone(),
+        title: cp.title.clone(),
+        status: cp.status,
+        content_type: cp.content_type.clone(),
+        proxy_uri: if no_proxy { "" } else { cp.proxy_uri.clone() },
+        accept_language: cp.accept_language.clone(),
+        timezone: cp.timezone.clone(),
+        viewport_w: cp.viewport_w,
+        viewport_h: cp.viewport_h,
+        jar: Jar { cookies: cp.jar.cookies.clone() },
+        local_storage: cp.local_storage.clone(),
+        session_storage: cp.session_storage.clone(),
+        idb_storage: cp.idb_storage.clone(),
+        html: cp.html.clone(),
+        created_ms: cp.created_ms,
+    }
+}
+
+priv fn encode_portable_payload(
+    prof: Profile, cps: Vec<DurableCheckpoint>, exported_ms: i64, no_proxy: bool,
+) -> Vec<u8> {
+    let p_clean: Profile = clone_profile_for_export(prof, no_proxy)
+    let secret_blob: Vec<u8> = encode_secret(p_clean)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + secret_blob.len() + cps.len() * 1024)
+    out.push_byte(1)
+    out.push_u64_le(prof.id)
+    out.push_u64_le(exported_ms.to_u64())
+    put_str_u32(mut out, prof.accept_language)
+    put_str_u32(mut out, prof.timezone)
+    out.push_u32_le(prof.viewport_w)
+    out.push_u32_le(prof.viewport_h)
+    put_bytes_u32(mut out, secret_blob)
+    out.push_u32_le(cps.len().to_u32())
+    for cp in cps {
+        let cp_clean: DurableCheckpoint = clone_cp_for_export(cp, no_proxy)
+        put_str_u32(mut out, cp_clean.cp_id)
+        out.push_u64_le(cp_clean.created_ms.to_u64())
+        put_bytes_u32(mut out, encode_durable_cp(cp_clean))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_portable_payload(move data: Vec<u8>, no_proxy: bool) -> PortableBundle fails { Corrupt } {
+    let r: BufReader = BufReader { data, pos: 0 }
+    let ver: u8 = r.u8()?
+    if ver != 1 { fail Corrupt {} }
+    let src_id: u64 = r.u64()?
+    let exported_ms: i64 = r.i64()?
+    let accept_language: str = r.text()?
+    let timezone: str = r.text()?
+    let viewport_w: u32 = r.u32()?
+    let viewport_h: u32 = r.u32()?
+    let secret_blob: Vec<u8> = r.bytes()?
+    let prof: Profile = Profile.new(src_id)
+    prof.accept_language = accept_language
+    prof.timezone = timezone
+    prof.viewport_w = viewport_w
+    prof.viewport_h = viewport_h
+    decode_secret(mut prof, move secret_blob)?
+    let cp_count: u32 = r.u32()?
+    if cp_count > 64 { fail Corrupt {} }
+    let cps: Vec<DurableCheckpoint> = []
+    for _i in 0..cp_count {
+        let cp_id: str = r.text()?
+        let created_ms: i64 = r.i64()?
+        let cp_blob: Vec<u8> = r.bytes()?
+        let dcp: DurableCheckpoint = decode_durable_cp(cp_id, src_id, created_ms, move cp_blob)?
+        cps.push(dcp)
+    }
+    if r.pos != r.data.len() { fail Corrupt {} }
+    PortableBundle {
+        source_profile_id: src_id,
+        exported_ms,
+        no_proxy,
+        profile: prof,
+        checkpoints: cps,
+    }
+}
+
+/// Seals a profile and optional durable checkpoints into an authenticated AES-256-GCM
+/// `.marrowprofile` bundle encrypted under a fresh PBKDF2-HMAC-SHA256 derived key.
+pub fn seal_portable_bundle(
+    prof: Profile, cps: Vec<DurableCheckpoint>, passphrase: str, exported_ms: i64, no_proxy: bool,
+) -> Vec<u8> needs { Sys } fails { PortableError } {
+    if passphrase.len() < MIN_BUNDLE_PASSPHRASE { fail .WeakPassphrase }
+    let salt: Vec<u8> = Vec.filled(16, 0)
+    if Sys.random(mut salt) != 0 { fail .CryptoFailed("random salt generation failed") }
+    let key: Vec<u8> = Vec.filled(32, 0)
+    if Sys.pbkdf2_sha256(std.bytes.of_str(passphrase), salt, BUNDLE_DEFAULT_ITERATIONS, mut key) != 0 {
+        fail .CryptoFailed("PBKDF2 key derivation failed")
+    }
+    let flags: u8 = (if !cps.is_empty() { BUNDLE_FLAG_CHECKPOINTS } else { 0 }) | (if no_proxy { BUNDLE_FLAG_NO_PROXY } else { 0 })
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BUNDLE_HEADER_LEN)
+    hdr.push_bytes([0x4D, 0x52, 0x57, 0x50, 0x52, 0x4F, 0x46, 0x00])
+    hdr.push_u16_le(BUNDLE_FORMAT_VER)
+    hdr.push_byte(BUNDLE_KDF_PBKDF2_SHA256)
+    hdr.push_byte(flags)
+    hdr.push_u32_le(BUNDLE_DEFAULT_ITERATIONS)
+    hdr.push_bytes(salt)
+    let hdr_vec: Vec<u8> = std.bytes.Bytes.into_vec(move hdr)
+
+    let plain: Vec<u8> = encode_portable_payload(prof, cps, exported_ms, no_proxy)
+    let sealed: Vec<u8> = Vec.filled(plain.len() + 28, 0)
+    let wrote: i64 = Sys.seal(key, hdr_vec, plain, mut sealed)
+    if wrote < 0 || wrote.to_u64() != sealed.len() {
+        fail .CryptoFailed("AES-256-GCM sealing failed")
+    }
+    let out: Vec<u8> = Vec.with_capacity(hdr_vec.len() + sealed.len())
+    out.append_copy(hdr_vec)
+    out.append_copy(sealed)
+    out
+}
+
+/// Verifies header magic/version/KDF, derives the bundle key via PBKDF2-HMAC-SHA256,
+/// checks the AES-256-GCM authentication tag over header AAD + ciphertext, and decodes the bundle.
+/// Fails closed on wrong passphrase or ANY 1-bit tamper anywhere in the bundle.
+pub fn open_portable_bundle(data: Vec<u8>, passphrase: str) -> PortableBundle needs { Sys } fails { PortableError } {
+    if passphrase.len() < MIN_BUNDLE_PASSPHRASE { fail .WeakPassphrase }
+    if data.len() < BUNDLE_HEADER_LEN + 28 { fail .InvalidFormat("bundle is truncated") }
+    if data.len() > MAX_PORTABLE_BUNDLE_BYTES { fail .InvalidFormat("bundle exceeds maximum size limit") }
+    let magic: Vec<u8> = [0x4D, 0x52, 0x57, 0x50, 0x52, 0x4F, 0x46, 0x00]
+    for i in 0..8u64 {
+        if data[i] != magic[i] { fail .InvalidFormat("invalid .marrowprofile magic header") }
+    }
+    let ver: u16 = data[8].to_u16() | (data[9].to_u16() << 8)
+    if ver != BUNDLE_FORMAT_VER { fail .InvalidFormat("unsupported .marrowprofile format version $ver") }
+    let kdf_id: u8 = data[10]
+    if kdf_id != BUNDLE_KDF_PBKDF2_SHA256 { fail .InvalidFormat("unsupported KDF algorithm $kdf_id") }
+    let flags: u8 = data[11]
+    if (flags & (0xFF ^ (BUNDLE_FLAG_CHECKPOINTS | BUNDLE_FLAG_NO_PROXY))) != 0 {
+        fail .InvalidFormat("unsupported bundle flags")
+    }
+    let iters: u32 = data[12].to_u32() | (data[13].to_u32() << 8) | (data[14].to_u32() << 16) | (data[15].to_u32() << 24)
+    if iters < BUNDLE_MIN_ITERATIONS || iters > BUNDLE_MAX_ITERATIONS {
+        fail .InvalidFormat("invalid PBKDF2 iteration count $iters")
+    }
+    let hdr: Vec<u8> = data.slice(0, BUNDLE_HEADER_LEN)
+    let salt: Vec<u8> = data.slice(16, BUNDLE_HEADER_LEN)
+    let sealed: Vec<u8> = data.slice(BUNDLE_HEADER_LEN, data.len())
+    let key: Vec<u8> = Vec.filled(32, 0)
+    if Sys.pbkdf2_sha256(std.bytes.of_str(passphrase), salt, iters, mut key) != 0 {
+        fail .CryptoFailed("PBKDF2 key derivation failed")
+    }
+    let plain: Vec<u8> = Vec.filled(sealed.len() - 28, 0)
+    let opened: i64 = Sys.open(key, hdr, sealed, mut plain)
+    if opened < 0 || opened.to_u64() != plain.len() {
+        fail .AuthFailed
+    }
+    let no_proxy: bool = (flags & BUNDLE_FLAG_NO_PROXY) != 0
+    decode_portable_payload(move plain, no_proxy) catch { _ => fail .InvalidFormat("corrupt profile payload") }
+}
+
+/// Formats a portable error without ever echoing passphrases or secrets.
+pub fn portable_error_text(e: PortableError) -> str {
+    match e {
+        .WeakPassphrase => "bundle passphrase must be at least 16 characters",
+        .InvalidFormat(m) => "invalid portable profile bundle: $m",
+        .AuthFailed => "bundle authentication failed: wrong passphrase or tampered/corrupted bundle",
+        .CryptoFailed(m) => "bundle crypto error: $m",
+    }
+}
+
+priv fn contains_subbytes(hay: Vec<u8>, needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.is_empty() || nb.len() > hay.len() { return false }
+    let limit: u64 = hay.len() - nb.len() + 1
+    for i in 0..limit {
+        let hit: bool = true
+        for j in 0..nb.len() {
+            if hay[i + j] != nb[j] { hit = false; break }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+test "portable bundle AES-256-GCM round-trip, zero plaintext, tamper & wrong passphrase fail closed" {
+    provide { Sys } {
+        let p: Profile = Profile.new(1)
+        p.proxy_uri = "socks5h://alice:proxy_secret_77@proxy.internal:1080"
+        p.accept_language = "fr-FR,fr;q=0.9"
+        p.timezone = "Europe/Paris"
+        p.viewport_w = 1440
+        p.viewport_h = 900
+        p.last_url = "https://portal.example.test/dashboard?tok=url_secret_99"
+        p.jar.store(Cookie {
+            name: "session_id", value: "cookie_secret_alpha_987", domain: "portal.example.test",
+            path: "/", expires: .Some(2_000_000_000), created: 100, host_only: true,
+            secure: true, http_only: true, same_site: .Lax,
+        }, 100)
+        p.local_storage.push(StorageItem { origin: "https://portal.example.test", key: "jwt", value: "ls_secret_jwt_456" })
+        p.session_storage.push(StorageItem { origin: "https://portal.example.test", key: "tab_tok", value: "ss_secret_tab_321" })
+        p.idb_storage.push(StorageItem { origin: "https://portal.example.test", key: "app_db", value: "{\"secret\":\"idb_secret_654\"}" })
+
+        let cp: DurableCheckpoint = DurableCheckpoint {
+            cp_id: "dcp_portable_01",
+            profile_id: 1,
+            label: "logged-in",
+            url: "https://portal.example.test/dashboard",
+            title: "Dashboard",
+            status: 200,
+            content_type: "text/html",
+            proxy_uri: p.proxy_uri.clone(),
+            accept_language: p.accept_language.clone(),
+            timezone: p.timezone.clone(),
+            viewport_w: 1440,
+            viewport_h: 900,
+            jar: Jar { cookies: p.jar.cookies.clone() },
+            local_storage: p.local_storage.clone(),
+            session_storage: p.session_storage.clone(),
+            idb_storage: p.idb_storage.clone(),
+            html: "<html><body>cp_html_secret_111</body></html>",
+            created_ms: 1_700_000_000_000,
+        }
+
+        // Weak passphrase rejected.
+        assert (try seal_portable_bundle(p, [cp.clone()], "short", 1234, false)).is_err()
+
+        let pass: str = "portable-bundle-passphrase-12345"
+        let bundle: Vec<u8> = seal_portable_bundle(p, [cp.clone()], pass, 1_700_000_100_000, false)?
+
+        // Zero plaintext secrets anywhere in ciphertext bundle!
+        for secret in [
+            "proxy_secret_77", "cookie_secret_alpha_987", "ls_secret_jwt_456",
+            "ss_secret_tab_321", "idb_secret_654", "cp_html_secret_111", "url_secret_99",
+            "portal.example.test", "portable-bundle-passphrase-12345",
+        ] {
+            assert !contains_subbytes(bundle, secret)
+        }
+
+        // Valid passphrase opens cleanly with full state fidelity.
+        let opened: PortableBundle = open_portable_bundle(bundle.clone(), pass)?
+        assert opened.source_profile_id == 1
+        assert !opened.no_proxy
+        assert opened.profile.proxy_uri == p.proxy_uri
+        assert opened.profile.accept_language == "fr-FR,fr;q=0.9"
+        assert opened.profile.timezone == "Europe/Paris"
+        assert opened.profile.viewport_w == 1440 && opened.profile.viewport_h == 900
+        assert opened.profile.jar.cookies.len() == 1
+        assert opened.profile.jar.cookies[0].value == "cookie_secret_alpha_987"
+        assert opened.profile.jar.cookies[0].http_only && (opened.profile.jar.cookies[0].same_site is .Lax)
+        assert opened.profile.local_storage.len() == 1 && opened.profile.local_storage[0].value == "ls_secret_jwt_456"
+        assert opened.profile.session_storage.len() == 1 && opened.profile.session_storage[0].value == "ss_secret_tab_321"
+        assert opened.profile.idb_storage.len() == 1 && opened.profile.idb_storage[0].value.contains("idb_secret_654")
+        assert opened.checkpoints.len() == 1 && opened.checkpoints[0].cp_id == "dcp_portable_01"
+        assert opened.checkpoints[0].html.contains("cp_html_secret_111")
+
+        // Wrong passphrase fails closed.
+        assert (try open_portable_bundle(bundle.clone(), "wrong-portable-bundle-passphrase")).is_err()
+
+        // 1-bit tamper in header AAD (flags/salt), nonce, ciphertext body, and GCM tag ALL fail closed!
+        for pos in [11u64, 20u64, 34u64, 50u64, bundle.len() - 1] {
+            let tampered: Vec<u8> = bundle.clone()
+            tampered[pos] = tampered[pos] ^ 0x01
+            assert (try open_portable_bundle(tampered, pass)).is_err()
+        }
+
+        // --no-proxy strips proxy credentials from both profile and checkpoints.
+        let no_proxy_b: Vec<u8> = seal_portable_bundle(p, [cp], pass, 1_700_000_200_000, true)?
+        let np_open: PortableBundle = open_portable_bundle(no_proxy_b, pass)?
+        assert np_open.no_proxy
+        assert np_open.profile.proxy_uri.is_empty()
+        assert np_open.checkpoints.len() == 1 && np_open.checkpoints[0].proxy_uri.is_empty()
+    }
+}
+
+test "cross-vault portable re-encryption with completely different master keys" {
+    provide { std.sys.Host, Sys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("marrow-portable")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let va_path: str = "${dir.path()}/vault_a.db"
+        let vb_path: str = "${dir.path()}/vault_b.db"
+        let va: Vault = Vault.open(va_path, "pod-a-distinct-master-key-0001")?
+        let pid_a: u64 = va.create_one("http://u:p@proxy.local:8080", 1280, 720, 1000)?
+        let pa: Profile = va.load(pid_a)?
+        pa.last_url = "https://app.test/home"
+        pa.jar.store(Cookie {
+            name: "auth", value: "vault_a_cookie_val", domain: "app.test", path: "/",
+            expires: .Some(2_000_000_000), created: 1000, host_only: true,
+            secure: true, http_only: true, same_site: .Strict,
+        }, 1000)
+        pa.local_storage.push(StorageItem { origin: "https://app.test", key: "k", value: "ls_val_a" })
+        pa.session_storage.push(StorageItem { origin: "https://app.test", key: "sk", value: "ss_val_a" })
+        pa.idb_storage.push(StorageItem { origin: "https://app.test", key: "db1", value: "idb_val_a" })
+        va.save(pa, 1001)?
+        let cp_a: DurableCheckpoint = DurableCheckpoint {
+            cp_id: "dcp_cross_1", profile_id: pid_a, label: "snapA", url: "https://app.test/home",
+            title: "Home", status: 200, content_type: "text/html", proxy_uri: pa.proxy_uri.clone(),
+            accept_language: pa.accept_language.clone(), timezone: pa.timezone.clone(),
+            viewport_w: 1280, viewport_h: 720, jar: Jar { cookies: pa.jar.cookies.clone() },
+            local_storage: pa.local_storage.clone(), session_storage: pa.session_storage.clone(),
+            idb_storage: pa.idb_storage.clone(), html: "<h1>Pod A</h1>", created_ms: 1002000,
+        }
+        let _ = va.save_durable_cp(cp_a, 1)?
+
+        let loaded_a: Profile = va.load(pid_a)?
+        let cps_a: Vec<DurableCheckpoint> = va.load_all_durable_cps(pid_a)?
+        let bundle: Vec<u8> = seal_portable_bundle(loaded_a, cps_a, "bundle-transfer-passphrase-999", 1003000, true)?
+        Vault.close(move va)
+
+        // Import into Vault B with a COMPLETELY DIFFERENT master key!
+        let vb: Vault = Vault.open(vb_path, "pod-b-completely-different-key-9999")?
+        let dec: PortableBundle = open_portable_bundle(bundle, "bundle-transfer-passphrase-999")?
+        let (pid_b, created, overwritten, cp_ids) = vb.import_profile(.Some(2), false, dec.profile, dec.checkpoints, 2000, 1)?
+        assert pid_b == 2 && created && !overwritten
+        assert cp_ids.len() == 1 && cp_ids[0] == "dcp_cross_1"
+
+        // Second import to p2 with overwrite=false MUST fail closed.
+        let dec2: PortableBundle = open_portable_bundle(
+            seal_portable_bundle(vb.load(2)?, [], "bundle-transfer-passphrase-999", 2001000, false)?,
+            "bundle-transfer-passphrase-999",
+        )?
+        assert (try vb.import_profile(.Some(2), false, dec2.profile, dec2.checkpoints, 2002, 2)).is_err()
+
+        // Verify re-encrypted state in Vault B.
+        let pb: Profile = vb.load(2)?
+        assert pb.proxy_uri.is_empty()
+        assert pb.jar.cookies.len() == 1 && pb.jar.cookies[0].value == "vault_a_cookie_val"
+        assert pb.local_storage.len() == 1 && pb.local_storage[0].value == "ls_val_a"
+        assert pb.session_storage.len() == 1 && pb.session_storage[0].value == "ss_val_a"
+        assert pb.idb_storage.len() == 1 && pb.idb_storage[0].value == "idb_val_a"
+        let .Some(got_cp) = vb.load_durable_cp("dcp_cross_1")? else { assert false; return }
+        assert got_cp.profile_id == 2 && got_cp.html == "<h1>Pod A</h1>"
+        Vault.close(move vb)
+    }
+}

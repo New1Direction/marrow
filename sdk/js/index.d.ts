@@ -18,6 +18,7 @@ export declare const ERROR_CODES: Readonly<{
   POLICY_BLOCKED: -32016;
   APPROVAL_REQUIRED: -32017;
   PROFILE_LEASED: -32018;
+  UNAUTHORIZED: -32019;
   TIER3_ERROR: -32020;
   AUTH_MINT_TIMEOUT: -32022;
   CANCELLED: -32800;
@@ -43,6 +44,26 @@ export interface LeaseScopedOptions extends CallOptions {
 export interface CreateMarrowOptions {
   /** Path to an existing or managed `marrowd` Unix socket (defaults to `MARROW_SOCKET` or `/tmp/marrowd.sock`). */
   socket?: string;
+  /** Remote authenticated TLS `marrowd` endpoint (`HOST:PORT`, `[IPv6]:PORT`, or `tls://HOST:PORT`; defaults to `MARROW_REMOTE`). */
+  remote?: string;
+  /** Path or PEM string/Buffer for the trusted TLS CA certificate (`MARROW_TLS_CA`). */
+  tlsCa?: string | Buffer;
+  tls_ca?: string | Buffer;
+  /** Optional path or PEM string/Buffer for mTLS client certificate (`MARROW_TLS_CLIENT_CERT`). */
+  tlsClientCert?: string | Buffer;
+  tls_client_cert?: string | Buffer;
+  /** Optional path or PEM string/Buffer for mTLS client private key (`MARROW_TLS_CLIENT_KEY`). */
+  tlsClientKey?: string | Buffer;
+  tls_client_key?: string | Buffer;
+  /** Optional explicit TLS SNI servername override. */
+  tlsServername?: string;
+  tls_servername?: string;
+  /** Bearer authentication token for remote TLS RPC (`MARROW_AUTH_TOKEN`). Never logged. */
+  authToken?: string;
+  auth_token?: string;
+  /** File path (mode 0600) holding the Bearer authentication token (`MARROW_AUTH_TOKEN_FILE`). */
+  authTokenFile?: string;
+  auth_token_file?: string;
   /** `true` always spawns a managed `marrowd`; `false` never spawns; `'if-missing'` spawns when `socket` is unreachable; default auto-spawns if default socket is unreachable. */
   spawn?: boolean | 'auto' | 'if-missing';
   /** Alias for `spawn: true`. */
@@ -91,6 +112,31 @@ export interface CreateProfilesResult {
   count: number;
   profiles?: string[];
   [key: string]: unknown;
+}
+
+export interface ProfileExportOptions extends LeaseScopedOptions {
+  out?: string;
+  path?: string;
+  passphrase?: string;
+  passphraseEnv?: string;
+  passphrase_env?: string;
+  includeCheckpoints?: boolean;
+  include_checkpoints?: boolean;
+  noProxy?: boolean;
+  no_proxy?: boolean;
+}
+
+export interface ProfileImportOptions extends LeaseScopedOptions {
+  path?: string;
+  file?: string;
+  bundleB64?: string;
+  bundle_b64?: string;
+  as?: string | number;
+  profile?: string | number;
+  passphrase?: string;
+  passphraseEnv?: string;
+  passphrase_env?: string;
+  overwrite?: boolean;
 }
 
 export interface ProfileInfo {
@@ -463,6 +509,7 @@ export declare class MarrowError extends Error {
   readonly isPolicyBlocked: boolean;
   readonly isApprovalRequired: boolean;
   readonly isProfileLeased: boolean;
+  readonly isUnauthorized: boolean;
   constructor(code: number, message: string, data?: unknown, method?: string);
 }
 
@@ -506,6 +553,7 @@ export declare class MarrowSession {
   html(opts?: LeaseScopedOptions): Promise<{ html: string }>;
   evict(opts?: LeaseScopedOptions & { effects?: boolean; idempotencyKey?: string; idempotency_key?: string }): Promise<Record<string, unknown>>;
   profileInfo(opts?: CallOptions): Promise<ProfileInfo>;
+  exportProfile(opts?: ProfileExportOptions): Promise<Record<string, unknown>>;
   policySet(policy: SessionPolicy, opts?: LeaseScopedOptions): Promise<Record<string, unknown>>;
   policyGet(opts?: LeaseScopedOptions): Promise<Record<string, unknown>>;
   policyClear(opts?: LeaseScopedOptions): Promise<Record<string, unknown>>;
@@ -530,6 +578,7 @@ export declare class MarrowLeaseSession extends MarrowSession {
 export declare class MarrowClient {
   readonly connected: boolean;
   readonly managed: boolean;
+  readonly isRemote: boolean;
   readonly socketPath: string;
   readonly socketConnectCount: number;
   readonly managedPid: number | null;
@@ -539,6 +588,8 @@ export declare class MarrowClient {
   call<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, opts?: CallOptions): Promise<T>;
   createProfiles(count?: number, opts?: CreateProfilesOptions): Promise<CreateProfilesResult>;
   getProfile(profile: string | number, opts?: CallOptions): Promise<ProfileInfo>;
+  exportProfile(profile: string | number, opts?: ProfileExportOptions): Promise<Record<string, unknown>>;
+  importProfile(fileOrOpts: string | ProfileImportOptions, opts?: ProfileImportOptions): Promise<Record<string, unknown>>;
   stats(opts?: CallOptions): Promise<StatsResult>;
   doctor(opts?: DoctorOptions): Promise<DoctorResult>;
   session(profile: string | number, opts?: { leaseToken?: string; lease_token?: string }): MarrowSession;
