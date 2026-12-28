@@ -1,0 +1,236 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate installer, docs, hygiene & connectors
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate shell scripts syntax & shellcheck
+        run: |
+          bash -n docs/install.sh
+          shellcheck docs/install.sh
+          for f in tools/*.sh; do
+            if head -n 1 "$f" | grep -q bash; then
+              bash -n "$f"
+            else
+              sh -n "$f"
+            fi
+          done
+
+      - name: Test docs/install.sh help, dry-run & fail-closed SHA-256 verification
+        run: |
+          bash docs/install.sh --help >/dev/null
+          bash docs/install.sh --dry-run
+          node - <<'NODE'
+          const http = require('http');
+          const fs = require('fs');
+          const os = require('os');
+          const path = require('path');
+          const crypto = require('crypto');
+          const { execFileSync, spawn } = require('child_process');
+
+          const runAsync = (cmd, args, env) => new Promise(resolve => {
+            const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+            let stdout = '', stderr = '';
+            p.stdout.setEncoding('utf8'); p.stdout.on('data', d => { stdout += d; });
+            p.stderr.setEncoding('utf8'); p.stderr.on('data', d => { stderr += d; });
+            p.on('exit', status => resolve({ status, stdout, stderr }));
+          });
+
+          const archRaw = os.arch();
+          const arch = archRaw === 'x64' ? 'x86_64' : archRaw === 'arm64' ? 'aarch64' : archRaw;
+          const tarballName = `marrow-linux-${arch}.tar.gz`;
+          const work = fs.mkdtempSync(path.join(os.tmpdir(), 'marrow-ci-inst-'));
+          const stage = path.join(work, 'stage');
+          const serveDir = path.join(work, 'serve');
+          const goodInstall = path.join(work, 'good-bin');
+          const badInstall = path.join(work, 'bad-bin');
+          fs.mkdirSync(stage, { recursive: true });
+          fs.mkdirSync(serveDir, { recursive: true });
+
+          fs.writeFileSync(path.join(stage, 'marrow'), '#!/usr/bin/env bash\necho \'{"ok":true,"version":"0.1.0"}\'\n', { mode: 0o755 });
+          fs.writeFileSync(path.join(stage, 'marrowd'), '#!/usr/bin/env bash\necho "marrowd stub"\n', { mode: 0o755 });
+          const tarPath = path.join(serveDir, tarballName);
+          execFileSync('tar', ['-czf', tarPath, '-C', stage, 'marrow', 'marrowd']);
+          const digest = crypto.createHash('sha256').update(fs.readFileSync(tarPath)).digest('hex');
+          fs.writeFileSync(path.join(serveDir, 'SHA256SUMS'), `${digest}  ${tarballName}\n`);
+
+          const srv = http.createServer((req, res) => {
+            const name = path.basename(req.url || '/');
+            const fp = path.join(serveDir, name);
+            if (!fs.existsSync(fp)) { res.writeHead(404); res.end('not found'); return; }
+            res.writeHead(200);
+            fs.createReadStream(fp).pipe(res);
+          });
+          srv.listen(0, '127.0.0.1', async () => {
+            try {
+              const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+              const okRun = await runAsync('bash', ['docs/install.sh'], {
+                ...process.env, MARROW_BASE_URL: baseUrl, MARROW_INSTALL_DIR: goodInstall,
+              });
+              if (okRun.status !== 0) {
+                throw new Error(`valid install failed (${okRun.status}): ${okRun.stderr}`);
+              }
+              const parsed = JSON.parse(okRun.stdout.trim());
+              if (!parsed.ok) throw new Error('expected ok:true from installed stub doctor');
+              for (const bin of ['marrow', 'marrowd']) {
+                const st = fs.statSync(path.join(goodInstall, bin));
+                if ((st.mode & 0o777) !== 0o755) throw new Error(`expected 0755 on ${bin}`);
+              }
+
+              // Tamper tarball without updating SHA256SUMS -> must fail closed and install nothing.
+              const bytes = fs.readFileSync(tarPath);
+              bytes[bytes.length - 1] ^= 0xff;
+              fs.writeFileSync(tarPath, bytes);
+              const badRun = await runAsync('bash', ['docs/install.sh'], {
+                ...process.env, MARROW_BASE_URL: baseUrl, MARROW_INSTALL_DIR: badInstall,
+              });
+              if (badRun.status === 0) throw new Error('tampered tarball unexpectedly succeeded');
+              if (fs.existsSync(path.join(badInstall, 'marrow')) || fs.existsSync(path.join(badInstall, 'marrowd'))) {
+                throw new Error('tampered install wrote binaries despite checksum mismatch');
+              }
+              console.log('install.sh CI verification passed (valid + fail-closed tamper)');
+            } catch (err) {
+              console.error(err);
+              process.exitCode = 1;
+            } finally {
+              srv.close();
+              fs.rmSync(work, { recursive: true, force: true });
+            }
+          });
+          NODE
+
+      - name: Check public hygiene (zero leaked local paths or private keys)
+        run: |
+          node - <<'NODE'
+          const { execFileSync } = require('child_process');
+          const fs = require('fs');
+          const files = execFileSync('git', ['ls-files'], { encoding: 'utf8' })
+            .split('\n')
+            .filter(Boolean);
+          const forbidden = [
+            new RegExp('/' + 'Users/', 'i'),
+            new RegExp('/' + 'home/', 'i'),
+            new RegExp('BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY'),
+          ];
+          const hits = [];
+          for (const f of files) {
+            if (!fs.existsSync(f)) continue;
+            const buf = fs.readFileSync(f);
+            if (buf.includes(0)) continue; // skip binaries
+            const text = buf.toString('utf8');
+            const lines = text.split('\n');
+            for (let i = 0; i < lines.length; i++) {
+              for (const rx of forbidden) {
+                if (rx.test(lines[i])) hits.push(`${f}:${i + 1}: matched ${rx}`);
+              }
+            }
+          }
+          if (hits.length > 0) {
+            console.error('Hygiene violations:\n' + hits.join('\n'));
+            process.exit(1);
+          }
+          console.log(`Hygiene check passed across ${files.length} tracked files.`);
+          NODE
+
+      - name: Validate Markdown links & agent docs
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const required = [
+            'README.md',
+            'SECURITY.md',
+            'docs/install.sh',
+            'docs/llms.txt',
+            'docs/llms-full.txt',
+            'docs/wasm.md',
+            'skills/marrow/SKILL.md',
+            'connectors/README.md',
+          ];
+          for (const f of required) {
+            if (!fs.existsSync(f) || fs.statSync(f).size === 0) {
+              throw new Error(`Missing or empty required file: ${f}`);
+            }
+          }
+          const mdFiles = [
+            'README.md',
+            'SECURITY.md',
+            'docs/wasm.md',
+            'docs/llms.txt',
+            'docs/llms-full.txt',
+            'skills/marrow/SKILL.md',
+            'connectors/README.md',
+            'connectors/recodeing/README.md',
+          ].filter(f => fs.existsSync(f));
+          const broken = [];
+          const linkRx = /\[[^\]]+\]\(([^)]+)\)/g;
+          for (const f of mdFiles) {
+            const text = fs.readFileSync(f, 'utf8');
+            let m;
+            while ((m = linkRx.exec(text)) !== null) {
+              const target = m[1].trim().split('#')[0];
+              if (!target || /^(https?:|mailto:|#)/.test(target)) continue;
+              const resolved = path.resolve(path.dirname(f), target);
+              if (!fs.existsSync(resolved)) broken.push(`${f} -> ${m[1]}`);
+            }
+          }
+          if (broken.length > 0) {
+            console.error('Broken relative Markdown links:\n' + broken.join('\n'));
+            process.exit(1);
+          }
+          console.log(`Markdown link check passed across ${mdFiles.length} docs.`);
+          NODE
+
+      - name: Validate connectors package JSON, manifest & JS syntax
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const { execFileSync } = require('child_process');
+          const pkg = JSON.parse(fs.readFileSync('connectors/package.json', 'utf8'));
+          if (pkg.name !== '@marrow/connectors') throw new Error('unexpected connectors package name');
+          const manifest = JSON.parse(fs.readFileSync('connectors/recodeing/manifest.json', 'utf8'));
+          if (manifest.schema_version !== 'marrow.recodeing.connector/v1') throw new Error('unexpected manifest schema');
+          if (!Array.isArray(manifest.tools) || manifest.tools.length < 21) throw new Error('manifest tools missing');
+          for (const t of manifest.tools) {
+            if (!t.name || !t.daemon_method || !t.safety) throw new Error(`malformed tool: ${t.name}`);
+          }
+          const jsFiles = [
+            'connectors/shared/index.mjs',
+            'connectors/playwright/index.mjs',
+            'connectors/puppeteer/index.mjs',
+          ];
+          for (const jf of jsFiles) {
+            execFileSync('node', ['--check', jf], { stdio: 'inherit' });
+          }
+          for (const jf of fs.readdirSync('tools/judge').filter(f => f.endsWith('.js'))) {
+            execFileSync('node', ['--check', `tools/judge/${jf}`], { stdio: 'inherit' });
+          }
+          const packOut = execFileSync('npm', ['pack', '--dry-run', '--json'], { cwd: 'connectors', encoding: 'utf8' });
+          const packed = JSON.parse(packOut);
+          if (!Array.isArray(packed) || packed.length !== 1 || !packed[0].files.length) {
+            throw new Error('connectors npm pack dry-run failed');
+          }
+          console.log(`Connectors validation passed (${manifest.tools.length} tools, ${packed[0].files.length} packed files).`);
+          NODE

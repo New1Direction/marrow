@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <openssl/aead.h>
@@ -225,6 +226,34 @@ int32_t mw_file_mode(const uint8_t *path, size_t n) {
     int rc = stat(s, &sb) == 0 ? (int32_t)(sb.st_mode & 07777) : -errno;
     free(s);
     return rc;
+}
+
+int64_t mw_file_size(const uint8_t *path, size_t n) {
+    struct stat sb;
+    char *s = dup_path(path, n);
+    if (s == NULL) return -EINVAL;
+    int64_t rc = stat(s, &sb) == 0 ? (int64_t)sb.st_size : -(int64_t)errno;
+    free(s);
+    return rc;
+}
+
+int32_t mw_file_executable(const uint8_t *path, size_t n) {
+    struct stat sb;
+    char *s = dup_path(path, n);
+    if (s == NULL) return 0;
+    int32_t ok = (stat(s, &sb) == 0 && S_ISREG(sb.st_mode) && access(s, X_OK) == 0) ? 1 : 0;
+    free(s);
+    return ok;
+}
+
+size_t mw_uname_arch(uint8_t *out, size_t cap) {
+    if (out == NULL || cap == 0) return 0;
+    struct utsname u;
+    const char *m = (uname(&u) == 0 && u.machine[0] != '\0') ? u.machine : "unknown";
+    size_t n = strlen(m);
+    if (n > cap) n = cap;
+    memcpy(out, m, n);
+    return n;
 }
 
 int64_t mw_rss_bytes(void) {

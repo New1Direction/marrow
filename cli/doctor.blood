@@ -1,0 +1,460 @@
+/// `marrow doctor`: strictly read-only environment & daemon self-diagnostics.
+/// Never creates, modifies, or chmods files, never launches browsers, and never leaks secrets
+/// (master key, CDP tokens, cookies, or proxy credentials).
+namespace marrow.cli
+
+pub const MARROW_VERSION: str = "0.1.0"
+
+const DOCTOR_USAGE: str = """
+    usage: marrow [--socket PATH] doctor [--json] [--human] [--strict]
+                  [--socket PATH] [--vault PATH] [--cdp-file PATH]
+
+    Read-only self-diagnostic probe. Prints structured JSON by default (or a concise
+    human summary with --human). Exits 0 on default probes so agents can inspect setup
+    before starting marrowd; pass --strict to exit 1 when not healthy.
+    """
+
+/// Checks whether a POSIX file mode restricts access to owner read/write only (`0600`, no group/other/exec/special bits).
+pub fn is_mode_private(mode: i32) -> bool {
+    mode >= 0 && (mode & 0o7177) == 0 && (mode & 0o600) != 0
+}
+
+/// Formats bytes as decimal MiB with 2 decimal places using exact integer arithmetic.
+pub fn format_mb_2dp(bytes: u64) -> str {
+    let hundredths: u64 = (bytes * 100 + 524_288) / 1_048_576
+    let whole: u64 = hundredths / 100
+    let frac: u64 = hundredths % 100
+    let pad: str = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac"
+}
+
+/// Formats milliseconds as decimal seconds with 2 decimal places using exact integer arithmetic.
+pub fn format_sec_2dp(ms: u64) -> str {
+    let hundredths: u64 = (ms + 5) / 10
+    let whole: u64 = hundredths / 100
+    let frac: u64 = hundredths % 100
+    let pad: str = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac"
+}
+
+/// Strips userinfo, path tokens, query params, and fragments from a configured CDP URL so
+/// `marrow doctor` can report scheme://host[:port] without ever leaking embedded CDP tokens.
+pub fn redact_cdp_env_url(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let .Some(sc) = (try s.find("://")).ok() else { return "[configured]" }
+    let scheme: str = marrow.vault.ascii_lower(s[0..sc])
+    if scheme != "ws" && scheme != "wss" && scheme != "http" && scheme != "https" {
+        return "[configured]"
+    }
+    let after: str = s[sc + 3..].clone()
+    let host_end: u64 = after.len()
+    if (try after.find("/")).ok() is .Some(p) { if p < host_end { host_end = p } }
+    if (try after.find("?")).ok() is .Some(p) { if p < host_end { host_end = p } }
+    if (try after.find("#")).ok() is .Some(p) { if p < host_end { host_end = p } }
+    let auth: str = after[0..host_end].clone()
+    // Drop any `user:pass@` userinfo segment.
+    let host_port: str = if (try auth.find("@")).ok() is .Some(at) {
+        auth[at + 1..].clone()
+    } else {
+        auth
+    }
+    if host_port.is_empty() { return "[configured]" }
+    let has_extra: bool = host_end < after.len()
+    if has_extra { "$scheme://$host_port/[redacted]" } else { "$scheme://$host_port" }
+}
+
+pub struct DoctorReport {
+    pub ok: bool
+    pub version: str
+    pub platform: str
+    pub socket_path: str
+    pub socket_exists: bool
+    pub socket_mode_ok: bool
+    pub daemon_reachable: bool
+    pub daemon_rss_mb: Option<str>
+    pub daemon_uptime_s: Option<str>
+    pub vault_path: str
+    pub vault_exists: bool
+    pub vault_mode_ok: bool
+    pub vault_size_bytes: u64
+    pub master_key_set: bool
+    pub cdp_path: str
+    pub cdp_exists: bool
+    pub cdp_mode_ok: bool
+    pub tier3_bin: Option<str>
+    pub tier3_cdp: Option<str>
+    pub detected_bins: Vec<str>
+    pub wasm_disabled_env: bool
+    pub mcp_profile_env: Option<str>
+    pub hints: Vec<str>
+}
+
+pub fn DoctorReport.to_json(r: DoctorReport) -> str {
+    let rss_j: str = match r.daemon_rss_mb { .Some(s) => s.clone(), .None => "null" }
+    let up_j: str = match r.daemon_uptime_s { .Some(s) => s.clone(), .None => "null" }
+    let bin_j: str = match r.tier3_bin { .Some(s) => cquote(s), .None => "null" }
+    let cdp_j: str = match r.tier3_cdp { .Some(s) => cquote(s), .None => "null" }
+    let prof_j: str = match r.mcp_profile_env { .Some(s) => cquote(s), .None => "null" }
+    let bins_rows: Vec<str> = r.detected_bins.map { b => cquote(b) }
+    let hint_rows: Vec<str> = r.hints.map { h => cquote(h) }
+    let out: str = "{\"ok\":${r.ok},\"version\":${cquote(r.version)},\"platform\":${cquote(r.platform)},"
+    out.push("\"socket\":{\"path\":${cquote(r.socket_path)},\"exists\":${r.socket_exists},\"mode_ok\":${r.socket_mode_ok},\"daemon_reachable\":${r.daemon_reachable},\"daemon_rss_mb\":$rss_j,\"daemon_uptime_s\":$up_j},")
+    out.push("\"vault\":{\"path\":${cquote(r.vault_path)},\"exists\":${r.vault_exists},\"mode_ok\":${r.vault_mode_ok},\"size_bytes\":${r.vault_size_bytes}},")
+    out.push("\"master_key_set\":${r.master_key_set},")
+    out.push("\"cdp_file\":{\"path\":${cquote(r.cdp_path)},\"exists\":${r.cdp_exists},\"mode_ok\":${r.cdp_mode_ok}},")
+    out.push("\"tier3\":{\"configured_bin\":$bin_j,\"configured_cdp\":$cdp_j,\"detected_bins\":[${std.text.join(bins_rows, ",")}]},")
+    out.push("\"wasm_disabled_env\":${r.wasm_disabled_env},")
+    out.push("\"mcp_profile_env\":$prof_j,")
+    out.push("\"hints\":[${std.text.join(hint_rows, ",")}]}")
+    out
+}
+
+pub fn DoctorReport.to_human(r: DoctorReport) -> str {
+    let status: str = if r.ok { "OK" } else { "NOT READY" }
+    let out: str = "Marrow ${r.version} (${r.platform}) — $status\n"
+    let daemon_s: str = if r.daemon_reachable {
+        let rss: str = r.daemon_rss_mb ?? "?"
+        let up: str = r.daemon_uptime_s ?? "?"
+        "reachable (rss ${rss} MiB, uptime ${up}s)"
+    } else if r.socket_exists {
+        "unreachable (stale socket)"
+    } else {
+        "not running"
+    }
+    out.push("  socket:     ${r.socket_path} [$daemon_s, mode_ok=${r.socket_mode_ok}]\n")
+    let vault_s: str = if r.vault_exists { "${r.vault_size_bytes} bytes, mode_ok=${r.vault_mode_ok}" } else { "not created yet" }
+    out.push("  vault:      ${r.vault_path} [$vault_s]\n")
+    out.push("  master_key: ${if r.master_key_set { "set" } else { "unset" }}\n")
+    let cdp_s: str = if r.cdp_exists { "present, mode_ok=${r.cdp_mode_ok}" } else { "not active" }
+    out.push("  cdp_file:   ${r.cdp_path} [$cdp_s]\n")
+    let t3_bins: str = if r.detected_bins.is_empty() { "none" } else { std.text.join(r.detected_bins, ", ") }
+    out.push("  tier3:      detected=[$t3_bins]\n")
+    out.push("  wasm:       ${if r.wasm_disabled_env { "disabled via MARROW_NO_WASM" } else { "enabled (lazy)" }}\n")
+    out.push("  mcp_profile:${match r.mcp_profile_env { .Some(p) => " $p (env)", .None => " full (default)" }}\n")
+    if !r.hints.is_empty() {
+        out.push("  hints:\n")
+        for h in r.hints { out.push("    - $h\n") }
+    }
+    out
+}
+
+priv fn detect_platform() -> str needs { marrow.vault.Sys } {
+    let buf: Vec<u8> = Vec.filled(64, 0)
+    let n: u64 = marrow.vault.Sys.uname_arch(mut buf)
+    let arch: str = if n > 0 { std.text.from_utf8_lossy(buf.view_of()[0..n]) } else { "unknown" }
+    "linux/$arch"
+}
+
+priv fn probe_daemon_stats(socket: str) -> (bool, Option<str>, Option<str>) needs { marrow.net.Sys } {
+    let rpc_res: Result<Rpc, Fault> = try Rpc.connect(socket)
+    let .Ok(rpc) = rpc_res else { return (false, .None, .None) }
+    let r: Result<str, Fault> = try rpc.call("stats", "{}")
+    rpc.close()
+    let .Ok(raw) = r else { return (false, .None, .None) }
+    let rss_mb: Option<str> = .None
+    let uptime_s: Option<str> = .None
+    if (try std.json.decode_value_bytes(std.bytes.of_str(raw), 64)).ok() is .Some(v) {
+        if v.get_view("rss_bytes") is .Some(rv) {
+            if rv.as_i64() is .Some(rb) {
+                if rb >= 0 { rss_mb = .Some(format_mb_2dp(rb.to_u64())) }
+            }
+        }
+        if v.get_view("uptime_ms") is .Some(uv) {
+            if uv.as_u64() is .Some(um) {
+                uptime_s = .Some(format_sec_2dp(um))
+            }
+        }
+    }
+    (true, rss_mb, uptime_s)
+}
+
+/// Runs a strictly read-only probe of the Marrow environment and optional running daemon.
+pub fn collect_doctor_report(socket_path: str, vault_path: str, cdp_path: str) -> DoctorReport needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys } {
+    let hints: Vec<str> = []
+    let healthy: bool = true
+
+    // 1. Socket & live daemon probe (strictly read-only: stat + stats RPC).
+    let sock_mode: i32 = marrow.vault.Sys.file_mode(std.bytes.of_str(socket_path))
+    let socket_exists: bool = sock_mode >= 0
+    let socket_mode_ok: bool = is_mode_private(sock_mode)
+    let daemon_reachable: bool = false
+    let daemon_rss_mb: Option<str> = .None
+    let daemon_uptime_s: Option<str> = .None
+    if socket_exists {
+        let (reach, rss_m, up_s) = probe_daemon_stats(socket_path)
+        daemon_reachable = reach
+        daemon_rss_mb = rss_m
+        daemon_uptime_s = up_s
+    }
+    if !daemon_reachable {
+        healthy = false
+        if socket_exists {
+            hints.push("socket exists at $socket_path but marrowd is not responding; remove stale socket or start marrowd")
+        } else {
+            hints.push("marrowd is not running at $socket_path; start it with: MARROW_MASTER_KEY=... marrowd --socket $socket_path")
+        }
+    }
+    if socket_exists && !socket_mode_ok {
+        healthy = false
+        hints.push("socket permissions on $socket_path are too permissive; restrict to 0600: chmod 0600 $socket_path")
+    }
+
+    // 2. Vault stat (strictly read-only: never creates or opens SQLite).
+    let vault_mode: i32 = marrow.vault.Sys.file_mode(std.bytes.of_str(vault_path))
+    let vault_exists: bool = vault_mode >= 0
+    let vault_mode_ok: bool = is_mode_private(vault_mode)
+    let vault_size_raw: i64 = if vault_exists { marrow.vault.Sys.file_size(std.bytes.of_str(vault_path)) } else { 0 }
+    let vault_size_bytes: u64 = if vault_size_raw > 0 { vault_size_raw.to_u64() } else { 0 }
+    if vault_exists && !vault_mode_ok {
+        healthy = false
+        hints.push("vault permissions on $vault_path are too permissive; restrict to 0600: chmod 0600 $vault_path")
+    } else if !vault_exists && !daemon_reachable {
+        hints.push("vault not created yet at $vault_path (marrowd creates it with mode 0600 on first start)")
+    }
+
+    // 3. Master key env check (boolean + length check ONLY; never records or emits key value!).
+    let master_key_set: bool = false
+    let master_key_len_ok: bool = false
+    if std.sys.Env.var("MARROW_MASTER_KEY") is .Some(mk) {
+        if !mk.is_empty() {
+            master_key_set = true
+            if mk.len() >= 16 { master_key_len_ok = true }
+        }
+    }
+    if !master_key_set {
+        healthy = false
+        hints.push("MARROW_MASTER_KEY is not set; export MARROW_MASTER_KEY with at least 16 characters before starting marrowd")
+    } else if !master_key_len_ok {
+        healthy = false
+        hints.push("MARROW_MASTER_KEY must be at least 16 characters")
+    }
+
+    // 4. CDP discovery file stat (never reads file contents, so CDP token can never leak!).
+    let cdp_mode: i32 = marrow.vault.Sys.file_mode(std.bytes.of_str(cdp_path))
+    let cdp_exists: bool = cdp_mode >= 0
+    let cdp_mode_ok: bool = is_mode_private(cdp_mode)
+    if cdp_exists && !cdp_mode_ok {
+        healthy = false
+        hints.push("CDP discovery file permissions on $cdp_path are too permissive; restrict to 0600: chmod 0600 $cdp_path")
+    }
+
+    // 5. Tier 3 read-only env & binary detection (stat + access(X_OK) only; never launches any binary!).
+    let tier3_bin: Option<str> = .None
+    if std.sys.Env.var("MARROW_TIER3_BIN") is .Some(tb) {
+        let t: str = tb.trim().clone()
+        if !t.is_empty() {
+            tier3_bin = .Some(redact_secrets(t))
+            if marrow.vault.Sys.file_executable(std.bytes.of_str(t)) == 0 {
+                hints.push("MARROW_TIER3_BIN is set but not an executable regular file")
+            }
+        }
+    }
+    let tier3_cdp: Option<str> = .None
+    if std.sys.Env.var("MARROW_TIER3_CDP") is .Some(tc) {
+        let t: str = tc.trim().clone()
+        if !t.is_empty() {
+            tier3_cdp = .Some(redact_cdp_env_url(t))
+        }
+    }
+    let candidates: Vec<str> = [
+        "/usr/local/bin/chrome-headless-shell",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+    ]
+    let detected_bins: Vec<str> = []
+    for cand in candidates {
+        if marrow.vault.Sys.file_executable(std.bytes.of_str(cand)) != 0 {
+            detected_bins.push(cand.clone())
+        }
+    }
+
+    // 6. Wasm & MCP profile environment checks.
+    let no_wasm_raw: str = marrow.vault.ascii_lower(std.sys.Env.var("MARROW_NO_WASM") ?? "")
+    let wasm_disabled_env: bool = no_wasm_raw == "1" || no_wasm_raw == "true"
+
+    let mcp_profile_env: Option<str> = .None
+    if std.sys.Env.var("MARROW_MCP_PROFILE") is .Some(mp) {
+        let trimmed: str = mp.trim().clone()
+        if !trimmed.is_empty() {
+            let low: str = marrow.vault.ascii_lower(trimmed)
+            mcp_profile_env = .Some(low.clone())
+            if parse_mcp_profile(low).is_none() {
+                healthy = false
+                hints.push("MARROW_MCP_PROFILE='$low' is invalid; expected core, standard, or full")
+            }
+        }
+    }
+
+    DoctorReport {
+        ok: healthy,
+        version: MARROW_VERSION,
+        platform: detect_platform(),
+        socket_path: socket_path.clone(),
+        socket_exists,
+        socket_mode_ok,
+        daemon_reachable,
+        daemon_rss_mb,
+        daemon_uptime_s,
+        vault_path: vault_path.clone(),
+        vault_exists,
+        vault_mode_ok,
+        vault_size_bytes,
+        master_key_set,
+        cdp_path: cdp_path.clone(),
+        cdp_exists,
+        cdp_mode_ok,
+        tier3_bin,
+        tier3_cdp,
+        detected_bins,
+        wasm_disabled_env,
+        mcp_profile_env,
+        hints,
+    }
+}
+
+/// Entrypoint for `marrow doctor [--json] [--human] [--strict] [--socket PATH] [--vault PATH] [--cdp-file PATH]`.
+pub fn doctor_command(default_socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
+    let want_human: bool = false
+    let strict: bool = false
+    let sock_override: str = ""
+    let vault_override: str = ""
+    let cdp_override: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                std.sys.Stdio.write_out("$DOCTOR_USAGE\n") catch { _ => {} }
+                return 0
+            },
+            "--json" => {
+                want_human = false
+                i += 1
+            },
+            "--human" => {
+                want_human = true
+                i += 1
+            },
+            "--strict" => {
+                strict = true
+                i += 1
+            },
+            "--socket" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("{\"error\":{\"code\":2,\"message\":\"--socket needs a value (see marrow doctor --help)\"}}")
+                    return 2
+                }
+                sock_override = args[i + 1].clone()
+                i += 2
+            },
+            "--vault" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("{\"error\":{\"code\":2,\"message\":\"--vault needs a value (see marrow doctor --help)\"}}")
+                    return 2
+                }
+                vault_override = args[i + 1].clone()
+                i += 2
+            },
+            "--cdp-file" => {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("{\"error\":{\"code\":2,\"message\":\"--cdp-file needs a value (see marrow doctor --help)\"}}")
+                    return 2
+                }
+                cdp_override = args[i + 1].clone()
+                i += 2
+            },
+            _ => {
+                let msg: str = ""
+                marrow.dom.json_str(mut msg, "unknown doctor option: ${args[i]} (see marrow doctor --help)")
+                std.sys.Stdio.eprintln("{\"error\":{\"code\":2,\"message\":$msg}}")
+                return 2
+            },
+        }
+    }
+    let eff_socket: str = if !sock_override.is_empty() { sock_override } else { default_socket }
+    let eff_vault: str = if !vault_override.is_empty() {
+        vault_override
+    } else if std.sys.Env.var("MARROW_VAULT") is .Some(vp) {
+        if !vp.is_empty() { vp } else { "${std.sys.Env.var("HOME") ?? "."}/.marrow/vault.db" }
+    } else {
+        "${std.sys.Env.var("HOME") ?? "."}/.marrow/vault.db"
+    }
+    let eff_cdp: str = discover_cdp_file(cdp_override, eff_socket)
+
+    let report: DoctorReport = collect_doctor_report(eff_socket, eff_vault, eff_cdp)
+    let out: str = if want_human { report.to_human() } else { "${report.to_json()}\n" }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    if strict && !report.ok { 1 } else { 0 }
+}
+
+test "doctor helpers enforce private modes and redact CDP tokens" {
+    assert is_mode_private(0o600)
+    assert is_mode_private(0o400)
+    assert !is_mode_private(0o644)
+    assert !is_mode_private(0o640)
+    assert !is_mode_private(0o660)
+    assert !is_mode_private(0o755)
+    assert !is_mode_private(0o700)
+    assert !is_mode_private(0o4600)
+    assert !is_mode_private(-2)
+
+    assert format_mb_2dp(1_048_576) == "1.00"
+    assert format_mb_2dp(15_728_640) == "15.00"
+    assert format_sec_2dp(12345) == "12.35"
+    assert format_sec_2dp(50) == "0.05"
+
+    let r1: str = redact_cdp_env_url("ws://127.0.0.1:9222/super_secret_token_99/devtools/browser")
+    assert r1 == "ws://127.0.0.1:9222/[redacted]"
+    assert !r1.contains("super_secret_token_99")
+
+    let r2: str = redact_cdp_env_url("http://user:pw_leak@127.0.0.1:9222/tok?key=abc")
+    assert r2 == "http://127.0.0.1:9222/[redacted]"
+    assert !r2.contains("pw_leak") && !r2.contains("tok") && !r2.contains("abc")
+
+    let r3: str = redact_cdp_env_url("http://127.0.0.1:9222")
+    assert r3 == "http://127.0.0.1:9222"
+
+    let r4: str = redact_cdp_env_url("not-a-url-secret-123")
+    assert r4 == "[configured]" && !r4.contains("secret-123")
+}
+
+test "DoctorReport serializes valid structured JSON without leaking secrets" {
+    let rep: DoctorReport = DoctorReport {
+        ok: true,
+        version: MARROW_VERSION,
+        platform: "linux/aarch64",
+        socket_path: "/tmp/test-marrow.sock",
+        socket_exists: true,
+        socket_mode_ok: true,
+        daemon_reachable: true,
+        daemon_rss_mb: .Some("14.25"),
+        daemon_uptime_s: .Some("3.50"),
+        vault_path: "/tmp/test-vault.db",
+        vault_exists: true,
+        vault_mode_ok: true,
+        vault_size_bytes: 40960,
+        master_key_set: true,
+        cdp_path: "/tmp/test-marrow.sock.cdp",
+        cdp_exists: true,
+        cdp_mode_ok: true,
+        tier3_bin: .None,
+        tier3_cdp: .Some("http://127.0.0.1:9222/[redacted]"),
+        detected_bins: ["/usr/bin/chromium"],
+        wasm_disabled_env: false,
+        mcp_profile_env: .Some("core"),
+        hints: [],
+    }
+    let j: str = rep.to_json()
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(j), 64) catch { _ => std.json.Value.Null }
+    assert marrow.daemon.text_param(v, "version") == "0.1.0"
+    assert marrow.daemon.text_param(v, "platform") == "linux/aarch64"
+    assert v.get_view("ok").is_some()
+    assert v.get_view("socket").is_some()
+    assert v.get_view("vault").is_some()
+    assert v.get_view("master_key_set").is_some()
+    assert v.get_view("cdp_file").is_some()
+    assert v.get_view("tier3").is_some()
+    assert v.get_view("wasm_disabled_env").is_some()
+    assert v.get_view("mcp_profile_env").is_some()
+    assert v.get_view("hints").is_some()
+}
