@@ -43,10 +43,12 @@ pub shareable extern service HeavySys {
     fn write_file_private(path: [u8], data: [u8]) -> i32 = "mw_write_file_private"
     fn getcwd(mut out: [u8]) -> u64 = "mw_getcwd"
     fn spawn(bin: [u8], proxy_server: [u8], lang: [u8], viewport_w: u32, viewport_h: u32, timeout_ms: i32, mut err: [u8]) -> u64 = "mw_heavy_spawn"
+    fn spawn_ex(bin: [u8], proxy_server: [u8], lang: [u8], user_data_dir: [u8], headed: i32, viewport_w: u32, viewport_h: u32, timeout_ms: i32, mut err: [u8]) -> u64 = "mw_heavy_spawn_ex"
     fn connect(ws_url: [u8], timeout_ms: i32, mut err: [u8]) -> u64 = "mw_heavy_connect"
     fn ws_url(h: u64, mut out: [u8]) -> u64 = "mw_heavy_ws_url"
     fn temp_dir(h: u64, mut out: [u8]) -> u64 = "mw_heavy_temp_dir"
     fn pid(h: u64) -> i64 = "mw_heavy_pid"
+    fn ws_fd(h: u64) -> i32 = "mw_heavy_ws_fd"
     fn send(h: u64, data: [u8], timeout_ms: i32) -> i32 = "mw_heavy_send"
     fn recv(h: u64, timeout_ms: i32) -> i64 = "mw_heavy_recv"
     fn msg_copy(h: u64, mut out: [u8]) -> u64 = "mw_heavy_msg_copy"
@@ -297,6 +299,158 @@ pub fn HeavySession.close(mut sess: HeavySession) needs { HeavySys } {
     }
     HeavySys.close(sess.handle)
     sess.handle = 0
+}
+
+/// Returns the underlying CDP WebSocket fd for cooperative lane polling (`-1` if closed).
+pub fn HeavySession.ws_fd(sess: HeavySession) -> i32 needs { HeavySys } {
+    if sess.handle == 0 { -1 } else { HeavySys.ws_fd(sess.handle) }
+}
+
+/// Starts a Tier-3 session specifically for human-interactive `auth.mint` handoff.
+/// - Attach mode (`mode == "attach"`): connects via CDP (`ws://...` or `http://127.0.0.1:PORT`),
+///   opens ONE fresh tab in the existing browser context (`Target.createTarget`), and NEVER kills
+///   the user's running browser on teardown.
+/// - Managed mode (`mode == "managed"`): spawns the user-supplied binary via `mw_heavy_spawn_ex`
+///   (honoring `--headed` and optional persistent `--user-data-dir` without deleting user dirs).
+pub fn HeavySession.start_for_auth_mint(
+    mode: str, cdp_endpoint: str, bin_path: str, user_data_dir: str, headed: bool,
+    t: marrow.dom.Tab, init_timeout_ms: i32,
+) -> HeavySession needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(t.proxy_uri) catch { e => fail Failure { code: -32010, message: "network: ${net_text(e)}" } }
+    let proxy_server: str = ""
+    let proxy_user: str = ""
+    let proxy_pass: str = ""
+    let has_proxy_auth: bool = false
+    if proxy is .Some(px) {
+        let scheme: str = if px.kind is .Http { "http" } else { "socks5" }
+        let host: str = if px.host.contains(":") { "[${px.host}]" } else { px.host.clone() }
+        proxy_server = "$scheme://$host:${px.port}"
+        proxy_user = px.user.clone()
+        proxy_pass = px.pass.clone()
+        has_proxy_auth = !proxy_user.is_empty() || !proxy_pass.is_empty()
+    }
+    let err_buf: Vec<u8> = Vec.filled(256, 0)
+    let owned_proc: bool = mode == "managed"
+    let handle: u64 = if owned_proc {
+        let lang: str = primary_lang(t.who.accept_language)
+        HeavySys.spawn_ex(
+            std.bytes.of_str(bin_path),
+            std.bytes.of_str(proxy_server),
+            std.bytes.of_str(lang),
+            std.bytes.of_str(user_data_dir),
+            if headed { 1 } else { 0 },
+            t.vm.page.viewport.0,
+            t.vm.page.viewport.1,
+            init_timeout_ms,
+            mut err_buf,
+        )
+    } else {
+        HeavySys.connect(std.bytes.of_str(cdp_endpoint), init_timeout_ms, mut err_buf)
+    }
+    if handle == 0 {
+        let msg: str = cstr_from_buf(err_buf)
+        if msg.is_empty() { msg = "failed to start Tier 3 browser for auth mint" }
+        fail Failure { code: -32020, message: sanitize_diag(msg) }
+    }
+    let ws_buf: Vec<u8> = Vec.filled(1024, 0)
+    let ws_n: u64 = HeavySys.ws_url(handle, mut ws_buf)
+    let ws_url: str = if ws_n > 0 { std.text.from_utf8_lossy(ws_buf.view_of()[0..ws_n]) } else { "" }
+
+    let sess: HeavySession = HeavySession {
+        handle, owned_proc, browser_context_id: "", target_id: "", session_id: "",
+        next_id: 1, url: "about:blank", title: "", status: 200, page_gen: 0,
+        proxy_user, proxy_pass, has_proxy_auth,
+        refs: Map.new(), backend_to_ref: Map.new(), next_ref_num: 1,
+        console_log: [], last_snap_json: "", last_snap_url: "", last_snap_title: "",
+        last_snap_status: 0, last_snap_gen: 0, last_snap_interactive: false, broken: false,
+    }
+    let setup_res: Result<(), Failure> = try sess.bootstrap_auth_mint(ws_url, headed, t.vm.page.viewport.0, t.vm.page.viewport.1)
+    match setup_res {
+        .Ok(()) => sess,
+        .Err(e) => {
+            sess.close_for_auth_mint()
+            fail e
+        },
+    }
+}
+
+priv fn HeavySession.bootstrap_auth_mint(mut sess: HeavySession, ws_url: str, headed: bool, vw: u32, vh: u32) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if ws_url.contains("/devtools/browser/") {
+        // Attach mode uses the user's existing browser context (no incognito context) and creates
+        // strictly ONE tab whose targetId we track and close on teardown.
+        let ct_res: Result<std.json.Value, (i64, str)> = sess.cdp_call_opt("Target.createTarget", "{\"url\":\"about:blank\"}", false, 10_000)?
+        match ct_res {
+            .Ok(ct) => {
+                let tid: str = text_param(ct, "targetId")
+                if tid.is_empty() {
+                    fail Failure { code: -32020, message: "Tier 3 browser returned empty targetId from Target.createTarget" }
+                }
+                sess.target_id = tid.clone()
+                match sess.cdp_call_opt("Target.attachToTarget", "{\"targetId\":${json_q(tid)},\"flatten\":true}", false, 10_000)? {
+                    .Ok(at) => {
+                        let sid: str = text_param(at, "sessionId")
+                        if sid.is_empty() {
+                            fail Failure { code: -32020, message: "Tier 3 browser returned empty sessionId from Target.attachToTarget" }
+                        }
+                        sess.session_id = sid
+                    },
+                    .Err(pair) => fail Failure { code: -32020, message: "Tier 3 Target.attachToTarget failed: ${pair.1}" },
+                }
+            },
+            .Err(pair) => fail Failure { code: -32020, message: "Tier 3 Target.createTarget failed: ${pair.1}" },
+        }
+    }
+    let _ = sess.cdp_call_opt("Page.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("Network.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("Runtime.enable", "{}", true, 10_000)?
+    if sess.owned_proc && !headed {
+        let _ = sess.cdp_call_opt("Emulation.setDeviceMetricsOverride", "{\"width\":$vw,\"height\":$vh,\"deviceScaleFactor\":1,\"mobile\":false}", true, 5_000)?
+    }
+    if sess.owned_proc && sess.has_proxy_auth {
+        let _ = sess.cdp_call_opt("Fetch.enable", "{\"handleAuthRequests\":true}", true, 5_000)?
+    }
+}
+
+/// Synchronously closes ONLY the target tab Marrow created (waiting for acknowledgment so attach
+/// mode guarantees the temporary tab is gone before disconnecting), then disconnects WS (attach)
+/// or terminates/reaps the managed subprocess (`mw_heavy_close`).
+pub fn HeavySession.close_for_auth_mint(mut sess: HeavySession) needs { HeavySys, marrow.net.Sys } {
+    if sess.handle == 0 { return }
+    if !sess.broken && !sess.target_id.is_empty() {
+        let _ = try sess.cdp_call_opt("Target.closeTarget", "{\"targetId\":${json_q(sess.target_id)}}", false, 1_500)
+    }
+    HeavySys.close(sess.handle)
+    sess.handle = 0
+}
+
+pub fn HeavySession.cdp_call_auth(mut sess: HeavySession, method: str, params_json: str, use_session: bool, timeout_ms: i32, mut load_fired: bool) -> Result<std.json.Value, (i64, str)> needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    sess.cdp_call_track(method, params_json, use_session, timeout_ms, mut load_fired)?
+}
+
+/// Drains any already-arrived CDP events without blocking the worker lane.
+/// Returns `false` if our target tab was closed/detached by the user or browser.
+pub fn HeavySession.drain_events_nonblock(mut sess: HeavySession, mut load_fired: bool) -> bool needs { HeavySys } fails { Failure } {
+    for _i in 0..64u32 {
+        let .Some(msg) = sess.recv_msg(0)? else { break }
+        if msg.get_view("id").is_some() { continue }
+        let method: str = text_param(msg, "method")
+        if method == "Target.targetDestroyed" {
+            let tid: str = text_param(child(msg, "params"), "targetId")
+            if !sess.target_id.is_empty() && tid == sess.target_id {
+                sess.broken = true
+                return false
+            }
+        }
+        if method == "Inspector.detached" {
+            let ev_sid: str = text_param(msg, "sessionId")
+            if sess.session_id.is_empty() || ev_sid.is_empty() || ev_sid == sess.session_id {
+                sess.broken = true
+                return false
+            }
+        }
+        sess.handle_event(msg, mut load_fired)
+    }
+    !sess.broken
 }
 
 priv fn HeavySession.last_transport_err(sess: HeavySession, fallback: str) -> str needs { HeavySys } {
