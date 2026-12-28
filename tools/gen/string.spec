@@ -688,21 +688,80 @@ pub fn Vm.json_text(mut vm: Vm, v: Val, replacer: Val, space: Val) -> Option<Vec
     if vm.json_write(mut j, holder, named(empty), v)? { .Some(j.out) } else { .None }
 }
 
-/// structuredClone for data: primitives, plain objects, arrays, dates, maps, sets and errors.
+priv fn Vm.clone_error(mut vm: Vm, msg: str) -> Throw needs { Host } {
+    let key: u32 = vm.h.atom_of("DOMException")
+    let (slot, f) = vm.h.find(vm.r.global, key)
+    if slot != NONE && f & F_ACCESSOR == 0 {
+        let ctor: Val = vm.h.objs[vm.r.global.to_u64()].slots[slot.to_u64()]
+        if vm.is_ctor(ctor) {
+            let m: Val = vm.h.str(msg)
+            let n: Val = vm.h.str("DataCloneError")
+            if (try vm.construct(ctor, [m, n], ctor)).ok() is .Some(err) { return vm.throw(err) }
+        }
+    }
+    let e: Val = vm.make_error(vm.r.error, msg)
+    let name: Val = vm.h.str("DataCloneError")
+    vm.h.put(e.id(), vm.a.name, name, F_HIDDEN)
+    vm.throw(e)
+}
+
+/// structuredClone for data: primitives, plain objects, arrays, dates, regexps, maps, sets,
+/// errors, ArrayBuffers, TypedArrays and DataViews (preserving cycles and shared buffers).
 pub fn Vm.clone_value(mut vm: Vm, v: Val, mut seen: Vec<(u32, Val)>) -> Val needs { Host } fails { Throw } {
-    if v.is_sym() || vm.callable(v) { fail vm.type_error("value could not be cloned") }
+    if v.is_sym() || vm.callable(v) { fail vm.clone_error("value could not be cloned") }
     if !v.is_obj() { return v }
     for s in seen { if s.0 == v.id() { return s.1 } }
     if seen.len() > 10_000 { fail vm.range_error("value is too large to clone") }
     let at: u64 = v.id().to_u64()
     let cls: Cls = vm.h.objs[at].cls
+    if cls == Cls.RegExp {
+        let src: u32 = vm.h.objs[at].prim.id()
+        let (fslot, _ff) = vm.h.find(v.id(), sym_key(vm.regex_flags))
+        let flags_id: u32 = if fslot != NONE { vm.h.objs[at].slots[fslot.to_u64()].id() } else { vm.h.str_bytes([]) }
+        let out: Val = vm.new_regexp(src, flags_id)?
+        vm.roots.push(out)
+        seen.push((v.id(), out))
+        return out
+    }
+    if cls == Cls.ArrayBuffer {
+        let bytes: Vec<u8> = vm.h.buffers.items[vm.h.objs[at].data.to_u64()].bytes.clone()
+        vm.need(32 + bytes.len())?
+        vm.h.charge(32 + bytes.len())
+        let data: u32 = vm.h.buffers.put(ArrayBuf { bytes })
+        let id: u32 = vm.h.obj(.ArrayBuffer, vm.h.objs[at].proto)
+        vm.h.objs[id.to_u64()].data = data
+        let out: Val = Val.obj_id(id)
+        vm.roots.push(out)
+        seen.push((v.id(), out))
+        return out
+    }
+    if cls == Cls.Typed || cls == Cls.DataView {
+        let vd: u64 = vm.h.objs[at].data.to_u64()
+        let buf_id: u32 = vm.h.views.items[vd].buf
+        let kind: u8 = vm.h.views.items[vd].kind
+        let offset: u32 = vm.h.views.items[vd].offset
+        let len: u32 = vm.h.views.items[vd].len
+        let proto: u32 = vm.h.objs[at].proto
+        let cloned_buf: Val = vm.clone_value(Val.obj_id(buf_id), mut seen)?
+        vm.h.charge(32)
+        let data: u32 = vm.h.views.put(TypedView { buf: cloned_buf.id(), kind, offset, len })
+        let id: u32 = vm.h.obj(cls, proto)
+        vm.h.objs[id.to_u64()].data = data
+        let out: Val = Val.obj_id(id)
+        vm.roots.push(out)
+        seen.push((v.id(), out))
+        return out
+    }
+    if cls == Cls.Date || cls == Cls.Number || cls == Cls.String || cls == Cls.Boolean {
+        let id: u32 = vm.h.obj(cls, vm.h.objs[at].proto)
+        vm.h.objs[id.to_u64()].prim = vm.h.objs[at].prim
+        let out: Val = Val.obj_id(id)
+        vm.roots.push(out)
+        seen.push((v.id(), out))
+        return out
+    }
     let out: Val = match cls {
         .Array => vm.new_array([]),
-        .Date | .Number | .String | .Boolean => {
-            let id: u32 = vm.h.obj(cls, vm.h.objs[at].proto)
-            vm.h.objs[id.to_u64()].prim = vm.h.objs[at].prim
-            Val.obj_id(id)
-        },
         .Map | .Set => {
             let id: u32 = vm.h.obj(cls, if cls == Cls.Map { vm.r.map } else { vm.r.set })
             let data: u32 = vm.h.maps.put(MapData { index: Map.new(), keys: [], vals: [], live: 0, epoch: 0 })
@@ -711,7 +770,7 @@ pub fn Vm.clone_value(mut vm: Vm, v: Val, mut seen: Vec<(u32, Val)>) -> Val need
         },
         .Error => Val.obj_id(vm.h.obj(.Error, vm.h.objs[at].proto)),
         .Plain | .Arguments => vm.new_object(),
-        _ => fail vm.type_error("value could not be cloned"),
+        _ => fail vm.clone_error("value could not be cloned"),
     }
     vm.roots.push(out)
     seen.push((v.id(), out))
@@ -727,14 +786,18 @@ pub fn Vm.clone_value(mut vm: Vm, v: Val, mut seen: Vec<(u32, Val)>) -> Val need
         }
         return out
     }
+    let src_len: u64 = if cls == Cls.Array { vm.h.objs[at].elems.len() } else { 0 }
     for k in vm.own_keys(v.id())? {
         if k.id != NONE && is_sym_key(k.id) { continue }
-        if !vm.enumerable(v.id(), k)? && cls != Cls.Error { continue }
+        let is_enum: bool = vm.enumerable(v.id(), k)?
+        if !is_enum && cls != Cls.Error { continue }
         if k.id == vm.a.length && cls == Cls.Array { continue }
         let x: Val = vm.get(v, k)?
         let c: Val = vm.clone_value(x, mut seen)?
-        let _ = vm.define(out.id(), k, c, F_ALL)?
+        let fl: u8 = if cls == Cls.Error && !is_enum { F_HIDDEN } else { F_ALL }
+        let _ = vm.define(out.id(), k, c, fl)?
     }
+    if cls == Cls.Array && vm.h.objs[out.id().to_u64()].elems.len() < src_len { vm.grow(out.id(), src_len)? }
     out
 }
 == String
