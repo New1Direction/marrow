@@ -1,5 +1,5 @@
 // Lazy DOM/Web Platform extras, compiled once per page only when first accessed.
-(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def) {
+(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0) {
 'use strict';
 
 // ---- DOMImplementation & DOMParser ----
@@ -181,6 +181,7 @@ class Selection {
   toString() { return this._r.map(r => r.toString()).join(''); }
 }
 let _sel = null;
+if (_sel0) { Object.setPrototypeOf(_sel0, Selection.prototype); def(_sel0, { _r: [] }); _sel = _sel0; }
 const getSelection = () => _sel || (_sel = new Selection());
 
 // ---- CSS.supports & CSSStyleSheet ----
@@ -402,10 +403,51 @@ class TransformStream {
   get [Symbol.toStringTag]() { return 'TransformStream'; }
 }
 
+// ---- Lazy CDP Input Dispatch (loaded only when CDP Input.* is invoked) ----
+const cdpMouse = (id, kind, x, y, btn, btns, clicks, mods) => {
+  const e = id >= 0 ? wrap(id) : (document.body || document.documentElement); if (!e) return;
+  const o = { bubbles: true, cancelable: true, composed: true, view: W, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, button: btn, buttons: btns, detail: clicks, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  if (kind === 'mousePressed') {
+    fire(e, new W.PointerEvent('pointerdown', o)); fire(e, new W.MouseEvent('mousedown', o));
+    const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex]') : null;
+    if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e);
+  } else if (kind === 'mouseReleased') {
+    fire(e, new W.PointerEvent('pointerup', o)); fire(e, new W.MouseEvent('mouseup', o));
+    if (btn === 0) { activate(e, new W.PointerEvent('click', o)); if (clicks >= 2) fire(e, new W.MouseEvent('dblclick', o)); }
+  } else if (kind === 'mouseMoved') {
+    fire(e, new W.PointerEvent('pointermove', o)); fire(e, new W.MouseEvent('mousemove', o));
+  } else if (kind === 'mouseWheel') {
+    fire(e, new W.Event('wheel', { bubbles: true, cancelable: true, composed: true }));
+  }
+};
+const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
+  const e = document.activeElement || document.body || document.documentElement; if (!e) return;
+  const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const edit = (fn, data, it) => { if (e.disabled || e.readOnly) return; if (e.isContentEditable && !('value' in e)) e.textContent = fn(e.textContent); else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, fn(e.value)); } else return; fire(e, new W.InputEvent('input', { bubbles: true, data, inputType: it, composed: true })); };
+  if (kind === 'keyDown' || kind === 'rawKeyDown') {
+    if (!fire(e, new W.KeyboardEvent('keydown', o))) return;
+    if (key === 'Backspace') edit(v => v.slice(0, -1), null, 'deleteContentBackward');
+    else if (key === 'Enter') { if (e.localName === 'textarea') edit(v => v + '\n', '\n', 'insertLineBreak'); else if (e.localName === 'input' && e.form) e.form.requestSubmit(); else if (e.localName === 'button' || e.localName === 'a') e.click(); }
+    else if (text && kind === 'keyDown') { fire(e, new W.KeyboardEvent('keypress', o)); edit(v => v + text, text, 'insertText'); }
+  } else if (kind === 'char') {
+    if (fire(e, new W.KeyboardEvent('keypress', o)) && text) edit(v => v + text, text, 'insertText');
+  } else if (kind === 'keyUp') {
+    fire(e, new W.KeyboardEvent('keyup', o));
+  }
+};
+const cdpInsertText = text => {
+  const e = document.activeElement || document.body; if (!e || !text || e.disabled || e.readOnly) return;
+  if (e.isContentEditable && !('value' in e)) e.textContent += text;
+  else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, e.value + text); }
+  else return;
+  fire(e, new W.InputEvent('input', { bubbles: true, data: text, inputType: 'insertText', composed: true })); fire(e, new W.Event('change', { bubbles: true }));
+};
+
 return {
   DOMImplementation, DOMParser, Range, Selection, getSelection, CSSStyleSheet, cssSupports,
   PerformanceEntry, PerformanceMark, PerformanceMeasure, perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures,
   XPathEvaluator, XPathResult, XPathExpression,
-  ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy
+  ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy,
+  cdpMouse, cdpKey, cdpInsertText
 };
 })
