@@ -1,0 +1,473 @@
+/// Per-profile bounded idempotency cache and in-flight coalescing registry.
+/// Prevents duplicate side effects (DOM clicks, form submits, HTTP POSTs, SQLite writes)
+/// on retried or concurrent identical requests while rejecting parameter-mismatch key reuse
+/// with a structured `idempotency_conflict` error.
+namespace marrow.daemon
+
+pub const MAX_IDEM_PER_PROFILE: u64 = 64
+pub const MAX_IDEM_PROFILES: u64 = 4096
+pub const MAX_IDEM_KEY_LEN: u64 = 256
+pub const MAX_IDEM_REPLY_BYTES: u64 = 1_048_576
+
+/// One completed idempotent operation stored in the per-profile LRU cache.
+pub struct IdemEntry {
+    pub key: str
+    pub method: str
+    pub params_hash: str
+    pub result_json: str
+    pub persisted_seq: u64
+}
+
+/// A concurrent caller coalesced onto an already in-flight request with the same key & params.
+pub struct IdemWaiter {
+    pub conn: u64
+    pub id: str
+}
+
+/// Tracks an in-flight idempotent request so concurrent duplicates coalesce instead of double-executing.
+pub struct IdemInFlight {
+    pub method: str
+    pub params_hash: str
+    pub waiters: Vec<IdemWaiter>
+}
+
+pub struct ProfileIdem {
+    /// LRU order of completed keys: index 0 is oldest, back is most recently used.
+    pub order: Vec<str>
+    pub entries: Map<str, IdemEntry>
+    pub in_flight: Map<str, IdemInFlight>
+    pub touch: u64
+}
+
+pub fn ProfileIdem.new(touch: u64) -> ProfileIdem {
+    ProfileIdem { order: [], entries: Map.new(), in_flight: Map.new(), touch }
+}
+
+/// Shared bounded idempotency registry across all profiles (0 bytes until a profile uses a key).
+pub struct IdemStore {
+    pub profiles: Map<u64, ProfileIdem>
+    pub tick: u64
+}
+
+pub fn IdemStore.new() -> IdemStore {
+    IdemStore { profiles: Map.new(), tick: 0 }
+}
+
+pub enum IdemCheck {
+    /// Reserved in `in_flight`; caller owns execution and must call `finish_ok` or `finish_err`.
+    Proceed
+    /// Completed cache hit with matching method & params.
+    Hit { result_json: str, persisted_seq: u64 }
+    /// Coalesced onto an identical in-flight request; waiter will be notified upon completion.
+    Coalesced
+    /// Key was already used (completed or in-flight) with different method or parameters.
+    Conflict { original_method: str, in_flight: bool }
+}
+
+/// Validates optional `idempotency_key` parameter. Returns `""` when absent or empty.
+pub fn validate_idem_key(params: std.json.Value) -> str fails { Failure } {
+    let .Some(v) = params.get_view("idempotency_key") else { return "" }
+    if v is .Null { return "" }
+    let .Some(s) = v.as_str() else {
+        fail Failure { code: -32602, message: "idempotency_key must be a string" }
+    }
+    if s.is_empty() { return "" }
+    if s.len() > MAX_IDEM_KEY_LEN {
+        fail Failure { code: -32602, message: "idempotency_key must be at most $MAX_IDEM_KEY_LEN bytes" }
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20 || b == 0x7F {
+            fail Failure { code: -32602, message: "idempotency_key must contain only printable characters" }
+        }
+    }
+    s.clone()
+}
+
+/// Builds a structured `idempotency_conflict` error without leaking raw parameter secrets.
+pub fn idempotency_conflict_error(profile: u64, key: str, method: str, original_method: str, in_flight: bool) -> Failure {
+    let safe_key: str = sanitize_diag(key)
+    let data: str = "{\"reason\":\"idempotency_conflict\",\"idempotency_key\":"
+    marrow.dom.json_str(mut data, safe_key)
+    data.push(",\"profile\":\"p$profile\",\"method\":")
+    marrow.dom.json_str(mut data, method)
+    data.push(",\"original_method\":")
+    marrow.dom.json_str(mut data, original_method)
+    data.push(",\"in_flight\":${if in_flight { "true" } else { "false" }},\"hint\":\"use a fresh idempotency_key for distinct parameters or retry with identical parameters\"}")
+    Failure {
+        code: -32009,
+        message: "idempotency_conflict: key '$safe_key' was already used with different parameters",
+        data,
+    }
+}
+
+priv fn write_canonical_json(v: std.json.Value, top: bool, method: str, mut out: std.bytes.Bytes, depth: u32) {
+    if depth > 64 {
+        out.push_str(v.encode())
+        return
+    }
+    if v is .Object { keys, .. } {
+        let sorted: Vec<str> = []
+        let has_fetch_method: bool = false
+        for i in 0..keys.len() {
+            let k: str = keys[i].clone()
+            if top && (k == "profile" || k == "idempotency_key") { continue }
+            if top && method == "open" && k == "tier" {
+                if v.get_view("tier") is .Some(tv) {
+                    if (tv.as_str() ?? "") == "auto" { continue }
+                }
+            }
+            if top && method == "fetch" && k == "headers" {
+                if v.get_view("headers") is .Some(hv) {
+                    if hv is .Object { keys: hkeys, .. } {
+                        if hkeys.len() == 0 { continue }
+                    }
+                }
+            }
+            if top && method == "fetch" && k == "method" { has_fetch_method = true }
+            sorted.push(k)
+        }
+        if top && method == "fetch" && !has_fetch_method {
+            sorted.push("method")
+        }
+        sorted.sort()
+        out.push_byte('{')
+        let first: bool = true
+        for k in sorted {
+            if !first { out.push_byte(',') }
+            first = false
+            let qk: str = ""
+            marrow.dom.json_str(mut qk, k)
+            out.push_str(qk)
+            out.push_byte(':')
+            if top && method == "fetch" && k == "method" {
+                let raw_m: str = if v.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+                let up_m: str = if raw_m.is_empty() { "GET" } else { std.text.ascii_upper_str(raw_m) }
+                let qv: str = ""
+                marrow.dom.json_str(mut qv, up_m)
+                out.push_str(qv)
+                continue
+            }
+            if v.get_view(k) is .Some(child) {
+                write_canonical_json(child.to_owned(), false, "", mut out, depth + 1)
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_byte('}')
+        return
+    }
+    if v.at_view(0).is_some() || v.encode() == "[]" {
+        out.push_byte('[')
+        let i: u64 = 0
+        while v.at_view(i) is .Some(item) {
+            if i > 0 { out.push_byte(',') }
+            write_canonical_json(item.to_owned(), false, "", mut out, depth + 1)
+            i += 1
+        }
+        out.push_byte(']')
+        return
+    }
+    out.push_str(v.encode())
+}
+
+/// Computes a deterministic 160-bit SHA-1 hex digest of `(profile, method, canonical_params)`.
+/// Never stores raw request parameters (passwords/headers/bodies) in memory or error output.
+pub fn canonical_params_hash(profile: u64, method: str, params: std.json.Value) -> str needs { marrow.vault.Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    buf.push_u64(profile)
+    buf.push_byte('|')
+    buf.push_str(method)
+    buf.push_byte('|')
+    write_canonical_json(params, true, method, mut buf, 0)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let digest: Vec<u8> = Vec.filled(20, 0)
+    marrow.vault.Sys.sha1(raw, mut digest)
+    let hex: Vec<u8> = Vec.with_capacity(40)
+    for b in digest { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+/// Injects `"deduplicated":true` into a JSON object string.
+pub fn inject_deduplicated(result_json: str) -> str {
+    if result_json.ends_with("}") {
+        if result_json == "{}" { return "{\"deduplicated\":true}" }
+        return "${result_json[0..result_json.len() - 1]},\"deduplicated\":true}"
+    }
+    result_json.clone()
+}
+
+/// Splits a JSON object string to inject optional `"changed"` and `"effects"` with deferred `vault_seq`.
+pub fn format_result_with_effects_split(base_json: str, eff: marrow.dom.EffectDelta, dirty: bool, persisted: bool, include_changed: bool) -> (str, str) {
+    if !base_json.ends_with("}") { return (base_json.clone(), "") }
+    let head: str = base_json[0..base_json.len() - 1].clone()
+    let need_comma: bool = head.len() > 1
+    if include_changed {
+        if need_comma { head.push(",") }
+        head.push(if eff.any_changed() { "\"changed\":true" } else { "\"changed\":false" })
+        need_comma = true
+    }
+    if need_comma { head.push(",") }
+    head.push("\"effects\":")
+    head.push(eff.to_json_prefix(dirty, persisted))
+    (head, "}}}")
+}
+
+/// Formats a complete JSON object string with optional `"changed"` and `"effects"` for a known `vault_seq`.
+pub fn format_result_with_effects(base_json: str, eff: marrow.dom.EffectDelta, dirty: bool, persisted: bool, vault_seq: u64, include_changed: bool) -> str {
+    let (head, tail) = format_result_with_effects_split(base_json, eff, dirty, persisted, include_changed)
+    if tail.is_empty() { return head }
+    "$head$vault_seq$tail"
+}
+
+priv fn ProfileIdem.touch_lru(mut p: ProfileIdem, key: str) {
+    if p.order.find_index({ k => k == key }) is .Some(idx) {
+        let _ = try p.order.remove(idx)
+    }
+    p.order.push(key.clone())
+}
+
+priv fn ProfileIdem.insert_lru(mut p: ProfileIdem, move entry: IdemEntry) {
+    let key: str = entry.key.clone()
+    if p.entries.contains(key) {
+        p.touch_lru(key.clone())
+        p.entries.insert(key, move entry)
+        return
+    }
+    while p.order.len() >= MAX_IDEM_PER_PROFILE {
+        let old_k: str = p.order.remove(0) catch { _ => break }
+        let _ = p.entries.remove(old_k)
+    }
+    p.order.push(key.clone())
+    p.entries.insert(key, move entry)
+}
+
+priv fn IdemStore.evict_profile_if_full(mut st: IdemStore) {
+    if st.profiles.len() < MAX_IDEM_PROFILES { return }
+    let oldest: Option<(u64, u64)> = .None
+    for pid in st.profiles.keys_view() {
+        let .Some(pi) = st.profiles.get_view(pid) else { continue }
+        if !pi.in_flight.is_empty() { continue }
+        if oldest is .Some(o) { if o.1 <= pi.touch { continue } }
+        oldest = .Some((pid, pi.touch))
+    }
+    if oldest is .Some(o) {
+        let _ = st.profiles.remove(o.0)
+    }
+}
+
+/// Checks cache & in-flight state for `(profile, key)`.
+/// On cache miss and not in-flight, reserves `key` in `in_flight` and returns `.Proceed`.
+pub fn IdemStore.check_or_reserve(mut st: IdemStore, profile: u64, key: str, method: str, params_hash: str, conn: u64, req_id: str) -> IdemCheck {
+    st.tick += 1
+    let t: u64 = st.tick
+    let pi: ProfileIdem = if st.profiles.remove(profile) is .Some(existing) {
+        existing
+    } else {
+        st.evict_profile_if_full()
+        ProfileIdem.new(t)
+    }
+    pi.touch = t
+
+    // 1. Check completed cache first.
+    if pi.entries.get_view(key) is .Some(hit) {
+        if hit.method == method && hit.params_hash == params_hash {
+            let res: IdemCheck = .Hit { result_json: hit.result_json.clone(), persisted_seq: hit.persisted_seq }
+            pi.touch_lru(key)
+            st.profiles.insert(profile, pi)
+            return res
+        }
+        let orig_m: str = hit.method.clone()
+        st.profiles.insert(profile, pi)
+        return .Conflict { original_method: orig_m, in_flight: false }
+    }
+
+    // 2. Check currently in-flight map.
+    if pi.in_flight.remove(key) is .Some(cur) {
+        let inf: IdemInFlight = cur
+        if inf.method == method && inf.params_hash == params_hash {
+            if conn != 0 { inf.waiters.push(IdemWaiter { conn, id: req_id.clone() }) }
+            pi.in_flight.insert(key.clone(), move inf)
+            st.profiles.insert(profile, pi)
+            return .Coalesced
+        }
+        let orig_m: str = inf.method.clone()
+        pi.in_flight.insert(key.clone(), move inf)
+        st.profiles.insert(profile, pi)
+        return .Conflict { original_method: orig_m, in_flight: true }
+    }
+
+    // 3. Reserve as in-flight.
+    pi.in_flight.insert(key.clone(), IdemInFlight { method: method.clone(), params_hash: params_hash.clone(), waiters: [] })
+    st.profiles.insert(profile, pi)
+    .Proceed
+}
+
+/// Commits a successful result to the per-profile LRU cache and returns any coalesced waiters.
+pub fn IdemStore.finish_ok(mut st: IdemStore, profile: u64, key: str, result_json: str, persisted_seq: u64) -> Vec<IdemWaiter> {
+    if key.is_empty() { return [] }
+    let .Some(found) = st.profiles.remove(profile) else { return [] }
+    let pi: ProfileIdem = found
+    st.tick += 1
+    pi.touch = st.tick
+    let waiters: Vec<IdemWaiter> = []
+    if pi.in_flight.remove(key) is .Some(inf) {
+        waiters = inf.waiters
+        if result_json.len() <= MAX_IDEM_REPLY_BYTES {
+            let entry: IdemEntry = IdemEntry {
+                key: key.clone(),
+                method: inf.method,
+                params_hash: inf.params_hash,
+                result_json: result_json.clone(),
+                persisted_seq,
+            }
+            pi.insert_lru(move entry)
+        }
+    }
+    st.profiles.insert(profile, pi)
+    waiters
+}
+
+/// Clears an in-flight reservation after a failure (does not poison the cache) and returns coalesced waiters.
+pub fn IdemStore.finish_err(mut st: IdemStore, profile: u64, key: str) -> Vec<IdemWaiter> {
+    if key.is_empty() { return [] }
+    let .Some(found) = st.profiles.remove(profile) else { return [] }
+    let pi: ProfileIdem = found
+    let waiters: Vec<IdemWaiter> = []
+    if pi.in_flight.remove(key) is .Some(inf) { waiters = inf.waiters }
+    if !pi.entries.is_empty() || !pi.in_flight.is_empty() {
+        st.profiles.insert(profile, pi)
+    }
+    waiters
+}
+
+/// Evicts a specific completed key from a profile's cache (used if a WAL batch commit fails).
+pub fn IdemStore.invalidate(mut st: IdemStore, profile: u64, key: str) {
+    if key.is_empty() { return }
+    let .Some(found) = st.profiles.remove(profile) else { return }
+    let pi: ProfileIdem = found
+    let _ = pi.entries.remove(key)
+    if pi.order.find_index({ k => k == key }) is .Some(idx) {
+        let _ = try pi.order.remove(idx)
+    }
+    if !pi.entries.is_empty() || !pi.in_flight.is_empty() {
+        st.profiles.insert(profile, pi)
+    }
+}
+
+/// Hub helper: commits a successful idempotent result and delivers `"deduplicated":true` to all coalesced waiters.
+/// Strictly respects WAL ordering when `persisted_seq > wal_done` and never nests mutex locks.
+pub fn Hub.idem_finish_ok(h: Hub, cfg: Config, profile: u64, key: str, result_json: str, persisted_seq: u64) needs { marrow.net.Sys } {
+    if key.is_empty() { return }
+    let waiters: Vec<IdemWaiter> = h.idem.with_mutex { mut st => st.finish_ok(profile, key, result_json, persisted_seq) }
+    if waiters.is_empty() { return }
+    let dedup_res: str = inject_deduplicated(result_json)
+    let done: u64 = h.wal_done.with { a => a.load(.Acquire) }
+    if persisted_seq > done {
+        for w in waiters {
+            if w.conn == 0 { continue }
+            let msg: str = "{\"jsonrpc\":\"2.0\",\"id\":${w.id},\"result\":$dedup_res}"
+            let _ = h.enqueue_wal(cfg, .None, w.conn, move msg)
+        }
+        return
+    }
+    h.outbox.with_mutex { mut out => {
+        for w in waiters {
+            if w.conn == 0 { continue }
+            out.push((w.conn, "{\"jsonrpc\":\"2.0\",\"id\":${w.id},\"result\":$dedup_res}"))
+        }
+    } }
+    marrow.net.Sys.event_set(cfg.wake)
+}
+
+/// Hub helper: releases an in-flight idempotency reservation after error and notifies coalesced waiters.
+pub fn Hub.idem_finish_err(h: Hub, cfg: Config, profile: u64, key: str, err: Failure) needs { marrow.net.Sys } {
+    if key.is_empty() { return }
+    let waiters: Vec<IdemWaiter> = h.idem.with_mutex { mut st => st.finish_err(profile, key) }
+    if waiters.is_empty() { return }
+    h.outbox.with_mutex { mut out => {
+        for w in waiters {
+            if w.conn == 0 { continue }
+            out.push((w.conn, error_text(w.id, err, false)))
+        }
+    } }
+    marrow.net.Sys.event_set(cfg.wake)
+}
+
+test "canonical_params_hash is order-independent and distinguishes differing parameters" {
+    provide { marrow.vault.Sys } {
+        let a: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"profile\":\"p1\",\"action\":\"click\",\"ref\":\"#buy\",\"idempotency_key\":\"k1\"}"), 32)?
+        let b: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"idempotency_key\":\"k1\",\"ref\":\"#buy\",\"profile\":1,\"action\":\"click\"}"), 32)?
+        let c: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"profile\":\"p1\",\"action\":\"click\",\"ref\":\"#cancel\",\"idempotency_key\":\"k1\"}"), 32)?
+        assert canonical_params_hash(1, "act", a) == canonical_params_hash(1, "act", b)
+        assert canonical_params_hash(1, "act", a) != canonical_params_hash(1, "act", c)
+        assert canonical_params_hash(1, "act", a) != canonical_params_hash(1, "open", a)
+        // Fetch default method/empty headers equivalence.
+        let f1: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"profile\":\"p1\",\"method\":\"get\",\"url\":\"http://x/a\",\"headers\":{}}"), 32)?
+        let f2: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"profile\":1,\"url\":\"http://x/a\"}"), 32)?
+        let f3: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"profile\":\"p1\",\"method\":\"POST\",\"url\":\"http://x/a\"}"), 32)?
+        assert canonical_params_hash(1, "fetch", f1) == canonical_params_hash(1, "fetch", f2)
+        assert canonical_params_hash(1, "fetch", f1) != canonical_params_hash(1, "fetch", f3)
+    }
+}
+
+test "IdemStore coalesces in-flight duplicates, detects conflicts, and bounds LRU at 64 keys" {
+    let st: IdemStore = IdemStore.new()
+    // First call reserves in-flight.
+    assert st.check_or_reserve(1, "k1", "act", "h1", 10, "1") is .Proceed
+    // Concurrent identical call coalesces.
+    assert st.check_or_reserve(1, "k1", "act", "h1", 11, "2") is .Coalesced
+    // Concurrent conflicting call is rejected with in_flight=true.
+    match st.check_or_reserve(1, "k1", "act", "h2", 12, "3") {
+        .Conflict { original_method, in_flight } => assert original_method == "act" && in_flight,
+        _ => assert false,
+    }
+    // Completion returns coalesced waiter and caches entry.
+    let waiters: Vec<IdemWaiter> = st.finish_ok(1, "k1", "{\"ok\":true}", 7)
+    assert waiters.len() == 1 && waiters[0].conn == 11 && waiters[0].id == "2"
+    // Subsequent identical retry hits cache.
+    match st.check_or_reserve(1, "k1", "act", "h1", 13, "4") {
+        .Hit { result_json, persisted_seq } => assert result_json == "{\"ok\":true}" && persisted_seq == 7,
+        _ => assert false,
+    }
+    // Subsequent conflicting reuse is rejected with in_flight=false.
+    match st.check_or_reserve(1, "k1", "open", "h9", 14, "5") {
+        .Conflict { original_method, in_flight } => assert original_method == "act" && !in_flight,
+        _ => assert false,
+    }
+    // Bounded LRU: insert 70 more keys and ensure cache stays capped at 64.
+    for i in 0..70u64 {
+        let k: str = "lru-$i"
+        assert st.check_or_reserve(1, k, "act", "h$i", 20, "$i") is .Proceed
+        let _ = st.finish_ok(1, k, "{\"i\":$i}", 0)
+    }
+    if st.profiles.get_view(1) is .Some(pi) {
+        assert pi.entries.len() == MAX_IDEM_PER_PROFILE
+        assert pi.order.len() == MAX_IDEM_PER_PROFILE
+        assert !pi.entries.contains("k1")
+        assert pi.entries.contains("lru-69")
+    } else {
+        assert false
+    }
+}
+
+test "format_result_with_effects and inject_deduplicated produce valid JSON" {
+    let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("http://a/1", "http://a/1", 200)
+    let out: str = format_result_with_effects("{\"ok\":true,\"url\":\"http://a/1\",\"events\":[]}", eff, true, true, 42, true)
+    let dedup: str = inject_deduplicated(out)
+    let parsed: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(dedup), 64)?
+    assert if parsed.get_view("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+    assert if parsed.get_view("changed") is .Some(v) { !(v.as_bool() ?? true) } else { false }
+    assert if parsed.get_view("deduplicated") is .Some(v) { v.as_bool() ?? false } else { false }
+    if parsed.get_view("effects") is .Some(ef) {
+        if ef.get_view("persistence") is .Some(pers) {
+            assert if pers.get_view("dirty") is .Some(v) { v.as_bool() ?? false } else { false }
+            assert if pers.get_view("persisted") is .Some(v) { v.as_bool() ?? false } else { false }
+            assert if pers.get_view("vault_seq") is .Some(v) { (v.as_u64() ?? 0) == 42 } else { false }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

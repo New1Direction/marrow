@@ -49,13 +49,15 @@ pub struct Page {
     pub dirty: bool
     /// Lazily computed CSS style cascade and box layout cache (allocated only on geometry/style queries).
     pub layout: Option<LayoutCache>
+    /// Per-action state effect accumulator (preserved across document commits; empty on clean reads).
+    pub effects: EffectLog
 }
 
 pub fn Page.blank() -> Page {
     Page {
         dom: Dom.new(), url: "about:blank", referrer: "", jar: marrow.vault.Jar.new(), local: [], session: [],
         languages: ["en-US"], timezone: "UTC", user_agent: "", viewport: (1280, 800), timers: [], calls: [], aborted: [], nav: .None, ran: Set.new(),
-        scripts: [], selectors: Map.new(), started: 0, dirty: false, layout: .None,
+        scripts: [], selectors: Map.new(), started: 0, dirty: false, layout: .None, effects: EffectLog.new(),
     }
 }
 
@@ -488,7 +490,8 @@ const N_DOM_UTF8_BUF: u32 = 10079
 const N_DOM_UTF8_INTO: u32 = 10080
 const N_DOM_DEC_BYTES: u32 = 10081
 const N_DOM_UUID: u32 = 10082
-const FNS_DOM: [(str, u32, u32); 83] = [
+const N_DOM_STORE_CLEAR: u32 = 10083
+const FNS_DOM: [(str, u32, u32); 84] = [
     ("kind", 1, N_DOM_KIND),
     ("name", 1, N_DOM_NAME),
     ("ns", 1, N_DOM_NS),
@@ -572,6 +575,7 @@ const FNS_DOM: [(str, u32, u32); 83] = [
     ("utf8Into", 2, N_DOM_UTF8_INTO),
     ("decBytes", 4, N_DOM_DEC_BYTES),
     ("uuid", 0, N_DOM_UUID),
+    ("storeClear", 1, N_DOM_STORE_CLEAR),
 ]
 
 @inline(never)
@@ -619,10 +623,13 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         N_DOM_SET_TEXT => {
             let id: u32 = node_at(mut vm, args, 0)?
             let t: str = text_at(mut vm, args, 1)
-            vm.page.dom.bytes += t.len()
-            vm.page.dom.version += 1
-            vm.page.dom.nodes[id.to_u64()].text = t
-            grew(mut vm, 0)?
+            if vm.page.dom.nodes[id.to_u64()].text != t {
+                vm.page.dom.bytes += t.len()
+                vm.page.dom.version += 1
+                vm.page.dom.text_changed += 1
+                vm.page.dom.nodes[id.to_u64()].text = t
+                grew(mut vm, 0)?
+            }
             marrow.js.UNDEF
         },
         N_DOM_TEXT_CONTENT => {
@@ -632,11 +639,14 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         N_DOM_SET_TEXT_CONTENT => {
             let id: u32 = node_at(mut vm, args, 0)?
             let t: str = text_at(mut vm, args, 1)
+            if vm.page.dom.nodes[id.to_u64()].first == NIL && t.is_empty() { return marrow.js.UNDEF }
+            let old_text: str = vm.page.dom.text_of(id)
             for c in vm.page.dom.children(id) { vm.page.dom.detach(c) }
             if !t.is_empty() {
                 let n: u32 = vm.page.dom.make(TEXT, "", t)
                 vm.page.dom.append(id, n)
             }
+            if old_text != t { vm.page.dom.text_changed += 1 }
             grew(mut vm, 0)?
             marrow.js.UNDEF
         },
@@ -765,8 +775,14 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         N_DOM_SET_VALUE => {
             let id: u32 = node_at(mut vm, args, 0)?
             let v: Option<str> = if vm.arg(args, 1).is_nullish() { .None } else { .Some(text_at(mut vm, args, 1)) }
+            let def_v: str = if vm.page.dom.is(id, "input") { vm.page.dom.attr(id, "value") ?? "" } else { vm.page.dom.text_of(id) }
+            let old_eff: str = vm.page.dom.nodes[id.to_u64()].value.clone() ?? def_v.clone()
+            let new_eff: str = v.clone() ?? def_v
             vm.page.dom.nodes[id.to_u64()].value = v
-            vm.page.dom.version += 1
+            if new_eff != old_eff {
+                vm.page.dom.version += 1
+                vm.page.dom.attrs_changed += 1
+            }
             marrow.js.UNDEF
         },
         N_DOM_CHECKED => {
@@ -774,8 +790,13 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         },
         N_DOM_SET_CHECKED => {
             let id: u32 = node_at(mut vm, args, 0)?
+            let old_chk: bool = vm.page.dom.is_checked(id)
             vm.page.dom.nodes[id.to_u64()].checked = if vm.arg(args, 1).is_nullish() { .None } else { .Some(vm.truthy(vm.arg(args, 1))) }
-            vm.page.dom.version += 1
+            let new_chk: bool = vm.page.dom.is_checked(id)
+            if new_chk != old_chk {
+                vm.page.dom.version += 1
+                vm.page.dom.attrs_changed += 1
+            }
             marrow.js.UNDEF
         },
         N_DOM_VISIBLE => {
@@ -830,8 +851,16 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                     let guarded: bool = c.http_only
                     for old in vm.page.jar.cookies { if old.http_only && old.name == c.name && old.domain == c.domain && old.path == c.path { guarded = true } }
                     if !guarded {
-                        vm.page.jar.store(c.clone(), now)
-                        vm.page.dirty = true
+                        let dom: str = c.domain.clone()
+                        let nm: str = c.name.clone()
+                        let delta: u8 = vm.page.jar.store_delta(move c, now)
+                        if delta == marrow.vault.COOKIE_SET {
+                            vm.page.dirty = true
+                            vm.page.effects.record_cookie_set(dom, nm)
+                        } else if delta == marrow.vault.COOKIE_REMOVED {
+                            vm.page.dirty = true
+                            vm.page.effects.record_cookie_removed(dom, nm)
+                        }
                     }
                 }
             }
@@ -860,16 +889,20 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                         if vm.page.local[i].value != v {
                             vm.page.local[i].value = v
                             vm.page.dirty = true
+                            vm.page.effects.record_storage_set(true, k)
                         }
                     } else if vm.page.session[i].value != v {
                         vm.page.session[i].value = v
                         vm.page.dirty = true
+                        vm.page.effects.record_storage_set(false, k)
                     }
                 },
                 .None => {
+                    let key_name: str = k.clone()
                     let item: marrow.vault.StorageItem = marrow.vault.StorageItem { origin, key: k, value: v }
                     if local { vm.page.local.push(item) } else { vm.page.session.push(item) }
                     vm.page.dirty = true
+                    vm.page.effects.record_storage_set(local, key_name)
                 },
             }
             marrow.js.TRUE
@@ -880,6 +913,27 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             if store_find(vm, local, k) is .Some(i) {
                 if local { let _ = try vm.page.local.remove(i) } else { let _ = try vm.page.session.remove(i) }
                 vm.page.dirty = true
+                vm.page.effects.record_storage_remove(local, k)
+            }
+            marrow.js.UNDEF
+        },
+        N_DOM_STORE_CLEAR => {
+            let local: bool = store_of(vm, args)
+            let origin: str = vm.page.origin()
+            let removed_keys: Vec<str> = []
+            let kept: Vec<marrow.vault.StorageItem> = []
+            let prev: Vec<marrow.vault.StorageItem> = if local { std.mem.take(mut vm.page.local) } else { std.mem.take(mut vm.page.session) }
+            for it in move prev {
+                if it.origin == origin {
+                    removed_keys.push(it.key.clone())
+                } else {
+                    kept.push(move it)
+                }
+            }
+            if local { vm.page.local = kept } else { vm.page.session = kept }
+            if !removed_keys.is_empty() {
+                vm.page.dirty = true
+                vm.page.effects.record_storage_clear(local, removed_keys)
             }
             marrow.js.UNDEF
         },

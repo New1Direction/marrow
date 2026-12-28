@@ -5,13 +5,21 @@ namespace marrow.daemon
 priv struct Live {
     id: u64
     job: Fetch
+    from_url: str
     req: marrow.net.Request
     who: marrow.net.Identity
     jar: marrow.vault.Jar
-    /// Cookies received, to be merged into whatever holds the profile when this ends.
+    /// Cookies that actually mutated, to be merged into whatever holds the profile when this ends.
     got: Vec<(str, marrow.vault.Target)>
+    eff: marrow.dom.EffectLog
     until: i64
     hops: u32
+}
+
+priv struct FetchOutcome {
+    job: Fetch
+    result: Result<(str, marrow.dom.EffectDelta), Failure>
+    got: Vec<(str, marrow.vault.Target)>
 }
 
 pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
@@ -27,20 +35,30 @@ pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         let (incoming_jobs, stopping) = hub.fetches.with_mutex { mut box => {
             (std.mem.take(mut box.fetches), box.stopping)
         } }
-        let replies: Vec<(Fetch, str, Vec<(str, marrow.vault.Target)>, bool)> = []
+        let outcomes: Vec<FetchOutcome> = []
         for f in move incoming_jobs {
             let who: Result<(marrow.net.Identity, marrow.vault.Jar), Failure> = try identity(reader, f.profile)
             match who {
-                .Err(e) => replies.push((f, error_text(f.id, e, false), [], false)),
+                .Err(e) => outcomes.push(FetchOutcome { job: f, result: .Err(e), got: [] }),
                 .Ok(pair) => {
-                    let l: Live = Live { id: 0, req: f.req.clone(), who: marrow.net.Identity { proxy: pair.0.proxy.clone(), accept_language: pair.0.accept_language.clone() }, jar: pair.1.clone(), got: [], until: marrow.net.Sys.now_ms() + f.timeout_ms, hops: 0, job: f }
-                    if start(mut c, mut l) is .Some(e) { replies.push((l.job, error_text(l.job.id, e, false), [], false)) } else { live.push(l) }
+                    let orig_url: str = f.req.url.clone()
+                    let l: Live = Live {
+                        id: 0, from_url: orig_url, req: f.req.clone(),
+                        who: marrow.net.Identity { proxy: pair.0.proxy.clone(), accept_language: pair.0.accept_language.clone() },
+                        jar: pair.1.clone(), got: [], eff: marrow.dom.EffectLog.new(),
+                        until: marrow.net.Sys.now_ms() + f.timeout_ms, hops: 0, job: f,
+                    }
+                    if start(mut c, mut l) is .Some(e) {
+                        outcomes.push(FetchOutcome { job: l.job, result: .Err(e), got: [] })
+                    } else {
+                        live.push(l)
+                    }
                 },
             }
         }
-        if stopping && live.is_empty() && replies.is_empty() { break }
+        if stopping && live.is_empty() && outcomes.is_empty() { break }
         // A request refused before it was sent already has its answer, so do not sleep on it.
-        c.pump(if replies.len() > 0 { 0 } else if live.is_empty() { 60_000 } else { 1000 }, cfg.fetch_wake)
+        c.pump(if outcomes.len() > 0 { 0 } else if live.is_empty() { 60_000 } else { 1000 }, cfg.fetch_wake)
         marrow.net.Sys.event_clear(cfg.fetch_wake)
         for id in c.ready() {
             let .Some(i) = live.find_index({ l => l.id == id }) else {
@@ -48,11 +66,11 @@ pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 continue
             }
             let l: Live = live.remove(i) catch { _ => continue }
-            step(mut c, move l, id, mut live, mut replies)
+            step(mut c, move l, id, mut live, mut outcomes)
         }
-        if replies.is_empty() { continue }
+        if outcomes.is_empty() { continue }
         let direct: Vec<(u64, str)> = []
-        for r in move replies { settle(reader, hub, cfg, r, mut direct) }
+        for o in move outcomes { settle(reader, hub, cfg, move o, mut direct) }
         if direct.len() > 0 {
             hub.outbox.with_mutex { mut out => for x in move direct { out.push(move x) } }
             marrow.net.Sys.event_set(cfg.wake)
@@ -75,27 +93,70 @@ priv fn start(mut c: marrow.net.Client, mut l: Live) -> Option<Failure> needs { 
     .None
 }
 
-priv fn step(mut c: marrow.net.Client, move l0: Live, id: u64, mut live: Vec<Live>, mut replies: Vec<(Fetch, str, Vec<(str, marrow.vault.Target)>, bool)>) needs { marrow.net.Sys } {
+priv fn step(mut c: marrow.net.Client, move l0: Live, id: u64, mut live: Vec<Live>, mut outcomes: Vec<FetchOutcome>) needs { marrow.net.Sys } {
     let l: Live = l0
     let r: marrow.net.Response = c.take(id) catch { e => {
-        replies.push((l.job, error_text(l.job.id, Failure { code: -32010, message: "network: ${net_text(e)}" }, false), l.got, false))
+        outcomes.push(FetchOutcome { job: l.job, result: .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }), got: l.got })
         return
     } }
-    let _ = marrow.net.absorb(mut l.jar, r, marrow.net.Sys.unix_ms() / 1000)
-    if marrow.net.target_of(r.url) is .Some(t) { for h in r.headers { if h.0 == "set-cookie" { l.got.push((h.1.clone(), t.clone())) } } }
+    l.eff.record_net(l.req.method, l.req.url, r.status, false)
+    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+    if marrow.net.target_of(r.url) is .Some(t) {
+        for h in r.headers {
+            if h.0 != "set-cookie" { continue }
+            if marrow.vault.parse_set_cookie(h.1, t, now_s) is .Some(ck) {
+                let dom: str = ck.domain.clone()
+                let nm: str = ck.name.clone()
+                let d: u8 = l.jar.store_delta(move ck, now_s)
+                if d == marrow.vault.COOKIE_SET {
+                    l.eff.record_cookie_set(dom, nm)
+                    l.got.push((h.1.clone(), t.clone()))
+                } else if d == marrow.vault.COOKIE_REMOVED {
+                    l.eff.record_cookie_removed(dom, nm)
+                    l.got.push((h.1.clone(), t.clone()))
+                }
+            }
+        }
+    }
     if marrow.net.redirect(r, l.req) is .Some(next) {
         l.hops += 1
+        l.eff.record_nav_hop()
         l.req = next.clone()
         let e: Option<Failure> = if l.hops > 20 { .Some(Failure { code: -32010, message: "network: too many redirects" }) } else { start(mut c, mut l) }
-        if e is .Some(f) { replies.push((l.job, error_text(l.job.id, f, false), l.got, false)) } else { live.push(l) }
+        if e is .Some(f) { outcomes.push(FetchOutcome { job: l.job, result: .Err(f), got: l.got }) } else { live.push(l) }
         return
     }
     marrow.net.decompress(mut r) catch { _ => r.body.clear() }
-    replies.push((l.job, render(l.job, r), l.got, true))
+    let delta: marrow.dom.EffectDelta = build_fetch_delta(l.from_url, r.url, r.status, l.hops, l.eff)
+    outcomes.push(FetchOutcome { job: l.job, result: .Ok((render_result(l.job, r), delta)), got: l.got })
 }
 
-priv fn render(f: Fetch, r: marrow.net.Response) -> str {
-    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":${f.id},\"result\":{\"status\":${r.status},\"url\":"
+priv fn build_fetch_delta(from_url: str, to_url: str, status: u32, hops: u32, log: marrow.dom.EffectLog) -> marrow.dom.EffectDelta {
+    let from_s: str = marrow.dom.scrub_nav_url(from_url)
+    let to_s: str = marrow.dom.scrub_nav_url(to_url)
+    let cookies_changed: bool = !log.cookies_set.is_empty() || !log.cookies_removed.is_empty()
+    marrow.dom.EffectDelta {
+        dom_changed: false, version_before: 0, version_after: 0,
+        nodes_added: 0, nodes_removed: 0, attrs_changed: 0, text_changed: 0,
+        nav_changed: hops > 0 || to_s != from_s,
+        from_url: from_s, to_url: to_s, status, redirected: hops > 0, hops,
+        storage_changed: false, local_set: [], local_removed: [], local_cleared: false,
+        session_set: [], session_removed: [], session_cleared: false,
+        cookies_changed,
+        cookies_set: log.cookies_set.clone(),
+        cookies_removed: log.cookies_removed.clone(),
+        net_count: log.net_count,
+        net_completed: log.net_completed,
+        net_failed: log.net_failed,
+        net_requests: log.net_requests.clone(),
+        dirty: cookies_changed,
+        persisted: false,
+        vault_seq: 0,
+    }
+}
+
+priv fn render_result(f: Fetch, r: marrow.net.Response) -> str {
+    let out: str = "{\"status\":${r.status},\"url\":"
     marrow.dom.json_str(mut out, r.url)
     out.push(",\"http2\":${r.http2},\"headers\":{")
     let first: bool = true
@@ -115,42 +176,62 @@ priv fn render(f: Fetch, r: marrow.net.Response) -> str {
         out.push(",\"body\":")
         marrow.dom.json_str(mut out, text)
     }
-    out.push("}}")
+    out.push("}")
     out
 }
 
-/// Queues the reply and merges received cookies into the owning lane and the batched WAL writer.
-priv fn settle(reader: marrow.vault.Vault, hub: Hub, cfg: Config, r: (Fetch, str, Vec<(str, marrow.vault.Target)>, bool), mut direct: Vec<(u64, str)>) needs { marrow.net.Sys, marrow.vault.Sys } {
+/// Queues the reply, persists ONLY genuinely mutated cookies through the WAL writer, and finalizes idempotency.
+priv fn settle(reader: marrow.vault.Vault, hub: Hub, cfg: Config, move o: FetchOutcome, mut direct: Vec<(u64, str)>) needs { marrow.net.Sys, marrow.vault.Sys } {
     hub.tier1.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
     hub.in_flight.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
-    if !r.3 { hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } } }
-    if r.2.is_empty() {
-        direct.push((r.0.conn, r.1.clone()))
-        return
-    }
-    let now: i64 = marrow.net.Sys.unix_ms() / 1000
-    let id: u64 = r.0.profile
-    let lane_id: u64 = lane_for(id, cfg.threads)
-    hub.lanes[lane_id].with_mutex { mut box => box.merge_cookies.push((id, r.2.clone())) }
-    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
-    // Persist the new cookies via the WAL writer before sending the reply.
-    let p: marrow.vault.Profile = reader.load(id) catch { _ => {
-        direct.push((r.0.conn, r.1.clone()))
-        return
-    } }
-    for g in r.2 { if marrow.vault.parse_set_cookie(g.0, g.1, now) is .Some(k) { p.jar.store(k.clone(), now) } }
-    let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, p)
-    match sealed_res {
-        .Ok(sealed) => {
-            let w: WalWrite = WalWrite {
-                id, accept_language: p.accept_language.clone(), timezone: p.timezone.clone(),
-                viewport_w: p.viewport_w, viewport_h: p.viewport_h, now, sealed,
-            }
-            let _ = hub.enqueue_wal(cfg, .Some(w), r.0.conn, move r.1.clone())
-        },
-        .Err(_) => {
+    let FetchOutcome { job, result, got } = move o
+    match result {
+        .Err(err) => {
             hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-            direct.push((r.0.conn, r.1.clone()))
+            hub.idem_finish_err(cfg, job.profile, job.idem_key, err)
+            if job.conn != 0 { direct.push((job.conn, error_text(job.id, err, false))) }
+        },
+        .Ok((base_json, eff)) => {
+            let cookies_dirty: bool = eff.cookies_changed && !got.is_empty()
+            if !cookies_dirty {
+                // Clean fetch! Zero crypto, zero SQLite writes.
+                let final_res: str = format_result_with_effects(base_json, eff, false, false, 0, true)
+                if job.conn != 0 { direct.push((job.conn, "{\"jsonrpc\":\"2.0\",\"id\":${job.id},\"result\":$final_res}")) }
+                hub.idem_finish_ok(cfg, job.profile, job.idem_key, final_res, 0)
+                return
+            }
+            let now: i64 = marrow.net.Sys.unix_ms() / 1000
+            let pid: u64 = job.profile
+            let lane_id: u64 = lane_for(pid, cfg.threads)
+            hub.lanes[lane_id].with_mutex { mut box => box.merge_cookies.push((pid, got.clone())) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            // Persist the mutated cookies via the WAL writer before sending the reply.
+            let p: marrow.vault.Profile = reader.load(pid) catch { _ => {
+                let final_res: str = format_result_with_effects(base_json, eff, true, false, 0, true)
+                if job.conn != 0 { direct.push((job.conn, "{\"jsonrpc\":\"2.0\",\"id\":${job.id},\"result\":$final_res}")) }
+                hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, 0)
+                return
+            } }
+            for g in got { if marrow.vault.parse_set_cookie(g.0, g.1, now) is .Some(k) { p.jar.store(k.clone(), now) } }
+            let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, p)
+            match sealed_res {
+                .Ok(sealed) => {
+                    let w: WalWrite = WalWrite {
+                        id: pid, accept_language: p.accept_language.clone(), timezone: p.timezone.clone(),
+                        viewport_w: p.viewport_w, viewport_h: p.viewport_h, now, sealed,
+                    }
+                    let (head, tail) = format_result_with_effects_split(base_json, eff, true, true, true)
+                    let err_wire: str = if job.conn == 0 { "" } else { error_text(job.id, Failure { code: -32001, message: "vault persistence failed" }, false) }
+                    let (seq, final_res) = hub.enqueue_wal_split(cfg, .Some(w), job.conn, job.id, false, "", head, tail, err_wire, pid, job.idem_key)
+                    hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, seq)
+                },
+                .Err(_) => {
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    let final_res: str = format_result_with_effects(base_json, eff, true, false, 0, true)
+                    if job.conn != 0 { direct.push((job.conn, "{\"jsonrpc\":\"2.0\",\"id\":${job.id},\"result\":$final_res}")) }
+                    hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, 0)
+                },
+            }
         },
     }
 }

@@ -393,6 +393,7 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 write_count += 1
             }
         }
+        let commit_ok: bool = true
         if write_count > 0 {
             let ok: bool = true
             vault.begin() catch { _ => ok = false }
@@ -412,13 +413,24 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                     vault.rollback()
                 }
             }
-            if !ok { hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } } }
+            if !ok {
+                commit_ok = false
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            }
         }
-        if max_seq > 0 { hub.wal_done.with { a => a.store(max_seq, .Release) } }
+        if max_seq > 0 && commit_ok { hub.wal_done.with { a => a.store(max_seq, .Release) } }
         for item in move items {
-            if item.conn != 0 && !item.reply.is_empty() {
-                if item.cdp { cdp_out.push(OutMsg { conn: item.conn, kind: 0, text: move item.reply }) }
-                else { replies.push((item.conn, move item.reply)) }
+            if !commit_ok && item.write.is_some() && !item.idem_key.is_empty() {
+                hub.idem.with_mutex { mut st => st.invalidate(item.idem_profile, item.idem_key) }
+            }
+            let out_reply: str = if !commit_ok && item.write.is_some() && !item.err_reply.is_empty() {
+                move item.err_reply
+            } else {
+                move item.reply
+            }
+            if item.conn != 0 && !out_reply.is_empty() {
+                if item.cdp { cdp_out.push(OutMsg { conn: item.conn, kind: 0, text: move out_reply }) }
+                else { replies.push((item.conn, move out_reply)) }
             }
         }
         if cdp_out.len() > 0 {
@@ -453,6 +465,8 @@ priv struct ActiveJob {
     before_gen: u64
     before_url: str
     before_log: u64
+    eff_base: marrow.dom.EffectBaseline = marrow.dom.EffectBaseline.empty()
+    want_effects: bool = false
     cdp_loader_id: str = ""
     cdp_empty: bool = false
     cdp_by_val: bool = false
@@ -742,7 +756,10 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     // Not mounted in this lane.
     if job.method == "evict" {
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-        let msg: str = reply_ok(job, "{\"evicted\":false}")
+        let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("", "", 0)
+        let res_json: str = format_result_with_effects("{\"evicted\":false}", eff, false, false, 0, true)
+        hub.idem_finish_ok(cfg, pid, job.idem_key, res_json, 0)
+        let msg: str = reply_ok(job, res_json)
         hub.reply(cfg, job.conn, move msg)
         return
     }
@@ -750,14 +767,18 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     let t0: u64 = std.perf.now_ns()
     let profile: marrow.vault.Profile = lane.reader.load(pid) catch { e => {
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-        let msg: str = reply_error(job, Failure { code: -32001, message: vault_text(e) })
+        let err: Failure = Failure { code: -32001, message: vault_text(e) }
+        hub.idem_finish_err(cfg, pid, job.idem_key, err)
+        let msg: str = reply_error(job, err)
         if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
         return
     } }
     let last_url: str = profile.last_url.clone()
     let tab: marrow.dom.Tab = marrow.dom.Tab.new(profile, cfg.limits) catch { e => {
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-        let msg: str = reply_error(job, tab_failure(e))
+        let err: Failure = tab_failure(e)
+        hub.idem_finish_err(cfg, pid, job.idem_key, err)
+        let msg: str = reply_error(job, err)
         if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
         return
     } }
@@ -817,8 +838,44 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     if job.method == "evict" {
         let t0: u64 = std.perf.now_ns()
         lane.close_heavy(pid)
-        let reply: str = reply_ok(job, "{\"evicted\":true}")
-        let _ = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move reply, s.last_wal_seq, job.cdp)
+        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+        let eff: marrow.dom.EffectDelta = s.tab.finish_effects(eff_base)
+        let dirty_before: bool = s.tab.is_dirty()
+        if dirty_before {
+            let prof: marrow.vault.Profile = s.tab.to_profile()
+            let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+            let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+            match sealed_res {
+                .Ok(sealed) => {
+                    s.tab.mark_clean()
+                    let w: WalWrite = WalWrite {
+                        id: pid, accept_language: s.tab.who.accept_language.clone(), timezone: s.tab.timezone.clone(),
+                        viewport_w: s.tab.vm.page.viewport.0, viewport_h: s.tab.vm.page.viewport.1, now: now_s, sealed,
+                    }
+                    let (head, tail) = format_result_with_effects_split("{\"evicted\":true}", eff, true, true, true)
+                    let err_wire: str = reply_error(job, Failure { code: -32001, message: "vault persistence failed" })
+                    let (seq, final_res) = hub.enqueue_wal_split(cfg, .Some(w), job.conn, job.id, job.cdp, job.cdp_session, head, tail, err_wire, pid, job.idem_key)
+                    hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, seq)
+                },
+                .Err(_) => {
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    let final_res: str = format_result_with_effects("{\"evicted\":true}", eff, true, false, s.last_wal_seq, true)
+                    let wire: str = reply_ok(job, final_res)
+                    if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                    hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
+                },
+            }
+        } else {
+            let final_res: str = format_result_with_effects("{\"evicted\":true}", eff, false, false, s.last_wal_seq, true)
+            let wire: str = reply_ok(job, final_res)
+            let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+            if s.last_wal_seq > done && job.conn != 0 {
+                let _ = hub.enqueue_wal_ex(cfg, .None, job.conn, move wire, job.cdp)
+            } else if job.conn != 0 {
+                if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+            }
+            hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
+        }
         s.tab.close()
         let dt: u64 = std.perf.now_ns() - t0
         hub.meta.with_mutex { mut m => {
@@ -860,15 +917,17 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let want_snap: bool = bool_param(p, "snapshot", true)
         let want_interactive: bool = bool_param(p, "interactive", false)
         let want_diff: bool = bool_param(p, "diff", false)
+        let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
+        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
         if tier == "3" {
             if tier3_configured(cfg) {
                 let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, url, want_snap, want_interactive, want_diff)
                 lane.slots.insert(pid, s)
-                return lane.complete_job(job, res, hub, cfg)
+                return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, want_snap && want_diff, hub, cfg)
             }
             let res: Result<str, Failure> = try heavy(mut s.tab, url)
             lane.slots.insert(pid, s)
-            return lane.complete_job(job, res, hub, cfg)
+            return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, false, hub, cfg)
         }
         // Switching back to Tier 1/2 tears down any prior Tier-3 browser process for this profile.
         lane.close_heavy(pid)
@@ -881,6 +940,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                     job, kind: 0, run, wait_run: marrow.dom.WaitRun.empty(), tier,
                     want_snap, want_interactive, want_diff,
                     eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
+                    eff_base, want_effects: want_eff,
                 }
                 if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
             },
@@ -947,6 +1007,10 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     // Tier-3 unified dispatch when this profile is currently mounted on Tier 3.
     if !lane.heavy.is_empty() && job.method != "cdp" && job.method != "cdp_init_nav" && lane.heavy.remove(pid) is .Some(hfound) {
         let hs: HeavySession = hfound
+        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+        let act_no_snap: bool = job.method == "act" && text_param(p, "action") != "eval" && !bool_param(p, "snapshot", true)
+        let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || job.method == "wait" || act_no_snap
+        let has_changed: bool = act_no_snap || (bool_param(p, "diff", false) && (job.method == "act" || job.method == "snapshot"))
         let res: Result<str, Failure> = match job.method {
             "snapshot" => try hs.snapshot(bool_param(p, "interactive", false), bool_param(p, "diff", false), 0),
             "act" => try hs.act(
@@ -979,7 +1043,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         }
         if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
         lane.slots.insert(pid, s)
-        return lane.complete_job(job, res, hub, cfg)
+        return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, has_changed, hub, cfg)
     }
     match job.method {
         "snapshot" => {
@@ -1001,6 +1065,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_snap: bool = bool_param(p, "snapshot", false)
             let want_interactive: bool = bool_param(p, "interactive", false)
             let want_diff: bool = bool_param(p, "diff", false)
+            let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             let start_res: Result<marrow.dom.WaitRun, marrow.dom.TabError> = try s.tab.start_wait(spec)
             lane.slots.insert(pid, s)
             match start_res {
@@ -1010,6 +1075,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         job, kind: 4, run: marrow.dom.AsyncRun.done(), wait_run, tier: "",
                         want_snap, want_interactive, want_diff,
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
+                        eff_base, want_effects: true,
                     }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
@@ -1120,7 +1186,9 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let action: str = text_param(p, "action")
             let on: str = text_param(p, "ref")
             let before_log: u64 = s.tab.vm.log.len()
+            let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             if action == "eval" {
+                let want_eff: bool = job.want_effects || !job.idem_key.is_empty()
                 let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
                 match start_res {
                     .Err(e) => {
@@ -1134,6 +1202,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                             job, kind: 2, run: triple.0, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                             want_snap: false, want_interactive: false, want_diff: false,
                             eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_gen: 0, before_url: "", before_log,
+                            eff_base, want_effects: want_eff,
                         }
                         if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                     },
@@ -1143,9 +1212,10 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_snap: bool = bool_param(p, "snapshot", true)
             let want_interactive: bool = bool_param(p, "interactive", false)
             let want_diff: bool = bool_param(p, "diff", false)
+            let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
             let before_ver: u64 = s.tab.vm.page.dom.version
             let before_gen: u64 = s.tab.page_gen
-            let before_url: str = if want_snap { "" } else { s.tab.vm.page.url.clone() }
+            let before_url: str = s.tab.vm.page.url.clone()
             let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
             match start_res {
                 .Err(e) => {
@@ -1159,6 +1229,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         job, kind: 1, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                         want_snap, want_interactive, want_diff,
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
+                        eff_base, want_effects: want_eff,
                     }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
@@ -1166,6 +1237,8 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         },
         "eval" => {
             let before_log: u64 = s.tab.vm.log.len()
+            let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+            let want_eff: bool = job.want_effects || !job.idem_key.is_empty()
             let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(text_param(p, "expression"))
             match start_res {
                 .Err(e) => {
@@ -1179,6 +1252,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         job, kind: 2, run: triple.0, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                         want_snap: false, want_interactive: false, want_diff: false,
                         eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_gen: 0, before_url: "", before_log,
+                        eff_base, want_effects: want_eff,
                     }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
@@ -1230,7 +1304,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         }
         out.push("}")
         lane.slots.insert(pid, s)
-        lane.complete_job(aj.job, .Ok(out), hub, cfg)
+        lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, hub, cfg)
         return .None
     }
     if aj.kind == 6 && s.tab.vm.is_promise(aj.eval_val) && s.tab.vm.promise_state(aj.eval_val).0 != 0 {
@@ -1307,7 +1381,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                     return .None
                 }
             }
-            .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act(s.tab, aj.before_ver, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
+            .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
         },
         2 => {
             let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
@@ -1322,30 +1396,45 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         7 => .Ok("{}"),
         _ => .Err(Failure { code: -32603, message: "invalid async state" }),
     }
+    let has_changed: bool = aj.want_snap && aj.want_diff && (aj.kind == 0 || aj.kind == 1)
     lane.slots.insert(pid, s)
-    lane.complete_job(aj.job, res, hub, cfg)
+    lane.complete_job_ex(aj.job, res, .Some(aj.eff_base), aj.want_effects, has_changed, hub, cfg)
     .None
 }
 
-/// Completes a job: rests GC, flushes ONLY if dirty, sends reply (directly if clean, via WAL if dirty),
-/// and starts the next waiting job on this profile (or evicts if marked `evict_when_idle`).
+/// Completes a job without attaching an effects ledger.
 priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    lane.complete_job_ex(job, r, .None, false, false, hub, cfg)
+}
+
+/// Completes a job: rests GC, builds optional exact State Effects ledger with truthful WAL persistence,
+/// flushes ONLY if dirty, sends reply (directly if clean, via WAL if dirty), finalizes idempotency,
+/// and starts the next waiting job on this profile (or evicts if marked `evict_when_idle`).
+priv fn Lane.complete_job_ex(
+    mut lane: Lane, job: Job, r: Result<str, Failure>, eff_base: Option<marrow.dom.EffectBaseline>,
+    attach_effects: bool, has_changed: bool, hub: Hub, cfg: Config,
+) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
-    let reply: str = if job.conn == 0 { "" } else {
-        match r {
-            .Ok(text) => reply_ok(job, text),
-            .Err(e) => {
-                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                reply_error(job, e)
-            },
-        }
-    }
     hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
     hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
 
     let .Some(found) = lane.slots.remove(pid) else {
-        if job.conn != 0 && !reply.is_empty() {
-            if job.cdp { hub.cdp_send(cfg, job.conn, 0, move reply) } else { hub.reply(cfg, job.conn, move reply) }
+        match r {
+            .Ok(text) => {
+                hub.idem_finish_ok(cfg, pid, job.idem_key, text, 0)
+                if job.conn != 0 {
+                    let wire: str = reply_ok(job, text)
+                    if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                }
+            },
+            .Err(e) => {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.idem_finish_err(cfg, pid, job.idem_key, e)
+                if job.conn != 0 {
+                    let wire: str = reply_error(job, e)
+                    if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                }
+            },
         }
         return
     }
@@ -1354,7 +1443,73 @@ priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub
     let dirty_before: bool = s.tab.is_dirty()
     let cur_url: str = if cfg.cdp_port != 0 && (dirty_before || job.cdp) { s.tab.vm.page.url.clone() } else { "" }
     let cur_title: str = if cfg.cdp_port != 0 && (dirty_before || job.cdp) { s.tab.page_title() } else { "" }
-    s.last_wal_seq = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move reply, s.last_wal_seq, job.cdp)
+
+    match r {
+        .Err(e) => {
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.idem_finish_err(cfg, pid, job.idem_key, e)
+            let wire: str = if job.conn == 0 { "" } else { reply_error(job, e) }
+            s.last_wal_seq = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move wire, s.last_wal_seq, job.cdp)
+        },
+        .Ok(base_json) => {
+            let eff_opt: Option<marrow.dom.EffectDelta> = if attach_effects && !job.cdp {
+                if eff_base is .Some(b) { .Some(s.tab.finish_effects(b)) } else { .None }
+            } else { .None }
+
+            if dirty_before {
+                let prof: marrow.vault.Profile = s.tab.to_profile()
+                let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+                let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+                match sealed_res {
+                    .Ok(sealed) => {
+                        s.tab.mark_clean()
+                        let w: WalWrite = WalWrite {
+                            id: pid, accept_language: s.tab.who.accept_language.clone(), timezone: s.tab.timezone.clone(),
+                            viewport_w: s.tab.vm.page.viewport.0, viewport_h: s.tab.vm.page.viewport.1, now: now_s, sealed,
+                        }
+                        let err_wire: str = if job.conn == 0 { "" } else { reply_error(job, Failure { code: -32001, message: "vault persistence failed" }) }
+                        let (head, tail) = if eff_opt is .Some(eff) {
+                            format_result_with_effects_split(base_json, eff, true, true, !has_changed)
+                        } else {
+                            (base_json.clone(), "")
+                        }
+                        let (seq, final_res) = hub.enqueue_wal_split(cfg, .Some(w), job.conn, job.id, job.cdp, job.cdp_session, head, tail, err_wire, pid, job.idem_key)
+                        s.last_wal_seq = seq
+                        hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, seq)
+                    },
+                    .Err(_) => {
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        let final_res: str = if eff_opt is .Some(eff) {
+                            format_result_with_effects(base_json, eff, true, false, s.last_wal_seq, !has_changed)
+                        } else {
+                            base_json.clone()
+                        }
+                        if job.conn != 0 {
+                            let wire: str = reply_ok(job, final_res)
+                            if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                        }
+                        hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
+                    },
+                }
+            } else {
+                // Clean job! Zero crypto, zero SQLite.
+                let final_res: str = if eff_opt is .Some(eff) {
+                    format_result_with_effects(base_json, eff, false, false, s.last_wal_seq, !has_changed)
+                } else {
+                    base_json.clone()
+                }
+                let wire: str = if job.conn == 0 { "" } else { reply_ok(job, final_res) }
+                let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+                if s.last_wal_seq > done && job.conn != 0 && !wire.is_empty() {
+                    s.last_wal_seq = hub.enqueue_wal_ex(cfg, .None, job.conn, move wire, job.cdp)
+                } else if job.conn != 0 && !wire.is_empty() {
+                    if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                }
+                hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
+            }
+        },
+    }
+
     if cfg.cdp_port != 0 && (dirty_before || job.cdp) {
         let still_live: bool = hub.meta.with_mutex { mut m => {
             if m.live.remove(pid) is .Some(e) {
@@ -1398,12 +1553,11 @@ priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub
     lane.slots.insert(pid, s)
 }
 
-priv fn compact_act(t: marrow.dom.Tab, before_ver: u64, before_gen: u64, before_url: str, before_log: u64, navigated: bool) -> str {
+priv fn compact_act_base(t: marrow.dom.Tab, before_gen: u64, before_url: str, before_log: u64, navigated: bool) -> str {
     let url_changed: bool = navigated || t.page_gen != before_gen || t.vm.page.url != before_url
-    let changed: bool = url_changed || t.vm.page.dom.version != before_ver
     let out: str = "{\"ok\":true,\"url\":"
     marrow.dom.json_str(mut out, t.vm.page.url)
-    out.push(",\"changed\":${if changed { "true" } else { "false" }},\"events\":[")
+    out.push(",\"events\":[")
     let first: bool = true
     if url_changed {
         out.push("\"navigated\"")
@@ -1413,7 +1567,7 @@ priv fn compact_act(t: marrow.dom.Tab, before_ver: u64, before_gen: u64, before_
         for i in before_log..t.vm.log.len() {
             if !first { out.push(",") }
             first = false
-            marrow.dom.json_str(mut out, t.vm.log[i])
+            marrow.dom.json_str(mut out, sanitize_diag(t.vm.log[i]))
         }
     }
     out.push("]}")
