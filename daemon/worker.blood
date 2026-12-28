@@ -23,13 +23,16 @@ pub linear struct WalArg {
     pub cfg: Config
 }
 
-/// A failed job: a stable code for programs, a message for people.
+/// A failed job: a stable code for programs, a message for people, and optional structured JSON diagnostics.
 pub struct Failure {
     pub code: i64
     pub message: str
+    pub data: str = ""
 }
 
 pub fn text_param(p: std.json.Value, name: str) -> str { if p.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn bool_param(p: std.json.Value, name: str, default: bool) -> bool { if p.get_view(name) is .Some(v) { v.as_bool() ?? default } else { default } }
 
 pub fn vault_text(e: marrow.vault.VaultError) -> str {
     match e {
@@ -48,6 +51,10 @@ pub fn reply_error(job: Job, e: Failure) -> str { error_text(job.id, e, job.cdp)
 pub fn error_text(id: str, e: Failure, cdp: bool) -> str {
     let out: str = if cdp { "{\"id\":$id,\"error\":{\"code\":${e.code},\"message\":" } else { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${e.code},\"message\":" }
     marrow.dom.json_str(mut out, e.message)
+    if !e.data.is_empty() {
+        out.push(",\"data\":")
+        out.push(e.data)
+    }
     out.push("}}")
     out
 }
@@ -56,10 +63,197 @@ priv fn tab_failure(e: marrow.dom.TabError) -> Failure {
     match e {
         .Net(n) => Failure { code: -32010, message: "network: ${net_text(n)}" },
         .StaleRef(r) => Failure { code: -32011, message: "no element for $r on the current page; take a new snapshot" },
+        .SelectorUnmatched(s) => Failure { code: -32011, message: "no element matched selector '$s' on the current page" },
         .NotInteractable(m) => Failure { code: -32012, message: m.clone() },
         .Script(m) => Failure { code: -32013, message: "script: $m" },
         .BadAction(m) => Failure { code: -32602, message: m.clone() },
     }
+}
+
+priv fn is_secret_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ';' || b == ',' || b == '&' || b == '"' || b == '\'' || b == ')' || b == '}'
+}
+
+priv fn is_key_boundary(b: u8) -> bool {
+    !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-')
+}
+
+priv fn bytes_match(b: [u8], at: u64, lit: str) -> bool {
+    let k: [u8] = lit
+    if at + k.len() > b.len() { return false }
+    for p in 0..k.len() {
+        if b[at + p] != k[p] { return false }
+    }
+    true
+}
+
+/// Truncates and redacts potential cookie/credential tokens from a diagnostic message.
+pub fn sanitize_diag(raw: str) -> str {
+    let s: str = if raw.len() > 240 { "${raw[0..raw.floor_char_boundary(240)]}…" } else { raw.clone() }
+    let low: str = marrow.vault.ascii_lower(s)
+    let b: [u8] = low
+    let keys: Vec<str> = ["set-cookie", "authorization", "cookie", "password", "passwd", "secret", "token", "sid", "csrf", "bearer"]
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let hit_len: u64 = 0
+        let is_auth: bool = false
+        if i == 0 || is_key_boundary(b[i - 1]) {
+            for k in keys {
+                if i + k.len() < b.len() && bytes_match(b, i, k) {
+                    let sep: u8 = b[i + k.len()]
+                    if sep == '=' || sep == ':' || (k == "bearer" && sep == ' ') {
+                        hit_len = k.len() + 1
+                        is_auth = k == "authorization"
+                        break
+                    }
+                }
+            }
+        }
+        if hit_len > 0 {
+            let end_key: u64 = i + hit_len
+            while end_key < b.len() && (b[end_key] == ' ' || b[end_key] == '\t') { end_key += 1 }
+            out.push(s[i..end_key])
+            out.push("[redacted]")
+            let j: u64 = end_key
+            if is_auth && (bytes_match(b, j, "bearer ") || bytes_match(b, j, "basic ")) {
+                while j < b.len() && b[j] != ' ' { j += 1 }
+                while j < b.len() && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+            }
+            while j < b.len() && !is_secret_delim(b[j]) { j += 1 }
+            i = j
+            continue
+        }
+        let next_i: u64 = i + 1
+        while next_i < b.len() && (b[next_i] & 0xC0) == 0x80 { next_i += 1 }
+        out.push(s[i..next_i])
+        i = next_i
+    }
+    out
+}
+
+priv fn recent_page_errors(log: Vec<str>, from: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    if from < log.len() {
+        for i in from..log.len() {
+            let line: view str = log[i]
+            if marrow.dom.is_script_error_line(line) || line.starts_with("Blocked by CORS:") || line.starts_with("CORS preflight refused") || line.starts_with("Request to ") {
+                all.push(sanitize_diag(line))
+            }
+        }
+    }
+    if all.len() <= 5 { return all }
+    let tail: Vec<str> = []
+    for i in (all.len() - 5)..all.len() { tail.push(all[i].clone()) }
+    tail
+}
+
+priv fn push_diag_errors(mut out: str, errs: Vec<str>) {
+    if errs.is_empty() { return }
+    out.push(",\"recent_errors\":[")
+    for i in 0..errs.len() {
+        if i > 0 { out.push(",") }
+        marrow.dom.json_str(mut out, errs[i])
+    }
+    out.push("]")
+}
+
+/// Builds a Failure with structured, concise, secret-safe diagnostics for `act`/`eval`.
+priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.TabError, before_log: u64) -> Failure {
+    let url: view str = t.vm.page.url
+    match e {
+        .StaleRef(r) => {
+            let detached: bool = t.was_detached_ref(r)
+            let msg: str = if detached { "$r was removed from the DOM; take a new snapshot" } else { "no element for $r on the current page; take a new snapshot" }
+            let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"detached\":${if detached { "true" } else { "false" }},\"ref\":"
+            marrow.dom.json_str(mut data, r)
+            data.push(",\"url\":")
+            marrow.dom.json_str(mut data, url)
+            push_diag_errors(mut data, recent_page_errors(t.vm.log, 0))
+            data.push(",\"hint\":\"take a new snapshot to refresh @eN refs\"}")
+            Failure { code: -32011, message: msg, data }
+        },
+        .SelectorUnmatched(sel) => {
+            let msg: str = "no element matched selector '$sel' on the current page"
+            let data: str = "{\"reason\":\"selector_unmatched\",\"stale_ref\":false,\"selector\":"
+            marrow.dom.json_str(mut data, sel)
+            data.push(",\"url\":")
+            marrow.dom.json_str(mut data, url)
+            push_diag_errors(mut data, recent_page_errors(t.vm.log, 0))
+            data.push(",\"hint\":\"use wait --selector or take a new snapshot\"}")
+            Failure { code: -32011, message: msg, data }
+        },
+        .NotInteractable(m) => {
+            let reason: str = "not_interactable"
+            let hint: str = "take a new snapshot to inspect element state"
+            if m.ends_with(" is hidden") {
+                reason = "element_hidden"
+                hint = "element is hidden; wait until visible or take a new snapshot"
+            } else if m.ends_with(" is disabled") {
+                reason = "element_disabled"
+                hint = "element is disabled; satisfy prerequisites or wait until enabled"
+            } else if m.ends_with(" does not accept text") {
+                reason = "not_editable"
+                hint = "target is not an input, textarea, or contenteditable element"
+            } else if m.ends_with(" is read-only") {
+                reason = "element_readonly"
+                hint = "element is read-only"
+            } else if m.contains(" has no option ") {
+                reason = "option_not_found"
+                hint = "check available options in snapshot before selecting"
+            } else if m.ends_with(" is not part of a form") {
+                reason = "not_in_form"
+                hint = "submit requires a form element or a control inside a form"
+            }
+            let data: str = "{\"reason\":\"$reason\",\"stale_ref\":false,\"ref\":"
+            marrow.dom.json_str(mut data, target)
+            data.push(",\"url\":")
+            marrow.dom.json_str(mut data, url)
+            push_diag_errors(mut data, recent_page_errors(t.vm.log, 0))
+            data.push(",\"hint\":\"$hint\"}")
+            Failure { code: -32012, message: m.clone(), data }
+        },
+        .Script(m) => {
+            let clean_m: str = sanitize_diag(m)
+            let errs: Vec<str> = recent_page_errors(t.vm.log, before_log)
+            if errs.is_empty() { errs = recent_page_errors(t.vm.log, 0) }
+            if errs.is_empty() { errs.push(clean_m.clone()) }
+            let data: str = "{\"reason\":\"script_error\",\"stale_ref\":false"
+            if action != "eval" && !target.is_empty() {
+                data.push(",\"ref\":")
+                marrow.dom.json_str(mut data, target)
+            }
+            data.push(",\"url\":")
+            marrow.dom.json_str(mut data, url)
+            if t.halted { data.push(",\"scripts_stopped\":true") }
+            push_diag_errors(mut data, errs)
+            let hint: str = if t.halted { "page scripts stopped; reload the page" } else { "inspect recent_errors or console output before retrying" }
+            data.push(",\"hint\":\"$hint\"}")
+            Failure { code: -32013, message: "script: $clean_m", data }
+        },
+        .BadAction(m) => {
+            let reason: str = if m.contains("valid selector") { "invalid_selector" } else { "bad_action" }
+            let data: str = "{\"reason\":\"$reason\",\"stale_ref\":false,\"url\":"
+            marrow.dom.json_str(mut data, url)
+            data.push(",\"hint\":\"pass a valid @eN ref, CSS selector, and action\"}")
+            Failure { code: -32602, message: m.clone(), data }
+        },
+        .Net(n) => {
+            let data: str = "{\"reason\":\"network_error\",\"stale_ref\":false,\"url\":"
+            marrow.dom.json_str(mut data, url)
+            data.push(",\"hint\":\"check network connectivity, URL, or proxy\"}")
+            Failure { code: -32010, message: "network: ${net_text(n)}", data }
+        },
+    }
+}
+
+priv fn reloaded_ref_failure(url: str, target: str) -> Failure {
+    let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"reloaded\":true,\"ref\":"
+    marrow.dom.json_str(mut data, target)
+    data.push(",\"url\":")
+    marrow.dom.json_str(mut data, url)
+    data.push(",\"hint\":\"profile was evicted and reloaded; take a new snapshot to refresh @eN refs\"}")
+    Failure { code: -32011, message: "this profile had been swapped out and its page was reloaded; take a new snapshot", data }
 }
 
 /// Never includes the proxy's credentials: only its host appears in these messages.
@@ -154,16 +348,20 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
 // ---- Per-Lane Sharded Worker ----
 
 /// What phase an in-flight async job on a tab is in.
-/// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run.
+/// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run, 4 = wait.
 priv struct ActiveJob {
     job: Job
     kind: u8
     run: marrow.dom.AsyncRun
+    wait_run: marrow.dom.WaitRun
     tier: str
     want_snap: bool
+    want_interactive: bool
+    want_diff: bool
     eval_keep: u64
     eval_val: marrow.js.Val
     before_ver: u64
+    before_gen: u64
     before_url: str
     before_log: u64
 }
@@ -278,6 +476,9 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                 for tm in slot.tab.vm.page.timers {
                     wait = std.num.min(wait, std.num.max(tm.1 - poll_now, 0))
                 }
+            }
+            if lane.active[k].kind == 4 {
+                wait = std.num.min(wait, std.num.max(lane.active[k].wait_run.until - poll_now, 0))
             }
             if who.len() > 0 { slices.push((pid, from, who)) }
         }
@@ -493,13 +694,19 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             lane.slots.insert(pid, s)
             return lane.complete_job(job, res, hub, cfg)
         }
-        let want_snap: bool = if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true }
+        let want_snap: bool = bool_param(p, "snapshot", true)
+        let want_interactive: bool = bool_param(p, "interactive", false)
+        let want_diff: bool = bool_param(p, "diff", false)
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
         lane.slots.insert(pid, s)
         match start_res {
             .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
             .Ok(run) => {
-                let aj: ActiveJob = ActiveJob { job, kind: 0, run, tier, want_snap, eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_url: "", before_log: 0 }
+                let aj: ActiveJob = ActiveJob {
+                    job, kind: 0, run, wait_run: marrow.dom.WaitRun.empty(), tier,
+                    want_snap, want_interactive, want_diff,
+                    eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
+                }
                 if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
             },
         }
@@ -513,7 +720,11 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         match start_res {
             .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
             .Ok(run) => {
-                let aj: ActiveJob = ActiveJob { job, kind: 3, run, tier: "", want_snap: true, eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_url: "", before_log: 0 }
+                let aj: ActiveJob = ActiveJob {
+                    job, kind: 3, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
+                    want_snap: true, want_interactive: false, want_diff: false,
+                    eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
+                }
                 if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
             },
         }
@@ -531,9 +742,37 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     let p: view std.json.Value = job.params
     match job.method {
         "snapshot" => {
-            let out: str = s.tab.snapshot()
+            let want_interactive: bool = bool_param(p, "interactive", false)
+            let want_diff: bool = bool_param(p, "diff", false)
+            let out: str = s.tab.snapshot_opts(marrow.dom.SnapOpts { interactive: want_interactive, diff: want_diff, tier: 0, challenge: false })
             lane.slots.insert(pid, s)
             lane.complete_job(job, .Ok(out), hub, cfg)
+        },
+        "wait" => {
+            let timeout_ms: i64 = if p.get_view("timeout_ms") is .Some(v) { (v.as_u64() ?? 5_000).to_i64() } else { 5_000 }
+            let spec: marrow.dom.WaitSpec = marrow.dom.WaitSpec {
+                selector: text_param(p, "selector"),
+                text: text_param(p, "text"),
+                url: text_param(p, "url"),
+                idle: bool_param(p, "idle", false),
+                timeout_ms,
+            }
+            let want_snap: bool = bool_param(p, "snapshot", false)
+            let want_interactive: bool = bool_param(p, "interactive", false)
+            let want_diff: bool = bool_param(p, "diff", false)
+            let start_res: Result<marrow.dom.WaitRun, marrow.dom.TabError> = try s.tab.start_wait(spec)
+            lane.slots.insert(pid, s)
+            match start_res {
+                .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                .Ok(wait_run) => {
+                    let aj: ActiveJob = ActiveJob {
+                        job, kind: 4, run: marrow.dom.AsyncRun.done(), wait_run, tier: "",
+                        want_snap, want_interactive, want_diff,
+                        eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
+                    }
+                    if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                },
+            }
         },
         "console" => {
             let out: str = "{\"lines\":["
@@ -560,39 +799,67 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         "act" => {
             let action: str = text_param(p, "action")
             let on: str = text_param(p, "ref")
+            let before_log: u64 = s.tab.vm.log.len()
             if action == "eval" {
                 let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
-                lane.slots.insert(pid, s)
                 match start_res {
-                    .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                    .Err(e) => {
+                        let fail_err: Failure = act_failure(s.tab, "eval", "", e, before_log)
+                        lane.slots.insert(pid, s)
+                        lane.complete_job(job, .Err(fail_err), hub, cfg)
+                    },
                     .Ok(triple) => {
-                        let aj: ActiveJob = ActiveJob { job, kind: 2, run: triple.0, tier: "", want_snap: false, eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_url: "", before_log: 0 }
+                        lane.slots.insert(pid, s)
+                        let aj: ActiveJob = ActiveJob {
+                            job, kind: 2, run: triple.0, wait_run: marrow.dom.WaitRun.empty(), tier: "",
+                            want_snap: false, want_interactive: false, want_diff: false,
+                            eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_gen: 0, before_url: "", before_log,
+                        }
                         if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                     },
                 }
                 return
             }
-            let want_snap: bool = if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true }
+            let want_snap: bool = bool_param(p, "snapshot", true)
+            let want_interactive: bool = bool_param(p, "interactive", false)
+            let want_diff: bool = bool_param(p, "diff", false)
             let before_ver: u64 = s.tab.vm.page.dom.version
+            let before_gen: u64 = s.tab.page_gen
             let before_url: str = if want_snap { "" } else { s.tab.vm.page.url.clone() }
-            let before_log: u64 = s.tab.vm.log.len()
             let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
-            lane.slots.insert(pid, s)
             match start_res {
-                .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                .Err(e) => {
+                    let fail_err: Failure = act_failure(s.tab, action, on, e, before_log)
+                    lane.slots.insert(pid, s)
+                    lane.complete_job(job, .Err(fail_err), hub, cfg)
+                },
                 .Ok(run) => {
-                    let aj: ActiveJob = ActiveJob { job, kind: 1, run, tier: "", want_snap, eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_url, before_log }
+                    lane.slots.insert(pid, s)
+                    let aj: ActiveJob = ActiveJob {
+                        job, kind: 1, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
+                        want_snap, want_interactive, want_diff,
+                        eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
+                    }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
             }
         },
         "eval" => {
+            let before_log: u64 = s.tab.vm.log.len()
             let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(text_param(p, "expression"))
-            lane.slots.insert(pid, s)
             match start_res {
-                .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                .Err(e) => {
+                    let fail_err: Failure = act_failure(s.tab, "eval", "", e, before_log)
+                    lane.slots.insert(pid, s)
+                    lane.complete_job(job, .Err(fail_err), hub, cfg)
+                },
                 .Ok(triple) => {
-                    let aj: ActiveJob = ActiveJob { job, kind: 2, run: triple.0, tier: "", want_snap: false, eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_url: "", before_log: 0 }
+                    lane.slots.insert(pid, s)
+                    let aj: ActiveJob = ActiveJob {
+                        job, kind: 2, run: triple.0, wait_run: marrow.dom.WaitRun.empty(), tier: "",
+                        want_snap: false, want_interactive: false, want_diff: false,
+                        eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_gen: 0, before_url: "", before_log,
+                    }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
             }
@@ -610,6 +877,42 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     let pid: u64 = aj.job.profile
     let .Some(found) = lane.slots.remove(pid) else { return .None }
     let s: LaneSlot = found
+    if aj.kind == 4 {
+        let w_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_wait(mut aj.wait_run)
+        match w_res {
+            .Ok(.Some(_wait)) => {
+                lane.slots.insert(pid, s)
+                return .Some(aj)
+            },
+            .Err(e) => {
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(tab_failure(e)), hub, cfg)
+                return .None
+            },
+            .Ok(.None) => {},
+        }
+        let elapsed: i64 = std.num.max(marrow.net.Sys.now_ms() - aj.wait_run.began, 0)
+        let out: str = "{\"ok\":${if aj.wait_run.ok { "true" } else { "false" }},\"matched\":"
+        if aj.wait_run.ok {
+            marrow.dom.json_str(mut out, aj.wait_run.matched)
+        } else {
+            out.push("null")
+        }
+        out.push(",\"elapsed_ms\":$elapsed,\"url\":")
+        marrow.dom.json_str(mut out, s.tab.vm.page.url)
+        if !aj.wait_run.ok && !aj.wait_run.reason.is_empty() {
+            out.push(",\"reason\":")
+            marrow.dom.json_str(mut out, aj.wait_run.reason)
+        }
+        if aj.want_snap || aj.want_interactive || aj.want_diff {
+            out.push(",\"snapshot\":")
+            out.push(s.tab.snapshot_opts(marrow.dom.SnapOpts { interactive: aj.want_interactive, diff: aj.want_diff, tier: 0, challenge: false }))
+        }
+        out.push("}")
+        lane.slots.insert(pid, s)
+        lane.complete_job(aj.job, .Ok(out), hub, cfg)
+        return .None
+    }
     let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
     match step_res {
         .Ok(.Some(_wait)) => {
@@ -618,8 +921,15 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         },
         .Err(e) => {
             if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
+            let fail_err: Failure = if aj.kind == 1 {
+                act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
+            } else if aj.kind == 2 {
+                act_failure(s.tab, "eval", "", e, aj.before_log)
+            } else {
+                tab_failure(e)
+            }
             lane.slots.insert(pid, s)
-            lane.complete_job(aj.job, .Err(tab_failure(e)), hub, cfg)
+            lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
             return .None
         },
         .Ok(.None) => {},
@@ -627,9 +937,11 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     // AsyncRun finished!
     if aj.kind == 3 {
         // Finished resuming last_url for an evicted profile.
+        let cur_url: str = s.tab.vm.page.url.clone()
         lane.slots.insert(pid, s)
-        if aj.job.method == "act" && text_param(aj.job.params, "ref").starts_with("@e") {
-            lane.complete_job(aj.job, .Err(Failure { code: -32011, message: "this profile had been swapped out and its page was reloaded; take a new snapshot" }), hub, cfg)
+        let target: str = text_param(aj.job.params, "ref")
+        if aj.job.method == "act" && target.starts_with("@e") {
+            lane.complete_job(aj.job, .Err(reloaded_ref_failure(cur_url, target)), hub, cfg)
             return .None
         }
         lane.start_post_resume(move aj.job, hub, cfg)
@@ -638,12 +950,22 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     let res: Result<str, Failure> = match aj.kind {
         0 => {
             if aj.tier == "2" { s.tab.wake() }
-            .Ok(summary(mut s.tab, aj.want_snap))
+            .Ok(summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff))
         },
-        1 => .Ok(if aj.want_snap { summary(mut s.tab, true) } else { compact_act(s.tab, aj.before_ver, aj.before_url, aj.before_log, aj.run.navigated) }),
+        1 => {
+            if !aj.run.navigated {
+                if s.tab.first_new_script_error(aj.before_gen, aj.before_log) is .Some(err) {
+                    let f: Failure = act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), .Script(err), aj.before_log)
+                    lane.slots.insert(pid, s)
+                    lane.complete_job(aj.job, .Err(f), hub, cfg)
+                    return .None
+                }
+            }
+            .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act(s.tab, aj.before_ver, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
+        },
         2 => {
             let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
-            match ev { .Ok(v) => .Ok("{\"value\":$v}"), .Err(e) => .Err(tab_failure(e)) }
+            match ev { .Ok(v) => .Ok("{\"value\":$v}"), .Err(e) => .Err(act_failure(s.tab, "eval", "", e, aj.before_log)) }
         },
         _ => .Err(Failure { code: -32603, message: "invalid async state" }),
     }
@@ -710,8 +1032,8 @@ priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub
     lane.slots.insert(pid, s)
 }
 
-priv fn compact_act(t: marrow.dom.Tab, before_ver: u64, before_url: str, before_log: u64, navigated: bool) -> str {
-    let url_changed: bool = navigated || t.vm.page.url != before_url
+priv fn compact_act(t: marrow.dom.Tab, before_ver: u64, before_gen: u64, before_url: str, before_log: u64, navigated: bool) -> str {
+    let url_changed: bool = navigated || t.page_gen != before_gen || t.vm.page.url != before_url
     let changed: bool = url_changed || t.vm.page.dom.version != before_ver
     let out: str = "{\"ok\":true,\"url\":"
     marrow.dom.json_str(mut out, t.vm.page.url)
@@ -721,7 +1043,7 @@ priv fn compact_act(t: marrow.dom.Tab, before_ver: u64, before_url: str, before_
         out.push("\"navigated\"")
         first = false
     }
-    if t.vm.log.len() > before_log {
+    if t.page_gen == before_gen && t.vm.log.len() > before_log {
         for i in before_log..t.vm.log.len() {
             if !first { out.push(",") }
             first = false
@@ -732,14 +1054,14 @@ priv fn compact_act(t: marrow.dom.Tab, before_ver: u64, before_url: str, before_
     out
 }
 
-priv fn summary(mut t: marrow.dom.Tab, full: bool) -> str needs { marrow.net.Sys } {
+priv fn summary_opts(mut t: marrow.dom.Tab, full: bool, interactive: bool, diff: bool) -> str needs { marrow.net.Sys } {
     let blocked: bool = false
     if t.status == 403 || t.status == 429 || t.status == 503 {
         let body: str = t.vm.page.dom.text_of(0)
         blocked = challenge(t.status, [], if body.len() < 20_000 { t.vm.page.dom.html(0, false) } else { "" })
     }
     let tier: u8 = if t.awake { 2 } else { 1 }
-    if full { return t.snapshot_with_meta(tier, blocked) }
+    if full { return t.snapshot_opts(marrow.dom.SnapOpts { interactive, diff, tier, challenge: blocked }) }
     let out: str = "{\"url\":"
     marrow.dom.json_str(mut out, t.vm.page.url)
     out.push(",\"status\":${t.status},\"tier\":$tier${if blocked { ",\"challenge\":true" } else { "" }}}")
@@ -763,6 +1085,21 @@ priv fn heavy(mut t: marrow.dom.Tab, url: str) -> str needs { marrow.js.Host, ma
 /// Renders a page that reports what it was asked for, with a script that must not run here.
 priv layer HeavyBrowserAdapter.Echo: HeavyBrowserAdapter {
     fn render(req: HeavyRequest) -> HeavyPage fails { HeavyError } { HeavyPage { url: req.url.clone(), status: 200, html: "<h1>via ${req.proxy_uri}</h1><script>document.body.textContent = 'ran twice'</script>" } }
+}
+
+test "sanitize_diag redacts cookies, tokens and passwords without mangling normal errors" {
+    assert sanitize_diag("Uncaught Error: boom") == "Uncaught Error: boom"
+    let s1: str = sanitize_diag("Uncaught Error: bad sid=s123; csrf=tok9 password=hunter2")
+    assert !s1.contains("s123") && !s1.contains("tok9") && !s1.contains("hunter2")
+    assert s1.contains("sid=[redacted]") && s1.contains("csrf=[redacted]") && s1.contains("password=[redacted]")
+    let s2: str = sanitize_diag("Auth failed Authorization: Bearer secret_abc_999")
+    assert !s2.contains("secret_abc_999") && s2.contains("[redacted]")
+    // Long string with multi-byte UTF-8 suffix must never panic on char boundaries.
+    let long: str = "Uncaught Error: "
+    for _i in 0..30u32 { long.push("padding-text ") }
+    long.push("héé")
+    let s3: str = sanitize_diag(long)
+    assert s3.ends_with("…")
 }
 
 test "tier 3 keeps a live tab's proxy and does not rerun scripts" {

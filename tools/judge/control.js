@@ -47,7 +47,58 @@ const get = (path, headers = {}) => new Promise((r, j) => http.get({ host: '127.
   const gone = net.connect(sock); gone.write(`{"jsonrpc":"2.0","id":1,"method":"open","params":{"profile":7,"url":"${site}/spa"}}\n`, () => gone.destroy()); await sleep(100); check('survives a vanished client', cli('stats').code, 0);
   // MCP.
   const m = spawnSync(root + '/build/marrow', ['--socket', sock, 'mcp'], { encoding: 'utf8', input: ['{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}', '{"jsonrpc":"2.0","method":"notifications/initialized"}', '{"jsonrpc":"2.0","id":1,"method":"tools/list"}', `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open","arguments":{"profile":"p8","url":"${site}/spa"}}}`, '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":{"profile":"p8","action":"click","ref":"@e77"}}}', '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rm"}}'].join('\n') + '\n' }).stdout.trim().split('\n').map(JSON.parse);
-  check('mcp', [m.length, m[0].result.protocolVersion, m[1].result.tools.length, m[1].result.tools.every(t => t.inputSchema.type === 'object'), JSON.parse(m[2].result.content[0].text).title, m[3].result.isError, m[4].error.code], [5, '2025-03-26', 7, true, 'SPA', true, -32602]);
+  check('mcp', [m.length, m[0].result.protocolVersion, m[1].result.tools.length, m[1].result.tools.every(t => t.inputSchema.type === 'object'), JSON.parse(m[2].result.content[0].text).title, m[3].result.isError, m[4].error.code], [5, '2025-03-26', 8, true, 'SPA', true, -32602]);
+  const mcpStale = JSON.parse(m[3].result.content[0].text);
+  check('mcp stale ref diagnostics', [mcpStale.reason, mcpStale.stale_ref, mcpStale.ref], ['stale_ref', true, '@e77']);
+  // Agent ergonomics: interactive snapshots, diff snapshots, cooperative wait, actionable act errors.
+  const fullErgo = cli('open', 'p10', site + '/ergonomics');
+  const interErgo = cli('snapshot', 'p10', '-i');
+  check('interactive snapshot omits prose & shrinks size', [interErgo.json.interactive, interErgo.json.nodes.every(x => Boolean(x.ref)), interErgo.out.includes('Catalog item'), interErgo.out.length < fullErgo.out.length * 0.3], [true, true, false, true]);
+  const fullAgain = cli('snapshot', 'p10');
+  const diffUnchanged = cli('snapshot', 'p10', '--diff').json;
+  check('diff unchanged fast path', [diffUnchanged.diff, diffUnchanged.changed, diffUnchanged.delta.added.length, diffUnchanged.delta.removed.length, diffUnchanged.delta.changed.length], [true, false, 0, 0, 0]);
+  const diffAdded = cli('act', 'p10', 'click', ref(fullAgain.json, 'Add item'), '--diff');
+  check('diff after act saves >80% bytes', [diffAdded.json.diff, diffAdded.json.changed, JSON.stringify(diffAdded.json.delta.added).includes('Added item 81'), diffAdded.out.length < fullAgain.out.length * 0.2], [true, true, true, true]);
+  const diffTyped = cli('act', 'p10', 'type', ref(fullAgain.json, 'Query'), '--dash--', '--diff');
+  check('act type with leading dashes + --diff', [diffTyped.json.changed, JSON.stringify(diffTyped.json.delta.changed).includes('--dash--')], [true, true]);
+  const diffPw = cli('act', 'p10', 'type', ref(fullAgain.json, 'Secret'), 'hunter2', '--diff');
+  check('diff masks password', [diffPw.out.includes('•••'), diffPw.out.includes('hunter2')], [true, false]);
+  // Actionable act error diagnostics (CLI).
+  const tempRef = ref(fullAgain.json, 'Temporary');
+  cli('act', 'p10', 'click', ref(fullAgain.json, 'Remove temp'), '--no-snapshot');
+  const errDet = cli('act', 'p10', 'click', tempRef); const errDetJson = JSON.parse(errDet.err).error;
+  check('detached ref diagnostic', [errDet.code, errDetJson.data.reason, errDetJson.data.stale_ref, errDetJson.data.detached], [1, 'stale_ref', true, true]);
+  const errSel = cli('act', 'p10', 'click', '#does-not-exist'); const errSelJson = JSON.parse(errSel.err).error;
+  check('unmatched selector diagnostic', [errSel.code, errSelJson.data.reason, errSelJson.data.stale_ref], [1, 'selector_unmatched', false]);
+  const errHid = cli('act', 'p10', 'click', '#hid'); const errHidJson = JSON.parse(errHid.err).error;
+  check('hidden element diagnostic', [errHid.code, errHidJson.data.reason, errHidJson.data.stale_ref], [1, 'element_hidden', false]);
+  const errDis = cli('act', 'p10', 'click', '#dis'); const errDisJson = JSON.parse(errDis.err).error;
+  check('disabled element diagnostic', [errDis.code, errDisJson.data.reason, errDisJson.data.stale_ref], [1, 'element_disabled', false]);
+  const errBoom = cli('act', 'p10', 'click', '#boom'); const errBoomJson = JSON.parse(errBoom.err).error;
+  check('script error diagnostic redacts secrets', [errBoom.code, errBoomJson.data.reason, errBoomJson.data.stale_ref, errBoomJson.data.recent_errors.some(l => l.includes('handler exploded')), errBoom.err.includes('s999'), errBoom.err.includes('topsecret')], [1, 'script_error', false, true, false, false]);
+  // First-class wait (CLI + MCP) and cooperative non-blocking wait in the same lane.
+  cli('act', 'p10', 'click', '#slow', '--no-snapshot');
+  const wOk = cli('wait', 'p10', '--selector', '#delayed', '--text', 'Async ready', '--url', '/ergonomics/ready', '--timeout-ms', '2000', '--diff').json;
+  check('wait matches async selector+text+url with diff snapshot', [wOk.ok, wOk.matched, wOk.elapsed_ms >= 350, wOk.url.includes('/ergonomics/ready'), Boolean(wOk.snapshot && wOk.snapshot.diff)], [true, 'selector,text,url', true, true, true]);
+  const wTimeout = cli('wait', 'p10', '--selector', '#never-exists', '--timeout-ms', '60').json;
+  check('wait timeout returns ok:false', [wTimeout.ok, wTimeout.matched, wTimeout.reason, wTimeout.elapsed_ms >= 40], [false, null, 'timeout', true]);
+  // Cooperative non-blocking proof: p1 and p4 hash to the exact same lane (1 % 3 === 4 % 3 === 1).
+  cli('open', 'p4', site + '/static', '--no-snapshot');
+  const slowWait = raw('{"jsonrpc":"2.0","id":1,"method":"wait","params":{"profile":"p1","selector":"#never-in-lane","timeout_ms":900}}\n', 1, 4000);
+  await sleep(60);
+  const tFast0 = Date.now();
+  const fastPeer = await raw('{"jsonrpc":"2.0","id":2,"method":"snapshot","params":{"profile":"p4","interactive":true}}\n', 1, 2000);
+  const fastMs = Date.now() - tFast0;
+  const slowRes = JSON.parse((await slowWait).trim()).result;
+  check('wait does not block peer profile in same lane', [fastMs < 350, JSON.parse(fastPeer.trim()).result.interactive, slowRes.ok, slowRes.elapsed_ms >= 750], [true, true, false, true]);
+  // MCP wait + snapshot interactive/diff end-to-end.
+  const m2 = spawnSync(root + '/build/marrow', ['--socket', sock, 'mcp'], { encoding: 'utf8', input: [
+    '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","arguments":{"profile":"p10","idle":true,"timeout_ms":1000}}}',
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"snapshot","arguments":{"profile":"p10","interactive":true,"diff":true}}}',
+  ].join('\n') + '\n' }).stdout.trim().split('\n').map(JSON.parse);
+  check('mcp wait and interactive diff', [m2.length, JSON.parse(m2[1].result.content[0].text).ok, JSON.parse(m2[2].result.content[0].text).diff, JSON.parse(m2[2].result.content[0].text).interactive], [3, true, true, true]);
   // CDP, through Node's own WebSocket.
   const base = new URL(fs.readFileSync(sock + '.cdp', 'utf8').trim()), token = base.pathname.split('/')[1];
   check('cdp needs its token', (await get('/json')).code, 404); check('cdp refuses web pages', (await get(base.pathname, { origin: 'https://evil.example' })).code, 403); check('cdp refuses rebound hosts', (await get(base.pathname, { host: 'evil.example' })).code, 403);

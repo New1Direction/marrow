@@ -50,6 +50,31 @@ http.createServer(async (q, r) => {
     case '/ticker': return html(page('Ticker', '<b id=t>0</b><script>setInterval(() => { t.textContent = +t.textContent + 1 }, 10)</script>'));
     case '/module': return html(page('Module', '<div id=root></div>', '<script type=module>const root = document.querySelector("#root"); root.append("module ran " + (this === undefined)); </script><script nomodule>window.legacy = 1</script>'));
     case '/who': return html(page('Who', '<pre></pre><script>document.querySelector("pre").textContent = JSON.stringify([navigator.webdriver, navigator.userAgent.includes("Marrow"), navigator.languages, innerWidth])</script>'));
+    case '/ergonomics': {
+      const items = Array.from({ length: 80 }, (_, i) => `<li>Catalog item #${i} with descriptive static prose for diff compression checks</li>`).join('');
+      return html(page('Ergonomics', `<h1>Workspace</h1><p>Static guide paragraph repeated so interactive and diff snapshots show dramatic token reduction.</p>` +
+        `<form><label for=q>Query</label><input id=q name=q><label for=pw>Secret</label><input id=pw type=password name=pw></form>` +
+        `<button id=add>Add item</button><button id=detach>Remove temp</button><button id=temp>Temporary</button>` +
+        `<button id=boom>Trigger error</button><button id=slow>Start async</button>` +
+        `<button id=hid style="display:none">Hidden btn</button><button id=dis disabled>Disabled btn</button>` +
+        `<div id=delayed style="display:none">Async ready</div><p id=count>80 items</p><ul id=list>${items}</ul>` +
+        `<script>
+          let n = 80;
+          document.getElementById('add').addEventListener('click', () => {
+            const li = document.createElement('li'); li.textContent = 'Added item ' + (++n);
+            document.getElementById('list').appendChild(li);
+            document.getElementById('count').textContent = n + ' items';
+          });
+          document.getElementById('detach').addEventListener('click', () => { const el = document.getElementById('temp'); if (el) el.remove(); });
+          document.getElementById('boom').addEventListener('click', () => { throw new Error('handler exploded sid=s999 password=topsecret'); });
+          document.getElementById('slow').addEventListener('click', () => {
+            setTimeout(() => {
+              document.getElementById('delayed').removeAttribute('style');
+              history.pushState({}, '', '/ergonomics/ready');
+            }, 600);
+          });
+        </script>`));
+    }
     default: return html(page('Not found', '<h1>404</h1>'), 404);
   }
 }).listen(0, '127.0.0.1', function () { fs.writeFileSync(process.argv[2], String(this.address().port)); });
