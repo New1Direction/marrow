@@ -1,0 +1,661 @@
+/// Non-blocking RFC 6455 browser-side WebSocket client reusing Marrow's TCP, SOCKS5/HTTP proxy,
+/// BoringSSL TLS, and deterministic offline replay stack.
+namespace marrow.net
+
+pub enum WsEvent {
+    Open { protocol: str, extensions: str, set_cookies: Vec<str> }
+    Text(str)
+    Binary(Vec<u8>)
+    Error(str)
+    Close { code: u16, reason: str, was_clean: bool }
+}
+
+@derive(Copy, Eq)
+priv enum WsPhase {
+    Dial
+    SocksHello
+    SocksAuth
+    SocksReply
+    HttpConnect
+    Tls
+    Handshake
+    Open
+    Closing
+    Closed
+}
+
+const WS_MAX_FRAME: u64 = 16_777_216
+const WS_MAX_HEAD: u64 = 65_536
+
+pub struct WsClient {
+    pub id: u64
+    pub url: str
+    pub origin: str
+    priv page_origin: str
+    priv protocols: Vec<str>
+    priv phase: WsPhase
+    priv fd: i32
+    priv tls: u64
+    priv secure: bool
+    priv host: str
+    priv port: u32
+    priv authority: str
+    priv target: str
+    priv proxy: Option<Proxy>
+    priv user_agent: str
+    priv cookie_hdr: str
+    priv accept_key: str
+    priv out: Vec<u8>
+    priv out_at: u64
+    priv inp: Vec<u8>
+    priv want: u8
+    pub deadline: i64
+    priv frag_op: u8
+    priv frag_buf: Vec<u8>
+    priv sent_close: bool
+    priv events: Vec<WsEvent>
+    priv rec_msgs: Vec<(u8, Vec<u8>)>
+    priv record_mode: bool
+}
+
+priv fn ws_random_bytes(n: u64) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    Sys.det_random_bytes(mut out)
+    out
+}
+
+priv fn ws_accept_for(key_b64: str) -> str needs { Sys } {
+    let joined: str = "${key_b64}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let sha: Vec<u8> = Vec.filled(20, 0)
+    Sys.sha1(std.bytes.of_str(joined), mut sha)
+    base64(sha)
+}
+
+priv fn ws_header_ci(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+priv fn ws_clean_hdr(s: str) -> bool {
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 13 || c == 10 || c == 0 { return false }
+    }
+    true
+}
+
+/// Starts a non-blocking WebSocket connection using Marrow's proxy, TLS, cookie, and replay stack.
+pub fn WsClient.connect(
+    id: u64, url: str, page_origin: str, protocols: Vec<str>,
+    who: Identity, jar: marrow.vault.Jar, now_s: i64, timeout_ms: i64,
+) -> WsClient needs { Sys } {
+    let det: i32 = Sys.det_mode()
+    let ws: WsClient = WsClient {
+        id, url: url.clone(), origin: "", page_origin: page_origin.clone(), protocols: protocols.clone(),
+        phase: .Closed, fd: -1, tls: 0, secure: false, host: "", port: 80, authority: "", target: "/",
+        proxy: who.proxy.clone(),
+        user_agent: if !who.user_agent.is_empty() { who.user_agent.clone() } else { marrow.vault.USER_AGENT.clone() },
+        cookie_hdr: "", accept_key: "", out: [], out_at: 0, inp: [], want: 0,
+        deadline: Sys.now_ms() + timeout_ms, frag_op: 0, frag_buf: [], sent_close: false,
+        events: [], rec_msgs: [], record_mode: det == 1,
+    }
+    let .Some(u) = (try std.url.parse(url)).ok() else {
+        ws.fail_now("invalid WebSocket URL")
+        return ws
+    }
+    if (u.scheme != "ws" && u.scheme != "wss") || u.host.is_empty() {
+        ws.fail_now("unsupported WebSocket scheme")
+        return ws
+    }
+    ws.secure = u.scheme == "wss"
+    ws.port = if u.port is .Some(p) { p.to_u32() } else if ws.secure { 443 } else { 80 }
+    ws.host = u.host.replace("[", "").replace("]", "")
+    ws.authority = marrow.js.url_host(u)
+    ws.target = if u.query is .Some(q) { "${u.path}?$q" } else { u.path.clone() }
+    if ws.target.is_empty() { ws.target = "/" }
+    ws.origin = marrow.js.url_origin(u)
+
+    // Offline replay mode: serve recorded WS transcript if present, else fail closed (0 network egress).
+    if det == 2 {
+        ws.try_replay()
+        return ws
+    }
+
+    // Attach cookies matching this target (same-site vs cross-resource).
+    let site: marrow.vault.Site = if page_origin.contains(ws.host) { .Same } else { .CrossResource }
+    let tgt: marrow.vault.Target = marrow.vault.Target { host: ws.host.clone(), path: u.path.clone(), secure: ws.secure }
+    ws.cookie_hdr = jar.header_for(tgt, now_s, false, site)
+
+    // Resolve ONLY proxy host when a proxy is configured (fail-closed proxy routing).
+    let dial_host: str = if ws.proxy is .Some(p) { p.host.clone() } else { ws.host.clone() }
+    let dial_port: u32 = if ws.proxy is .Some(p) { p.port } else { ws.port }
+    let ip_buf: Vec<u8> = Vec.filled(64, 0)
+    let n: i64 = Sys.resolve(std.bytes.of_str(dial_host), mut ip_buf)
+    if n <= 0 {
+        ws.fail_now("cannot resolve $dial_host")
+        return ws
+    }
+    let ip: str = std.text.from_utf8_lossy(ip_buf.view_of()[0..n.to_u64()])
+    let fd: i32 = Sys.dial(std.bytes.of_str(ip), dial_port)
+    if fd < 0 {
+        ws.fail_now("cannot connect to $dial_host:$dial_port")
+        return ws
+    }
+    ws.fd = fd
+    ws.phase = .Dial
+    ws.want = 2
+    ws
+}
+
+priv fn WsClient.try_replay(mut ws: WsClient) needs { Sys } {
+    let key: str = "WS ${ws.url}"
+    let hit: i64 = Sys.tape_rpl_match(std.bytes.of_str(key), std.bytes.of_str(key))
+    if hit < 0 {
+        ws.fail_now("replay: unrecorded WebSocket ${ws.url}")
+        return
+    }
+    let idx: u64 = hit.to_u64()
+    let n: u64 = Sys.tape_rpl_len(idx)
+    if n == 0 {
+        ws.fail_now("replay: empty WebSocket fixture")
+        return
+    }
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let got: u64 = Sys.tape_rpl_copy(idx, mut buf)
+    let v: std.json.Value = std.json.decode_value_bytes(buf.view_of()[0..got], 64) catch { _ => {
+        ws.fail_now("replay: corrupt WebSocket fixture")
+        return
+    } }
+    let proto: str = if v.get_view("protocol") is .Some(p) { p.as_str() ?? "" } else { "" }
+    ws.events.push(.Open { protocol: proto, extensions: "", set_cookies: [] })
+    if v.get_view("messages") is .Some(ml) {
+        let i: u64 = 0
+        while ml.at_view(i) is .Some(item) {
+            i += 1
+            let kind: str = if item.get_view("kind") is .Some(k) { k.as_str() ?? "text" } else { "text" }
+            let b64: str = if item.get_view("b64") is .Some(b) { b.as_str() ?? "" } else { "" }
+            if base64_decode(b64) is .Some(raw) {
+                if kind == "binary" { ws.events.push(.Binary(raw)) } else { ws.events.push(.Text(std.text.from_utf8_lossy(raw))) }
+            }
+        }
+    }
+    ws.events.push(.Close { code: 1000, reason: "replay complete", was_clean: true })
+    ws.phase = .Closed
+}
+
+priv fn WsClient.flush_record(mut ws: WsClient) needs { Sys } {
+    if !ws.record_mode { return }
+    ws.record_mode = false
+    let out: str = "{\"kind\":\"http\",\"seq\":${Sys.tape_rec_count() + 1},\"method\":\"WS\",\"url\":"
+    replay_json_str(mut out, ws.url)
+    out.push(",\"req_body_sha256\":\"\",\"status\":101,\"final_url\":")
+    replay_json_str(mut out, ws.url)
+    out.push(",\"http2\":false,\"headers\":[],\"body_b64\":\"\",\"messages\":[")
+    for i in 0..ws.rec_msgs.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"kind\":\"${if ws.rec_msgs[i].0 == 2 { "binary" } else { "text" }}\",\"b64\":")
+        replay_json_str(mut out, base64(ws.rec_msgs[i].1))
+        out.push("}")
+    }
+    out.push("]}")
+    let _ = Sys.tape_rec_push(std.bytes.of_str(out))
+    ws.rec_msgs.clear()
+}
+
+priv fn WsClient.fail_now(mut ws: WsClient, msg: str) needs { Sys } {
+    ws.close_fd()
+    ws.phase = .Closed
+    ws.want = 0
+    ws.events.push(.Error(msg.clone()))
+    ws.events.push(.Close { code: 1006, reason: msg.clone(), was_clean: false })
+}
+
+priv fn WsClient.close_fd(mut ws: WsClient) needs { Sys } {
+    if ws.tls != 0 { Sys.tls_free(ws.tls) }
+    if ws.fd >= 0 { Sys.close(ws.fd) }
+    ws.tls = 0
+    ws.fd = -1
+    ws.want = 0
+}
+
+pub fn WsClient.close_now(mut ws: WsClient) needs { Sys } {
+    ws.flush_record()
+    ws.close_fd()
+    ws.phase = .Closed
+}
+
+pub fn WsClient.is_closed(ws: WsClient) -> bool { ws.phase == WsPhase.Closed }
+pub fn WsClient.is_connecting(ws: WsClient) -> bool {
+    ws.phase != WsPhase.Open && ws.phase != WsPhase.Closing && ws.phase != WsPhase.Closed
+}
+pub fn WsClient.is_open(ws: WsClient) -> bool { ws.phase == WsPhase.Open }
+pub fn WsClient.has_pending_write(ws: WsClient) -> bool { ws.out_at < ws.out.len() }
+pub fn WsClient.buffered_amount(ws: WsClient) -> u64 { if ws.out.len() > ws.out_at { ws.out.len() - ws.out_at } else { 0 } }
+pub fn WsClient.needs_poll(ws: WsClient) -> bool { ws.fd >= 0 && ws.phase != WsPhase.Closed }
+pub fn WsClient.poll_fd(ws: WsClient) -> (i32, u8) { (ws.fd, ws.want) }
+pub fn WsClient.has_events(ws: WsClient) -> bool { !ws.events.is_empty() }
+pub fn WsClient.take_events(mut ws: WsClient) -> Vec<WsEvent> { std.mem.take(mut ws.events) }
+
+/// Queues an RFC 6455 masked text frame (opcode 1).
+pub fn WsClient.send_text(mut ws: WsClient, text: str) needs { Sys } {
+    if ws.phase != WsPhase.Open { return }
+    ws.queue_frame(1, std.bytes.of_str(text))
+    let _ = ws.flush()
+}
+
+/// Queues an RFC 6455 masked binary frame (opcode 2).
+pub fn WsClient.send_binary(mut ws: WsClient, data: Vec<u8>) needs { Sys } {
+    if ws.phase != WsPhase.Open { return }
+    ws.queue_frame(2, data)
+    let _ = ws.flush()
+}
+
+/// Initiates an RFC 6455 close handshake (opcode 8).
+pub fn WsClient.initiate_close(mut ws: WsClient, code: u16, reason: str) needs { Sys } {
+    if ws.phase == WsPhase.Closed || ws.phase == WsPhase.Closing { return }
+    if ws.phase != WsPhase.Open {
+        ws.flush_record()
+        ws.close_fd()
+        ws.phase = .Closed
+        ws.events.push(.Close { code: if code != 0 { code } else { 1006 }, reason: reason.clone(), was_clean: false })
+        return
+    }
+    ws.phase = .Closing
+    ws.sent_close = true
+    let payload: Vec<u8> = []
+    if code != 0 {
+        payload.push(((code >> 8) & 255).to_u8())
+        payload.push((code & 255).to_u8())
+        let rb: Vec<u8> = std.bytes.of_str(reason)
+        let n: u64 = std.num.min(rb.len(), 123)
+        payload.push_bytes(rb.view_of()[0..n])
+    }
+    ws.queue_frame(8, payload)
+    let _ = ws.flush()
+    ws.deadline = Sys.now_ms() + 1000
+}
+
+priv fn WsClient.queue_frame(mut ws: WsClient, opcode: u8, payload: Vec<u8>) needs { Sys } {
+    let n: u64 = payload.len()
+    if n > WS_MAX_FRAME { return }
+    let mask: Vec<u8> = ws_random_bytes(4)
+    ws.out.push(0x80 | (opcode & 0x0F))
+    if n < 126 {
+        ws.out.push(0x80 | n.to_u8())
+    } else if n <= 65535 {
+        ws.out.push(0x80 | 126)
+        ws.out.push(((n >> 8) & 255).to_u8())
+        ws.out.push((n & 255).to_u8())
+    } else {
+        ws.out.push(0x80 | 127)
+        for shift in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+            ws.out.push(((n >> shift) & 255).to_u8())
+        }
+    }
+    for i in 0..4u64 { ws.out.push(mask[i]) }
+    for i in 0..n { ws.out.push(payload[i] ^ mask[i & 3]) }
+    ws.want = 3
+}
+
+/// Advances non-blocking connect, proxy tunnel, TLS, RFC 6455 handshake, and frame I/O.
+pub fn WsClient.step(mut ws: WsClient, mut rbuf: Vec<u8>) needs { Sys } {
+    let guard: u32 = 0
+    while ws.phase != WsPhase.Closed && guard < 128 {
+        guard += 1
+        match ws.phase {
+            .Dial => {
+                let e: i32 = Sys.sock_error(ws.fd)
+                if e < 0 { return ws.fail_now("WebSocket connect failed (errno ${-e})") }
+                ws.after_dial()
+            },
+            .Tls => {
+                let r: i32 = Sys.tls_step(ws.tls)
+                if r == 1 || r == 2 {
+                    ws.want = r.to_u8()
+                    return
+                }
+                if r < 0 {
+                    let buf: Vec<u8> = Vec.filled(200, 0)
+                    let n: u64 = Sys.tls_error(ws.tls, mut buf)
+                    return ws.fail_now("WebSocket TLS error: ${std.text.from_utf8_lossy(buf.view_of()[0..n])}")
+                }
+                ws.begin_handshake()
+            },
+            _ => {
+                if ws.out_at < ws.out.len() {
+                    if !ws.flush() { return }
+                }
+                if !ws.fill(mut rbuf) { return }
+                ws.consume()
+            },
+        }
+    }
+}
+
+pub fn WsClient.check_timeout(mut ws: WsClient, now: i64) needs { Sys } {
+    if ws.phase == WsPhase.Closed { return }
+    if ws.phase == WsPhase.Closing && now >= ws.deadline {
+        ws.flush_record()
+        ws.close_fd()
+        ws.phase = .Closed
+        ws.events.push(.Close { code: 1000, reason: "", was_clean: true })
+        return
+    }
+    if ws.is_connecting() && now >= ws.deadline {
+        ws.fail_now("WebSocket connection timed out")
+    }
+}
+
+priv fn WsClient.after_dial(mut ws: WsClient) needs { Sys } {
+    let .Some(p) = ws.proxy.clone() else { return ws.secure_or_handshake() }
+    match p.kind {
+        .Socks5 => {
+            ws.out = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+            ws.out_at = 0
+            ws.phase = .SocksHello
+            ws.want = 2
+        },
+        .Http => {
+            // Both ws:// and wss:// tunnel through HTTP proxies via CONNECT.
+            let at: str = if ws.host.contains(":") { "[${ws.host}]:${ws.port}" } else { "${ws.host}:${ws.port}" }
+            let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+            if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") }
+            head.push("\r\n")
+            ws.out = std.bytes.of_str(head)
+            ws.out_at = 0
+            ws.phase = .HttpConnect
+            ws.want = 2
+        },
+    }
+}
+
+priv fn WsClient.secure_or_handshake(mut ws: WsClient) needs { Sys } {
+    if !ws.secure { return ws.begin_handshake() }
+    // offer_h2 = 0 so ALPN selects http/1.1 for RFC 6455 Upgrade.
+    ws.tls = Sys.tls_new(ws.fd, std.bytes.of_str(ws.host), 0)
+    if ws.tls == 0 { return ws.fail_now("cannot start TLS for WebSocket") }
+    ws.phase = .Tls
+    ws.want = 2
+}
+
+priv fn WsClient.begin_handshake(mut ws: WsClient) needs { Sys } {
+    let key: str = base64(ws_random_bytes(16))
+    ws.accept_key = ws_accept_for(key)
+    let head: str = "GET ${ws.target} HTTP/1.1\r\nHost: ${ws.authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n"
+    if !ws.page_origin.is_empty() && ws.page_origin != "null" && ws_clean_hdr(ws.page_origin) {
+        head.push("Origin: ${ws.page_origin}\r\n")
+    }
+    head.push("User-Agent: ${ws.user_agent}\r\n")
+    if !ws.protocols.is_empty() {
+        let plist: str = std.text.join(ws.protocols, ", ")
+        if ws_clean_hdr(plist) { head.push("Sec-WebSocket-Protocol: $plist\r\n") }
+    }
+    if !ws.cookie_hdr.is_empty() && ws_clean_hdr(ws.cookie_hdr) {
+        head.push("Cookie: ${ws.cookie_hdr}\r\n")
+    }
+    head.push("\r\n")
+    ws.out = std.bytes.of_str(head)
+    ws.out_at = 0
+    ws.phase = .Handshake
+    ws.want = 3
+}
+
+priv fn WsClient.flush(mut ws: WsClient) -> bool needs { Sys } {
+    let use_tls: bool = ws.tls != 0 && (ws.phase == WsPhase.Handshake || ws.phase == WsPhase.Open || ws.phase == WsPhase.Closing)
+    while ws.out_at < ws.out.len() {
+        let rest: [u8] = ws.out.view_of()[ws.out_at..std.num.min(ws.out_at + 65536, ws.out.len())]
+        let n: i64 = if use_tls { Sys.tls_write(ws.tls, rest) } else { Sys.send(ws.fd, rest) }
+        if n > 0 {
+            ws.out_at += n.to_u64()
+            continue
+        }
+        if (use_tls && n == -2) || (!use_tls && (n == -11 || n == -4)) {
+            ws.want = 3
+            return false
+        }
+        if use_tls && n == -1 {
+            ws.want = 1
+            return false
+        }
+        if ws.phase == WsPhase.Closing {
+            ws.flush_record()
+            ws.close_fd()
+            ws.phase = .Closed
+            ws.events.push(.Close { code: 1000, reason: "", was_clean: true })
+        } else {
+            ws.fail_now("WebSocket connection lost while sending")
+        }
+        return false
+    }
+    ws.out.clear()
+    ws.out_at = 0
+    ws.want = 1
+    true
+}
+
+priv fn WsClient.fill(mut ws: WsClient, mut buf: Vec<u8>) -> bool needs { Sys } {
+    let use_tls: bool = ws.tls != 0 && (ws.phase == WsPhase.Handshake || ws.phase == WsPhase.Open || ws.phase == WsPhase.Closing)
+    let n: i64 = if use_tls { Sys.tls_read(ws.tls, mut buf) } else { Sys.recv(ws.fd, mut buf) }
+    if n > 0 {
+        ws.inp.push_bytes(buf.view_of()[0..n.to_u64()])
+        return true
+    }
+    if (use_tls && n == -1) || (!use_tls && (n == -11 || n == -4)) {
+        ws.want = if ws.out_at < ws.out.len() { 3 } else { 1 }
+        return false
+    }
+    if use_tls && n == -2 {
+        ws.want = 2
+        return false
+    }
+    ws.flush_record()
+    let clean: bool = ws.phase == WsPhase.Closing && ws.sent_close
+    ws.close_fd()
+    ws.phase = .Closed
+    if clean {
+        ws.events.push(.Close { code: 1000, reason: "", was_clean: true })
+    } else {
+        ws.events.push(.Error("WebSocket closed unexpectedly"))
+        ws.events.push(.Close { code: 1006, reason: "", was_clean: false })
+    }
+    false
+}
+
+priv fn ws_head_end(b: Vec<u8>) -> Option<u64> {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn WsClient.consume(mut ws: WsClient) needs { Sys } {
+    match ws.phase {
+        .SocksHello => {
+            if ws.inp.len() < 2 { return }
+            let method: u8 = ws.inp[1]
+            if ws.inp[0] != 5 || method == 0xFF { return ws.fail_now("SOCKS5 proxy accepted no auth method") }
+            ws.inp.drop_front(2)
+            if method == 2 {
+                let .Some(p) = ws.proxy.clone() else { return }
+                ws.out = [1, p.user.len().to_u8()]
+                ws.out.push_str(p.user)
+                ws.out.push(p.pass.len().to_u8())
+                ws.out.push_str(p.pass)
+                ws.out_at = 0
+                ws.phase = .SocksAuth
+                ws.want = 2
+            } else { ws.socks_connect() }
+        },
+        .SocksAuth => {
+            if ws.inp.len() < 2 { return }
+            if ws.inp[1] != 0 { return ws.fail_now("SOCKS5 proxy rejected credentials") }
+            ws.inp.drop_front(2)
+            ws.socks_connect()
+        },
+        .SocksReply => {
+            if ws.inp.len() < 5 { return }
+            if ws.inp[1] != 0 { return ws.fail_now("SOCKS5 connect failed (code ${ws.inp[1]})") }
+            let n: u64 = match ws.inp[3] { 1 => 10, 4 => 22, _ => 7 + ws.inp[4].to_u64() }
+            if ws.inp.len() < n { return }
+            ws.inp.drop_front(n)
+            ws.secure_or_handshake()
+        },
+        .HttpConnect => {
+            let .Some(end) = ws_head_end(ws.inp) else {
+                if ws.inp.len() > WS_MAX_HEAD { ws.fail_now("oversized proxy reply") }
+                return
+            }
+            let line: str = latin1(ws.inp.view_of()[0..std.num.min(end, 80)])
+            let parts: Vec<str> = line.split(" ")
+            if parts.len() < 2 || !parts[1].starts_with("2") { return ws.fail_now("proxy rejected CONNECT") }
+            ws.inp.drop_front(end)
+            ws.secure_or_handshake()
+        },
+        .Handshake => {
+            let .Some(end) = ws_head_end(ws.inp) else {
+                if ws.inp.len() > WS_MAX_HEAD { ws.fail_now("WebSocket handshake headers too large") }
+                return
+            }
+            let head: str = latin1(ws.inp.view_of()[0..end])
+            ws.inp.drop_front(end)
+            let lines: Vec<str> = head.split("\r\n")
+            let first: str = lines[0].clone()
+            if first.len() < 12 || !first.starts_with("HTTP/1.1 101") {
+                return ws.fail_now("WebSocket upgrade rejected")
+            }
+            let hdrs: Vec<(str, str)> = []
+            let set_cookies: Vec<str> = []
+            for i in 1..lines.len() {
+                let cut: u64 = lines[i].find(":") ?? continue
+                let k: str = marrow.vault.ascii_lower(lines[i][0..cut])
+                let v: str = lines[i][cut + 1..].trim().clone()
+                if k == "set-cookie" { set_cookies.push(v.clone()) }
+                hdrs.push((k, v))
+            }
+            let upg: str = marrow.vault.ascii_lower(ws_header_ci(hdrs, "upgrade") ?? "")
+            let conn: str = marrow.vault.ascii_lower(ws_header_ci(hdrs, "connection") ?? "")
+            let acc: str = ws_header_ci(hdrs, "sec-websocket-accept") ?? ""
+            if upg != "websocket" || !conn.contains("upgrade") || acc != ws.accept_key {
+                return ws.fail_now("invalid WebSocket upgrade response")
+            }
+            let proto: str = ws_header_ci(hdrs, "sec-websocket-protocol") ?? ""
+            if !proto.is_empty() && !ws.protocols.is_empty() {
+                let matched: bool = false
+                for p in ws.protocols { if p == proto { matched = true; break } }
+                if !matched { return ws.fail_now("server selected unrequested subprotocol") }
+            }
+            let ext: str = ws_header_ci(hdrs, "sec-websocket-extensions") ?? ""
+            ws.phase = .Open
+            ws.events.push(.Open { protocol: proto, extensions: ext, set_cookies })
+            if !ws.inp.is_empty() { ws.parse_frames() }
+        },
+        .Open | .Closing => ws.parse_frames(),
+        _ => {},
+    }
+}
+
+priv fn WsClient.socks_connect(mut ws: WsClient) needs { Sys } {
+    if ws.host.len() > 255 { return ws.fail_now("host too long") }
+    ws.out = [5, 1, 0, 3, ws.host.len().to_u8()]
+    ws.out.push_str(ws.host)
+    ws.out.push_u16_be(ws.port.to_u16())
+    ws.out_at = 0
+    ws.phase = .SocksReply
+    ws.want = 2
+}
+
+priv fn WsClient.parse_frames(mut ws: WsClient) needs { Sys } {
+    while ws.phase != WsPhase.Closed && ws.inp.len() >= 2 {
+        let b0: u8 = ws.inp[0]
+        let b1: u8 = ws.inp[1]
+        let fin: bool = (b0 & 0x80) != 0
+        if (b0 & 0x70) != 0 { return ws.fail_now("invalid WebSocket RSV bits") }
+        let opcode: u8 = b0 & 0x0F
+        let masked: bool = (b1 & 0x80) != 0
+        let len7: u64 = (b1 & 0x7F).to_u64()
+        let pos: u64 = 2
+        let plen: u64 = len7
+        if len7 == 126 {
+            if ws.inp.len() < 4 { return }
+            plen = (ws.inp[2].to_u64() << 8) | ws.inp[3].to_u64()
+            pos = 4
+        } else if len7 == 127 {
+            if ws.inp.len() < 10 { return }
+            if (ws.inp[2] & 0x80) != 0 { return ws.fail_now("invalid 64-bit frame length") }
+            plen = 0
+            for k in 0..8u64 { plen = (plen << 8) | ws.inp[2 + k].to_u64() }
+            pos = 10
+        }
+        if plen > WS_MAX_FRAME { return ws.fail_now("WebSocket frame too large") }
+        let mask_len: u64 = if masked { 4 } else { 0 }
+        if ws.inp.len() < pos + mask_len + plen { return }
+        let payload: Vec<u8> = ws.inp.slice(pos + mask_len, pos + mask_len + plen)
+        if masked {
+            let m0: u8 = ws.inp[pos]
+            let m1: u8 = ws.inp[pos + 1]
+            let m2: u8 = ws.inp[pos + 2]
+            let m3: u8 = ws.inp[pos + 3]
+            for i in 0..payload.len() {
+                let mk: u8 = match i & 3 { 0 => m0, 1 => m1, 2 => m2, _ => m3 }
+                payload[i] = payload[i] ^ mk
+            }
+        }
+        ws.inp.drop_front(pos + mask_len + plen)
+        if opcode >= 8 {
+            if !fin || plen > 125 { return ws.fail_now("invalid control frame") }
+            match opcode {
+                8 => {
+                    let code: u16 = 1005
+                    let reason: str = ""
+                    if payload.len() >= 2 {
+                        code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+                        if payload.len() > 2 { reason = std.text.from_utf8_lossy(payload.view_of()[2..payload.len()]) }
+                    }
+                    if !ws.sent_close {
+                        ws.sent_close = true
+                        ws.queue_frame(8, payload)
+                        let _ = ws.flush()
+                    }
+                    ws.flush_record()
+                    ws.close_fd()
+                    ws.phase = .Closed
+                    ws.events.push(.Close { code, reason, was_clean: true })
+                    return
+                },
+                9 => {
+                    // RFC 6455 §5.5.2: respond to Ping with masked Pong echoing payload.
+                    ws.queue_frame(10, payload)
+                    let _ = ws.flush()
+                },
+                10 => {},
+                _ => return ws.fail_now("unknown control opcode"),
+            }
+            continue
+        }
+        if opcode == 1 || opcode == 2 {
+            if ws.frag_op != 0 { return ws.fail_now("unexpected data frame during fragmentation") }
+            if fin {
+                if ws.record_mode { ws.rec_msgs.push((opcode, payload.clone())) }
+                if opcode == 1 { ws.events.push(.Text(std.text.from_utf8_lossy(payload))) } else { ws.events.push(.Binary(payload)) }
+            } else {
+                ws.frag_op = opcode
+                ws.frag_buf = payload
+            }
+        } else if opcode == 0 {
+            if ws.frag_op == 0 { return ws.fail_now("unexpected continuation frame") }
+            if ws.frag_buf.len() + payload.len() > WS_MAX_FRAME { return ws.fail_now("fragmented message too large") }
+            ws.frag_buf.append_copy(payload)
+            if fin {
+                let op: u8 = ws.frag_op
+                let full: Vec<u8> = std.mem.take(mut ws.frag_buf)
+                ws.frag_op = 0
+                if ws.record_mode { ws.rec_msgs.push((op, full.clone())) }
+                if op == 1 { ws.events.push(.Text(std.text.from_utf8_lossy(full))) } else { ws.events.push(.Binary(full)) }
+            }
+        } else {
+            return ws.fail_now("unknown data opcode")
+        }
+    }
+}

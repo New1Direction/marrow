@@ -23,14 +23,72 @@ pub struct Call {
     pub preflight: str
 }
 
+/// Queued browser-side WebSocket command from JS to `Tab`.
+pub enum WsCmd {
+    Open { id: u64, url: str, protocols: Vec<str> }
+    SendText { id: u64, text: str }
+    SendBin { id: u64, data: Vec<u8> }
+    Close { id: u64, code: u16, reason: str }
+}
+
+/// Queued browser-side EventSource (SSE) command from JS to `Tab`.
+pub enum SseCmd {
+    Open { id: u64, url: str, with_credentials: bool }
+    Close { id: u64 }
+}
+
+/// Queued frame command from JS to `Tab` (iframe sync, cross-frame postMessage, iframe navigation).
+pub enum FrameCmd {
+    Sync { owner_node: u32 }
+    PostMsg { from_frame: u32, to_frame: u32, target_origin: str, payload_json: str }
+    Navigate { frame_id: u32, url: str, method: str, body: str, content_type: str }
+}
+
+/// Lightweight metadata exposed synchronously to JS for each child iframe.
+pub struct FrameLinkInfo {
+    pub frame_id: u32
+    pub owner_node: u32
+    pub name: str
+    pub url: str
+    pub origin: str
+    pub same_origin: bool
+    pub sub_doc: u32
+    pub loaded: bool
+}
+
+/// Packed node id bit layout: `(doc_idx << 22) | local_id` (`doc_idx == 0` is the main document).
+pub const DOC_SHIFT: u32 = 22
+pub const NODE_MASK: u32 = 0x003F_FFFF
+
+pub fn pack_node(doc_idx: u32, local_id: u32) -> u32 {
+    if local_id == NIL { return NIL }
+    (doc_idx << DOC_SHIFT) | (local_id & NODE_MASK)
+}
+
+pub fn node_doc(packed: u32) -> u32 { packed >> DOC_SHIFT }
+pub fn node_local(packed: u32) -> u32 { packed & NODE_MASK }
+
 /// Everything a page's scripts can touch outside the JavaScript heap.
 pub struct Page {
     pub dom: Dom
+    /// Same-origin child iframe documents (indexed by `doc_idx - 1`, empty when unused).
+    pub sub_doms: Vec<Dom>
+    pub sub_urls: Vec<str>
+    pub frame_links: Vec<FrameLinkInfo>
+    pub frame_cmds: Vec<FrameCmd>
+    pub next_frame_id: u32
+    pub frame_id: u32
+    pub parent_frame_id: u32
+    pub frame_name: str
+    pub opaque_origin: bool
+    pub allow_scripts: bool
+    pub allow_forms: bool
     pub url: str
     pub referrer: str
     pub jar: marrow.vault.Jar
     pub local: Vec<marrow.vault.StorageItem>
     pub session: Vec<marrow.vault.StorageItem>
+    pub idb: Vec<marrow.vault.StorageItem>
     pub languages: Vec<str>
     pub timezone: str
     pub user_agent: str
@@ -39,6 +97,8 @@ pub struct Page {
     pub timers: Vec<(u64, i64)>
     pub calls: Vec<Call>
     pub aborted: Vec<u64>
+    pub ws_cmds: Vec<WsCmd>
+    pub sse_cmds: Vec<SseCmd>
     pub nav: Option<Nav>
     /// Script elements that already ran or were queued, and those a script just inserted.
     pub ran: Set<u32>
@@ -55,19 +115,48 @@ pub struct Page {
 
 pub fn Page.blank() -> Page {
     Page {
-        dom: Dom.new(), url: "about:blank", referrer: "", jar: marrow.vault.Jar.new(), local: [], session: [],
-        languages: ["en-US"], timezone: "UTC", user_agent: "", viewport: (1280, 800), timers: [], calls: [], aborted: [], nav: .None, ran: Set.new(),
+        dom: Dom.new(), sub_doms: [], sub_urls: [], frame_links: [], frame_cmds: [],
+        next_frame_id: 1, frame_id: 0, parent_frame_id: 0, frame_name: "", opaque_origin: false, allow_scripts: true, allow_forms: true,
+        url: "about:blank", referrer: "", jar: marrow.vault.Jar.new(), local: [], session: [], idb: [],
+        languages: ["en-US"], timezone: "UTC", user_agent: "", viewport: (1280, 800), timers: [], calls: [], aborted: [], ws_cmds: [], sse_cmds: [], nav: .None, ran: Set.new(),
         scripts: [], selectors: Map.new(), started: 0, dirty: false, layout: .None, effects: EffectLog.new(),
     }
 }
 
+/// Parses HTML `sandbox` attribute tokens into `(allow_scripts, allow_same_origin, allow_forms)`.
+pub fn parse_sandbox_attr(has_sandbox: bool, val: str) -> (bool, bool, bool) {
+    if !has_sandbox { return (true, true, true) }
+    let allow_scripts: bool = false
+    let allow_same_origin: bool = false
+    let allow_forms: bool = false
+    let low: str = marrow.vault.ascii_lower(val)
+    let b: [u8] = low
+    let start: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i < b.len() && !is_space(b[i]) { continue }
+        if i > start {
+            match low[start..i] {
+                "allow-scripts" => allow_scripts = true,
+                "allow-same-origin" => allow_same_origin = true,
+                "allow-forms" => allow_forms = true,
+                _ => {},
+            }
+        }
+        start = i + 1
+    }
+    (allow_scripts, allow_same_origin, allow_forms)
+}
+
 pub fn Page.origin(p: Page) -> str {
+    if p.opaque_origin { return "null" }
     let .Some(u) = (try std.url.parse(p.url)).ok() else { return "null" }
     marrow.js.url_origin(u)
 }
 
 /// Per-origin limit on web storage, as browsers have.
 const STORAGE_QUOTA: u64 = 5_242_880
+/// Per-origin limit on IndexedDB storage (encrypted inside the profile vault).
+const IDB_QUOTA: u64 = 52_428_800
 
 /// Pre-compiled and pre-booted prelude snapshot shared read-only across pages.
 /// Only Marrow's own built-in DOM prelude is snapshotted (never page scripts or URLs).
@@ -115,15 +204,89 @@ priv fn random_u64() -> u64 needs { marrow.vault.Sys } {
     v
 }
 
-/// A node argument, checked against the arena.
-priv fn node_at(mut vm: marrow.js.Vm, args: marrow.js.Args, i: u32) -> u32 fails { marrow.js.Throw } {
+/// A node argument, checked against the main arena or a same-origin sub-document arena.
+priv fn node_at_doc(mut vm: marrow.js.Vm, args: marrow.js.Args, i: u32) -> (u32, u32) fails { marrow.js.Throw } {
     let v: marrow.js.Val = vm.arg(args, i)
-    let id: u32 = v.index()
-    if id.to_u64() >= vm.page.dom.nodes.len() { fail vm.type_error("parameter is not of type 'Node'") }
-    id
+    let packed: u32 = v.index()
+    let di: u32 = packed >> DOC_SHIFT
+    let li: u32 = packed & NODE_MASK
+    let ok: bool = if di == 0 {
+        li.to_u64() < vm.page.dom.nodes.len()
+    } else {
+        let si: u64 = (di - 1).to_u64()
+        si < vm.page.sub_doms.len() && li.to_u64() < vm.page.sub_doms[si].nodes.len()
+    }
+    if !ok { fail vm.type_error("parameter is not of type 'Node'") }
+    (di, li)
+}
+
+priv fn dom_view(page: Page, di: u32) -> view Dom {
+    if di == 0 { page.dom } else { page.sub_doms[(di - 1).to_u64()] }
+}
+
+priv fn packed_val(di: u32, id: u32) -> marrow.js.Val {
+    if id == NIL { marrow.js.Val.int(-1) } else { marrow.js.Val.int(pack_node(di, id).to_i64()) }
+}
+
+/// A node argument, checked against the main arena.
+priv fn node_at(mut vm: marrow.js.Vm, args: marrow.js.Args, i: u32) -> u32 fails { marrow.js.Throw } {
+    let (di, li) = node_at_doc(mut vm, args, i)?
+    if di != 0 { fail vm.type_error("parameter is not of type 'Node'") }
+    li
 }
 
 priv fn node_val(id: u32) -> marrow.js.Val { if id == NIL { marrow.js.Val.int(-1) } else { marrow.js.Val.int(id.to_i64()) } }
+
+priv fn dom_set_text_op(mut d: Dom, id: u32, t: str) {
+    if d.nodes[id.to_u64()].text != t {
+        d.bytes += t.len()
+        d.version += 1
+        d.text_changed += 1
+        d.nodes[id.to_u64()].text = t.clone()
+    }
+}
+
+priv fn dom_set_text_content_op(mut d: Dom, id: u32, t: str) {
+    if d.nodes[id.to_u64()].first == NIL && t.is_empty() { return }
+    let old_text: str = d.text_of(id)
+    for c in d.children(id) { d.detach(c) }
+    if !t.is_empty() {
+        let n: u32 = d.make(TEXT, "", t)
+        d.append(id, n)
+    }
+    if old_text != t { d.text_changed += 1 }
+}
+
+priv fn dom_create_op(mut d: Dom, kind: u8, name: str, text: str, ns: u8) -> u32 {
+    let id: u32 = d.make(kind, name, text)
+    d.nodes[id.to_u64()].ns = ns
+    if kind == ELEMENT && name == "template" {
+        let c: u32 = d.make(FRAGMENT, "", "")
+        d.nodes[id.to_u64()].content = c
+    }
+    id
+}
+
+priv fn dom_set_value_op(mut d: Dom, id: u32, v: Option<str>) {
+    let def_v: str = if d.is(id, "input") { d.attr(id, "value") ?? "" } else { d.text_of(id) }
+    let old_eff: str = d.nodes[id.to_u64()].value.clone() ?? def_v.clone()
+    let new_eff: str = v.clone() ?? def_v
+    d.nodes[id.to_u64()].value = v.clone()
+    if new_eff != old_eff {
+        d.version += 1
+        d.attrs_changed += 1
+    }
+}
+
+priv fn dom_set_checked_op(mut d: Dom, id: u32, v: Option<bool>) {
+    let old_chk: bool = d.is_checked(id)
+    d.nodes[id.to_u64()].checked = v
+    let new_chk: bool = d.is_checked(id)
+    if new_chk != old_chk {
+        d.version += 1
+        d.attrs_changed += 1
+    }
+}
 
 /// The prelude has already converted arguments, so reading them never runs script.
 priv fn text_at(mut vm: marrow.js.Vm, args: marrow.js.Args, i: u32) -> str { vm.show(vm.arg(args, i)) }
@@ -504,7 +667,10 @@ const N_DOM_UTF8_INTO: u32 = 10080
 const N_DOM_DEC_BYTES: u32 = 10081
 const N_DOM_UUID: u32 = 10082
 const N_DOM_STORE_CLEAR: u32 = 10083
-const FNS_DOM: [(str, u32, u32); 84] = [
+const N_DOM_IDB: u32 = 10084
+const N_DOM_STREAM: u32 = 10085
+const N_DOM_FRAME: u32 = 10086
+const FNS_DOM: [(str, u32, u32); 87] = [
     ("kind", 1, N_DOM_KIND),
     ("name", 1, N_DOM_NAME),
     ("ns", 1, N_DOM_NS),
@@ -589,6 +755,9 @@ const FNS_DOM: [(str, u32, u32); 84] = [
     ("decBytes", 4, N_DOM_DEC_BYTES),
     ("uuid", 0, N_DOM_UUID),
     ("storeClear", 1, N_DOM_STORE_CLEAR),
+    ("idb", 3, N_DOM_IDB),
+    ("stream", 4, N_DOM_STREAM),
+    ("frame", 6, N_DOM_FRAME),
 ]
 
 @inline(never)
@@ -596,98 +765,107 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
     if id >= 10100 && id < 10200 { return layout_native(mut vm, id, args)? }
     match id {
         N_DOM_KIND => {
-            marrow.js.Val.int(vm.page.dom.at(node_at(mut vm, args, 0)?).kind.to_i64())
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            marrow.js.Val.int(dom_view(vm.page, di).at(li).kind.to_i64())
         },
         N_DOM_NAME => {
-            let n: str = vm.page.dom.at(node_at(mut vm, args, 0)?).name.clone()
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let n: str = dom_view(vm.page, di).at(li).name.clone()
             vm.h.str(n)
         },
         N_DOM_NS => {
-            marrow.js.Val.int(vm.page.dom.at(node_at(mut vm, args, 0)?).ns.to_i64())
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            marrow.js.Val.int(dom_view(vm.page, di).at(li).ns.to_i64())
         },
         N_DOM_PARENT => {
-            node_val(vm.page.dom.at(node_at(mut vm, args, 0)?).parent)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            packed_val(di, dom_view(vm.page, di).at(li).parent)
         },
         N_DOM_FIRST => {
-            node_val(vm.page.dom.at(node_at(mut vm, args, 0)?).first)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            packed_val(di, dom_view(vm.page, di).at(li).first)
         },
         N_DOM_LAST => {
-            node_val(vm.page.dom.at(node_at(mut vm, args, 0)?).last)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            packed_val(di, dom_view(vm.page, di).at(li).last)
         },
         N_DOM_PREV => {
-            node_val(vm.page.dom.at(node_at(mut vm, args, 0)?).prev)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            packed_val(di, dom_view(vm.page, di).at(li).prev)
         },
         N_DOM_NEXT => {
-            node_val(vm.page.dom.at(node_at(mut vm, args, 0)?).next)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            packed_val(di, dom_view(vm.page, di).at(li).next)
         },
         N_DOM_FOLLOWING => {
-            node_val(vm.page.dom.following(node_at(mut vm, args, 0)?, node_at(mut vm, args, 1)?))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let (dr, lr) = node_at_doc(mut vm, args, 1)?
+            if di != dr { return node_val(NIL) }
+            packed_val(di, dom_view(vm.page, di).following(li, lr))
         },
         N_DOM_WITHIN => {
-            marrow.js.Val.of_bool(vm.page.dom.within(node_at(mut vm, args, 0)?, node_at(mut vm, args, 1)?))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            if num_at(vm, args, 1) < 0.0 {
+                return marrow.js.Val.of_bool(dom_view(vm.page, di).connected(li))
+            }
+            let (dr, lr) = node_at_doc(mut vm, args, 1)?
+            marrow.js.Val.of_bool(di == dr && dom_view(vm.page, di).within(li, lr))
         },
         N_DOM_CONTENT => {
-            node_val(vm.page.dom.at(node_at(mut vm, args, 0)?).content)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            packed_val(di, dom_view(vm.page, di).at(li).content)
         },
         N_DOM_TEXT => {
-            let t: str = vm.page.dom.at(node_at(mut vm, args, 0)?).text.clone()
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let t: str = dom_view(vm.page, di).at(li).text.clone()
             vm.h.str(t)
         },
         N_DOM_SET_TEXT => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let t: str = text_at(mut vm, args, 1)
-            if vm.page.dom.nodes[id.to_u64()].text != t {
-                vm.page.dom.bytes += t.len()
-                vm.page.dom.version += 1
-                vm.page.dom.text_changed += 1
-                vm.page.dom.nodes[id.to_u64()].text = t
-                grew(mut vm, 0)?
-            }
+            if di == 0 { dom_set_text_op(mut vm.page.dom, li, t) } else { dom_set_text_op(mut vm.page.sub_doms[(di - 1).to_u64()], li, t) }
+            grew(mut vm, 0)?
             marrow.js.UNDEF
         },
         N_DOM_TEXT_CONTENT => {
-            let t: str = vm.page.dom.text_of(node_at(mut vm, args, 0)?)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let t: str = dom_view(vm.page, di).text_of(li)
             vm.h.str(t)
         },
         N_DOM_SET_TEXT_CONTENT => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let t: str = text_at(mut vm, args, 1)
-            if vm.page.dom.nodes[id.to_u64()].first == NIL && t.is_empty() { return marrow.js.UNDEF }
-            let old_text: str = vm.page.dom.text_of(id)
-            for c in vm.page.dom.children(id) { vm.page.dom.detach(c) }
-            if !t.is_empty() {
-                let n: u32 = vm.page.dom.make(TEXT, "", t)
-                vm.page.dom.append(id, n)
-            }
-            if old_text != t { vm.page.dom.text_changed += 1 }
+            if di == 0 { dom_set_text_content_op(mut vm.page.dom, li, t) } else { dom_set_text_content_op(mut vm.page.sub_doms[(di - 1).to_u64()], li, t) }
             grew(mut vm, 0)?
             marrow.js.UNDEF
         },
         N_DOM_INNER_TEXT => {
-            let t: str = vm.page.dom.inner_text(node_at(mut vm, args, 0)?)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let t: str = dom_view(vm.page, di).inner_text(li)
             vm.h.str(t)
         },
         N_DOM_ATTR => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let n: str = text_at(mut vm, args, 1)
-            match vm.page.dom.attr(id, n) { .Some(v) => vm.h.str(v), .None => marrow.js.NULL }
+            match dom_view(vm.page, di).attr(li, n) { .Some(v) => vm.h.str(v), .None => marrow.js.NULL }
         },
         N_DOM_SET_ATTR => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let n: str = text_at(mut vm, args, 1)
             let v: str = text_at(mut vm, args, 2)
-            vm.page.dom.set_attr(id, n, v)
+            if di == 0 { vm.page.dom.set_attr(li, n, v) } else { vm.page.sub_doms[(di - 1).to_u64()].set_attr(li, n, v) }
             grew(mut vm, 0)?
             marrow.js.UNDEF
         },
         N_DOM_REMOVE_ATTR => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let n: str = text_at(mut vm, args, 1)
-            vm.page.dom.remove_attr(id, n)
+            if di == 0 { vm.page.dom.remove_attr(li, n) } else { vm.page.sub_doms[(di - 1).to_u64()].remove_attr(li, n) }
             marrow.js.UNDEF
         },
         N_DOM_ATTRS => {
-            let all: Vec<Attr> = vm.page.dom.at(node_at(mut vm, args, 0)?).attrs.clone()
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let all: Vec<Attr> = dom_view(vm.page, di).at(li).attrs.clone()
             let out: Vec<marrow.js.Val> = []
             for a in all {
                 out.push(vm.h.str(a.name))
@@ -699,131 +877,150 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             let kind: u8 = num_at(vm, args, 0).to_u8()
             let name: str = text_at(mut vm, args, 1)
             let text: str = text_at(mut vm, args, 2)
-            let id: u32 = vm.page.dom.make(kind, name, text)
-            vm.page.dom.nodes[id.to_u64()].ns = num_at(vm, args, 3).to_u8()
-            if kind == ELEMENT && name == "template" {
-                let c: u32 = vm.page.dom.make(FRAGMENT, "", "")
-                vm.page.dom.nodes[id.to_u64()].content = c
-            }
+            let ns: u8 = num_at(vm, args, 3).to_u8()
+            let di: u32 = if vm.arg(args, 4).is_num() { num_at(vm, args, 4).to_u32() } else { 0 }
+            if di > 0 && (di - 1).to_u64() >= vm.page.sub_doms.len() { di = 0 }
+            let id: u32 = if di == 0 { dom_create_op(mut vm.page.dom, kind, name, text, ns) } else { dom_create_op(mut vm.page.sub_doms[(di - 1).to_u64()], kind, name, text, ns) }
             grew(mut vm, 0)?
-            node_val(id)
+            packed_val(di, id)
         },
         N_DOM_INSERT => {
-            let p: u32 = node_at(mut vm, args, 0)?
-            let id: u32 = node_at(mut vm, args, 1)?
-            let b: u32 = if num_at(vm, args, 2) < 0.0 { NIL } else { node_at(mut vm, args, 2)? }
-            if vm.page.dom.within(p, id) || (b != NIL && vm.page.dom.at(b).parent != p) { fail vm.type_error("invalid insertion") }
-            vm.page.dom.insert(p, id, b)
+            let (dp, p) = node_at_doc(mut vm, args, 0)?
+            let (dc, id) = node_at_doc(mut vm, args, 1)?
+            if dp != dc { fail vm.type_error("cannot insert node from another document directly; use importNode") }
+            let b: u32 = if num_at(vm, args, 2) < 0.0 { NIL } else {
+                let (db, lb) = node_at_doc(mut vm, args, 2)?
+                if db != dp { fail vm.type_error("invalid insertion") }
+                lb
+            }
+            if dom_view(vm.page, dp).within(p, id) || (b != NIL && dom_view(vm.page, dp).at(b).parent != p) { fail vm.type_error("invalid insertion") }
+            if dp == 0 { vm.page.dom.insert(p, id, b) } else { vm.page.sub_doms[(dp - 1).to_u64()].insert(p, id, b) }
             marrow.js.UNDEF
         },
         N_DOM_DETACH => {
-            let id: u32 = node_at(mut vm, args, 0)?
-            vm.page.dom.detach(id)
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            if di == 0 { vm.page.dom.detach(li) } else { vm.page.sub_doms[(di - 1).to_u64()].detach(li) }
             marrow.js.UNDEF
         },
         N_DOM_HTML => {
-            let h: str = vm.page.dom.html(node_at(mut vm, args, 0)?, vm.truthy(vm.arg(args, 1)))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let h: str = dom_view(vm.page, di).html(li, vm.truthy(vm.arg(args, 1)))
             vm.h.str(h)
         },
         N_DOM_SET_HTML => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let h: str = text_at(mut vm, args, 1)
-            set_inner(mut vm.page.dom, id, h)
-            // Scripts set through innerHTML never run.
-            let n: u32 = vm.page.dom.following(id, id)
-            while n != NIL {
-                if vm.page.dom.is(n, "script") { let _ = vm.page.ran.insert(n) }
-                n = vm.page.dom.following(n, id)
+            if di == 0 {
+                set_inner(mut vm.page.dom, li, h)
+                let n: u32 = vm.page.dom.following(li, li)
+                while n != NIL {
+                    if vm.page.dom.is(n, "script") { let _ = vm.page.ran.insert(n) }
+                    n = vm.page.dom.following(n, li)
+                }
+            } else {
+                set_inner(mut vm.page.sub_doms[(di - 1).to_u64()], li, h)
+                let n: u32 = vm.page.sub_doms[(di - 1).to_u64()].following(li, li)
+                while n != NIL {
+                    if vm.page.sub_doms[(di - 1).to_u64()].is(n, "script") { let _ = vm.page.ran.insert(pack_node(di, n)) }
+                    n = vm.page.sub_doms[(di - 1).to_u64()].following(n, li)
+                }
             }
             grew(mut vm, 0)?
             marrow.js.UNDEF
         },
         N_DOM_FRAGMENT => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let h: str = text_at(mut vm, args, 1)
-            let f: u32 = parse_fragment(mut vm.page.dom, id, h, true)
-            let n: u32 = vm.page.dom.following(f, f)
-            while n != NIL {
-                if vm.page.dom.is(n, "script") { let _ = vm.page.ran.insert(n) }
-                n = vm.page.dom.following(n, f)
+            let f: u32 = if di == 0 {
+                let r: u32 = parse_fragment(mut vm.page.dom, li, h, true)
+                let n: u32 = vm.page.dom.following(r, r)
+                while n != NIL {
+                    if vm.page.dom.is(n, "script") { let _ = vm.page.ran.insert(n) }
+                    n = vm.page.dom.following(n, r)
+                }
+                r
+            } else {
+                let r: u32 = parse_fragment(mut vm.page.sub_doms[(di - 1).to_u64()], li, h, true)
+                let n: u32 = vm.page.sub_doms[(di - 1).to_u64()].following(r, r)
+                while n != NIL {
+                    if vm.page.sub_doms[(di - 1).to_u64()].is(n, "script") { let _ = vm.page.ran.insert(pack_node(di, n)) }
+                    n = vm.page.sub_doms[(di - 1).to_u64()].following(n, r)
+                }
+                r
             }
             grew(mut vm, 0)?
-            node_val(f)
+            packed_val(di, f)
         },
         N_DOM_CLONE => {
-            let id: u32 = node_at(mut vm, args, 0)?
-            let c: u32 = vm.page.dom.clone_node(id, vm.truthy(vm.arg(args, 1)))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let deep: bool = vm.truthy(vm.arg(args, 1))
+            let c: u32 = if di == 0 { vm.page.dom.clone_node(li, deep) } else { vm.page.sub_doms[(di - 1).to_u64()].clone_node(li, deep) }
             grew(mut vm, 0)?
-            node_val(c)
+            packed_val(di, c)
         },
         N_DOM_QUERY => {
-            let root: u32 = node_at(mut vm, args, 0)?
+            let (di, root) = node_at_doc(mut vm, args, 0)?
             let sel: str = text_at(mut vm, args, 1)
             if !selector(mut vm, sel) { return marrow.js.NULL }
             let .Some(s) = vm.page.selectors.get_view(sel) else { return marrow.js.NULL }
-            let hits: Vec<u32> = s.select(vm.page.dom, root, if vm.truthy(vm.arg(args, 2)) { std.u64.MAX } else { 1 })
-            vm.new_array(hits.map { i => node_val(i) })
+            let hits: Vec<u32> = s.select(dom_view(vm.page, di), root, if vm.truthy(vm.arg(args, 2)) { std.u64.MAX } else { 1 })
+            vm.new_array(hits.map { i => packed_val(di, i) })
         },
         N_DOM_MATCHES => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let sel: str = text_at(mut vm, args, 1)
             if !selector(mut vm, sel) { return marrow.js.NULL }
             let .Some(s) = vm.page.selectors.get_view(sel) else { return marrow.js.NULL }
-            marrow.js.Val.of_bool(s.matches(vm.page.dom, id, id))
+            marrow.js.Val.of_bool(s.matches(dom_view(vm.page, di), li, li))
         },
         N_DOM_BY_ID => {
-            let root: u32 = node_at(mut vm, args, 0)?
+            let (di, root) = node_at_doc(mut vm, args, 0)?
             let want: str = text_at(mut vm, args, 1)
-            let n: u32 = vm.page.dom.following(root, root)
+            let d: view Dom = dom_view(vm.page, di)
+            let n: u32 = d.following(root, root)
             while n != NIL {
-                for a in vm.page.dom.at(n).attrs { if a.name == "id" && a.value == want && !want.is_empty() { return node_val(n) } }
-                n = vm.page.dom.following(n, root)
+                for a in d.at(n).attrs { if a.name == "id" && a.value == want && !want.is_empty() { return packed_val(di, n) } }
+                n = d.following(n, root)
             }
             node_val(NIL)
         },
         N_DOM_VALUE => {
-            let v: Option<str> = vm.page.dom.at(node_at(mut vm, args, 0)?).value.clone()
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let v: Option<str> = dom_view(vm.page, di).at(li).value.clone()
             match v { .Some(s) => vm.h.str(s), .None => marrow.js.NULL }
         },
         N_DOM_SET_VALUE => {
-            let id: u32 = node_at(mut vm, args, 0)?
+            let (di, li) = node_at_doc(mut vm, args, 0)?
             let v: Option<str> = if vm.arg(args, 1).is_nullish() { .None } else { .Some(text_at(mut vm, args, 1)) }
-            let def_v: str = if vm.page.dom.is(id, "input") { vm.page.dom.attr(id, "value") ?? "" } else { vm.page.dom.text_of(id) }
-            let old_eff: str = vm.page.dom.nodes[id.to_u64()].value.clone() ?? def_v.clone()
-            let new_eff: str = v.clone() ?? def_v
-            vm.page.dom.nodes[id.to_u64()].value = v
-            if new_eff != old_eff {
-                vm.page.dom.version += 1
-                vm.page.dom.attrs_changed += 1
-            }
+            if di == 0 { dom_set_value_op(mut vm.page.dom, li, v) } else { dom_set_value_op(mut vm.page.sub_doms[(di - 1).to_u64()], li, v) }
             marrow.js.UNDEF
         },
         N_DOM_CHECKED => {
-            marrow.js.Val.of_bool(vm.page.dom.is_checked(node_at(mut vm, args, 0)?))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            marrow.js.Val.of_bool(dom_view(vm.page, di).is_checked(li))
         },
         N_DOM_SET_CHECKED => {
-            let id: u32 = node_at(mut vm, args, 0)?
-            let old_chk: bool = vm.page.dom.is_checked(id)
-            vm.page.dom.nodes[id.to_u64()].checked = if vm.arg(args, 1).is_nullish() { .None } else { .Some(vm.truthy(vm.arg(args, 1))) }
-            let new_chk: bool = vm.page.dom.is_checked(id)
-            if new_chk != old_chk {
-                vm.page.dom.version += 1
-                vm.page.dom.attrs_changed += 1
-            }
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let v: Option<bool> = if vm.arg(args, 1).is_nullish() { .None } else { .Some(vm.truthy(vm.arg(args, 1))) }
+            if di == 0 { dom_set_checked_op(mut vm.page.dom, li, v) } else { dom_set_checked_op(mut vm.page.sub_doms[(di - 1).to_u64()], li, v) }
             marrow.js.UNDEF
         },
         N_DOM_VISIBLE => {
-            marrow.js.Val.of_bool(vm.page.dom.visible(node_at(mut vm, args, 0)?))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            marrow.js.Val.of_bool(dom_view(vm.page, di).visible(li))
         },
         N_DOM_DISABLED => {
-            marrow.js.Val.of_bool(vm.page.dom.is_disabled(node_at(mut vm, args, 0)?))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            marrow.js.Val.of_bool(dom_view(vm.page, di).is_disabled(li))
         },
         N_DOM_RAN => {
-            marrow.js.Val.of_bool(vm.page.ran.contains(node_at(mut vm, args, 0)?))
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            marrow.js.Val.of_bool(vm.page.ran.contains(pack_node(di, li)))
         },
         N_DOM_SCRIPT => {
-            let id: u32 = node_at(mut vm, args, 0)?
-            if vm.page.ran.insert(id) { vm.page.scripts.push(id) }
+            let (di, li) = node_at_doc(mut vm, args, 0)?
+            let packed: u32 = pack_node(di, li)
+            if vm.page.ran.insert(packed) { vm.page.scripts.push(packed) }
             marrow.js.UNDEF
         },
         N_DOM_QUIRKS => {
@@ -846,16 +1043,19 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             vm.h.str(u)
         },
         N_DOM_NAVIGATE => {
+            if vm.truthy(vm.arg(args, 5)) && !vm.page.allow_forms { return marrow.js.UNDEF }
             let n: Nav = Nav { url: text_at(mut vm, args, 0), replace: vm.truthy(vm.arg(args, 1)), method: text_at(mut vm, args, 2), body: text_at(mut vm, args, 3), content_type: text_at(mut vm, args, 4) }
             vm.page.nav = .Some(n)
             marrow.js.UNDEF
         },
         N_DOM_COOKIE => {
+            if vm.page.opaque_origin { return vm.h.str("") }
             let .Some(t) = marrow.net.target_of(vm.page.url) else { return vm.h.str("") }
             let c: str = vm.page.jar.header(t, marrow.net.Sys.det_unix_ms() / 1000, true)
             vm.h.str(c)
         },
         N_DOM_SET_COOKIE => {
+            if vm.page.opaque_origin { return marrow.js.UNDEF }
             let s: str = text_at(mut vm, args, 0)
             let now: i64 = marrow.net.Sys.det_unix_ms() / 1000
             if marrow.net.target_of(vm.page.url) is .Some(t) {
@@ -880,6 +1080,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             marrow.js.UNDEF
         },
         N_DOM_STORE_GET => {
+            if vm.page.opaque_origin { return marrow.js.NULL }
             let k: str = text_at(mut vm, args, 1)
             let local: bool = store_of(vm, args)
             match store_find(vm, local, k) {
@@ -889,6 +1090,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             }
         },
         N_DOM_STORE_SET => {
+            if vm.page.opaque_origin { return marrow.js.FALSE }
             let k: str = text_at(mut vm, args, 1)
             let v: str = text_at(mut vm, args, 2)
             let local: bool = store_of(vm, args)
@@ -921,6 +1123,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             marrow.js.TRUE
         },
         N_DOM_STORE_REMOVE => {
+            if vm.page.opaque_origin { return marrow.js.UNDEF }
             let k: str = text_at(mut vm, args, 1)
             let local: bool = store_of(vm, args)
             if store_find(vm, local, k) is .Some(i) {
@@ -931,6 +1134,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             marrow.js.UNDEF
         },
         N_DOM_STORE_CLEAR => {
+            if vm.page.opaque_origin { return marrow.js.UNDEF }
             let local: bool = store_of(vm, args)
             let origin: str = vm.page.origin()
             let removed_keys: Vec<str> = []
@@ -951,6 +1155,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             marrow.js.UNDEF
         },
         N_DOM_STORE_KEYS => {
+            if vm.page.opaque_origin { return vm.new_array([]) }
             let local: bool = store_of(vm, args)
             let origin: str = vm.page.origin()
             let names: Vec<str> = []
@@ -980,21 +1185,24 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             marrow.js.Val.num(vm.page.started.to_f64())
         },
         N_DOM_SCAN_PLACED => {
-            let root: u32 = node_at(mut vm, args, 0)?
+            let (di, root) = node_at_doc(mut vm, args, 0)?
             let check_custom: bool = vm.truthy(vm.arg(args, 1))
-            if !vm.page.dom.within(root, 0) { return marrow.js.NULL }
+            let d: view Dom = dom_view(vm.page, di)
+            if !d.connected(root) { return marrow.js.NULL }
             let hits: Vec<marrow.js.Val> = []
             let id: u32 = root
             while id != NIL {
-                if vm.page.dom.at(id).kind == ELEMENT {
-                    let name: view str = vm.page.dom.at(id).name
-                    if name == "script" && !vm.page.ran.contains(id) {
-                        hits.push(node_val(id))
+                if d.at(id).kind == ELEMENT {
+                    let name: view str = d.at(id).name
+                    if name == "script" && !vm.page.ran.contains(pack_node(di, id)) {
+                        hits.push(packed_val(di, id))
+                    } else if di == 0 && name == "iframe" {
+                        hits.push(packed_val(di, id))
                     } else if check_custom && name.contains("-") {
-                        hits.push(node_val(id))
+                        hits.push(packed_val(di, id))
                     }
                 }
-                id = vm.page.dom.following(id, root)
+                id = d.following(id, root)
             }
             if hits.is_empty() { marrow.js.NULL } else { vm.new_array(hits) }
         },
@@ -1377,6 +1585,252 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                 h.push_hex(b[i].to_u64(), 2, .Lower)
             }
             vm.h.str(std.text.from_utf8_lossy(h))
+        },
+        N_DOM_IDB => {
+            let op: u32 = num_at(vm, args, 0).to_u32()
+            if op == 0 { return vm.h.str(IDB_JS) }
+            if vm.page.opaque_origin {
+                return match op { 1 => marrow.js.NULL, 4 => vm.new_array([]), _ => marrow.js.FALSE }
+            }
+            let origin: str = vm.page.origin()
+            match op {
+                1 => {
+                    let name: str = text_at(mut vm, args, 1)
+                    if vm.page.idb.find_index({ i => i.key == name && i.origin == origin }) is .Some(idx) {
+                        let v: str = vm.page.idb[idx].value.clone()
+                        return vm.h.str(v)
+                    }
+                    marrow.js.NULL
+                },
+                2 => {
+                    let name: str = text_at(mut vm, args, 1)
+                    let data: str = text_at(mut vm, args, 2)
+                    let used: u64 = name.len() + data.len()
+                    for it in vm.page.idb { if it.origin == origin && it.key != name { used += it.key.len() + it.value.len() } }
+                    if used > IDB_QUOTA { return marrow.js.FALSE }
+                    match vm.page.idb.find_index({ i => i.key == name && i.origin == origin }) {
+                        .Some(idx) => {
+                            if vm.page.idb[idx].value != data {
+                                vm.page.idb[idx].value = data
+                                vm.page.dirty = true
+                                vm.page.effects.record_idb_set(name)
+                            }
+                        },
+                        .None => {
+                            let db_name: str = name.clone()
+                            vm.page.idb.push(marrow.vault.StorageItem { origin, key: name, value: data })
+                            vm.page.dirty = true
+                            vm.page.effects.record_idb_set(db_name)
+                        },
+                    }
+                    marrow.js.TRUE
+                },
+                3 => {
+                    let name: str = text_at(mut vm, args, 1)
+                    if vm.page.idb.find_index({ i => i.key == name && i.origin == origin }) is .Some(idx) {
+                        let _ = try vm.page.idb.remove(idx)
+                        vm.page.dirty = true
+                        vm.page.effects.record_idb_removed(name)
+                        return marrow.js.TRUE
+                    }
+                    marrow.js.FALSE
+                },
+                4 => {
+                    let out: Vec<marrow.js.Val> = []
+                    let pairs: Vec<(str, str)> = []
+                    for it in vm.page.idb { if it.origin == origin { pairs.push((it.key.clone(), it.value.clone())) } }
+                    for pair in pairs {
+                        out.push(vm.h.str(pair.0))
+                        out.push(vm.h.str(pair.1))
+                    }
+                    vm.new_array(out)
+                },
+                _ => marrow.js.UNDEF,
+            }
+        },
+        N_DOM_STREAM => {
+            let op: u32 = num_at(vm, args, 0).to_u32()
+            let id: u64 = num_at(vm, args, 1).to_u64()
+            match op {
+                0 => {
+                    let url: str = text_at(mut vm, args, 2)
+                    let plist: marrow.js.Val = vm.arg(args, 3)
+                    let protocols: Vec<str> = []
+                    if plist.is_obj() {
+                        let items: Vec<marrow.js.Val> = vm.h.objs[plist.id().to_u64()].elems.clone()
+                        for it in items { protocols.push(vm.show(it)) }
+                    }
+                    vm.page.ws_cmds.push(.Open { id, url, protocols })
+                },
+                1 => {
+                    let payload: marrow.js.Val = vm.arg(args, 2)
+                    if buf_bytes_copy(vm, payload) is .Some(bytes) {
+                        vm.page.ws_cmds.push(.SendBin { id, data: bytes })
+                    } else {
+                        vm.page.ws_cmds.push(.SendText { id, text: text_at(mut vm, args, 2) })
+                    }
+                },
+                2 => {
+                    let code: u16 = num_at(vm, args, 2).to_u16()
+                    let reason: str = text_at(mut vm, args, 3)
+                    vm.page.ws_cmds.push(.Close { id, code, reason })
+                },
+                3 => {
+                    let url: str = text_at(mut vm, args, 2)
+                    let with_credentials: bool = vm.truthy(vm.arg(args, 3))
+                    vm.page.sse_cmds.push(.Open { id, url, with_credentials })
+                },
+                4 => vm.page.sse_cmds.push(.Close { id }),
+                _ => {},
+            }
+            marrow.js.UNDEF
+        },
+        N_DOM_FRAME => {
+            let op: u32 = num_at(vm, args, 0).to_u32()
+            match op {
+                0 => {
+                    let di: u32 = num_at(vm, args, 1).to_u32()
+                    let u: str = if di == 0 || (di - 1).to_u64() >= vm.page.sub_urls.len() { vm.page.url.clone() } else { vm.page.sub_urls[(di - 1).to_u64()].clone() }
+                    vm.h.str(u)
+                },
+                1 => marrow.js.Val.int(vm.page.frame_id.to_i64()),
+                2 => {
+                    let s: str = vm.page.frame_name.clone()
+                    vm.h.str(s)
+                },
+                3 => {
+                    vm.page.frame_name = text_at(mut vm, args, 1)
+                    marrow.js.UNDEF
+                },
+                4 => {
+                    let o: str = vm.page.origin()
+                    vm.h.str(o)
+                },
+                5 => {
+                    let (di, li) = node_at_doc(mut vm, args, 1)?
+                    if di == 0 && vm.page.dom.is(li, "iframe") && vm.page.dom.connected(li) {
+                        vm.page.frame_cmds.push(.Sync { owner_node: li })
+                        let existing: Option<u64> = vm.page.frame_links.find_index({ fl => fl.owner_node == li })
+                        let fname: str = vm.page.dom.attr(li, "name") ?? ""
+                        let has_sb: bool = vm.page.dom.has_attr(li, "sandbox")
+                        let (_as, allow_so, _af) = parse_sandbox_attr(has_sb, vm.page.dom.attr(li, "sandbox") ?? "")
+                        let has_srcdoc: bool = vm.page.dom.has_attr(li, "srcdoc")
+                        let src_attr: str = (vm.page.dom.attr(li, "src") ?? "").trim().clone()
+                        let parent_orig: str = vm.page.origin()
+                        let is_blank: bool = !has_srcdoc && (src_attr.is_empty() || src_attr == "about:blank")
+                        let pred_url: str = if has_srcdoc { "about:srcdoc" } else if is_blank { "about:blank" } else if src_attr.starts_with("data:") { src_attr.clone() } else {
+                            if (try std.url.resolve(vm.page.url, src_attr)).ok() is .Some(u) { u.text.clone() } else { "about:blank" }
+                        }
+                        let opaque: bool = !allow_so || pred_url.starts_with("data:")
+                        let is_inherited: bool = has_srcdoc || pred_url == "about:blank"
+                        let pred_orig: str = if opaque { "null" } else if is_inherited { parent_orig.clone() } else { origin_of(pred_url) }
+                        let pred_same: bool = !opaque && (is_inherited || (pred_orig == parent_orig && parent_orig != "null"))
+                        match existing {
+                            .Some(idx) => { vm.page.frame_links[idx].name = fname },
+                            .None => {
+                                if vm.page.frame_links.len() < 32 {
+                                    let fid: u32 = vm.page.next_frame_id
+                                    vm.page.next_frame_id += 1
+                                    let sub_doc: u32 = 0
+                                    let loaded: bool = false
+                                    if pred_same && is_blank && vm.page.sub_doms.len() < 64 {
+                                        vm.page.sub_doms.push(parse("<html><head></head><body></body></html>", true))
+                                        vm.page.sub_urls.push("about:blank")
+                                        sub_doc = vm.page.sub_doms.len().to_u32()
+                                        loaded = true
+                                    }
+                                    vm.page.frame_links.push(FrameLinkInfo {
+                                        frame_id: fid, owner_node: li, name: fname, url: pred_url, origin: pred_orig,
+                                        same_origin: pred_same, sub_doc, loaded,
+                                    })
+                                }
+                            },
+                        }
+                    }
+                    marrow.js.UNDEF
+                },
+                6 => {
+                    let from_f: u32 = num_at(vm, args, 1).to_u32()
+                    let to_f: u32 = num_at(vm, args, 2).to_u32()
+                    let target_origin: str = text_at(mut vm, args, 3)
+                    let payload_json: str = text_at(mut vm, args, 4)
+                    vm.page.frame_cmds.push(.PostMsg { from_frame: from_f, to_frame: to_f, target_origin, payload_json })
+                    marrow.js.UNDEF
+                },
+                7 => {
+                    let fid: u32 = num_at(vm, args, 1).to_u32()
+                    let url: str = text_at(mut vm, args, 2)
+                    let method: str = text_at(mut vm, args, 3)
+                    let body: str = text_at(mut vm, args, 4)
+                    let content_type: str = text_at(mut vm, args, 5)
+                    vm.page.frame_cmds.push(.Navigate { frame_id: fid, url, method, body, content_type })
+                    marrow.js.UNDEF
+                },
+                8 => {
+                    let (di, li) = node_at_doc(mut vm, args, 1)?
+                    if di != 0 { return marrow.js.NULL }
+                    for fl in vm.page.frame_links {
+                        if fl.owner_node == li {
+                            let fid: u32 = fl.frame_id
+                            let same: bool = fl.same_origin
+                            let sd: u32 = fl.sub_doc
+                            let furl: str = fl.url.clone()
+                            let forig: str = fl.origin.clone()
+                            let fname: str = fl.name.clone()
+                            let ld: bool = fl.loaded
+                            return vm.new_array([
+                                marrow.js.Val.int(fid.to_i64()),
+                                marrow.js.Val.of_bool(same),
+                                marrow.js.Val.int(sd.to_i64()),
+                                vm.h.str(furl),
+                                vm.h.str(forig),
+                                vm.h.str(fname),
+                                marrow.js.Val.of_bool(ld),
+                            ])
+                        }
+                    }
+                    marrow.js.NULL
+                },
+                9 => {
+                    let out: Vec<marrow.js.Val> = []
+                    let copy_links: Vec<FrameLinkInfo> = []
+                    for fl in vm.page.frame_links {
+                        if vm.page.dom.connected(fl.owner_node) {
+                            copy_links.push(FrameLinkInfo {
+                                frame_id: fl.frame_id, owner_node: fl.owner_node, name: fl.name.clone(),
+                                url: fl.url.clone(), origin: fl.origin.clone(), same_origin: fl.same_origin,
+                                sub_doc: fl.sub_doc, loaded: fl.loaded,
+                            })
+                        }
+                    }
+                    for fl in copy_links {
+                        out.push(marrow.js.Val.int(fl.frame_id.to_i64()))
+                        out.push(marrow.js.Val.int(fl.owner_node.to_i64()))
+                        out.push(marrow.js.Val.of_bool(fl.same_origin))
+                        out.push(marrow.js.Val.int(fl.sub_doc.to_i64()))
+                        out.push(vm.h.str(fl.name))
+                        out.push(vm.h.str(fl.url))
+                        out.push(vm.h.str(fl.origin))
+                    }
+                    vm.new_array(out)
+                },
+                10 => {
+                    let cnt: i64 = 0
+                    if vm.page.frame_id == 0 {
+                        for fl in vm.page.frame_links { if vm.page.dom.connected(fl.owner_node) { cnt += 1 } }
+                    }
+                    marrow.js.Val.int(cnt)
+                },
+                11 => {
+                    let (dh, host) = node_at_doc(mut vm, args, 1)?
+                    let (dr, root) = node_at_doc(mut vm, args, 2)?
+                    if dh != dr { fail vm.type_error("shadow root document mismatch") }
+                    let closed: bool = vm.truthy(vm.arg(args, 3))
+                    if dh == 0 { vm.page.dom.attach_shadow(host, root, closed) } else { vm.page.sub_doms[(dh - 1).to_u64()].attach_shadow(host, root, closed) }
+                    marrow.js.UNDEF
+                },
+                _ => marrow.js.UNDEF,
+            }
         },
         _ => fail vm.abort("unknown builtin"),
     }

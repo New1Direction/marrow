@@ -162,6 +162,15 @@ pub struct Tab {
     pub parent_profile: u64 = 0
     pub blocked_requests: u64 = 0
     priv blocked_fetches: Vec<(u64, str)>
+    /// Live in-page WebSocket and EventSource clients (empty when unused -> zero idle overhead).
+    priv ws_list: Vec<marrow.net.WsClient>
+    priv sse_list: Vec<marrow.net.SseClient>
+    priv stream_rbuf: Vec<u8>
+    /// Live connected `<iframe>` slots, flights, and frame-scoped `@eN` refs (empty when unused -> zero idle overhead).
+    pub frames: Vec<FrameSlot>
+    priv frame_flights: Vec<FrameFlight>
+    priv frame_refs: Option<Map<u64, u32>>
+    priv by_ref_frame: Vec<u32>
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -223,10 +232,13 @@ pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { mar
         next_req_id: 1, next_obj_id: 1, obj_groups: Map.new(), compiled_scripts: Map.new(), next_script_id: 1,
         cdp_events: [],
         net_policy: .Live, speculative: false, parent_profile: 0, blocked_requests: 0, blocked_fetches: [],
+        ws_list: [], sse_list: [], stream_rbuf: [],
+        frames: [], frame_flights: [], frame_refs: .None, by_ref_frame: [],
     }
     t.vm.page.jar = profile.jar.clone()
     t.vm.page.local = profile.local_storage.clone()
     t.vm.page.session = profile.session_storage.clone()
+    t.vm.page.idb = profile.idb_storage.clone()
     t.vm.page.languages = languages_of(profile.accept_language)
     t.vm.page.timezone = if profile.timezone.is_empty() { "UTC" } else { profile.timezone.clone() }
     t.vm.page.viewport = (profile.viewport_w, profile.viewport_h)
@@ -245,6 +257,7 @@ pub fn Tab.to_profile(t: Tab) -> marrow.vault.Profile {
         jar: t.vm.page.jar.clone(),
         local_storage: t.vm.page.local.clone(),
         session_storage: t.vm.page.session.clone(),
+        idb_storage: t.vm.page.idb.clone(),
         last_url: if t.vm.page.url != "about:blank" { t.vm.page.url.clone() } else { t.saved_url.clone() },
     }
 }
@@ -289,7 +302,7 @@ pub fn Tab.finish_effects(t: Tab, b: EffectBaseline) -> EffectDelta {
     EffectDelta.from_tab(t, b)
 }
 
-priv fn Tab.absorb_cookies(mut t: Tab, r: marrow.net.Response, now: i64) {
+pub fn Tab.absorb_cookies(mut t: Tab, r: marrow.net.Response, now: i64) {
     let set_c: Vec<(str, str)> = []
     let rem_c: Vec<(str, str)> = []
     if marrow.net.absorb_tracked(mut t.vm.page.jar, r, now, mut set_c, mut rem_c) {
@@ -313,10 +326,13 @@ pub fn Tab.save_into(t: Tab, mut p: marrow.vault.Profile) {
     p.jar = t.vm.page.jar.clone()
     p.local_storage = t.vm.page.local.clone()
     p.session_storage = t.vm.page.session.clone()
+    p.idb_storage = t.vm.page.idb.clone()
     if t.vm.page.url != "about:blank" { p.last_url = t.vm.page.url.clone() }
 }
 
 pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    t.close_streams()
+    t.close_frames()
     t.vm.close_wasm()
     t.client.close()
 }
@@ -325,9 +341,12 @@ pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
 pub fn Tab.cancel_inflight(mut t: Tab) needs { marrow.net.Sys } {
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    for ff in t.frame_flights { t.client.cancel(ff.net_id) }
+    t.frame_flights.clear()
     t.pending_mod_scripts.clear()
     t.vm.page.calls.clear()
     t.vm.page.scripts.clear()
+    t.vm.page.frame_cmds.clear()
     t.vm.pending_imports.clear()
     t.vm.page.nav = .None
     t.vm.fuel = 0
@@ -356,7 +375,7 @@ pub fn Tab.cancel_wait(mut t: Tab, mut w: WaitRun) needs { marrow.net.Sys } {
 // ---- Calling into the page ----
 
 /// Runs a prelude hook as one task. Errors are the page's own and go to its console log.
-priv fn Tab.hook(mut t: Tab, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
+pub fn Tab.hook(mut t: Tab, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
     if t.halted { return marrow.js.UNDEF }
     t.vm.fuel = t.limits.fuel
     let f: marrow.js.Val = t.vm.get_str(t.hooks, name) catch { _ => return marrow.js.UNDEF }
@@ -501,7 +520,7 @@ priv fn Tab.record_nav(mut t: Tab, url: str) {
     t.nav_index = (t.nav_history.len() - 1).to_i64()
 }
 
-priv fn Tab.apply_extra_headers(t: Tab, mut req: marrow.net.Request) {
+pub fn Tab.apply_extra_headers(t: Tab, mut req: marrow.net.Request) {
     if t.extra_headers.is_empty() { return }
     for h in t.extra_headers {
         let low: str = marrow.vault.ascii_lower(h.0)
@@ -669,6 +688,8 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
     marrow.net.Sys.det_bind(t.profile_id)
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    t.close_streams()
+    t.close_frames()
     t.pending_mod_scripts.clear()
     t.blocked_fetches.clear()
     t.refs = Map.new()
@@ -691,6 +712,7 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
     page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
     page.local = std.mem.take(mut old.page.local)
     page.session = std.mem.take(mut old.page.session)
+    page.idb = std.mem.take(mut old.page.idb)
     page.effects = std.mem.replace(mut old.page.effects, EffectLog.new())
     page.dirty = old.page.dirty || (url != "about:blank" && url != t.saved_url)
     page.languages = old.page.languages.clone()
@@ -710,7 +732,17 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
         t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}")
         t.emit_lifecycle("init")
     }
-    if !scripted(t.vm.page.dom) && !t.cdp_active && t.init_scripts.is_empty() { return t.refresh_tag() }
+    let has_f: bool = has_iframes(t.vm.page.dom)
+    if !scripted(t.vm.page.dom) && !t.cdp_active && t.init_scripts.is_empty() {
+        if has_f {
+            t.scan_iframes(false)
+            t.refresh_tag()
+            t.settle()
+            return
+        }
+        return t.refresh_tag()
+    }
+    if has_f { t.scan_iframes(true) }
     t.awake = true
     if !t.boot() { return }
     if t.cdp_active {
@@ -726,6 +758,12 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
         n = t.vm.page.dom.following(n, 0)
     }
     t.run_scripts(scripts)
+    if t.vm.page.nav.is_some() { return }
+    if has_f || !t.frames.is_empty() || !t.vm.page.frame_cmds.is_empty() {
+        t.finish_deferred_iframes()
+        t.land_frame_flights()
+        let _ = t.pump_frames()
+    }
     if t.vm.page.nav.is_some() { return }
     if t.cdp_active {
         let ts1: str = cdp_ts()
@@ -1100,7 +1138,7 @@ priv fn Tab.request_script(mut t: Tab, id: u32, src: str) needs { marrow.net.Sys
     t.launch(Call { id: 0, method: "GET", url: u.text, headers: [], body: [], credentials: true, mode: if same { 0 } else { 2 }, preflight: "" }, id)
 }
 
-priv fn Tab.base_url(t: Tab) -> str {
+pub fn Tab.base_url(t: Tab) -> str {
     let b: u32 = t.vm.page.dom.find(0, "base")
     if b != NIL { if t.vm.page.dom.attr(b, "href") is .Some(h) { if (try std.url.resolve(t.vm.page.url, h)).ok() is .Some(u) { return u.text.clone() } } }
     t.vm.page.url.clone()
@@ -1209,6 +1247,7 @@ priv fn listed(value: str, name: str) -> bool {
 /// Handles every finished request. Script bodies go to `bodies`; fetches go to the page.
 priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
     for id in t.client.ready() {
+        if t.is_frame_flight(id) { continue }
         let .Some(i) = t.flights.find_index({ f => f.id == id }) else {
             t.client.cancel(id)
             continue
@@ -1341,6 +1380,279 @@ priv fn reason(status: u32) -> str {
     match status { 200 => "OK", 201 => "Created", 204 => "No Content", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
 }
 
+// ---- In-Page WebSocket & EventSource (SSE) Lifecycle ----
+
+const WS_POLL_TAG: u64 = 1 << 62
+const SSE_POLL_TAG: u64 = 1 << 61
+
+pub fn Tab.close_streams(mut t: Tab) needs { marrow.net.Sys } {
+    for ws in mut t.ws_list { ws.close_now() }
+    for sse in mut t.sse_list { sse.close_now() }
+    t.ws_list.clear()
+    t.sse_list.clear()
+    t.vm.page.ws_cmds.clear()
+    t.vm.page.sse_cmds.clear()
+}
+
+priv fn Tab.absorb_set_cookies(mut t: Tab, url: str, set_cookies: Vec<str>, now_s: i64) {
+    if set_cookies.is_empty() { return }
+    let hdrs: Vec<(str, str)> = []
+    for sc in set_cookies { hdrs.push(("set-cookie", sc.clone())) }
+    let resp: marrow.net.Response = marrow.net.Response { status: 200, headers: hdrs, body: [], url: url.clone(), http2: false }
+    t.absorb_cookies(resp, now_s)
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
+priv fn Tab.drain_stream_cmds(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.vm.page.ws_cmds.is_empty() && t.vm.page.sse_cmds.is_empty() { return }
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    for cmd in move std.mem.take(mut t.vm.page.ws_cmds) {
+        match cmd {
+            .Open { id, url, protocols } => {
+                // Speculative firewall: WebSocket is stateful/bidirectional -> blocked under ReadOnly AND Offline!
+                if t.net_policy != NetPolicy.Live {
+                    let pol: str = t.net_policy.as_str()
+                    let msg: str = "SpeculativeBlocked: $pol policy blocked WS $url"
+                    t.blocked_requests += 1
+                    t.vm.log.push(msg.clone())
+                    t.vm.page.effects.record_net("WS", url, 0, true)
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(id), t.vm.h.str("error"), t.vm.h.str(msg.clone()), marrow.js.UNDEF, marrow.js.UNDEF])
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(id), t.vm.h.str("close"), marrow.js.Val.int(1006), t.vm.h.str(msg), marrow.js.FALSE])
+                    continue
+                }
+                if t.vm.page.url.starts_with("https:") && url.starts_with("ws://") {
+                    let allow_local: bool = if (try std.url.parse(url)).ok() is .Some(u) { is_loopback_host(u.host) } else { false }
+                    if !allow_local {
+                        let msg: str = "Mixed Content: insecure WebSocket '$url' blocked from HTTPS page"
+                        t.vm.log.push(msg.clone())
+                        t.vm.page.effects.record_net("WS", url, 0, true)
+                        let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(id), t.vm.h.str("error"), t.vm.h.str(msg.clone()), marrow.js.UNDEF, marrow.js.UNDEF])
+                        let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(id), t.vm.h.str("close"), marrow.js.Val.int(1006), t.vm.h.str(msg), marrow.js.FALSE])
+                        continue
+                    }
+                }
+                let ws: marrow.net.WsClient = marrow.net.WsClient.connect(id, url, t.vm.page.origin(), protocols, t.who, t.vm.page.jar, now_s, t.limits.load_ms)
+                t.ws_list.push(ws)
+            },
+            .SendText { id, text } => {
+                if t.ws_list.find_index({ w => w.id == id }) is .Some(idx) {
+                    t.ws_list[idx].send_text(text)
+                }
+            },
+            .SendBin { id, data } => {
+                if t.ws_list.find_index({ w => w.id == id }) is .Some(idx) {
+                    t.ws_list[idx].send_binary(data)
+                }
+            },
+            .Close { id, code, reason } => {
+                if t.ws_list.find_index({ w => w.id == id }) is .Some(idx) {
+                    t.ws_list[idx].initiate_close(code, reason)
+                }
+            },
+        }
+    }
+    for cmd in move std.mem.take(mut t.vm.page.sse_cmds) {
+        match cmd {
+            .Open { id, url, with_credentials } => {
+                if !t.net_policy.allows("GET") {
+                    let pol: str = t.net_policy.as_str()
+                    let msg: str = "SpeculativeBlocked: $pol policy blocked GET $url"
+                    t.blocked_requests += 1
+                    t.vm.log.push(msg.clone())
+                    t.vm.page.effects.record_net("GET", url, 0, true)
+                    let _ = t.hook("ext", [marrow.js.Val.int(1), marrow.js.Val.size(id), t.vm.h.str("error"), marrow.js.TRUE, t.vm.h.str(msg), marrow.js.UNDEF, marrow.js.UNDEF])
+                    continue
+                }
+                let sse: marrow.net.SseClient = marrow.net.SseClient.connect(id, url, t.vm.page.url, t.vm.page.origin(), with_credentials, t.who, t.vm.page.jar, now_s, t.limits.load_ms)
+                t.sse_list.push(sse)
+            },
+            .Close { id } => {
+                if t.sse_list.find_index({ s => s.id == id }) is .Some(idx) {
+                    let s: marrow.net.SseClient = t.sse_list.remove(idx) catch { _ => continue }
+                    s.close_now()
+                }
+            },
+        }
+    }
+}
+
+priv fn Tab.deliver_stream_events(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.ws_list.is_empty() && t.sse_list.is_empty() { return }
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    let wi: u64 = 0
+    while wi < t.ws_list.len() {
+        let wid: u64 = t.ws_list[wi].id
+        let wurl: str = t.ws_list[wi].url.clone()
+        let worigin: str = t.ws_list[wi].origin.clone()
+        let buf_amt: u64 = t.ws_list[wi].buffered_amount()
+        let evs: Vec<marrow.net.WsEvent> = t.ws_list[wi].take_events()
+        for ev in move evs {
+            match ev {
+                .Open { protocol, extensions, set_cookies } => {
+                    t.absorb_set_cookies(wurl, set_cookies, now_s)
+                    t.vm.page.effects.record_net("WS", wurl, 101, false)
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("open"), t.vm.h.str(protocol), t.vm.h.str(extensions), marrow.js.Val.size(buf_amt)])
+                },
+                .Text(s) => {
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("text"), t.vm.h.str(s), t.vm.h.str(worigin), marrow.js.Val.size(buf_amt)])
+                },
+                .Binary(bytes) => {
+                    let ab: marrow.js.Val = make_ab(mut t.vm, move bytes, t.vm.r.object) catch { _ => marrow.js.UNDEF }
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("bin"), ab, t.vm.h.str(worigin), marrow.js.Val.size(buf_amt)])
+                },
+                .Error(msg) => {
+                    t.vm.log.push("WebSocket error (${scrub_origin_path(wurl)}): $msg")
+                    t.vm.page.effects.record_net("WS", wurl, 0, true)
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("error"), t.vm.h.str(msg), marrow.js.UNDEF, marrow.js.UNDEF])
+                },
+                .Close { code, reason, was_clean } => {
+                    let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("close"), marrow.js.Val.int(code.to_i64()), t.vm.h.str(reason), marrow.js.Val.of_bool(was_clean)])
+                },
+            }
+        }
+        if wi < t.ws_list.len() && t.ws_list[wi].id == wid && t.ws_list[wi].is_closed() && !t.ws_list[wi].has_events() {
+            let old: marrow.net.WsClient = t.ws_list.remove(wi) catch { _ => break }
+            old.close_now()
+        } else {
+            wi += 1
+        }
+    }
+    let si: u64 = 0
+    while si < t.sse_list.len() {
+        let sid: u64 = t.sse_list[si].id
+        let surl: str = t.sse_list[si].final_url.clone()
+        let evs: Vec<marrow.net.SseEvent> = t.sse_list[si].take_events()
+        for ev in move evs {
+            match ev {
+                .Open { set_cookies } => {
+                    t.absorb_set_cookies(surl, set_cookies, now_s)
+                    t.vm.page.effects.record_net("GET", surl, 200, false)
+                    let _ = t.hook("ext", [marrow.js.Val.int(1), marrow.js.Val.size(sid), t.vm.h.str("open"), marrow.js.UNDEF, marrow.js.UNDEF, marrow.js.UNDEF, marrow.js.UNDEF])
+                },
+                .Message { event_type, data, last_event_id, origin } => {
+                    let _ = t.hook("ext", [marrow.js.Val.int(1), marrow.js.Val.size(sid), t.vm.h.str("msg"), t.vm.h.str(event_type), t.vm.h.str(data), t.vm.h.str(last_event_id), t.vm.h.str(origin)])
+                },
+                .Error { permanent, message } => {
+                    t.vm.log.push("EventSource error (${scrub_origin_path(surl)}): $message")
+                    if permanent { t.vm.page.effects.record_net("GET", surl, 0, true) }
+                    let _ = t.hook("ext", [marrow.js.Val.int(1), marrow.js.Val.size(sid), t.vm.h.str("error"), marrow.js.Val.of_bool(permanent), t.vm.h.str(message), marrow.js.UNDEF, marrow.js.UNDEF])
+                },
+            }
+        }
+        if si < t.sse_list.len() && t.sse_list[si].id == sid && t.sse_list[si].is_closed() && !t.sse_list[si].has_events() {
+            let old: marrow.net.SseClient = t.sse_list.remove(si) catch { _ => break }
+            old.close_now()
+        } else {
+            si += 1
+        }
+    }
+}
+
+priv fn Tab.has_active_stream_work(t: Tab) -> bool {
+    if !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() { return true }
+    for w in t.ws_list { if w.is_connecting() || w.has_pending_write() || w.has_events() { return true } }
+    for s in t.sse_list { if s.is_connecting() || s.has_events() { return true } }
+    false
+}
+
+pub fn Tab.has_open_streams(t: Tab) -> bool { !t.ws_list.is_empty() || !t.sse_list.is_empty() }
+
+/// Appends active WebSocket & EventSource fds into a shared `Sys.poll` array.
+pub fn Tab.collect_stream_poll(t: Tab, mut fds: Vec<i32>, mut events: Vec<u8>, mut who: Vec<u64>, now: i64, wait: i64) -> i64 {
+    if t.ws_list.is_empty() && t.sse_list.is_empty() { return wait }
+    let best: i64 = wait
+    for i in 0..t.ws_list.len() {
+        if t.ws_list[i].has_events() { return 0 }
+        if !t.ws_list[i].needs_poll() { continue }
+        let (fd, want) = t.ws_list[i].poll_fd()
+        fds.push(fd)
+        events.push(want)
+        who.push(WS_POLL_TAG | i)
+        if t.ws_list[i].is_connecting() { best = std.num.min(best, std.num.max(t.ws_list[i].deadline - now, 0)) }
+    }
+    for i in 0..t.sse_list.len() {
+        if t.sse_list[i].has_events() { return 0 }
+        if t.sse_list[i].is_waiting_reconnect() {
+            best = std.num.min(best, std.num.max(t.sse_list[i].reconnect_at - now, 0))
+            continue
+        }
+        if !t.sse_list[i].needs_poll() { continue }
+        let (fd, want) = t.sse_list[i].poll_fd()
+        fds.push(fd)
+        events.push(want)
+        who.push(SSE_POLL_TAG | i)
+        if t.sse_list[i].is_connecting() { best = std.num.min(best, std.num.max(t.sse_list[i].deadline - now, 0)) }
+    }
+    best
+}
+
+/// Steps ready WebSocket & EventSource clients after an external `Sys.poll`.
+pub fn Tab.apply_stream_poll(mut t: Tab, events: [u8], from: u64, who: Vec<u64>, after: i64) needs { marrow.net.Sys } {
+    if t.ws_list.is_empty() && t.sse_list.is_empty() { return }
+    if t.stream_rbuf.is_empty() { t.stream_rbuf = Vec.filled(16384, 0) }
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    for k in 0..who.len() {
+        let tag: u64 = who[k]
+        if tag & WS_POLL_TAG != 0 {
+            let i: u64 = tag & (WS_POLL_TAG - 1)
+            if i >= t.ws_list.len() || t.ws_list[i].is_closed() { continue }
+            if events[from + k] != 0 { t.ws_list[i].step(mut t.stream_rbuf) }
+            t.ws_list[i].check_timeout(after)
+        } else if tag & SSE_POLL_TAG != 0 {
+            let i: u64 = tag & (SSE_POLL_TAG - 1)
+            if i >= t.sse_list.len() || t.sse_list[i].is_closed() { continue }
+            if events[from + k] != 0 { t.sse_list[i].step(mut t.stream_rbuf, t.vm.page.jar, now_s, t.limits.load_ms) }
+            t.sse_list[i].check_timeout(after)
+        }
+    }
+    // Advance any EventSource waiting on a reconnect timer even when no fd was polled.
+    for i in 0..t.sse_list.len() {
+        if t.sse_list[i].is_waiting_reconnect() && after >= t.sse_list[i].reconnect_at {
+            t.sse_list[i].step(mut t.stream_rbuf, t.vm.page.jar, now_s, t.limits.load_ms)
+        }
+    }
+}
+
+/// Non-blocking 0-ms drain of live WebSocket/EventSource buffers and frame commands before read commands (e.g. `snapshot`).
+pub fn Tab.drain_live_streams(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if !t.frames.is_empty() || !t.frame_flights.is_empty() || !t.vm.page.frame_cmds.is_empty() {
+        t.land_frame_flights()
+        let _ = t.pump_frames()
+    }
+    if t.ws_list.is_empty() && t.sse_list.is_empty() && t.vm.page.ws_cmds.is_empty() && t.vm.page.sse_cmds.is_empty() { return }
+    t.drain_stream_cmds()
+    let fds: Vec<i32> = []
+    let events: Vec<u8> = []
+    let who: Vec<u64> = []
+    let now: i64 = marrow.net.Sys.now_ms()
+    let _ = t.collect_stream_poll(mut fds, mut events, mut who, now, 0)
+    if !fds.is_empty() { let _ = marrow.net.Sys.poll(fds, mut events, 0) }
+    t.apply_stream_poll(events, 0, who, marrow.net.Sys.now_ms())
+    t.deliver_stream_events()
+}
+
+priv fn Tab.pump_all(mut t: Tab, timeout_ms: i64) needs { marrow.net.Sys } {
+    if t.ws_list.is_empty() && t.sse_list.is_empty() {
+        t.client.pump(timeout_ms, -1)
+        return
+    }
+    let fds: Vec<i32> = []
+    let events: Vec<u8> = []
+    let who_http: Vec<u64> = []
+    let who_stream: Vec<u64> = []
+    let now: i64 = marrow.net.Sys.now_ms()
+    let wait: i64 = t.client.collect_poll(mut fds, mut events, mut who_http, now, timeout_ms)
+    let stream_from: u64 = fds.len()
+    wait = t.collect_stream_poll(mut fds, mut events, mut who_stream, now, wait)
+    if !fds.is_empty() || wait > 0 { let _ = marrow.net.Sys.poll(fds, mut events, wait.to_i32()) }
+    let after: i64 = marrow.net.Sys.now_ms()
+    t.client.apply_poll(events, 0, who_http, after)
+    t.apply_stream_poll(events, stream_from, who_stream, after)
+}
+
 // ---- The event loop ----
 
 /// Runs timers, network events and inserted scripts until the page is quiet: nothing in flight
@@ -1362,30 +1674,40 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         }
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
         t.pump_modules()
+        t.drain_stream_cmds()
+        t.deliver_stream_events()
+        t.land_frame_flights()
+        if t.pump_frames() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
-            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() { return }
+            let (fb, _fn) = t.frame_work_status(now)
+            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb { return }
             continue
         }
-        if t.flights.len() > 0 { quiet_since = now }
+        let (f_busy, f_next) = t.frame_work_status(now)
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() { quiet_since = now }
         if now - began > t.limits.load_ms { return }
-        let next: i64 = std.i64.MAX
+        let next: i64 = f_next
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
+        let stream_busy: bool = t.has_active_stream_work() && (now - quiet_since <= t.limits.settle_ms)
         // Nothing in flight, and any timer is far off (or we have waited long enough): done.
-        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
-        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() { continue }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && next <= 500 {
+        if !stream_busy && !f_busy && t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() { continue }
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
             continue
         }
-        t.client.pump(std.num.clamp(next, 1, 250), -1)
+        t.pump_all(std.num.clamp(next, 1, 250))
         t.land(mut bodies)
+        t.land_frame_flights()
         for k in bodies.keys_view().to_vec() {
             t.run_script(k, bodies)
             let _ = bodies.remove(k)
         }
         t.pump_modules()
+        t.deliver_stream_events()
+        let _ = t.pump_frames()
     }
 }
 
@@ -1404,6 +1726,31 @@ priv fn Tab.due_timer(mut t: Tab, now: i64) -> Option<u64> {
 
 /// A script element added by script: inline ones run now, external ones once loaded.
 priv fn Tab.inserted(mut t: Tab, id: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let di: u32 = node_doc(id)
+    let li: u32 = node_local(id)
+    if di > 0 {
+        for i in 0..t.frames.len() {
+            if t.frames[i].same_origin && t.frames[i].sub_doc == di {
+                if !t.frames[i].allow_scripts { return }
+                let fid: u32 = t.frames[i].frame_id
+                let furl: str = t.frames[i].url.clone()
+                let forig: str = t.frames[i].origin.clone()
+                let si: u64 = (di - 1).to_u64()
+                if si >= t.vm.page.sub_doms.len() { return }
+                let kind: str = marrow.vault.ascii_lower(t.vm.page.sub_doms[si].attr(li, "type") ?? "").trim().clone()
+                if !is_script_type(kind) || t.vm.page.sub_doms[si].has_attr(li, "nomodule") { return }
+                let ssrc: str = t.vm.page.sub_doms[si].attr(li, "src") ?? ""
+                if ssrc.is_empty() {
+                    t.run_dynamic_same_script(fid, li)
+                } else {
+                    let base: str = frame_base_url(t.vm.page.sub_doms[si], furl, t.base_url())
+                    let _ = t.request_frame_script(fid, li, base, ssrc, FF_SAME_SCRIPT, forig)
+                }
+                return
+            }
+        }
+        return
+    }
     let kind: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "type") ?? "").trim().clone()
     if kind == "importmap" {
         if (t.vm.page.dom.attr(id, "src") ?? "").is_empty() {
@@ -1430,27 +1777,53 @@ pub fn Tab.rest(mut t: Tab) needs { marrow.js.Host } {
 
 // ---- What agents do ----
 
-/// The element behind `@eN`, or the first match of a CSS selector.
-priv fn Tab.target(mut t: Tab, name: str) -> u32 fails { TabError } {
+/// Resolves `@eN` (returning `(frame_id, node_id)`) or the first match of a CSS selector in main doc.
+priv fn Tab.target_in(mut t: Tab, name: str) -> (u32, u32) fails { TabError } {
     if name.starts_with("@e") {
         let n: u64 = std.num.parse_u64(name[2..]) ?? 0
-        let id: u32 = if n >= 1 && n <= t.by_ref.len() { t.by_ref[n - 1] } else { NIL }
-        if id == NIL || !t.vm.page.dom.within(id, 0) { fail .StaleRef(name.clone()) }
-        return id
+        if n < 1 || n > t.by_ref.len() { fail .StaleRef(name.clone()) }
+        let id: u32 = t.by_ref[n - 1]
+        let fid: u32 = if n - 1 < t.by_ref_frame.len() { t.by_ref_frame[n - 1] } else { 0 }
+        if id == NIL { fail .StaleRef(name.clone()) }
+        if fid == 0 {
+            if !t.vm.page.dom.connected(id) { fail .StaleRef(name.clone()) }
+            return (0, id)
+        }
+        let .Some(idx) = t.frame_index(fid) else { fail .StaleRef(name.clone()) }
+        if !t.vm.page.dom.connected(t.frames[idx].owner_node) { fail .StaleRef(name.clone()) }
+        if t.frames[idx].same_origin {
+            let sd: u32 = t.frames[idx].sub_doc
+            if sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id) { fail .StaleRef(name.clone()) }
+            return (fid, id)
+        }
+        if t.frames[idx].child_vm is .Some(cvm) {
+            if cvm.page.dom.connected(id) { return (fid, id) }
+        }
+        fail .StaleRef(name.clone())
     }
     let s: Selector = Selector.parse(name) catch { _ => fail .BadAction("not a ref or a valid selector: $name") }
     let hits: Vec<u32> = s.select(t.vm.page.dom, 0, 1)
     if hits.is_empty() { fail .SelectorUnmatched(name.clone()) }
-    hits[0]
+    (0, hits[0])
 }
 
-/// True when `name` is an `@eN` ref that existed on this document but was removed from the DOM tree.
+/// True when `name` is an `@eN` ref that existed on this document (or one of its iframes) but was removed.
 pub fn Tab.was_detached_ref(t: Tab, name: str) -> bool {
     if !name.starts_with("@e") { return false }
     let n: u64 = std.num.parse_u64(name[2..]) ?? 0
     if n < 1 || n > t.by_ref.len() { return false }
     let id: u32 = t.by_ref[n - 1]
-    id != NIL && !t.vm.page.dom.within(id, 0)
+    if id == NIL { return false }
+    let fid: u32 = if n - 1 < t.by_ref_frame.len() { t.by_ref_frame[n - 1] } else { 0 }
+    if fid == 0 { return !t.vm.page.dom.connected(id) }
+    let .Some(idx) = t.frame_index(fid) else { return true }
+    if !t.vm.page.dom.connected(t.frames[idx].owner_node) { return true }
+    if t.frames[idx].same_origin {
+        let sd: u32 = t.frames[idx].sub_doc
+        return sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id)
+    }
+    if t.frames[idx].child_vm is .Some(cvm) { return !cvm.page.dom.connected(id) }
+    true
 }
 
 /// Whether a `vm.log` entry represents an uncaught script error or fatal script halt.
@@ -1470,11 +1843,18 @@ pub fn Tab.first_new_script_error(t: Tab, before_gen: u64, before_log: u64) -> O
 /// Performs `click`, `type`, `select` or `submit`, then lets the page settle.
 pub fn Tab.act(mut t: Tab, action: str, name: str, value: str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     marrow.net.Sys.det_bind(t.profile_id)
-    let id: u32 = t.target(name)?
-    if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
-    if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
+    let (fid, id) = t.target_in(name)?
     let before_gen: u64 = t.page_gen
     let before_log: u64 = t.vm.log.len()
+    if fid > 0 {
+        t.act_frame(fid, id, action, name, value)?
+        t.settle()
+        t.follow()?
+        if t.first_new_script_error(before_gen, before_log) is .Some(err) { fail .Script(err) }
+        return
+    }
+    if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
+    if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
     t.wake()
     let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
     let ok: marrow.js.Val = match action {
@@ -1687,7 +2067,17 @@ pub fn Tab.start_open(mut t: Tab, url: str) -> AsyncRun needs { marrow.net.Sys }
 /// returning an `AsyncRun` to settle timers/fetches/navigations.
 pub fn Tab.start_act(mut t: Tab, action: str, name: str, value: str) -> AsyncRun needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     marrow.net.Sys.det_bind(t.profile_id)
-    let id: u32 = t.target(name)?
+    let (fid, id) = t.target_in(name)?
+    if fid > 0 {
+        t.act_frame(fid, id, action, name, value)?
+        let r: AsyncRun = AsyncRun.done()
+        let now: i64 = marrow.net.Sys.det_now_ms()
+        r.stage = 3
+        r.nav_hops = 10
+        r.began = now
+        r.quiet_since = now
+        return r
+    }
     if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
     if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
     t.wake()
@@ -1766,6 +2156,8 @@ priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, sourc
     marrow.net.Sys.det_bind(t.profile_id)
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    t.close_streams()
+    t.close_frames()
     t.pending_mod_scripts.clear()
     t.blocked_fetches.clear()
     t.refs = Map.new()
@@ -1788,6 +2180,7 @@ priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, sourc
     page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
     page.local = std.mem.take(mut old.page.local)
     page.session = std.mem.take(mut old.page.session)
+    page.idb = std.mem.take(mut old.page.idb)
     page.effects = std.mem.replace(mut old.page.effects, EffectLog.new())
     page.dirty = old.page.dirty || (url != "about:blank" && url != t.saved_url)
     page.languages = old.page.languages.clone()
@@ -1807,11 +2200,21 @@ priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, sourc
         t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}")
         t.emit_lifecycle("init")
     }
+    let has_f: bool = has_iframes(t.vm.page.dom)
     if !scripted(t.vm.page.dom) && !t.cdp_active && t.init_scripts.is_empty() {
         t.refresh_tag()
+        if has_f {
+            t.scan_iframes(false)
+            let now: i64 = marrow.net.Sys.det_now_ms()
+            r.stage = 3
+            r.began = now
+            r.quiet_since = now
+            return
+        }
         r.stage = 0
         return
     }
+    if has_f { t.scan_iframes(true) }
     t.awake = true
     if !t.boot() {
         r.stage = 0
@@ -1907,6 +2310,11 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         let inter: marrow.js.Val = t.vm.h.str("interactive")
         let _ = t.hook("ready", [inter])
+        if !t.frames.is_empty() || !t.vm.page.frame_cmds.is_empty() {
+            t.finish_deferred_iframes()
+            t.land_frame_flights()
+            let _ = t.pump_frames()
+        }
         if t.cdp_active {
             let ts1: str = cdp_ts()
             t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts1}")
@@ -1961,6 +2369,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         // r.stage == 3: settle
         t.land(mut r.bodies)
+        t.land_frame_flights()
         for k in r.bodies.keys_view().to_vec() {
             t.run_script(k, r.bodies)
             let _ = r.bodies.remove(k)
@@ -1979,28 +2388,34 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
         t.pump_modules()
+        t.drain_stream_cmds()
+        t.deliver_stream_events()
+        if t.pump_frames() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
-            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() {
+            let (fb, _fn) = t.frame_work_status(now)
+            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb {
                 r.stage = 0
                 continue
             }
             continue
         }
-        if t.flights.len() > 0 { r.quiet_since = now }
+        let (f_busy, f_next) = t.frame_work_status(now)
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() { r.quiet_since = now }
         if now - r.began > t.limits.load_ms {
             r.stage = 0
             continue
         }
-        let next: i64 = std.i64.MAX
+        let next: i64 = f_next
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
-        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
+        let stream_busy: bool = t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
+        if !stream_busy && !f_busy && t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
             r.stage = 0
             continue
         }
-        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.client.ready().len() > 0 { continue }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && next <= 500 {
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() { continue }
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
             continue
         }
@@ -2079,6 +2494,24 @@ priv fn Tab.has_visible_match(t: Tab, sel: Selector) -> bool {
         if d.at(n).kind == ELEMENT && sel.matches(d, n, 0) && d.visible(n) { return true }
         n = d.following(n, 0)
     }
+    for fr in t.frames {
+        if !fr.loaded || !d.connected(fr.owner_node) || !d.visible(fr.owner_node) { continue }
+        if fr.same_origin && fr.sub_doc > 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
+            let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
+            let m: u32 = sd.following(0, 0)
+            while m != NIL {
+                if sd.at(m).kind == ELEMENT && sel.matches(sd, m, 0) && sd.visible(m) { return true }
+                m = sd.following(m, 0)
+            }
+        } else if fr.child_vm is .Some(cvm) {
+            let cd: view Dom = cvm.page.dom
+            let m: u32 = cd.following(0, 0)
+            while m != NIL {
+                if cd.at(m).kind == ELEMENT && sel.matches(cd, m, 0) && cd.visible(m) { return true }
+                m = cd.following(m, 0)
+            }
+        }
+    }
     false
 }
 
@@ -2094,19 +2527,37 @@ priv fn collect_visible_text(d: Dom, id: u32, mut out: str, depth: u32, closed_d
                 continue
             }
         }
-        let kind: u8 = d.at(c).kind
-        if kind == TEXT {
-            push_flow(mut out, d.at(c).text)
-        } else if kind == ELEMENT && self_visible(d, c) {
-            let name: view str = d.at(c).name
-            let blk: bool = is_block(name)
-            if blk { push_flow(mut out, " ") } else if name == "br" { push_flow(mut out, " ") }
-            let child_closed: bool = name == "details" && !d.has_attr(c, "open")
-            collect_visible_text(d, c, mut out, depth + 1, child_closed)
-            if blk { push_flow(mut out, " ") }
-        }
+        collect_visible_text_one(d, c, mut out, depth)
         c = next_c
     }
+}
+
+priv fn collect_visible_text_one(d: Dom, c: u32, mut out: str, depth: u32) {
+    if depth > 200 || out.len() > 2_000_000 { return }
+    let kind: u8 = d.at(c).kind
+    if kind == TEXT {
+        push_flow(mut out, d.at(c).text)
+        return
+    }
+    if kind != ELEMENT || !self_visible(d, c) { return }
+    if !d.shadows.is_empty() && d.is(c, "slot") {
+        let slotted: Vec<u32> = d.slotted_nodes(c)
+        if !slotted.is_empty() {
+            for sn in slotted { collect_visible_text_one(d, sn, mut out, depth + 1) }
+            return
+        }
+    }
+    let name: view str = d.at(c).name
+    let blk: bool = is_block(name)
+    if blk { push_flow(mut out, " ") } else if name == "br" { push_flow(mut out, " ") }
+    let sr: u32 = d.shadow_of(c)
+    if sr != NIL {
+        collect_visible_text(d, sr, mut out, depth + 1, false)
+    } else {
+        let child_closed: bool = name == "details" && !d.has_attr(c, "open")
+        collect_visible_text(d, c, mut out, depth + 1, child_closed)
+    }
+    if blk { push_flow(mut out, " ") }
 }
 
 pub fn Tab.visible_text(t: Tab) -> str {
@@ -2115,6 +2566,20 @@ pub fn Tab.visible_text(t: Tab) -> str {
     let root: u32 = if body != NIL { body } else { 0 }
     let out: str = ""
     collect_visible_text(d, root, mut out, 0, false)
+    for fr in t.frames {
+        if !fr.loaded || !d.connected(fr.owner_node) || !d.visible(fr.owner_node) { continue }
+        if fr.same_origin && fr.sub_doc > 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
+            let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
+            let sb: u32 = sd.find_body()
+            push_flow(mut out, " ")
+            collect_visible_text(sd, if sb != NIL { sb } else { 0 }, mut out, 0, false)
+        } else if fr.child_vm is .Some(cvm) {
+            let cd: view Dom = cvm.page.dom
+            let cb: u32 = cd.find_body()
+            push_flow(mut out, " ")
+            collect_visible_text(cd, if cb != NIL { cb } else { 0 }, mut out, 0, false)
+        }
+    }
     out.trim().clone()
 }
 
@@ -2130,11 +2595,12 @@ priv fn Tab.wait_matches(t: Tab, w: WaitRun, now: i64) -> bool {
         if !t.vm.page.url.contains(w.url) { return false }
     }
     if w.idle {
-        if w.nav_run.stage != 0 || t.vm.page.nav.is_some() || !t.flights.is_empty() || !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() {
+        let (f_busy, f_next) = t.frame_work_status(now)
+        if w.nav_run.stage != 0 || t.vm.page.nav.is_some() || !t.flights.is_empty() || !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() || t.has_active_stream_work() || f_busy {
             return false
         }
         if !t.halted {
-            let next: i64 = std.i64.MAX
+            let next: i64 = f_next
             for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
             if next <= 500 && now - w.quiet_since <= t.limits.settle_ms { return false }
         }
@@ -2167,6 +2633,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
             continue
         }
         t.land(mut w.bodies)
+        t.land_frame_flights()
         for k in w.bodies.keys_view().to_vec() {
             t.run_script(k, w.bodies)
             let _ = w.bodies.remove(k)
@@ -2181,6 +2648,9 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
         }
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
         t.pump_modules()
+        t.drain_stream_cmds()
+        t.deliver_stream_events()
+        if t.pump_frames() { continue }
         if std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
             if w.nav_run.nav_hops > 0 {
                 w.nav_run.nav_hops -= 1
@@ -2190,7 +2660,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
             }
         }
         let now: i64 = marrow.net.Sys.det_now_ms()
-        if t.flights.len() > 0 { w.quiet_since = now }
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() { w.quiet_since = now }
         if t.wait_matches(w, now) {
             w.ok = true
             w.matched = w.matched_label()
@@ -2207,20 +2677,21 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
                 continue
             }
         }
-        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.vm.page.nav.is_some() || t.client.ready().len() > 0 {
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.vm.page.nav.is_some() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() {
             continue
         }
-        if t.halted && t.flights.is_empty() {
+        if t.halted && t.flights.is_empty() && t.frame_flights.is_empty() && !t.has_open_streams() {
             w.ok = false
             w.reason = "scripts stopped"
             return .None
         }
         let left: i64 = std.num.max(w.until - now, 1)
-        let next: i64 = left
+        let (_fb, f_next) = t.frame_work_status(now)
+        let next: i64 = std.num.min(left, std.num.max(f_next, 1))
         if !t.halted {
             for x in t.vm.page.timers { next = std.num.min(next, std.num.max(x.1 - now, 1)) }
         }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() {
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && !t.has_open_streams() {
             marrow.net.Sys.det_advance(now + next)
             continue
         }
@@ -2232,7 +2703,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
 pub fn Tab.wait_for(mut t: Tab, spec: WaitSpec) -> WaitRun needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     let w: WaitRun = t.start_wait(spec)?
     while t.step_wait(mut w)? is .Some(ms) {
-        t.client.pump(ms, -1)
+        t.pump_all(ms)
     }
     w
 }
