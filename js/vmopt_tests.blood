@@ -1,0 +1,542 @@
+/// Adversarial correctness tests for zero-JIT Polymorphic Inline Caches (PICs),
+/// super-opcodes, prototype-epoch invalidation, GC across active ICs, BigInt fast paths,
+/// and deep VM snapshot/restore/fork with warm ICs.
+namespace marrow.js
+
+priv fn opt_run(src: str) -> str needs { Host } {
+    let vm: Vm = Vm.new(16 << 20, 80_000_000)
+    let v: Val = vm.eval(src, "vmopt_test.js") catch {
+        e => { return if e.fatal { "fatal: ${vm.fatal}" } else { "throws ${vm.error_text(vm.exc)}" } }
+    }
+    if v.is_obj() { try { vm.inspect(v)? } catch { _ => "inspect failed" } } else { vm.show(v) }
+}
+
+test "PIC monomorphic, 2/3/4-way polymorphic, and megamorphic (>4) sites" {
+    provide { Host.Null } {
+        // Monomorphic, 2-shape, 3-shape, 4-shape polymorphic, and 8-shape megamorphic reads + writes + method calls
+        let vm: Vm = Vm.new(16 << 20, 80_000_000)
+        let r: Val = vm.eval("""
+            function readX(o) { return o.x; }
+            function readLocal(o) { const t = o; return t.x; }
+            function readCaptured(o) {
+                let c = o;
+                const inner = () => c.x;
+                return inner();
+            }
+            function writeX(o, v) { o.x = v; return o.x; }
+            function callM(o, d) { return o.m(d); }
+
+            // 1. Monomorphic
+            let s1 = 0;
+            const m0 = { x: 7, m(d) { return this.x + d; } };
+            for (let i = 0; i < 40; i++) s1 += readX(m0) + readLocal(m0) + readCaptured(m0) + callM(m0, 3);
+
+            // 2. 2-way, 3-way, 4-way polymorphic
+            const p4 = [
+                { x: 1, a: 10, m(d) { return this.x + d; } },
+                { y: 2, x: 2, m(d) { return this.x * d; } },
+                { z: 3, y: 2, x: 3, m(d) { return this.x + d + 1; } },
+                { w: 4, z: 3, y: 2, x: 4, m(d) { return this.x + d + 2; } },
+            ];
+            let s4 = 0;
+            for (let i = 0; i < 80; i++) {
+                const o = p4[i & 3];
+                s4 += readX(o) + readLocal(o) + readCaptured(o) + callM(o, 2);
+            }
+
+            // 3. Megamorphic (>4 shapes: 8 distinct shapes)
+            function readMega(o) { return o.v; }
+            function writeMega(o, val) { o.v = val; }
+            const mega = [
+                { v: 1 },
+                { a: 1, v: 2 },
+                { b: 1, a: 1, v: 3 },
+                { c: 1, b: 1, a: 1, v: 4 },
+                { d: 1, c: 1, b: 1, a: 1, v: 5 },
+                { e: 1, d: 1, c: 1, b: 1, a: 1, v: 6 },
+                { f: 1, e: 1, d: 1, c: 1, b: 1, a: 1, v: 7 },
+                { g: 1, f: 1, e: 1, d: 1, c: 1, b: 1, a: 1, v: 8 },
+            ];
+            let sm = 0;
+            for (let i = 0; i < 80; i++) {
+                const o = mega[i & 7];
+                sm += readMega(o);
+                writeMega(o, o.v + 1);
+            }
+
+            // 4. Polymorphic SET_ADD + SET_EXIST mix
+            let sw = 0;
+            for (let i = 0; i < 40; i++) {
+                const o = (i & 1) === 0 ? {} : { a: 1 };
+                writeX(o, i);
+                writeX(o, i + 10);
+                sw += o.x;
+            }
+            [s1, s4, sm, sw].join(',')
+        """, "pic_poly.js") catch { _ => UNDEF }
+        assert vm.show(r) == "1240,1020,720,1180"
+        // Confirm PICs actually warmed up and populated poly_ics!
+        assert !vm.poly_ics.is_empty()
+        assert !vm.ics.is_empty()
+        let warmed: u64 = 0
+        for c in vm.codes { if code_ic_base(c.ic_meta) != NONE.to_u64() { warmed += 1 } }
+        assert warmed >= 4
+    }
+}
+
+test "PIC invalidation on shape transitions, delete, and dictionary mode (>64 props)" {
+    provide { Host.Null } {
+        assert opt_run("""
+            function getX(o) { return o.x; }
+            function setX(o, v) { o.x = v; }
+            const proto = { x: 999 };
+            const o = Object.create(proto);
+            o.x = 1;
+            const log = [];
+            for (let i = 0; i < 20; i++) {
+                if (i === 5) delete o.x;          // own -> deleted -> falls back to proto (999)
+                if (i === 10) setX(o, 42);        // re-add in dict mode -> 42
+                if (i === 15) setX(o, 77);        // overwrite in dict mode -> 77
+                log.push(getX(o));
+            }
+            [log[0], log[4], log[5], log[9], log[10], log[14], log[15], log[19]].join(',')
+        """) == "1,1,999,999,42,42,77,77"
+
+        // Dictionary mode triggered by >64 properties mid-loop
+        assert opt_run("""
+            function getK(o) { return o.target; }
+            function setK(o, v) { o.target = v; }
+            const big = { target: 1 };
+            let sum = 0;
+            for (let i = 0; i < 90; i++) {
+                big['p' + i] = i;
+                setK(big, i * 2);
+                sum += getK(big);
+            }
+            delete big.target;
+            sum + ',' + getK(big)
+        """) == "8010,undefined"
+    }
+}
+
+test "PIC invalidation on prototype chain mutations mid-loop and same-shape different-proto" {
+    provide { Host.Null } {
+        // Same-shape (shape 0) objects with different prototypes at the same call site!
+        assert opt_run("""
+            function getVal(o) { return o.v; }
+            const p1 = { v: 10 };
+            const p2 = { v: 20 };
+            const p3 = { v: 30 };
+            const p4 = {};
+            const arr = [Object.create(p1), Object.create(p2), Object.create(p3), Object.create(p4)];
+            let sum = 0;
+            for (let i = 0; i < 60; i++) {
+                const r = getVal(arr[i & 3]);
+                if (r !== undefined) sum += r;
+            }
+            // Now mutate p4 mid-loop to add v, mutate p1.v value, delete p2.v, and setPrototypeOf on arr[2]
+            p4.v = 40;
+            p1.v = 100;
+            delete p2.v;
+            Object.setPrototypeOf(arr[2], { v: 300 });
+            let sum2 = 0;
+            for (let i = 0; i < 4; i++) {
+                const r = getVal(arr[i]);
+                if (r !== undefined) sum2 += r;
+            }
+            sum + ',' + sum2
+        """) == "900,440"
+
+        // Grandparent prototype mutation mid-loop
+        assert opt_run("""
+            function readG(o) { return o.g; }
+            const gp = { g: 5 };
+            const p = Object.create(gp);
+            const c = Object.create(p);
+            let out = [];
+            for (let i = 0; i < 20; i++) {
+                if (i === 5) gp.g = 50;
+                if (i === 10) p.g = 500;
+                if (i === 15) { delete p.g; Object.setPrototypeOf(p, { g: 777 }); }
+                out.push(readG(c));
+            }
+            [out[0], out[4], out[5], out[9], out[10], out[14], out[15], out[19]].join(',')
+        """) == "5,5,50,50,500,500,777,777"
+
+        // Adding a setter on Object.prototype invalidates IC_SET_ADD!
+        assert opt_run("""
+            function addProp(o, v) { o.z_ic_test = v; }
+            let intercepted = 0;
+            for (let i = 0; i < 20; i++) {
+                if (i === 10) {
+                    Object.defineProperty(Object.prototype, 'z_ic_test', {
+                        configurable: true,
+                        set(v) { intercepted += v; }
+                    });
+                }
+                const o = {};
+                addProp(o, i);
+                if (i < 10 && o.z_ic_test !== i) throw new Error('expected own prop');
+                if (i >= 10 && Object.hasOwn(o, 'z_ic_test')) throw new Error('setter must intercept');
+            }
+            delete Object.prototype.z_ic_test;
+            intercepted
+        """) == "145"
+
+        // Primitive prototype mutation mid-loop (IC_PRIM_PROTO invalidation)
+        assert opt_run("""
+            function callTag(s) { return s.myTag(); }
+            String.prototype.myTag = function() { return 'A:' + this; };
+            let r1 = '', r2 = '', r3 = '';
+            for (let i = 0; i < 20; i++) {
+                if (i === 6) String.prototype.myTag = function() { return 'B:' + this; };
+                if (i === 12) {
+                    Object.defineProperty(String.prototype, 'myTag', {
+                        configurable: true,
+                        get() { return function() { return 'G:' + this; }; }
+                    });
+                }
+                const res = callTag('hi');
+                if (i === 5) r1 = res;
+                if (i === 11) r2 = res;
+                if (i === 19) r3 = res;
+            }
+            delete String.prototype.myTag;
+            r1 + '|' + r2 + '|' + r3
+        """) == "A:hi|B:hi|G:hi"
+    }
+}
+
+test "PIC invalidation on data->getter/setter, non-writable, seal, freeze, and Proxy traps" {
+    provide { Host.Null } {
+        // Data -> getter & setter transition mid-loop (own and prototype)
+        assert opt_run("""
+            function rd(o) { return o.k; }
+            function wr(o, v) { o.k = v; }
+            const o = { k: 1 };
+            let gets = 0, sets = 0;
+            for (let i = 0; i < 20; i++) {
+                if (i === 8) {
+                    Object.defineProperty(o, 'k', {
+                        configurable: true,
+                        get() { gets++; return 100 + gets; },
+                        set(v) { sets += v; }
+                    });
+                }
+                wr(o, i);
+                const got = rd(o);
+                if (i < 8 && got !== i) throw new Error('data mismatch');
+                if (i >= 8 && got !== 100 + gets) throw new Error('getter mismatch');
+            }
+            gets + ',' + sets
+        """) == "12,162"
+
+        // Non-writable, frozen, sealed, preventExtensions (sloppy & strict)
+        assert opt_run("""
+            function writeSloppy(o, v) { o.a = v; }
+            function writeStrict(o, v) { 'use strict'; o.a = v; }
+            function addSloppy(o, v) { o.b = v; }
+            function addStrict(o, v) { 'use strict'; o.b = v; }
+
+            const o = { a: 1 };
+            for (let i = 0; i < 12; i++) { writeSloppy(o, i); writeStrict(o, i + 1); }
+            Object.defineProperty(o, 'a', { writable: false });
+            writeSloppy(o, 999);
+            let strictErr1 = false;
+            try { writeStrict(o, 999); } catch (e) { strictErr1 = e instanceof TypeError; }
+
+            const f = { a: 5 };
+            for (let i = 0; i < 12; i++) { writeSloppy(f, i); writeStrict(f, i); }
+            Object.freeze(f);
+            writeSloppy(f, 888);
+            let strictErr2 = false;
+            try { writeStrict(f, 888); } catch (e) { strictErr2 = e instanceof TypeError; }
+
+            // Warm IC_SET_ADD then preventExtensions
+            for (let i = 0; i < 12; i++) { const t = {}; addSloppy(t, i); const t2 = {}; addStrict(t2, i); }
+            const sealed = Object.preventExtensions({});
+            addSloppy(sealed, 1);
+            let strictErr3 = false;
+            try { addStrict(sealed, 1); } catch (e) { strictErr3 = e instanceof TypeError; }
+
+            // Inherited read-only property refuses IC_SET_ADD
+            const roProto = {};
+            Object.defineProperty(roProto, 'b', { value: 7, writable: false });
+            const child = Object.create(roProto);
+            addSloppy(child, 55);
+            let strictErr4 = false;
+            try { addStrict(child, 55); } catch (e) { strictErr4 = e instanceof TypeError; }
+
+            [o.a, strictErr1, f.a, strictErr2, Object.hasOwn(sealed, 'b'), strictErr3, child.b, strictErr4].join(',')
+        """) == "12,true,11,true,false,true,7,true"
+
+        // Proxy own receiver & Proxy installed on prototype chain mid-loop
+        assert opt_run("""
+            function readP(o) { return o.p; }
+            function writeP(o, v) { o.p = v; }
+            const base = { p: 1 };
+            let getTraps = 0, setTraps = 0;
+            const px = new Proxy({ p: 10 }, {
+                get(t, k) { getTraps++; return t[k] + 100; },
+                set(t, k, v) { setTraps++; t[k] = v * 2; return true; }
+            });
+            for (let i = 0; i < 20; i++) {
+                const target = i < 10 ? base : px;
+                writeP(target, i);
+                const got = readP(target);
+                if (i < 10 && got !== i) throw new Error('base mismatch');
+                if (i >= 10 && got !== i * 2 + 100) throw new Error('proxy mismatch');
+            }
+            // Proxy on prototype chain mid-loop
+            const holder = Object.create({ p: 5 });
+            let protoTraps = 0;
+            const protoPx = new Proxy({}, {
+                get() { protoTraps++; return 4242; }
+            });
+            let last = 0;
+            for (let i = 0; i < 20; i++) {
+                if (i === 10) Object.setPrototypeOf(holder, protoPx);
+                last = readP(holder);
+            }
+            [getTraps, setTraps, protoTraps, last].join(',')
+        """) == "10,10,10,4242"
+    }
+}
+
+test "PIC edge cases: polymorphic length, lazy functions, numeric destructuring, global let shadowing" {
+    provide { Host.Null } {
+        // Mixed Array.length, String.length, Plain.length, Arguments.length, lazy Function.length at ONE site!
+        assert opt_run("""
+            function len(x) { return x.length; }
+            function fn3(a, b, c) { return a + b + c; }
+            function makeArgs() { return arguments; }
+            const items = [[1, 2, 3, 4], 'hello', { length: 99 }, makeArgs(1, 2, 3, 4, 5, 6, 7), fn3];
+            let out = [];
+            for (let k = 0; k < 10; k++) {
+                out = items.map(len);
+            }
+            // Function used as prototype thawed mid-loop
+            function F(a, b) {}
+            const child = Object.create(F);
+            function getName(o) { return o.name; }
+            let n1 = '', n2 = '';
+            for (let i = 0; i < 12; i++) {
+                if (i === 6) void F.prototype; // forces thaw
+                if (i === 5) n1 = getName(child);
+                if (i === 11) n2 = getName(child);
+            }
+            // Numeric string key in object destructuring (atom_index guard on O_FIELD2)
+            function destr(a) { const { '0': first, '1': second } = a; return first + second; }
+            let ds = 0;
+            for (let i = 0; i < 20; i++) ds += destr([i, i + 1]);
+            out.join(',') + '|' + n1 + '|' + n2 + '|' + ds
+        """) == "4,5,99,7,3|F|F|400"
+
+        // Top-level `let` shadowing a previously cached `IC_GLOBAL_OWN` global property across scripts
+        let vm: Vm = Vm.new(16 << 20, 80_000_000)
+        let r1: Val = vm.eval("""
+            var gShadow = 10;
+            function readGlobal() { return gShadow; }
+            let s = 0;
+            for (let i = 0; i < 20; i++) s += readGlobal();
+            s
+        """, "s1.js") catch { _ => UNDEF }
+        assert vm.show(r1) == "200"
+        // Now declare a separate top-level lexical binding shadowing a globalThis property!
+        let r2: Val = vm.eval("""
+            globalThis.lexTarget = 111;
+            function getLexTarget() { return lexTarget; }
+            let a = 0;
+            for (let i = 0; i < 20; i++) a = getLexTarget();
+            a
+        """, "s2.js") catch { _ => UNDEF }
+        assert vm.show(r2) == "111"
+        let r3: Val = vm.eval("""
+            let lexTarget = 222;
+            let b = 0;
+            for (let i = 0; i < 20; i++) b = getLexTarget();
+            b
+        """, "s3.js") catch { _ => UNDEF }
+        assert vm.show(r3) == "222"
+    }
+}
+
+test "Super-opcodes, element fast paths, and 64-bit BigInt boundary arithmetic" {
+    provide { Host.Null } {
+        // O_INC_LOCAL / O_DEC_LOCAL (plain + captured) with numbers, BigInts, strings, valueOf side-effect, Symbol error
+        assert opt_run("""
+            let sum = 0;
+            for (let i = 0; i < 20; i++) sum += i;
+            let bi = 18446744073709551614n; // 2^64 - 2
+            for (let j = 0; j < 5; j++) bi++;
+            let biDown = 2n;
+            for (let j = 0; j < 5; j++) biDown--;
+            let cap = 10;
+            const incCap = () => { cap++; };
+            for (let j = 0; j < 5; j++) incCap();
+            let s = '41';
+            s++;
+            let obj = { valueOf() { obj = 999; return 7; } };
+            obj++;
+            let symErr = false;
+            try { let z = Symbol(); z++; } catch (e) { symErr = e instanceof TypeError; }
+            [sum, bi.toString(), biDown.toString(), cap, s, obj, symErr].join(',')
+        """) == "190,18446744073709551619,-3,15,42,8,true"
+
+        // O_LT_JF / O_SEQ_JF with NaN, -0, strings, BigInts
+        assert opt_run("""
+            let r = [];
+            r.push(NaN < 1 ? 1 : 0);
+            r.push(1 < NaN ? 1 : 0);
+            r.push(-0 === 0 ? 1 : 0);
+            r.push(-0 !== 0 ? 1 : 0);
+            r.push(NaN === NaN ? 1 : 0);
+            r.push('abc' < 'abd' ? 1 : 0);
+            r.push(10n < 20n ? 1 : 0);
+            r.push(20n < 10n ? 1 : 0);
+            r.join(',')
+        """) == "0,0,1,0,0,1,1,0"
+
+        // O_ELEM / O_SET_ELEM: holes with Array.prototype setter, frozen arrays, plain atom keys
+        assert opt_run("""
+            let protoSet = 0;
+            Object.defineProperty(Array.prototype, 1, {
+                configurable: true,
+                get() { return 555; },
+                set(v) { protoSet += v; }
+            });
+            const holey = [10, , 30];
+            const readHole = holey[1];
+            holey[1] = 99;
+            delete Array.prototype[1];
+
+            const frz = Object.freeze([1, 2, 3]);
+            frz[0] = 99;
+            let strictFrz = false;
+            try { (() => { 'use strict'; frz[0] = 99; })(); } catch (e) { strictFrz = e instanceof TypeError; }
+
+            const map = { alpha: 10, beta: 20 };
+            const keys = ['alpha', 'beta'];
+            let mapSum = 0;
+            for (let i = 0; i < 20; i++) {
+                const k = keys[i & 1];
+                map[k] = map[k] + 1;
+                mapSum += map[k];
+            }
+            [readHole, protoSet, frz[0], strictFrz, map.alpha, map.beta, mapSum].join(',')
+        """) == "555,99,1,true,20,30,410"
+
+        // BigInt 64-bit overflow boundaries: add, sub, mul, div, rem, not, bitwise, shift
+        assert opt_run("""
+            const max64 = (1n << 64n) - 1n;
+            const a = max64 + 1n;
+            const b = -max64 - 1n;
+            const c = max64 - max64;
+            const d = (-1n) >> 1n;
+            const e = (-5n) >> 1n;
+            const f = (1n << 63n) << 1n;
+            const g = (~(-1n));
+            const h = (~max64);
+            const m = 0xffffffffn * 0xffffffffn;
+            const q = (max64 / 3n);
+            const rem = (max64 % 3n);
+            const bw = (max64 & 0xff00ffn) ^ 0x0f0f0fn;
+            [a, b, c, d, e, f, g, h, m, q, rem, bw].map(x => x.toString()).join(',')
+        """) == "18446744073709551616,-18446744073709551616,0,-1,-3,18446744073709551616,0,-18446744073709551616,18446744065119617025,6148914691236517205,0,15732720"
+    }
+}
+
+test "GC sweeping prototype objects across active PICs never reads stale slots" {
+    provide { Host.Null } {
+        let vm: Vm = Vm.new(4 << 20, 80_000_000)
+        let _ = vm.eval("""
+            function readProto(o) { return o.secret; }
+            function makeAndRead(val) {
+                const p = { secret: val };
+                const c = Object.create(p);
+                let s = 0;
+                for (let i = 0; i < 10; i++) s += readProto(c);
+                return s;
+            }
+            globalThis.__r1 = makeAndRead(111);
+        """, "gc_ic1.js") catch { _ => UNDEF }
+        // Force GC: `p` and `c` from makeAndRead(111) are swept and their obj ids returned to obj_free!
+        vm.collect()
+        let r2: Val = vm.eval("""
+            // Allocate objects that reuse the freed prototype obj ids with different shapes/values!
+            const decoys = [];
+            for (let i = 0; i < 200; i++) decoys.push({ bogus: 999999, secret: -1 });
+            const p2 = { a: 1, b: 2, secret: 222 };
+            const c2 = Object.create(p2);
+            let s = 0;
+            for (let i = 0; i < 10; i++) s += readProto(c2);
+            globalThis.__r1 + ',' + s
+        """, "gc_ic2.js") catch { _ => UNDEF }
+        assert vm.show(r2) == "1110,2220"
+    }
+}
+
+test "Vm.snapshot_full checkpoint restore and fork isolation with warm PICs" {
+    provide { Host.Null } {
+        let vm1: Vm = Vm.new(16 << 20, 80_000_000)
+        let r1: Val = vm1.eval("""
+            globalThis.protoA = { tag: 'base', mult(x) { return x * 2; } };
+            globalThis.items = [
+                Object.create(protoA),
+                { tag: 'own1', mult(x) { return x * 3; } },
+                { a: 1, tag: 'own2', mult(x) { return x * 4; } },
+            ];
+            function evalAll(n) {
+                let s = '';
+                for (let i = 0; i < items.length; i++) {
+                    s += items[i].tag + ':' + items[i].mult(n) + ';';
+                }
+                return s;
+            }
+            let last = '';
+            for (let k = 0; k < 20; k++) last = evalAll(5);
+            last
+        """, "snap_warm.js") catch { _ => UNDEF }
+        assert vm1.show(r1) == "base:10;own1:15;own2:20;"
+        // Confirm vm1 actually has warm inline caches and poly_ics before snapshotting!
+        let warm1: u64 = 0
+        for c in vm1.codes { if code_ic_base(c.ic_meta) != NONE.to_u64() { warm1 += 1 } }
+        assert warm1 >= 1
+        assert !vm1.ics.is_empty()
+        assert !vm1.poly_ics.is_empty()
+
+        // Snapshot into two isolated forks (vm2 and vm3)
+        let vm2: Vm = Vm.snapshot_full(vm1, 16 << 20, 80_000_000)
+        let vm3: Vm = Vm.snapshot_full(vm1, 16 << 20, 80_000_000)
+        // Clones must start with clean empty ICs (zero stale caches, zero snapshot RAM bloat)
+        assert vm2.ics.is_empty()
+        assert vm3.ics.is_empty()
+        assert vm2.poly_ics.is_empty()
+        assert vm3.poly_ics.is_empty()
+        for c in vm2.codes { assert code_ic_base(c.ic_meta) == NONE.to_u64() }
+
+        // Mutate prototype & object shapes divergently in vm2 (getter + delete + setPrototypeOf)
+        let r2: Val = vm2.eval("""
+            Object.defineProperty(protoA, 'tag', { get() { return 'fork2-getter'; } });
+            protoA.mult = function(x) { return x * 10; };
+            delete items[1].tag;
+            Object.setPrototypeOf(items[1], { tag: 'fork2-proto' });
+            let out = '';
+            for (let k = 0; k < 10; k++) out = evalAll(5);
+            out
+        """, "fork2.js") catch { _ => UNDEF }
+        assert vm2.show(r2) == "fork2-getter:50;fork2-proto:15;own2:20;"
+
+        // vm3 must still observe pristine original state and re-warm its own PICs cleanly
+        let r3: Val = vm3.eval("""
+            let out = '';
+            for (let k = 0; k < 10; k++) out = evalAll(7);
+            out
+        """, "fork3.js") catch { _ => UNDEF }
+        assert vm3.show(r3) == "base:14;own1:21;own2:28;"
+
+        // Original vm1 must also remain completely untouched by vm2's mutations
+        let r1b: Val = vm1.eval("evalAll(6)", "parent_check.js") catch { _ => UNDEF }
+        assert vm1.show(r1b) == "base:12;own1:18;own2:24;"
+    }
+}

@@ -1,0 +1,656 @@
+/// 2-tier Polymorphic Inline Caches (monomorphic inline slot -> 4-way PolyPic -> megamorphic)
+/// with strict shape, prototype, class, flag, and prototype-epoch invalidation.
+namespace marrow.js
+
+pub const IC_EMPTY: u8 = 0
+/// Own non-accessor data property on non-exotic object of matching `cls` and `shape` (or dict ver).
+pub const IC_OWN_DATA: u8 = 1
+/// Non-accessor data property on prototype `aux` (holder obj id) at `slot`, valid while `epoch == vm.h.proto_epoch`.
+pub const IC_PROTO_DATA: u8 = 2
+/// Property absent on receiver and entire prototype chain, valid while `epoch == vm.h.proto_epoch`.
+pub const IC_PROTO_MISSING: u8 = 3
+/// Array `.length` fast path (`o.cls == Cls.Array`).
+pub const IC_ARRAY_LEN: u8 = 4
+/// String `.length` fast path (`v.is_str()`).
+pub const IC_STR_LEN: u8 = 5
+/// Existing writable non-accessor own property write (`O_SET_FIELD` / `O_DEF_FIELD`).
+pub const IC_SET_EXIST: u8 = 6
+/// Adding new `F_ALL` own property on non-proto `Cls.Plain`, transitioning `shape -> slot` (new_shape), valid while `epoch == vm.h.proto_epoch`.
+pub const IC_SET_ADD: u8 = 7
+/// Defining new `F_ALL` own property on non-proto `Cls.Plain` (`O_DEF_FIELD`, ignores proto chain), transitioning `shape -> slot`.
+pub const IC_DEF_ADD: u8 = 8
+/// Own non-accessor data property on `vm.r.global` at `slot`, valid while `global_tag == shape && vm.lex_ver == epoch`.
+pub const IC_GLOBAL_OWN: u8 = 9
+/// Top-level `vm.lex` binding cell id stored in `slot`.
+pub const IC_GLOBAL_LEX: u8 = 10
+/// Polymorphic (2..4 entries): `slot` indexes `vm.poly_ics`.
+pub const IC_POLY: u8 = 11
+/// Megamorphic (>4 shapes): stop updating IC, dispatch directly to slow path.
+pub const IC_MEGA: u8 = 12
+/// Non-accessor data property on primitive's prototype chain (`flags` = PRIM_*, `aux` = holder, `slot` = slot, `epoch` = proto_epoch).
+pub const IC_PRIM_PROTO: u8 = 13
+/// Own non-accessor data property on dictionary-mode object (`shape` = `dict.ver` with `DICT_BIT`).
+pub const IC_OWN_DICT: u8 = 14
+/// Existing writable non-accessor own property write on dictionary-mode object.
+pub const IC_SET_EXIST_DICT: u8 = 15
+
+pub const PRIM_STR: u8 = 1
+pub const PRIM_NUM: u8 = 2
+pub const PRIM_BIGINT: u8 = 3
+pub const PRIM_BOOL: u8 = 4
+pub const PRIM_SYM: u8 = 5
+
+pub const MAX_VM_ICS: u64 = 384
+pub const MAX_POLY_ICS: u64 = 32
+pub const NO_IC: u32 = 0xF_FFFF
+pub const IC_BASE_NONE: u32 = 0x3FF
+
+@inline(always)
+pub fn code_make_meta(fast_call: bool, ic_count: u32) -> u32 {
+    (if fast_call { 0x8000_0000 } else { 0 }) | (std.num.min(ic_count, 4095) << 10) | IC_BASE_NONE
+}
+
+@inline(always)
+pub fn code_reset_meta(meta: u32) -> u32 { (meta & 0x803F_FC00) | IC_BASE_NONE }
+
+@inline(always)
+pub fn code_ic_base(meta: u32) -> u64 {
+    let b: u32 = meta & 0x3FF
+    if b == IC_BASE_NONE { NONE.to_u64() } else { b.to_u64() }
+}
+
+@inline(always)
+pub fn code_ic_count(meta: u32) -> u64 { ((meta >> 10) & 0xFFF).to_u64() }
+
+@inline(always)
+pub fn code_hits(meta: u32) -> u32 { (meta >> 22) & 0x7F }
+
+@inline(always)
+pub fn code_bump_hit(meta: u32) -> u32 {
+    if ((meta >> 22) & 0x7F) < 64 { meta + (1 << 22) } else { meta }
+}
+
+@inline(always)
+pub fn code_is_fast_call(meta: u32) -> bool { (meta & 0x8000_0000) != 0 }
+
+@inline(always)
+pub fn code_set_ic_base(meta: u32, base: u32) -> u32 { (meta & 0xFFFF_FC00) | (base & 0x3FF) }
+
+/// Compact 24-byte inline cache entry stored directly in `Code.ics[ic_idx]` and `PolyPic.entries`.
+@derive(Copy)
+pub struct IcSlot {
+    pub kind: u8
+    pub cls: Cls
+    /// For object ICs: extra disallowed `Obj.flags` mask (`0` or `O_LAZY`). For `IC_PRIM_PROTO`: `PRIM_*`.
+    pub flags: u8
+    pub pad: u8
+    /// Receiver shape (or dict ver with `DICT_BIT`).
+    pub shape: u32
+    /// Receiver `proto` object id (checked by `IC_PROTO_*` and `IC_SET_ADD`).
+    pub proto: u32
+    /// Own/holder slot index, or `new_shape` (`IC_SET_ADD`/`IC_DEF_ADD`), or `poly_ics` index (`IC_POLY`), or cell id (`IC_GLOBAL_LEX`).
+    pub slot: u32
+    /// Holder object id (`IC_PROTO_DATA` / `IC_PRIM_PROTO`).
+    pub aux: u32
+    /// `Heap.proto_epoch` or `Vm.lex_ver`.
+    pub epoch: u32
+}
+
+pub const EMPTY_IC: IcSlot = IcSlot {
+    kind: IC_EMPTY, cls: .Free, flags: 0, pad: 0,
+    shape: NONE, proto: NONE, slot: 0, aux: NONE, epoch: 0,
+}
+
+/// 4-way polymorphic inline cache for sites seeing 2..4 distinct `(cls, shape, proto)` shapes.
+@derive(Copy)
+pub struct PolyPic {
+    pub len: u8
+    pub entries: [IcSlot; 4]
+}
+
+@inline(always)
+pub fn prim_tag_of(v: Val) -> u8 {
+    if v.is_str() { PRIM_STR }
+    else if v.is_num() { PRIM_NUM }
+    else if v.is_bigint() { PRIM_BIGINT }
+    else if v.is_bool() { PRIM_BOOL }
+    else if v.is_sym() { PRIM_SYM }
+    else { 0 }
+}
+
+@inline(always)
+pub fn prim_matches(v: Val, tag: u8) -> bool {
+    match tag {
+        PRIM_STR => v.is_str(),
+        PRIM_NUM => v.is_num(),
+        PRIM_BIGINT => v.is_bigint(),
+        PRIM_BOOL => v.is_bool(),
+        PRIM_SYM => v.is_sym(),
+        _ => false,
+    }
+}
+
+/// Clears all inline caches in this VM (used on dict version wrap or explicit reset).
+pub fn Vm.clear_ics(mut vm: Vm) {
+    for i in 0..vm.codes.len() {
+        vm.codes[i].ic_meta = code_reset_meta(vm.codes[i].ic_meta)
+    }
+    vm.ics.clear()
+    vm.poly_ics.clear()
+    vm.ic_gen = vm.h.ic_gen
+}
+
+/// Ensures `vm.codes[code]` has a slice in `vm.ics` once warm; returns the flat index or `NONE`.
+@inline(always)
+priv fn Vm.ensure_ic_slot(mut vm: Vm, code: u64, ic_idx: u64) -> u64 {
+    if vm.h.ic_gen != vm.ic_gen { vm.clear_ics() }
+    let meta: u32 = vm.codes[code].ic_meta
+    let count: u64 = code_ic_count(meta)
+    if ic_idx >= count { return NONE.to_u64() }
+    let base: u64 = code_ic_base(meta)
+    if base != NONE.to_u64() { return base + ic_idx }
+    let thresh: u32 = if count > 128 { 24 } else if count > 32 { 12 } else { 4 }
+    if code_hits(meta) < thresh { return NONE.to_u64() }
+    if vm.ics.len() + count > MAX_VM_ICS { return NONE.to_u64() }
+    let new_base: u32 = vm.ics.len().to_u32()
+    for _i in 0..count { vm.ics.push(EMPTY_IC) }
+    vm.codes[code].ic_meta = code_set_ic_base(meta, new_base)
+    new_base.to_u64() + ic_idx
+}
+
+/// Tests one `IcSlot` against a read receiver `o`. Returns the cached value or `EMPTY` on miss.
+@inline(always)
+pub fn Vm.ic_check_get_entry(vm: Vm, ic: IcSlot, o: Val) -> Val {
+    if o.is_obj() {
+        let id: u64 = o.id().to_u64()
+        let obj: view Obj = vm.h.objs[id]
+        match ic.kind {
+            IC_OWN_DATA => {
+                if obj.shape == ic.shape && obj.cls == ic.cls && (obj.flags & (O_EXOTIC | ic.flags)) == 0 {
+                    return obj.slots[ic.slot.to_u64()]
+                }
+            },
+            IC_OWN_DICT => {
+                if vm.h.shape_tag(obj.shape) == ic.shape && obj.cls == ic.cls && (obj.flags & (O_EXOTIC | ic.flags)) == 0 {
+                    return obj.slots[ic.slot.to_u64()]
+                }
+            },
+            IC_PROTO_DATA => {
+                let tag: u32 = vm.h.shape_tag(obj.shape)
+                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                    && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
+                    return vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+                }
+            },
+            IC_PROTO_MISSING => {
+                let tag: u32 = vm.h.shape_tag(obj.shape)
+                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                    && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
+                    return UNDEF
+                }
+            },
+            IC_ARRAY_LEN => {
+                if obj.cls == Cls.Array { return Val.size(obj.elems.len()) }
+            },
+            _ => {},
+        }
+    } else if ic.kind == IC_STR_LEN && o.is_str() {
+        return Val.size(vm.h.str_len(o.id()).to_u64())
+    } else if ic.kind == IC_PRIM_PROTO && ic.epoch == vm.h.proto_epoch && prim_matches(o, ic.flags) {
+        return vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+    }
+    EMPTY
+}
+
+/// Fast 4-way polymorphic lookup for `O_FIELD` / `O_FIELD2` / `O_METHOD` / `O_GET_FIELD`.
+/// Hoists object metadata once outside the loop and reads `PolyPic` by `view` (zero struct copy).
+@inline(always)
+pub fn Vm.ic_poly_get(vm: Vm, poly_idx: u32, o: Val) -> Val {
+    let p: view PolyPic = vm.poly_ics[poly_idx.to_u64()]
+    let n: u64 = p.len.to_u64()
+    if o.is_obj() {
+        let obj: view Obj = vm.h.objs[o.id().to_u64()]
+        let raw_sh: u32 = obj.shape
+        let cls: Cls = obj.cls
+        let fl: u8 = obj.flags
+        let proto: u32 = obj.proto
+        let pe: u32 = vm.h.proto_epoch
+        for i in 0..n {
+            let ic: view IcSlot = p.entries[i]
+            if ic.kind == IC_OWN_DATA {
+                if raw_sh == ic.shape && cls == ic.cls && (fl & (O_EXOTIC | ic.flags)) == 0 {
+                    return obj.slots[ic.slot.to_u64()]
+                }
+            } else if ic.kind == IC_PROTO_DATA {
+                let tag: u32 = if raw_sh & DICT_BIT == 0 { raw_sh } else { vm.h.dicts.items[(raw_sh & 0x7FFF_FFFF).to_u64()].ver }
+                if tag == ic.shape && proto == ic.proto && cls == ic.cls
+                    && (fl & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == pe {
+                    return vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+                }
+            } else if ic.kind == IC_OWN_DICT {
+                if raw_sh & DICT_BIT != 0 && vm.h.dicts.items[(raw_sh & 0x7FFF_FFFF).to_u64()].ver == ic.shape
+                    && cls == ic.cls && (fl & (O_EXOTIC | ic.flags)) == 0 {
+                    return obj.slots[ic.slot.to_u64()]
+                }
+            } else if ic.kind == IC_ARRAY_LEN {
+                if cls == Cls.Array { return Val.size(obj.elems.len()) }
+            } else if ic.kind == IC_PROTO_MISSING {
+                let tag: u32 = if raw_sh & DICT_BIT == 0 { raw_sh } else { vm.h.dicts.items[(raw_sh & 0x7FFF_FFFF).to_u64()].ver }
+                if tag == ic.shape && proto == ic.proto && cls == ic.cls
+                    && (fl & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == pe {
+                    return UNDEF
+                }
+            }
+        }
+        return EMPTY
+    }
+    for i in 0..n {
+        let ic: view IcSlot = p.entries[i]
+        if ic.kind == IC_STR_LEN && o.is_str() {
+            return Val.size(vm.h.str_len(o.id()).to_u64())
+        }
+        if ic.kind == IC_PRIM_PROTO && ic.epoch == vm.h.proto_epoch && prim_matches(o, ic.flags) {
+            return vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+        }
+    }
+    EMPTY
+}
+
+/// Fast 4-way polymorphic store for `O_SET_FIELD`. Returns true on hit.
+@inline(always)
+pub fn Vm.ic_poly_set(mut vm: Vm, poly_idx: u32, obj_id: u32, v: Val) -> bool {
+    let pi: u64 = poly_idx.to_u64()
+    let n: u64 = vm.poly_ics[pi].len.to_u64()
+    let id: u64 = obj_id.to_u64()
+    let raw_sh: u32 = vm.h.objs[id].shape
+    let cls: Cls = vm.h.objs[id].cls
+    let fl: u8 = vm.h.objs[id].flags
+    let proto: u32 = vm.h.objs[id].proto
+    let is_proto: bool = vm.h.objs[id].is_proto
+    let pe: u32 = vm.h.proto_epoch
+    for i in 0..n {
+        let ic: view IcSlot = vm.poly_ics[pi].entries[i]
+        if ic.kind == IC_SET_EXIST {
+            if raw_sh == ic.shape && cls == ic.cls && (fl & (O_EXOTIC | ic.flags)) == 0 {
+                let s: u64 = ic.slot.to_u64()
+                vm.h.objs[id].slots[s] = v
+                return true
+            }
+        } else if ic.kind == IC_SET_ADD {
+            if raw_sh == ic.shape && proto == ic.proto && cls == Cls.Plain
+                && (fl & (O_EXOTIC | O_FROZEN_EXT)) == 0 && !is_proto && ic.epoch == pe {
+                let new_sh: u32 = ic.slot
+                vm.h.objs[id].shape = new_sh
+                vm.h.objs[id].slots.push(v)
+                vm.h.charge(8)
+                return true
+            }
+        } else if ic.kind == IC_SET_EXIST_DICT {
+            if raw_sh & DICT_BIT != 0 && vm.h.dicts.items[(raw_sh & 0x7FFF_FFFF).to_u64()].ver == ic.shape
+                && cls == ic.cls && (fl & (O_EXOTIC | ic.flags)) == 0 {
+                let s: u64 = ic.slot.to_u64()
+                vm.h.objs[id].slots[s] = v
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `a` and `b` represent the same receiver shape key (so `b` should overwrite a stale `a` in place).
+priv fn ic_same_key(a: IcSlot, b: IcSlot) -> bool {
+    if a.kind == IC_ARRAY_LEN && b.kind == IC_ARRAY_LEN { return true }
+    if a.kind == IC_STR_LEN && b.kind == IC_STR_LEN { return true }
+    if a.kind == IC_PRIM_PROTO && b.kind == IC_PRIM_PROTO { return a.flags == b.flags }
+    let a_obj: bool = a.kind == IC_OWN_DATA || a.kind == IC_OWN_DICT || a.kind == IC_PROTO_DATA || a.kind == IC_PROTO_MISSING || a.kind == IC_SET_EXIST || a.kind == IC_SET_EXIST_DICT || a.kind == IC_SET_ADD
+    let b_obj: bool = b.kind == IC_OWN_DATA || b.kind == IC_OWN_DICT || b.kind == IC_PROTO_DATA || b.kind == IC_PROTO_MISSING || b.kind == IC_SET_EXIST || b.kind == IC_SET_EXIST_DICT || b.kind == IC_SET_ADD
+    if a_obj && b_obj {
+        return a.cls == b.cls && a.shape == b.shape && a.proto == b.proto
+    }
+    false
+}
+
+/// Whether a cached `IcSlot` is stale due to prototype epoch change.
+priv fn ic_is_stale(vm: Vm, ic: IcSlot) -> bool {
+    (ic.kind == IC_PROTO_DATA || ic.kind == IC_PROTO_MISSING || ic.kind == IC_SET_ADD || ic.kind == IC_PRIM_PROTO)
+        && ic.epoch != vm.h.proto_epoch
+}
+
+/// Installs `entry` into `vm.ics[slot_idx]`, upgrading Mono -> 4-way Poly -> Mega cleanly.
+priv fn Vm.ic_install(mut vm: Vm, slot_idx: u64, entry: IcSlot) {
+    let cur: IcSlot = vm.ics[slot_idx]
+    if cur.kind == IC_MEGA { return }
+    if cur.kind == IC_EMPTY || ic_is_stale(vm, cur) || ic_same_key(cur, entry) {
+        vm.ics[slot_idx] = entry
+        return
+    }
+    if cur.kind == IC_POLY {
+        let pi: u64 = cur.slot.to_u64()
+        let n: u64 = vm.poly_ics[pi].len.to_u64()
+        // Reuse any stale or matching-key slot inside the 4-way PIC first.
+        for i in 0..n {
+            let e: IcSlot = vm.poly_ics[pi].entries[i]
+            if ic_is_stale(vm, e) || ic_same_key(e, entry) {
+                vm.poly_ics[pi].entries[i] = entry
+                return
+            }
+        }
+        if n < 4 {
+            vm.poly_ics[pi].entries[n] = entry
+            vm.poly_ics[pi].len = (n + 1).to_u8()
+            return
+        }
+        // >4 distinct live shapes: transition to megamorphic to stop thrashing.
+        vm.ics[slot_idx] = IcSlot {
+            kind: IC_MEGA, cls: .Free, flags: 0, pad: 0,
+            shape: NONE, proto: NONE, slot: 0, aux: NONE, epoch: 0,
+        }
+        return
+    }
+    // Upgrade monomorphic -> 2-entry polymorphic in `vm.poly_ics`.
+    if vm.poly_ics.len() >= MAX_POLY_ICS {
+        // Table cap reached: overwrite monomorphic slot directly (zero unbounded RAM growth).
+        vm.ics[slot_idx] = entry
+        return
+    }
+    let pi: u32 = vm.poly_ics.len().to_u32()
+    vm.poly_ics.push(PolyPic { len: 2, entries: [cur, entry, EMPTY_IC, EMPTY_IC] })
+    vm.ics[slot_idx] = IcSlot {
+        kind: IC_POLY, cls: .Free, flags: 0, pad: 0,
+        shape: NONE, proto: NONE, slot: pi, aux: NONE, epoch: 0,
+    }
+}
+
+/// Slow path for `O_FIELD`, `O_FIELD2`, `O_METHOD`, and `O_GET_FIELD`: resolves property and populates/upgrades PIC.
+@inline(never)
+pub fn Vm.ic_get_slow(mut vm: Vm, code: u64, ic_arg: u32, key: u32, o: Val) -> Val needs { Host } fails { Throw } {
+    if vm.h.atom_index(key) != NONE { return vm.get(o, vm.atom_key(key))? }
+    let slot_idx: u64 = vm.ensure_ic_slot(code, ic_arg.to_u64())
+    let warm: bool = slot_idx != NONE.to_u64()
+    if warm {
+        let cur: IcSlot = vm.ics[slot_idx]
+        if cur.kind == IC_POLY {
+            let hit: Val = vm.ic_poly_get(cur.slot, o)
+            if !hit.is_empty() { return hit }
+        }
+    }
+    let can_cache: bool = warm && vm.ics[slot_idx].kind != IC_MEGA
+    if o.is_obj() {
+        let start: u32 = o.id()
+        let idx0: u64 = start.to_u64()
+        let cls0: Cls = vm.h.objs[idx0].cls
+        let fl0: u8 = vm.h.objs[idx0].flags
+        if cls0 == Cls.Array && key == vm.a.length {
+            if can_cache {
+                vm.ic_install(slot_idx, IcSlot {
+                    kind: IC_ARRAY_LEN, cls: .Array, flags: 0, pad: 0,
+                    shape: NONE, proto: NONE, slot: 0, aux: NONE, epoch: 0,
+                })
+            }
+            return Val.size(vm.h.objs[idx0].elems.len())
+        }
+        let lazy_key: bool = key == vm.a.prototype || key == vm.a.name || key == vm.a.length
+        let cur: u32 = start
+        let ok: bool = true
+        while cur != NONE {
+            let ci: u64 = cur.to_u64()
+            let cls: Cls = vm.h.objs[ci].cls
+            let fl: u8 = vm.h.objs[ci].flags
+            if fl & O_EXOTIC != 0 || cls == Cls.Proxy {
+                ok = false
+                break
+            }
+            if cls != Cls.Plain && cls != Cls.Native && cls != Cls.Array && cls != Cls.Function {
+                ok = false
+                break
+            }
+            if cls == Cls.Array && key == vm.a.length {
+                ok = false
+                break
+            }
+            if cls == Cls.Function && fl & O_LAZY != 0 && lazy_key {
+                ok = false
+                break
+            }
+            let (slot, f) = vm.h.find(cur, key)
+            if slot != NONE {
+                if f & F_ACCESSOR != 0 {
+                    ok = false
+                    break
+                }
+                let val: Val = vm.h.objs[ci].slots[slot.to_u64()]
+                if can_cache {
+                    let raw0: u32 = vm.h.objs[idx0].shape
+                    let tag0: u32 = vm.h.shape_tag(raw0)
+                    let guard_fl: u8 = if cls0 == Cls.Function && lazy_key { O_LAZY } else { 0 }
+                    if tag0 != NONE {
+                        if cur == start {
+                            vm.ic_install(slot_idx, IcSlot {
+                                kind: if raw0 & DICT_BIT == 0 { IC_OWN_DATA } else { IC_OWN_DICT }, cls: cls0, flags: guard_fl, pad: 0,
+                                shape: tag0, proto: vm.h.objs[idx0].proto, slot, aux: NONE, epoch: 0,
+                            })
+                        } else if vm.h.proto_epoch != 0xFFFF_FFFF {
+                            vm.ic_install(slot_idx, IcSlot {
+                                kind: IC_PROTO_DATA, cls: cls0, flags: guard_fl, pad: 0,
+                                shape: tag0, proto: vm.h.objs[idx0].proto, slot, aux: cur, epoch: vm.h.proto_epoch,
+                            })
+                        }
+                    }
+                }
+                return val
+            }
+            cur = vm.h.objs[ci].proto
+        }
+        if ok {
+            if can_cache && vm.h.proto_epoch != 0xFFFF_FFFF {
+                let tag0: u32 = vm.h.shape_tag(vm.h.objs[idx0].shape)
+                let guard_fl: u8 = if cls0 == Cls.Function && lazy_key { O_LAZY } else { 0 }
+                if tag0 != NONE {
+                    vm.ic_install(slot_idx, IcSlot {
+                        kind: IC_PROTO_MISSING, cls: cls0, flags: guard_fl, pad: 0,
+                        shape: tag0, proto: vm.h.objs[idx0].proto, slot: 0, aux: NONE, epoch: vm.h.proto_epoch,
+                    })
+                }
+            }
+            return UNDEF
+        }
+    } else if o.is_str() && key == vm.a.length {
+        if can_cache {
+            vm.ic_install(slot_idx, IcSlot {
+                kind: IC_STR_LEN, cls: .Free, flags: 0, pad: 0,
+                shape: NONE, proto: NONE, slot: 0, aux: NONE, epoch: 0,
+            })
+        }
+        return Val.size(vm.h.str_len(o.id()).to_u64())
+    } else if can_cache && vm.h.proto_epoch != 0xFFFF_FFFF {
+        let ptag: u8 = prim_tag_of(o)
+        if ptag != 0 {
+            let cur: u32 = vm.proto_of(o)
+            let ok: bool = true
+            while cur != NONE {
+                let ci: u64 = cur.to_u64()
+                vm.h.objs[ci].is_proto = true
+                let cls: Cls = vm.h.objs[ci].cls
+                let fl: u8 = vm.h.objs[ci].flags
+                if fl & O_EXOTIC != 0 || cls == Cls.Proxy || cls == Cls.ModuleNs || cls == Cls.Typed {
+                    ok = false
+                    break
+                }
+                if cls == Cls.String && key == vm.a.length {
+                    ok = false
+                    break
+                }
+                let (slot, f) = vm.h.find(cur, key)
+                if slot != NONE {
+                    if f & F_ACCESSOR != 0 {
+                        ok = false
+                        break
+                    }
+                    let val: Val = vm.h.objs[ci].slots[slot.to_u64()]
+                    vm.ic_install(slot_idx, IcSlot {
+                        kind: IC_PRIM_PROTO, cls: .Free, flags: ptag, pad: 0,
+                        shape: NONE, proto: NONE, slot, aux: cur, epoch: vm.h.proto_epoch,
+                    })
+                    return val
+                }
+                cur = vm.h.objs[ci].proto
+            }
+            if ok { return UNDEF }
+        }
+    }
+    vm.get(o, named(key))?
+}
+
+/// Slow path for `O_SET_FIELD`: performs write and populates/upgrades PIC (`IC_SET_EXIST` / `IC_SET_ADD`).
+@inline(never)
+pub fn Vm.ic_set_slow(mut vm: Vm, code: u64, ic_idx: u64, key: u32, o: Val, v: Val, strict: bool) needs { Host } fails { Throw } {
+    if vm.h.atom_index(key) != NONE {
+        let _ = vm.set(o, vm.atom_key(key), v, strict)?
+        return
+    }
+    let slot_idx: u64 = vm.ensure_ic_slot(code, ic_idx)
+    let can_cache: bool = slot_idx != NONE.to_u64() && vm.ics[slot_idx].kind != IC_MEGA
+    if o.is_obj() {
+        let id: u32 = o.id()
+        let idx: u64 = id.to_u64()
+        let cls: Cls = vm.h.objs[idx].cls
+        let fl: u8 = vm.h.objs[idx].flags
+        let lazy_key: bool = key == vm.a.prototype || key == vm.a.name || key == vm.a.length
+        let fast_cls: bool = cls == Cls.Plain || cls == Cls.Native
+            || (cls == Cls.Array && key != vm.a.length)
+            || (cls == Cls.Function && (fl & O_LAZY == 0 || !lazy_key))
+        if fast_cls && fl & O_EXOTIC == 0 {
+            let (slot, f) = vm.h.find(id, key)
+            if slot != NONE && f & (F_WRITE | F_ACCESSOR) == F_WRITE {
+                vm.h.objs[idx].slots[slot.to_u64()] = v
+                if can_cache {
+                    let raw: u32 = vm.h.objs[idx].shape
+                    let tag: u32 = vm.h.shape_tag(raw)
+                    let guard_fl: u8 = if cls == Cls.Function && lazy_key { O_LAZY } else { 0 }
+                    if tag != NONE {
+                        vm.ic_install(slot_idx, IcSlot {
+                            kind: if raw & DICT_BIT == 0 { IC_SET_EXIST } else { IC_SET_EXIST_DICT }, cls, flags: guard_fl, pad: 0,
+                            shape: tag, proto: vm.h.objs[idx].proto, slot, aux: NONE, epoch: 0,
+                        })
+                    }
+                }
+                return
+            }
+            if slot == NONE && cls == Cls.Plain && fl & O_FROZEN_EXT == 0 {
+                let cur: u32 = vm.h.objs[idx].proto
+                let add_ok: bool = true
+                while cur != NONE {
+                    let ci: u64 = cur.to_u64()
+                    if vm.h.objs[ci].cls != Cls.Plain || vm.h.objs[ci].flags & O_EXOTIC != 0 {
+                        add_ok = false
+                        break
+                    }
+                    if vm.h.find(cur, key).0 != NONE {
+                        add_ok = false
+                        break
+                    }
+                    cur = vm.h.objs[ci].proto
+                }
+                if add_ok {
+                    let old_sh: u32 = vm.h.objs[idx].shape
+                    let old_proto: u32 = vm.h.objs[idx].proto
+                    let was_proto: bool = vm.h.objs[idx].is_proto
+                    vm.h.add(id, key, v, F_ALL)
+                    let new_sh: u32 = vm.h.objs[idx].shape
+                    if can_cache && !was_proto && old_sh & DICT_BIT == 0 && new_sh & DICT_BIT == 0 && vm.h.proto_epoch != 0xFFFF_FFFF {
+                        vm.ic_install(slot_idx, IcSlot {
+                            kind: IC_SET_ADD, cls: .Plain, flags: 0, pad: 0,
+                            shape: old_sh, proto: old_proto, slot: new_sh, aux: NONE, epoch: vm.h.proto_epoch,
+                        })
+                    }
+                    return
+                }
+            }
+        }
+    }
+    let _ = vm.set(o, named(key), v, strict)?
+}
+
+/// Slow path for `O_DEF_FIELD`: defines property on object literal and caches shape transition (`IC_DEF_ADD`).
+@inline(never)
+pub fn Vm.ic_def_slow(mut vm: Vm, code: u64, ic_idx: u64, key: u32, id: u32, v: Val, how: u32) needs { Host } fails { Throw } {
+    let idx: u64 = id.to_u64()
+    if how == 0 && vm.h.objs[idx].cls == Cls.Plain && vm.h.atom_index(key) == NONE {
+        let slot_idx: u64 = vm.ensure_ic_slot(code, ic_idx)
+        let warm: bool = slot_idx != NONE.to_u64()
+        let old_sh: u32 = vm.h.objs[idx].shape
+        let (slot, old_f) = vm.h.find(id, key)
+        if slot == NONE {
+            let was_proto: bool = vm.h.objs[idx].is_proto
+            vm.h.add(id, key, v, F_ALL)
+            let new_sh: u32 = vm.h.objs[idx].shape
+            if warm && !was_proto && old_sh & DICT_BIT == 0 && new_sh & DICT_BIT == 0 {
+                vm.ics[slot_idx] = IcSlot {
+                    kind: IC_DEF_ADD, cls: .Plain, flags: 0, pad: 0,
+                    shape: old_sh, proto: NONE, slot: new_sh, aux: NONE, epoch: 0,
+                }
+            }
+        } else {
+            vm.h.objs[idx].slots[slot.to_u64()] = v
+            if old_f != F_ALL {
+                vm.h.set_flags(id, slot, F_ALL)
+            } else if warm {
+                let raw: u32 = vm.h.objs[idx].shape
+                let tag: u32 = vm.h.shape_tag(raw)
+                if tag != NONE {
+                    vm.ics[slot_idx] = IcSlot {
+                        kind: if raw & DICT_BIT == 0 { IC_SET_EXIST } else { IC_SET_EXIST_DICT }, cls: .Plain, flags: 0, pad: 0,
+                        shape: tag, proto: NONE, slot, aux: NONE, epoch: 0,
+                    }
+                }
+            }
+        }
+        return
+    }
+    vm.define_member(id, vm.atom_key(key), v, how)?
+}
+
+/// Slow path for `O_GLOBAL`: resolves top-level lexical or global property and caches `IC_GLOBAL_LEX` / `IC_GLOBAL_OWN`.
+@inline(never)
+pub fn Vm.ic_global_slow(mut vm: Vm, code: u64, ic_arg: u32, name: u32) -> Val needs { Host } fails { Throw } {
+    let slot_idx: u64 = vm.ensure_ic_slot(code, ic_arg.to_u64())
+    let warm: bool = slot_idx != NONE.to_u64()
+    if !vm.lex.is_empty() {
+        if vm.lex.lookup(name) is .Some(x) {
+            let v: Val = vm.h.cells[x.cell.to_u64()]
+            if v.is_empty() {
+                let shown: str = vm.h.text(name)
+                fail vm.error(E_REFERENCE, "Cannot access '$shown' before initialization")
+            }
+            if warm {
+                vm.ics[slot_idx] = IcSlot {
+                    kind: IC_GLOBAL_LEX, cls: .Free, flags: 0, pad: 0,
+                    shape: NONE, proto: NONE, slot: x.cell, aux: NONE, epoch: 0,
+                }
+            }
+            return v
+        }
+    }
+    let g: u32 = vm.r.global
+    if vm.h.objs[g.to_u64()].flags & O_EXOTIC == 0 {
+        let (slot, f) = vm.h.find(g, name)
+        if slot != NONE && f & F_ACCESSOR == 0 {
+            if warm {
+                let tag: u32 = vm.h.shape_tag(vm.h.objs[g.to_u64()].shape)
+                if tag != NONE {
+                    vm.ics[slot_idx] = IcSlot {
+                        kind: IC_GLOBAL_OWN, cls: .Plain, flags: 0, pad: 0,
+                        shape: tag, proto: NONE, slot, aux: NONE, epoch: vm.lex_ver,
+                    }
+                }
+            }
+            return vm.h.objs[g.to_u64()].slots[slot.to_u64()]
+        }
+    }
+    let v: Val = vm.get_from(g, named(name), Val.obj_id(g))?
+    if v.is_undef() && !vm.has(g, named(name))? {
+        let shown: str = vm.h.text(name)
+        fail vm.error(E_REFERENCE, "$shown is not defined")
+    }
+    v
+}
