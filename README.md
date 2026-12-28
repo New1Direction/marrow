@@ -478,3 +478,8 @@ reproducible benchmarks (`RESULTS.md`) · `tools/` 28 verification gates & `rele
 `js/lib_*.blood` and `dom/bridge.blood` are generated from `tools/gen/*.spec`, and
 `dom/prelude.blood` / `dom/intl.blood` / `dom/extras.blood` / `dom/idb.blood` from `dom/*.js` via
 `tools/embed.sh`.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for full terms and
+[SECURITY.md](SECURITY.md) for vulnerability reporting and security boundaries.
