@@ -27,10 +27,13 @@
 
 void mw_net_init(void) {
     signal(SIGPIPE, SIG_IGN);
-    /* Each arena keeps its own free pages: with one thread per tab, few arenas keep RSS bounded. */
-    mallopt(M_ARENA_MAX, 4);
-    mallopt(M_TRIM_THRESHOLD, 256 * 1024);
-    mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+    /* Size malloc arenas to CPU count (capped at 8) so sharded worker lanes never contend on a
+     * shared arena lock, and raise trim/mmap thresholds to avoid kernel mmap_lock mprotect storms. */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int arenas = (ncpu > 0 && ncpu <= 8) ? (int)ncpu : 8;
+    mallopt(M_ARENA_MAX, arenas);
+    mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
+    mallopt(M_MMAP_THRESHOLD, 1024 * 1024);
 }
 
 void mw_trim(void) { malloc_trim(0); }
@@ -378,13 +381,13 @@ __attribute__((constructor)) static void keep_args(int argc, char **argv) {
 /* Restarts this program once, in place, with bounded per-thread tcache.
  *
  * Profiles are pinned to N = ncpu sharded worker lanes, so allocations stay thread-local and
- * Blood's per-thread slab cache does not fragment across threads. Capping glibc's tcache at 2
- * entries per bin eliminates arena-lock contention while keeping idle RSS low. */
+ * Blood's per-thread slab cache does not fragment across threads. A tcache count of 7 (glibc
+ * default) avoids arena-lock futex storms under parallel JS bursts while keeping idle RSS low. */
 void mw_low_memory(void) {
     if (getenv("MARROW_TUNED") != NULL || g_argv == NULL) return;
     const char *old = getenv("GLIBC_TUNABLES");
     char tun[512];
-    int n = snprintf(tun, sizeof tun, "%s%sglibc.malloc.tcache_count=2", old ? old : "", old && *old ? ":" : "");
+    int n = snprintf(tun, sizeof tun, "%s%sglibc.malloc.tcache_count=7", old ? old : "", old && *old ? ":" : "");
     if (n < 0 || (size_t)n >= sizeof tun) return;
     setenv("MARROW_TUNED", "1", 1);
     setenv("GLIBC_TUNABLES", tun, 1);
