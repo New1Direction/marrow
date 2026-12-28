@@ -8,6 +8,8 @@ priv enum Kind {
     /// An HTTP request on the CDP port, before any upgrade.
     Http
     WebSocket
+    /// Loopback Prometheus `/metrics` & `/healthz` HTTP request.
+    Metrics
 }
 
 priv struct Conn {
@@ -41,7 +43,7 @@ const MAX_CONNS: u64 = 4096
 /// A client that stops reading is dropped before its backlog grows past this.
 const MAX_BACKLOG: u64 = 67_108_864
 
-pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, stop: i32) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, stop: i32) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     let hub: view Hub = w.hub
     let cfg: view Config = w.cfg
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => {
@@ -61,10 +63,12 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, stop: i32) needs { marr
         fds.push(cfg.wake)
         fds.push(stop)
         fds.push(cdp)
+        fds.push(metrics_fd)
         events.push(if draining == 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
         events.push(1)
         events.push(1)
         events.push(if cdp >= 0 && draining == 0 { 1 } else { 0 })
+        events.push(if metrics_fd >= 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
         for c in conns {
             fds.push(c.fd)
             events.push((if c.closing || c.out.len() - c.out_at > MAX_BACKLOG { 0 } else { 1 }) | (if c.out_at < c.out.len() { 2 } else { 0 }))
@@ -78,9 +82,11 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, stop: i32) needs { marr
             hub.meta.with_mutex { mut m => m.stopping = true }
         }
         for i in 0..conns.len() {
-            let e: u8 = events[i + 4]
+            let e: u8 = events[i + 5]
             if e & 1 != 0 { conns[i].read(mut read_buf) }
-            if conns[i].inp_at < conns[i].inp.len() && draining == 0 { conns[i].handle(reader, hub, cfg) }
+            if conns[i].inp_at < conns[i].inp.len() && (draining == 0 || conns[i].kind == Kind.Metrics) {
+                conns[i].handle(reader, hub, cfg, draining > 0)
+            }
         }
         let replies: Vec<(u64, str)> = hub.outbox.with_mutex { mut out => std.mem.take(mut out) }
         for r in replies {
@@ -114,7 +120,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, stop: i32) needs { marr
             let _ = try conns.remove(i)
             if cfg.cdp_port != 0 && was_ws { hub.cdp_unregister_conn(gone_id) }
         }
-        for l in [(listener, events[0], Kind.Rpc), (cdp, events[3], Kind.Http)] {
+        for l in [(listener, events[0], Kind.Rpc), (cdp, events[3], Kind.Http), (metrics_fd, events[4], Kind.Metrics)] {
             if l.0 < 0 || l.1 == 0 { continue }
             loop {
                 let fd: i32 = marrow.net.Sys.accept(l.0)
@@ -256,7 +262,7 @@ priv fn find_byte(b: Vec<u8>, from: u64, want: u8) -> Option<u64> {
     .None
 }
 
-priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config, is_draining: bool) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     match c.kind {
         .Rpc => {
             loop {
@@ -303,7 +309,36 @@ priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Conf
             }
             c.frames(reader, hub, cfg)
         },
+        .Metrics => {
+            if c.inp_at > 0 {
+                c.inp.drop_front(c.inp_at)
+                c.inp_at = 0
+            }
+            c.serve_metrics(hub, is_draining)
+        },
     }
+}
+
+priv fn Conn.serve_metrics(mut c: Conn, hub: Hub, is_draining: bool) needs { marrow.net.Sys, marrow.vault.Sys } {
+    let end: u64 = 0
+    for i in 3..std.num.max(c.inp.len(), 3) {
+        if c.inp[i] == 10 && c.inp[i - 1] == 13 && c.inp[i - 2] == 10 && c.inp[i - 3] == 13 && end == 0 {
+            end = i + 1
+        }
+    }
+    if end == 0 {
+        if c.inp.len() > 16384 {
+            c.out.push_str("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            c.closing = true
+            c.inp.clear()
+        }
+        return
+    }
+    let head: str = std.text.from_utf8_lossy(c.inp.view_of()[0..end])
+    let resp: str = handle_metrics_http(head, hub, is_draining)
+    c.out.push_str(resp)
+    c.closing = true
+    c.inp.clear()
 }
 
 /// Encodes a request id exactly as given. Only strings, integers and null are legal.
@@ -334,20 +369,45 @@ priv fn parse_target_id(s: str) -> Option<u64> {
 
 /// Validates one JSON-RPC request. Returns an immediate reply, or routes work to a lane/WAL/fetcher.
 priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, line: Vec<u8>, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
-    let v: std.json.Value = std.json.decode_value_bytes(line, 64) catch { _ => return .Some(error_text("null", Failure { code: -32700, message: "invalid JSON" }, false)) }
-    let id: str = id_text(v.get_view("id")) ?? { return .Some(error_text("null", Failure { code: -32600, message: "invalid request: id must be a string or a number" }, false)) }
-    if text_param(v, "jsonrpc") != "2.0" { return .Some(error_text(id, Failure { code: -32600, message: "invalid request: jsonrpc must be \"2.0\"" }, false)) }
+    let req_start: i64 = if cfg.metrics_port != 0 { marrow.net.Sys.now_ms() } else { 0 }
+    hub.requests_total.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    let v: std.json.Value = std.json.decode_value_bytes(line, 64) catch { _ => {
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.observe_duration(cfg, req_start)
+        return .Some(error_text("null", Failure { code: -32700, message: "invalid JSON" }, false))
+    } }
+    let id: str = id_text(v.get_view("id")) ?? {
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.observe_duration(cfg, req_start)
+        return .Some(error_text("null", Failure { code: -32600, message: "invalid request: id must be a string or a number" }, false))
+    }
+    if text_param(v, "jsonrpc") != "2.0" {
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.observe_duration(cfg, req_start)
+        return .Some(error_text(id, Failure { code: -32600, message: "invalid request: jsonrpc must be \"2.0\"" }, false))
+    }
     let method: str = text_param(v, "method")
     let params: std.json.Value = std.json.Value.Null
     if v.get_view("params") is .Some(p) {
-        if !(p is .Object { .. }) { return .Some(error_text(id, Failure { code: -32602, message: "params must be an object" }, false)) }
+        if !(p is .Object { .. }) {
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.observe_duration(cfg, req_start)
+            return .Some(error_text(id, Failure { code: -32602, message: "params must be an object" }, false))
+        }
         params = p.to_owned()
     }
-    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, id, method, params, mut routes)
+    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, id, method, params, req_start, mut routes)
     match r {
-        .Ok(.Some(text)) => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$text}"),
+        .Ok(.Some(text)) => {
+            hub.observe_duration(cfg, req_start)
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$text}")
+        },
         .Ok(.None) => .None,
-        .Err(e) => .Some(error_text(id, e, false)),
+        .Err(e) => {
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.observe_duration(cfg, req_start)
+            .Some(error_text(id, e, false))
+        },
     }
 }
 
@@ -404,7 +464,7 @@ priv fn checkpoint_meta_json(m: CheckpointMeta) -> str {
 
 priv fn need_profile(p: std.json.Value) -> u64 fails { Failure } { profile_param(p) ?? { fail Failure { code: -32602, message: "profile is required, as a number or \"p<number>\"" } } }
 
-priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } fails { Failure } {
+priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value, req_start: i64, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } fails { Failure } {
     match method {
         "stats" => .Some(hub.stats(cfg)),
         "cancel" => {
@@ -529,7 +589,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 }
             }
             let now: i64 = marrow.net.Sys.unix_ms() / 1000
-            hub.wal.with_mutex { mut w => w.creates.push(CreateReq { conn, id: id.clone(), count, proxies, now }) }
+            hub.wal.with_mutex { mut w => w.creates.push(CreateReq { conn, id: id.clone(), count, proxies, now, started_ms: req_start }) }
             marrow.net.Sys.event_set(cfg.wal_wake)
             .None
         },
@@ -610,13 +670,13 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                 hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
                     conn, id: id.clone(), method: "spec_fetch", profile, params: params.clone(), cdp: false,
-                    idem_key: idem_key.clone(), want_effects,
+                    idem_key: idem_key.clone(), want_effects, started_ms: req_start,
                 }) }
                 marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
                 routes.insert(id.clone(), lane_id.to_i64())
                 return .None
             }
-            queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects)?
+            queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects, req_start)?
             routes.insert(id.clone(), -1)
             .None
         },
@@ -631,7 +691,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => params.clone() }
             let lane_id: u64 = lane_for(profile, cfg.threads)
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.create", profile, params: p_val, cdp: false }) }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.create", profile, params: p_val, cdp: false, started_ms: req_start }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             routes.insert(id.clone(), lane_id.to_i64())
             .None
@@ -697,7 +757,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => params.clone() }
             let lane_id: u64 = lane_for(profile, cfg.threads)
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.restore", profile, params: p_val, cdp: false }) }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.restore", profile, params: p_val, cdp: false, started_ms: req_start }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             .None
         },
@@ -775,14 +835,14 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
                 let lane_id: u64 = lane_for(target_id, cfg.threads)
                 hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.install_from_cp", profile: target_id, params: p_val, cdp: false }) }
+                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.install_from_cp", profile: target_id, params: p_val, cdp: false, started_ms: req_start }) }
                 marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             } else {
                 let p_str: str = "{\"target_id\":$target_id,\"target_name\":${quoted(target_name)},\"source\":${quoted(src_name)},\"speculative\":${if speculative { "true" } else { "false" }},\"net_policy\":${quoted(pol_s)}}"
                 let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
                 let lane_id: u64 = lane_for(src_id, cfg.threads)
                 hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.fork_live", profile: src_id, params: p_val, cdp: false }) }
+                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.fork_live", profile: src_id, params: p_val, cdp: false, started_ms: req_start }) }
                 marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             }
             .None
@@ -807,7 +867,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
             let lane_id: u64 = lane_for(spec_id, cfg.threads)
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.promote_src", profile: spec_id, params: p_val, cdp: false }) }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.promote_src", profile: spec_id, params: p_val, cdp: false, started_ms: req_start }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             .None
         },
@@ -820,7 +880,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
             let lane_id: u64 = lane_for(spec_id, cfg.threads)
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.discard", profile: spec_id, params: p_val, cdp: false }) }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.discard", profile: spec_id, params: p_val, cdp: false, started_ms: req_start }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             routes.insert(id.clone(), lane_id.to_i64())
             .None
@@ -866,13 +926,13 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                     hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                     hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
                         conn, id: id.clone(), method: "spec_fetch", profile, params: params.clone(), cdp: false,
-                        idem_key: idem_key.clone(), want_effects,
+                        idem_key: idem_key.clone(), want_effects, started_ms: req_start,
                     }) }
                     marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
                     routes.insert(id.clone(), lane_id.to_i64())
                     return .None
                 }
-                queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects)?
+                queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects, req_start)?
                 routes.insert(id.clone(), -1)
                 return .None
             }
@@ -890,7 +950,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
                 conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false,
-                idem_key: idem_key.clone(), want_effects,
+                idem_key: idem_key.clone(), want_effects, started_ms: req_start,
             }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             .None
@@ -899,7 +959,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
     }
 }
 
-priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: std.json.Value, idem_key: str, want_effects: bool) needs { marrow.net.Sys } fails { Failure } {
+priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: std.json.Value, idem_key: str, want_effects: bool, req_start: i64) needs { marrow.net.Sys } fails { Failure } {
     let url: str = text_param(p, "url")
     if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
     let method: str = text_param(p, "method")
@@ -916,7 +976,7 @@ priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: 
     let f: Fetch = Fetch {
         conn, id: id.clone(), profile, timeout_ms: timeout.to_i64(), want_body: if p.get_view("body_text") is .Some(b) { b.as_bool() ?? true } else { true },
         req: marrow.net.Request { method: if method.is_empty() { "GET" } else { std.text.ascii_upper_str(method) }, url, headers, body: std.bytes.of_str(body) },
-        idem_key: idem_key.clone(), want_effects,
+        idem_key: idem_key.clone(), want_effects, started_ms: req_start,
     }
     hub.in_flight.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
     hub.fetches.with_mutex { mut box => box.fetches.push(f) }
