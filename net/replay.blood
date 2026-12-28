@@ -1,0 +1,567 @@
+/// Deterministic offline HTTP & clock/PRNG execution tape (`--record` & `--replay`).
+///
+/// Format: newline-delimited JSON (`mode 0600`), one typed record per line:
+///   - `{"kind":"header","version":1,"seed":...,"base_unix_ms":...,"base_mono_ms":...}`
+///   - `{"kind":"http","seq":...,"method":...,"url":...,"req_body_sha256":...,"status":...,"final_url":...,"http2":...,"headers":[[k,v],...],"body_b64":...}`
+///   - `{"kind":"clock","seed":...,"base_unix_ms":...,"base_mono_ms":...,"now_calls":...,"rng_calls":...}`
+///   - `{"kind":"cmd","seq":...,"line":...}`
+///   - `{"kind":"digest","sha256":...,"lines":...}`
+///
+/// Security invariants:
+///   - Tape files are created with `O_NOFOLLOW` and `0600` permissions.
+///   - `Authorization`, `Proxy-Authorization`, and `Cookie` headers are never written to the tape.
+///   - Non-empty `Set-Cookie` values are irreversibly replaced with a deterministic SHA-256 replay
+///     token (`rpl_<16hex>`) while preserving cookie names and attributes for faithful offline replay.
+///   - In replay mode (`det_mode == 2`), `Client.send` intercepts all HTTP requests before DNS/TCP,
+///     `mw_dial`/`mw_resolve` fail closed in C11, and any unrecorded request fails deterministically.
+namespace marrow.net
+
+pub struct TapeHeader {
+    pub version: u64
+    pub seed: u64
+    pub base_unix_ms: i64
+    pub base_mono_ms: i64
+    pub fixtures: u64
+    pub output_sha256: str
+}
+
+/// Escapes a UTF-8 string as a JSON string literal.
+pub fn replay_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch != '"' && ch != '\\' && ch >= 0x20 { continue }
+        if i > from { out.push(s[from..i]) }
+        match ch {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            8 => out.push("\\b"),
+            12 => out.push("\\f"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            _ => {
+                let hex: Vec<u8> = []
+                hex.push_str("\\u00")
+                hex.push_hex(ch.to_u64(), 2, .Lower)
+                out.push(std.text.from_utf8_lossy(hex))
+            },
+        }
+        from = i + 1
+    }
+    if from < b.len() { out.push(s[from..]) }
+    out.push("\"")
+}
+
+/// Computes lowercase hex SHA-256 over `data`.
+pub fn sha256_hex(data: [u8]) -> str needs { Sys } {
+    let raw: Vec<u8> = Vec.filled(32, 0)
+    Sys.sha256(data, mut raw)
+    let hex: Vec<u8> = Vec.with_capacity(64)
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+/// Strict RFC 4648 base64 decoder.
+pub fn base64_decode(raw: str) -> Option<Vec<u8>> {
+    let b: [u8] = raw
+    let out: Vec<u8> = Vec.with_capacity((b.len() / 4) * 3)
+    let quad: Vec<u32> = Vec.with_capacity(4)
+    let pad: u32 = 0
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '\r' || c == '\n' || c == ' ' || c == '\t' { continue }
+        if c == '=' {
+            pad += 1
+            quad.push(0)
+        } else {
+            if pad > 0 { return .None }
+            let v: i32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_i32() }
+                else if c >= 'a' && c <= 'z' { (c - 'a' + 26).to_i32() }
+                else if c >= '0' && c <= '9' { (c - '0' + 52).to_i32() }
+                else if c == '+' { 62 }
+                else if c == '/' { 63 }
+                else { return .None }
+            quad.push(v.to_u32())
+        }
+        if quad.len() == 4 {
+            if pad > 2 { return .None }
+            let n: u32 = (quad[0] << 18) | (quad[1] << 12) | (quad[2] << 6) | quad[3]
+            out.push(((n >> 16) & 255).to_u8())
+            if pad < 2 { out.push(((n >> 8) & 255).to_u8()) }
+            if pad == 0 { out.push((n & 255).to_u8()) }
+            quad.clear()
+        }
+    }
+    if !quad.is_empty() { return .None }
+    .Some(out)
+}
+
+/// Scrubs a `Set-Cookie` header value by hashing any non-empty cookie value into a deterministic
+/// replay token (`rpl_<16hex>`), keeping cookie name and attributes intact.
+pub fn scrub_set_cookie(raw: str, seed: u64) -> str needs { Sys } {
+    let clean: str = raw.replace("\r", "").replace("\n", "")
+    let semi: u64 = clean.find(";") ?? clean.len()
+    let pair: str = clean[0..semi].clone()
+    let rest: str = if semi < clean.len() { clean[semi..].clone() } else { "" }
+    let eq: u64 = pair.find("=") ?? { return "" }
+    let name: str = pair[0..eq].trim().clone()
+    let val: str = pair[eq + 1..].trim().clone()
+    if name.is_empty() { return "" }
+    if val.is_empty() { return "$name=$rest" }
+    let digest: str = sha256_hex(std.bytes.of_str("marrow-replay-cookie:$seed:$name=$val"))
+    "$name=rpl_${digest[0..16]}$rest"
+}
+
+/// Scrubs response headers before recording them into a tape.
+pub fn scrub_response_headers(headers: Vec<(str, str)>, seed: u64) -> Vec<(str, str)> needs { Sys } {
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "authorization" || low == "proxy-authorization" || low == "cookie" { continue }
+        if low == "set-cookie" {
+            let s: str = scrub_set_cookie(h.1, seed)
+            if !s.is_empty() { out.push((low, s)) }
+            continue
+        }
+        out.push((low, h.1.clone()))
+    }
+    out
+}
+
+/// Arms deterministic record mode with the given seed and starting wall-clock timestamp.
+pub fn replay_begin_record(seed: u64, base_unix_ms: i64) needs { Sys } {
+    Sys.tape_rec_clear()
+    Sys.tape_rpl_clear()
+    Sys.det_configure(1, seed, base_unix_ms, 1_000_000)
+}
+
+/// Records one completed HTTP response into the thread-safe record buffer (sanitized).
+pub fn replay_record_http(method: str, url: str, req_body_sha256: str, resp: Response) needs { Sys } {
+    let seed: u64 = Sys.det_seed()
+    let seq: u64 = Sys.tape_rec_count() + 1
+    let scrubbed: Vec<(str, str)> = scrub_response_headers(resp.headers, seed)
+    let out: str = "{\"kind\":\"http\",\"seq\":$seq,\"method\":"
+    replay_json_str(mut out, method)
+    out.push(",\"url\":")
+    replay_json_str(mut out, url)
+    out.push(",\"req_body_sha256\":")
+    replay_json_str(mut out, req_body_sha256)
+    out.push(",\"status\":${resp.status},\"final_url\":")
+    replay_json_str(mut out, resp.url)
+    out.push(",\"http2\":${if resp.http2 { "true" } else { "false" }},\"headers\":[")
+    for i in 0..scrubbed.len() {
+        if i > 0 { out.push(",") }
+        out.push("[")
+        replay_json_str(mut out, scrubbed[i].0)
+        out.push(",")
+        replay_json_str(mut out, scrubbed[i].1)
+        out.push("]")
+    }
+    out.push("],\"body_b64\":")
+    replay_json_str(mut out, base64(resp.body))
+    out.push("}")
+    let _ = Sys.tape_rec_push(std.bytes.of_str(out))
+}
+
+priv fn write_all_fd(fd: i32, data: [u8]) needs { Sys } fails { NetError } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = Sys.fd_write(fd, data[at..])
+        if n > 0 {
+            at += n.to_u64()
+            continue
+        }
+        if n == -4 { continue }
+        fail .Protocol("failed writing tape file")
+    }
+}
+
+priv fn read_all_file(path: str) -> str needs { Sys } fails { NetError } {
+    let fd: i32 = Sys.open_read(std.bytes.of_str(path))
+    if fd < 0 { fail .Protocol("cannot open tape file: $path") }
+    let out: Vec<u8> = Vec.with_capacity(8192)
+    let buf: Vec<u8> = Vec.filled(16384, 0)
+    loop {
+        let n: i64 = Sys.fd_read(fd, mut buf)
+        if n > 0 {
+            out.push_bytes(buf.view_of()[0..n.to_u64()])
+            continue
+        }
+        if n == 0 { break }
+        if n == -4 { continue }
+        Sys.close(fd)
+        fail .Protocol("failed reading tape file: $path")
+    }
+    Sys.close(fd)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Scrubs sensitive request headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`)
+/// from a recorded batch command JSON line so plaintext secrets never touch the tape file.
+pub fn scrub_cmd_line(raw: str) -> str {
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(raw), 128) catch { _ => return raw.clone() }
+    if !(v is .Object { .. }) { return raw.clone() }
+    let has_secret_hdr: bool = false
+    if v.get_view("params") is .Some(p) {
+        if p.get_view("headers") is .Some(h) {
+            if h is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let low: str = marrow.vault.ascii_lower(keys[i])
+                    if low == "authorization" || low == "proxy-authorization" || low == "cookie" || low == "set-cookie" {
+                        has_secret_hdr = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !has_secret_hdr { return raw.clone() }
+    scrub_json_val(v, false)
+}
+
+priv fn scrub_json_val(v: view std.json.Value, in_headers: bool) -> str {
+    if v is .Object { keys, .. } {
+        let out: str = "{"
+        let first: bool = true
+        for i in 0..keys.len() {
+            let k: view str = keys[i]
+            let .Some(child) = v.get_view(k) else { continue }
+            if !first { out.push(",") }
+            first = false
+            replay_json_str(mut out, k)
+            out.push(":")
+            let low: str = marrow.vault.ascii_lower(k)
+            if in_headers && (low == "authorization" || low == "proxy-authorization" || low == "cookie" || low == "set-cookie") {
+                out.push("\"[redacted]\"")
+            } else {
+                out.push(scrub_json_val(child, low == "headers"))
+            }
+        }
+        out.push("}")
+        return out
+    }
+    v.encode()
+}
+
+/// Writes the recorded tape atomically with mode `0600` (`O_NOFOLLOW`) and disarms record mode.
+pub fn replay_finish_record(path: str, commands: Vec<str>, output_sha256: str, output_lines: u64) -> u64 needs { Sys } fails { NetError } {
+    let seed: u64 = Sys.det_seed()
+    let base_unix: i64 = Sys.det_base_unix_ms()
+    let base_mono: i64 = Sys.det_base_mono_ms()
+    let now_calls: u64 = Sys.det_now_calls()
+    let rng_calls: u64 = Sys.det_rng_calls()
+    let count: u64 = Sys.tape_rec_count()
+
+    let fd: i32 = Sys.open_write_private(std.bytes.of_str(path), 0)
+    if fd < 0 { fail .Protocol("cannot create tape file: $path") }
+    let res: Result<(), NetError> = try {
+        let hdr: str = "{\"kind\":\"header\",\"version\":1,\"seed\":$seed,\"base_unix_ms\":$base_unix,\"base_mono_ms\":$base_mono}\n"
+        write_all_fd(fd, std.bytes.of_str(hdr))?
+        for i in 0..count {
+            let n: u64 = Sys.tape_rec_len(i)
+            if n == 0 { continue }
+            let buf: Vec<u8> = Vec.filled(n, 0)
+            let got: u64 = Sys.tape_rec_copy(i, mut buf)
+            write_all_fd(fd, buf.view_of()[0..got])?
+            write_all_fd(fd, [10])?
+        }
+        let clk: str = "{\"kind\":\"clock\",\"seed\":$seed,\"base_unix_ms\":$base_unix,\"base_mono_ms\":$base_mono,\"now_calls\":$now_calls,\"rng_calls\":$rng_calls}\n"
+        write_all_fd(fd, std.bytes.of_str(clk))?
+        for i in 0..commands.len() {
+            let clean_cmd: str = scrub_cmd_line(commands[i])
+            let row: str = "{\"kind\":\"cmd\",\"seq\":${i + 1},\"line\":"
+            replay_json_str(mut row, clean_cmd)
+            row.push("}\n")
+            write_all_fd(fd, std.bytes.of_str(row))?
+        }
+        if !output_sha256.is_empty() {
+            let dig: str = "{\"kind\":\"digest\",\"sha256\":"
+            replay_json_str(mut dig, output_sha256)
+            dig.push(",\"lines\":$output_lines}\n")
+            write_all_fd(fd, std.bytes.of_str(dig))?
+        }
+    }
+    Sys.close(fd)
+    Sys.tape_rec_clear()
+    Sys.det_configure(0, 0, 0, 0)
+    match res {
+        .Ok(()) => count,
+        .Err(e) => fail e,
+    }
+}
+
+/// Appends command log lines and verified SHA-256 output digest to an existing `0600` tape file.
+pub fn replay_append_batch_meta(path: str, commands: Vec<str>, output_sha256: str, output_lines: u64) needs { Sys } fails { NetError } {
+    let fd: i32 = Sys.open_write_private(std.bytes.of_str(path), 1)
+    if fd < 0 { fail .Protocol("cannot append to tape file: $path") }
+    let res: Result<(), NetError> = try {
+        for i in 0..commands.len() {
+            let clean_cmd: str = scrub_cmd_line(commands[i])
+            let row: str = "{\"kind\":\"cmd\",\"seq\":${i + 1},\"line\":"
+            replay_json_str(mut row, clean_cmd)
+            row.push("}\n")
+            write_all_fd(fd, std.bytes.of_str(row))?
+        }
+        if !output_sha256.is_empty() {
+            let dig: str = "{\"kind\":\"digest\",\"sha256\":"
+            replay_json_str(mut dig, output_sha256)
+            dig.push(",\"lines\":$output_lines}\n")
+            write_all_fd(fd, std.bytes.of_str(dig))?
+        }
+    }
+    Sys.close(fd)
+    match res { .Ok(()) => {}, .Err(e) => fail e }
+}
+
+priv fn json_str_field(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn json_u64_field(v: std.json.Value, name: str) -> Option<u64> {
+    if v.get_view(name) is .Some(x) { x.as_u64() } else { .None }
+}
+
+priv fn json_i64_field(v: std.json.Value, name: str) -> Option<i64> {
+    if v.get_view(name) is .Some(x) { x.as_i64() } else { .None }
+}
+
+/// Loads `path`, validates every JSONL tape line, installs all HTTP fixtures into the thread-safe
+/// offline replay store, and arms deterministic offline replay mode (`det_mode = 2`).
+pub fn replay_load_and_arm(path: str) -> TapeHeader needs { Sys } fails { NetError } {
+    let text: str = read_all_file(path)?
+    let has_hdr: bool = false
+    let version: u64 = 0
+    let seed: u64 = 0
+    let base_unix: i64 = 0
+    let base_mono: i64 = 1_000_000
+    let output_sha: str = ""
+    let staged: Vec<(str, str, str)> = []
+    let line_no: u64 = 0
+
+    for raw_line in text.lines() {
+        line_no += 1
+        let line: str = raw_line.trim().clone()
+        if line.is_empty() { continue }
+        let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 64) catch { _ => fail .Protocol("invalid JSON on tape line $line_no") }
+        let kind: str = json_str_field(v, "kind")
+        match kind {
+            "header" => {
+                version = json_u64_field(v, "version") ?? 0
+                if version != 1 { fail .Protocol("unsupported tape version: $version") }
+                seed = json_u64_field(v, "seed") ?? 0
+                base_unix = json_i64_field(v, "base_unix_ms") ?? 1_700_000_000_000
+                base_mono = json_i64_field(v, "base_mono_ms") ?? 1_000_000
+                has_hdr = true
+            },
+            "http" => {
+                let method: str = json_str_field(v, "method")
+                let url: str = json_str_field(v, "url")
+                if method.is_empty() || url.is_empty() { fail .Protocol("tape line $line_no missing method or url") }
+                let body_sha: str = json_str_field(v, "req_body_sha256")
+                let k2: str = "$method $url"
+                let k1: str = if body_sha.is_empty() { k2.clone() } else { "$k2 #$body_sha" }
+                staged.push((k1, k2, line))
+            },
+            "clock" | "cmd" => {},
+            "digest" => {
+                output_sha = json_str_field(v, "sha256")
+            },
+            _ => fail .Protocol("unknown tape record kind '$kind' on line $line_no"),
+        }
+    }
+    if !has_hdr { fail .Protocol("tape file missing header record: $path") }
+    Sys.tape_rpl_clear()
+    for item in staged {
+        if Sys.tape_rpl_add(std.bytes.of_str(item.0), std.bytes.of_str(item.1), std.bytes.of_str(item.2)) != 0 {
+            Sys.tape_rpl_clear()
+            fail .Protocol("out of memory loading tape")
+        }
+    }
+    Sys.det_configure(2, seed, base_unix, base_mono)
+    TapeHeader {
+        version, seed, base_unix_ms: base_unix, base_mono_ms: base_mono,
+        fixtures: staged.len(), output_sha256: output_sha,
+    }
+}
+
+/// Disarms record/replay mode and clears in-memory fixture tables.
+pub fn replay_disarm() needs { Sys } {
+    Sys.det_configure(0, 0, 0, 0)
+    Sys.tape_rec_clear()
+    Sys.tape_rpl_clear()
+}
+
+/// Extracts recorded `"kind":"cmd"` command lines from a tape file.
+pub fn replay_tape_commands(path: str) -> Vec<str> needs { Sys } fails { NetError } {
+    let text: str = read_all_file(path)?
+    let cmds: Vec<str> = []
+    for raw_line in text.lines() {
+        let line: str = raw_line.trim().clone()
+        if line.is_empty() { continue }
+        let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 64) catch { _ => continue }
+        if json_str_field(v, "kind") == "cmd" {
+            let cmd_line: str = json_str_field(v, "line")
+            if !cmd_line.is_empty() { cmds.push(cmd_line) }
+        }
+    }
+    cmds
+}
+
+/// Serves one HTTP request from the offline replay tape. Fails closed on any unrecorded request.
+pub fn replay_lookup(req: Request) -> Result<Response, NetError> needs { Sys } {
+    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+        return .Err(.BadUrl)
+    }
+    let body_sha: str = if req.body.is_empty() { "" } else { sha256_hex(req.body) }
+    let k2: str = "${req.method} ${req.url}"
+    let k1: str = if body_sha.is_empty() { k2.clone() } else { "$k2 #$body_sha" }
+    let hit: i64 = Sys.tape_rpl_match(std.bytes.of_str(k1), std.bytes.of_str(k2))
+    if hit < 0 {
+        return .Err(.Protocol("replay: unrecorded request ${req.method} ${req.url}"))
+    }
+    let idx: u64 = hit.to_u64()
+    let n: u64 = Sys.tape_rpl_len(idx)
+    if n == 0 {
+        return .Err(.Protocol("replay: empty fixture payload"))
+    }
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let got: u64 = Sys.tape_rpl_copy(idx, mut buf)
+    let v: std.json.Value = std.json.decode_value_bytes(buf.view_of()[0..got], 64) catch { _ => {
+        return .Err(.Protocol("replay: corrupt fixture JSON"))
+    } }
+    let status: u32 = (json_u64_field(v, "status") ?? 200).to_u32()
+    let final_url: str = json_str_field(v, "final_url")
+    if final_url.is_empty() { final_url = req.url.clone() }
+    let http2: bool = if v.get_view("http2") is .Some(h) { h.as_bool() ?? false } else { false }
+    let headers: Vec<(str, str)> = []
+    if v.get_view("headers") is .Some(hl) {
+        let i: u64 = 0
+        while hl.at_view(i) is .Some(pair) {
+            i += 1
+            let k: str = if pair.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+            let val: str = if pair.at_view(1) is .Some(x) { x.as_str() ?? "" } else { "" }
+            if !k.is_empty() { headers.push((k, val)) }
+        }
+    }
+    let body_b64: str = json_str_field(v, "body_b64")
+    let body: Vec<u8> = if body_b64.is_empty() { [] } else {
+        let .Some(dec) = base64_decode(body_b64) else {
+            return .Err(.Protocol("replay: corrupt base64 body"))
+        }
+        dec
+    }
+    .Ok(Response { status, headers, body, url: final_url, http2 })
+}
+
+// ---- Unit Tests ----
+
+test "replay scrubs Set-Cookie, Authorization and Cookie deterministically without leaking secrets" {
+    provide { Sys } {
+        let hdrs: Vec<(str, str)> = [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Set-Cookie", "sid=super_secret_token_999; Path=/; HttpOnly; SameSite=Lax"),
+            ("Set-Cookie", "csrf=; Max-Age=0; Path=/"),
+            ("Authorization", "Bearer top_secret_jwt"),
+            ("Cookie", "sid=super_secret_token_999"),
+            ("X-Trace", "ok"),
+        ]
+        let s1: Vec<(str, str)> = scrub_response_headers(hdrs, 42)
+        let s2: Vec<(str, str)> = scrub_response_headers(hdrs, 42)
+        assert s1.len() == 4
+        assert s1[0].0 == "content-type" && s1[0].1 == "text/html; charset=utf-8"
+        assert s1[1].0 == "set-cookie" && s1[1].1 == s2[1].1
+        assert s1[1].1.starts_with("sid=rpl_") && s1[1].1.contains("; Path=/; HttpOnly; SameSite=Lax")
+        assert !s1[1].1.contains("super_secret_token_999")
+        assert s1[2].0 == "set-cookie" && s1[2].1 == "csrf=; Max-Age=0; Path=/"
+        assert s1[3].0 == "x-trace" && s1[3].1 == "ok"
+        let cmd: str = "{\"id\":\"r5\",\"method\":\"fetch\",\"params\":{\"profile\":\"p1\",\"url\":\"http://a.test/\",\"headers\":{\"Authorization\":\"Bearer secret_999\",\"X-Ok\":\"1\",\"Cookie\":\"sid=abc\"}}}"
+        let cleaned: str = scrub_cmd_line(cmd)
+        assert !cleaned.contains("secret_999") && !cleaned.contains("sid=abc")
+        assert cleaned.contains("[redacted]") && cleaned.contains("\"X-Ok\":\"1\"")
+    }
+}
+
+test "replay base64 decode round-trips binary data and rejects malformed input" {
+    let raw: Vec<u8> = [0, 1, 2, 127, 128, 254, 255, 65, 66, 67]
+    let enc: str = base64(raw)
+    assert base64_decode(enc) == .Some(raw)
+    assert base64_decode("") == .Some([])
+    assert base64_decode("!!!bad!!!") == .None
+    assert base64_decode("Zg=") == .None
+}
+
+test "replay tape record, save 0600, offline FIFO replay, fail-closed unrecorded and deterministic clock/PRNG" {
+    provide { std.sys.Host, Sys, marrow.vault.Sys } {
+        let path: str = "/tmp/marrow-unit-replay-tape.jsonl"
+        defer { std.sys.Fs.remove(path) catch { _ => {} } }
+        replay_begin_record(1337, 1_700_000_000_000)
+        Sys.det_bind(1)
+        let u0: i64 = Sys.det_unix_ms()
+        let m0: i64 = Sys.det_now_ms()
+        let r1: u64 = Sys.det_random_u64()
+        let r2: u64 = Sys.det_random_u64()
+        Sys.det_advance(m0 + 50)
+        assert Sys.det_unix_ms() == u0 + 50
+        assert Sys.det_now_ms() == m0 + 50
+
+        let resp1: Response = Response {
+            status: 200,
+            headers: [("content-type", "text/plain"), ("set-cookie", "sid=my_secret_cookie; Path=/; HttpOnly")],
+            body: std.bytes.of_str("first-body"),
+            url: "http://127.0.0.1:9999/item",
+            http2: false,
+        }
+        let resp2: Response = Response {
+            status: 200,
+            headers: [("content-type", "text/plain")],
+            body: std.bytes.of_str("second-body"),
+            url: "http://127.0.0.1:9999/item",
+            http2: false,
+        }
+        replay_record_http("GET", "http://127.0.0.1:9999/item", "", resp1)
+        replay_record_http("GET", "http://127.0.0.1:9999/item", "", resp2)
+        let saved: u64 = replay_finish_record(path, ["{\"id\":1,\"method\":\"stats\"}"], "deadbeef", 1)?
+        assert saved == 2
+        assert marrow.vault.Sys.file_mode(std.bytes.of_str(path)) == 0o600
+        let raw_tape: str = read_all_file(path)?
+        assert !raw_tape.contains("my_secret_cookie")
+        assert raw_tape.contains("sid=rpl_")
+
+        // Arm offline replay and verify deterministic clock, PRNG, FIFO order, fail-closed unrecorded, and C11 dial block.
+        let hdr: TapeHeader = replay_load_and_arm(path)?
+        assert hdr.seed == 1337 && hdr.fixtures == 2 && hdr.output_sha256 == "deadbeef"
+        Sys.det_bind(1)
+        assert Sys.det_unix_ms() == u0
+        assert Sys.det_now_ms() == m0
+        assert Sys.det_random_u64() == r1
+        assert Sys.det_random_u64() == r2
+        // C11 defense-in-depth blocks direct TCP dial and DNS resolve in replay mode!
+        assert Sys.dial(std.bytes.of_str("127.0.0.1"), 80) < 0
+        let dns_out: Vec<u8> = Vec.filled(64, 0)
+        assert Sys.resolve(std.bytes.of_str("localhost"), mut dns_out) < 0
+
+        let c: Client = Client.new()
+        let q: Request = Request { method: "GET", url: "http://127.0.0.1:9999/item", headers: [], body: [] }
+        let id1: u64 = c.send(q.clone(), .None, 5000)?
+        assert c.ready().contains(id1)
+        let got1: Response = c.take(id1)?
+        assert std.text.from_utf8_lossy(got1.body) == "first-body"
+
+        let id2: u64 = c.send(q.clone(), .None, 5000)?
+        let got2: Response = c.take(id2)?
+        assert std.text.from_utf8_lossy(got2.body) == "second-body"
+
+        // Third request to same URL (exhausted) and any unrecorded URL fail closed deterministically.
+        let id3: u64 = c.send(q.clone(), .None, 5000)?
+        assert (try c.take(id3)).is_err()
+        let id4: u64 = c.send(Request { method: "GET", url: "http://127.0.0.1:9999/unrecorded", headers: [], body: [] }, .None, 5000)?
+        assert (try c.take(id4)).is_err()
+
+        c.close()
+        replay_disarm()
+        assert Sys.det_mode() == 0
+    }
+}

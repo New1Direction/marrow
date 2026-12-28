@@ -1,0 +1,1174 @@
+/// `marrow batch` / `marrow jsonl`: high-throughput streaming JSONL batch executor with
+/// single-socket pipelining, bounded O(N) backpressure, dependency skipping, real cancellation,
+/// graceful signal drain, and deterministic offline `--record` / `--replay`.
+namespace marrow.cli
+
+const BATCH_USAGE: str = """
+    usage: marrow [--socket PATH] batch [OPTIONS]
+           marrow [--socket PATH] jsonl [OPTIONS]
+
+      --input, -I FILE       Read JSONL commands from FILE (default: stdin)
+      --output, -o FILE      Write JSONL results to FILE (default: stdout, mode 0600)
+      --max-inflight N       Max concurrent in-flight requests, 1..1024 (default: 32)
+      --ordered              Emit results in strict input sequence order
+      --stop-on-error        Cancel queued/in-flight work on first error or timeout
+      --timeout-ms MS        Default per-request timeout in milliseconds
+      --record TAPE.jsonl    Record sanitized deterministic execution tape (mode 0600)
+      --replay TAPE.jsonl    Replay deterministically offline from TAPE.jsonl (zero network)
+      --replay-seed N        Explicit PRNG seed for --record (or set MARROW_REPLAY_SEED)
+    """
+
+const DEFAULT_MAX_INFLIGHT: u64 = 32
+const MAX_ALLOWED_INFLIGHT: u64 = 1024
+/// Pause reading stdin and dispatching new work once buffered stdout exceeds 256 KiB.
+const OUT_HIGH_WATER: u64 = 262_144
+const MAX_INPUT_LINE: u64 = 8_388_608
+const MAX_COMPLETED_RING: u64 = 16_384
+
+const ST_OK: u8 = 1
+const ST_ERROR: u8 = 2
+const ST_CANCELLED: u8 = 3
+const ST_SKIPPED: u8 = 4
+
+priv struct BatchOpts {
+    input_path: str
+    output_path: str
+    max_inflight: u64
+    ordered: bool
+    stop_on_error: bool
+    default_timeout_ms: u64
+    record_path: str
+    replay_path: str
+    replay_seed: u64
+    has_seed: bool
+    help: bool
+}
+
+priv struct PendingCmd {
+    seq: u64
+    id_raw: str
+    id_norm: str
+    method: str
+    params_json: str
+    timeout_ms: u64
+    deps: Vec<str>
+    raw_line: str
+}
+
+priv struct InflightCmd {
+    seq: u64
+    id_raw: str
+    id_norm: str
+    started_ms: i64
+    deadline_ms: i64
+    cancel_sent: bool
+    cancel_reason: str
+}
+
+priv enum ParsedLine {
+    Cmd(PendingCmd)
+    CancelId(str)
+    CancelAll
+    Bad(str, str)
+}
+
+priv struct BatchState {
+    sock_fd: i32
+    in_fd: i32
+    in_owned: bool
+    in_open: bool
+    in_eof_checked_tape: bool
+    out_fd: i32
+    out_owned: bool
+    out_orig_fl: i32
+    in_orig_fl: i32
+    stop_fd: i32
+
+    in_buf: Vec<u8>
+    in_at: u64
+    sock_inp: Vec<u8>
+    sock_inp_at: u64
+    sock_out: Vec<u8>
+    sock_out_at: u64
+    out_buf: Vec<u8>
+    out_at: u64
+    read_buf: Vec<u8>
+
+    inflight: Map<u64, InflightCmd>
+    by_id_norm: Map<str, u64>
+    ctrl_inflight: Set<u64>
+    ready_queue: std.VecDeque<PendingCmd>
+    waiting_deps: Vec<PendingCmd>
+    ordered_buf: Map<u64, str>
+    ordered_bytes: u64
+    next_emit_seq: u64
+
+    completed: Map<str, u8>
+    completed_ring: std.VecDeque<str>
+
+    max_inflight: u64
+    ordered: bool
+    stop_on_error: bool
+    default_timeout_ms: u64
+    det_elapsed: bool
+    record_mode: bool
+    replay_path: str
+    use_tape_cmds_on_empty: bool
+
+    halting: bool
+    halt_reason: str
+    halt_started_ms: i64
+    next_seq: u64
+    next_did: u64
+    total_lines_seen: u64
+
+    sha_ctx: u64
+    out_lines: u64
+    recorded_cmds: Vec<str>
+    out_broken: bool
+}
+
+priv fn parse_opts(args: Vec<str>) -> BatchOpts needs { std.sys.Env } fails { Fault } {
+    let o: BatchOpts = BatchOpts {
+        input_path: "", output_path: "", max_inflight: DEFAULT_MAX_INFLIGHT,
+        ordered: false, stop_on_error: false, default_timeout_ms: 0,
+        record_path: "", replay_path: "", replay_seed: 0, has_seed: false, help: false,
+    }
+    let env_seed: str = std.sys.Env.var("MARROW_REPLAY_SEED") ?? ""
+    if !env_seed.is_empty() {
+        o.replay_seed = std.num.parse_u64(env_seed) catch { _ => fail Fault { code: 2, message: "MARROW_REPLAY_SEED must be an unsigned integer" } }
+        o.has_seed = true
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        match a {
+            "--help" | "-h" => {
+                o.help = true
+                return o
+            },
+            "--ordered" => {
+                o.ordered = true
+                i += 1
+            },
+            "--stop-on-error" => {
+                o.stop_on_error = true
+                i += 1
+            },
+            "--input" | "-I" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "$a needs a file path" } }
+                o.input_path = args[i + 1].clone()
+                i += 2
+            },
+            "--output" | "-o" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "$a needs a file path" } }
+                o.output_path = args[i + 1].clone()
+                i += 2
+            },
+            "--max-inflight" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "--max-inflight needs a number (1..1024)" } }
+                let n: u64 = std.num.parse_u64(args[i + 1]) catch { _ => fail Fault { code: 2, message: "--max-inflight must be a whole number (1..1024)" } }
+                if n < 1 || n > MAX_ALLOWED_INFLIGHT { fail Fault { code: 2, message: "--max-inflight must be between 1 and $MAX_ALLOWED_INFLIGHT" } }
+                o.max_inflight = n
+                i += 2
+            },
+            "--timeout-ms" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "--timeout-ms needs a whole number" } }
+                o.default_timeout_ms = std.num.parse_u64(args[i + 1]) catch { _ => fail Fault { code: 2, message: "--timeout-ms must be a whole number" } }
+                i += 2
+            },
+            "--record" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "--record needs a tape path" } }
+                o.record_path = args[i + 1].clone()
+                i += 2
+            },
+            "--replay" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "--replay needs a tape path" } }
+                o.replay_path = args[i + 1].clone()
+                i += 2
+            },
+            "--replay-seed" => {
+                if i + 1 >= args.len() { fail Fault { code: 2, message: "--replay-seed needs an unsigned integer" } }
+                o.replay_seed = std.num.parse_u64(args[i + 1]) catch { _ => fail Fault { code: 2, message: "--replay-seed must be an unsigned integer" } }
+                o.has_seed = true
+                i += 2
+            },
+            _ => fail Fault { code: 2, message: "unknown batch option: $a (see marrow batch --help)" },
+        }
+    }
+    if !o.record_path.is_empty() && !o.replay_path.is_empty() {
+        fail Fault { code: 2, message: "--record and --replay cannot both be set" }
+    }
+    o
+}
+
+priv fn abs_path(p: str) -> str needs { marrow.daemon.HeavySys } {
+    if p.is_empty() || p.starts_with("/") { return p.clone() }
+    let cwd: str = marrow.daemon.cwd_path()
+    if cwd.is_empty() { p.clone() } else { "$cwd/$p" }
+}
+
+priv fn norm_id_val(v: view std.json.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Number(_) => .Some(v.encode()),
+        _ => .None,
+    }
+}
+
+priv fn parse_input_line(seq: u64, raw: str, default_timeout_ms: u64) -> ParsedLine {
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(raw), 128) catch { _ => {
+        return .Bad("null", "invalid JSON on line $seq")
+    } }
+    if !(v is .Object { .. }) {
+        return .Bad("null", "JSONL line $seq must be a JSON object")
+    }
+    if v.get_view("cancel_all") is .Some(ca) {
+        if ca.as_bool() == .Some(true) { return .CancelAll }
+    }
+    if v.get_view("cancel") is .Some(cv) {
+        let .Some(target) = norm_id_val(cv) else {
+            return .Bad("null", "cancel target must be a string or number")
+        }
+        return .CancelId(target)
+    }
+    let id_raw: str = "$seq"
+    let id_norm: str = "$seq"
+    if v.get_view("id") is .Some(iv) {
+        match iv {
+            .Str(s) => {
+                id_raw = iv.encode()
+                id_norm = s.clone()
+            },
+            .Number(_) => {
+                let enc: str = iv.encode()
+                id_raw = enc.clone()
+                id_norm = enc
+            },
+            .Null => {
+                id_raw = "null"
+                id_norm = ""
+            },
+            _ => return .Bad("null", "id must be a string, number, or null"),
+        }
+    }
+    let method: str = if v.get_view("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    if method.is_empty() {
+        return .Bad(id_raw, "command missing required string field 'method'")
+    }
+    let params_json: str = "{}"
+    if v.get_view("params") is .Some(pv) {
+        if pv is .Object { .. } {
+            params_json = pv.encode()
+        } else if !(pv is .Null) {
+            return .Bad(id_raw, "params must be a JSON object")
+        }
+    }
+    let timeout_ms: u64 = default_timeout_ms
+    if v.get_view("timeout_ms") is .Some(tv) {
+        let .Some(ms) = tv.as_u64() else {
+            return .Bad(id_raw, "timeout_ms must be a non-negative integer")
+        }
+        timeout_ms = ms
+    }
+    let deps: Vec<str> = []
+    if v.get_view("depends_on") is .Some(dv) {
+        if norm_id_val(dv) is .Some(one) {
+            if !one.is_empty() { deps.push(one) }
+        } else if dv is .Null {
+        } else if dv is .Object { .. } || dv.as_bool().is_some() {
+            return .Bad(id_raw, "depends_on must be an array of ids")
+        } else {
+            let i: u64 = 0
+            while dv.at_view(i) is .Some(elem) {
+                i += 1
+                let .Some(d) = norm_id_val(elem) else {
+                    return .Bad(id_raw, "depends_on entries must be strings or numbers")
+                }
+                if !d.is_empty() { deps.push(d) }
+            }
+        }
+    }
+    .Cmd(PendingCmd { seq, id_raw, id_norm, method, params_json, timeout_ms, deps, raw_line: raw.clone() })
+}
+
+priv fn format_ok_line(id_raw: str, seq: u64, elapsed_ms: i64, result_json: str) -> str {
+    "{\"id\":$id_raw,\"seq\":$seq,\"ok\":true,\"status\":\"ok\",\"elapsed_ms\":$elapsed_ms,\"result\":$result_json}"
+}
+
+priv fn format_err_line(id_raw: str, seq: u64, status: str, elapsed_ms: i64, code: i64, message: str, data_json: str) -> str {
+    let out: str = "{\"id\":$id_raw,\"seq\":$seq,\"ok\":false,\"status\":\"$status\",\"elapsed_ms\":$elapsed_ms,\"error\":{\"code\":$code,\"message\":"
+    marrow.dom.json_str(mut out, message)
+    if !data_json.is_empty() {
+        out.push(",\"data\":")
+        out.push(data_json)
+    }
+    out.push("}}")
+    out
+}
+
+/// Sends one synchronous control RPC over an already-connected Unix socket (zero extra connections).
+priv fn sync_rpc(fd: i32, did: u64, method: str, params: str, mut inp: Vec<u8>, mut inp_at: u64, mut buf: Vec<u8>) -> str needs { marrow.net.Sys } fails { Fault } {
+    let req: Vec<u8> = Vec.with_capacity(64 + method.len() + params.len())
+    req.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    req.push_u64(did)
+    req.push_str(",\"method\":\"")
+    req.push_str(method)
+    req.push_str("\",\"params\":")
+    req.push_str(params)
+    req.push_str("}\n")
+    let at: u64 = 0
+    while at < req.len() {
+        let n: i64 = marrow.net.Sys.send(fd, req.view_of()[at..])
+        if n > 0 { at += n.to_u64() }
+        else if n == -11 {
+            let ev: Vec<u8> = [2]
+            let _ = marrow.net.Sys.poll([fd], mut ev, 1000)
+        } else if n != -4 {
+            fail Fault { code: -1, message: "lost connection to marrowd during $method" }
+        }
+    }
+    loop {
+        if find_nl(inp, inp_at) is .Some(end) {
+            let line: str = std.text.from_utf8_lossy(inp.view_of()[inp_at..end])
+            inp_at = end + 1
+            if inp_at == inp.len() {
+                inp.clear()
+                inp_at = 0
+            } else if inp_at >= 4096 {
+                inp.drop_front(inp_at)
+                inp_at = 0
+            }
+            let (rid, res) = parse_daemon_reply(line)
+            if rid != .Some(did) { continue }
+            return match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        let n: i64 = marrow.net.Sys.recv(fd, mut buf)
+        if n > 0 { inp.push_bytes(buf.view_of()[0..n.to_u64()]) }
+        else if n == -11 {
+            let ev: Vec<u8> = [1]
+            let _ = marrow.net.Sys.poll([fd], mut ev, 1000)
+        } else if n != -4 {
+            fail Fault { code: -1, message: "marrowd closed connection during $method" }
+        }
+    }
+}
+
+priv fn BatchState.out_pending(s: BatchState) -> u64 {
+    (s.out_buf.len() - s.out_at) + s.ordered_bytes
+}
+
+priv fn BatchState.can_dispatch(s: BatchState) -> bool {
+    !s.halting && s.inflight.len() < s.max_inflight && s.out_pending() < OUT_HIGH_WATER && (s.inflight.len() + s.ordered_buf.len()) < s.max_inflight
+}
+
+priv fn BatchState.can_parse(s: BatchState) -> bool {
+    if s.halting || s.out_pending() >= OUT_HIGH_WATER { return false }
+    if s.inflight.len() >= s.max_inflight { return false }
+    if s.inflight.len() + s.ready_queue.len() + s.ordered_buf.len() >= s.max_inflight { return false }
+    if s.waiting_deps.len() >= s.max_inflight * 4 { return false }
+    true
+}
+
+priv fn BatchState.record_completion(mut s: BatchState, id_norm: str, st: u8) {
+    if id_norm.is_empty() { return }
+    if !s.completed.contains(id_norm) {
+        if s.completed_ring.len() >= MAX_COMPLETED_RING {
+            if s.completed_ring.pop_front() is .Some(old) { let _ = s.completed.remove(old) }
+        }
+        s.completed_ring.push_back(id_norm.clone())
+    }
+    s.completed.insert(id_norm.clone(), st)
+}
+
+priv fn BatchState.push_out_line(mut s: BatchState, line: str) needs { marrow.net.Sys } {
+    if s.sha_ctx != 0 {
+        marrow.net.Sys.sha256_update(s.sha_ctx, std.bytes.of_str(line))
+        marrow.net.Sys.sha256_update(s.sha_ctx, [10])
+        s.out_lines += 1
+    }
+    s.out_buf.push_str(line)
+    s.out_buf.push('\n')
+}
+
+priv fn BatchState.emit(mut s: BatchState, seq: u64, id_norm: str, st: u8, line: str) needs { marrow.net.Sys } {
+    s.record_completion(id_norm, st)
+    if s.ordered {
+        s.ordered_bytes += line.len() + 1
+        s.ordered_buf.insert(seq, line.clone())
+        loop {
+            let .Some(next_line) = s.ordered_buf.remove(s.next_emit_seq) else { break }
+            let sz: u64 = next_line.len() + 1
+            if s.ordered_bytes >= sz { s.ordered_bytes -= sz } else { s.ordered_bytes = 0 }
+            s.push_out_line(next_line)
+            s.next_emit_seq += 1
+        }
+        return
+    }
+    s.push_out_line(line)
+}
+
+priv fn BatchState.send_daemon_cancel(mut s: BatchState, target_did: Option<u64>) {
+    if s.sock_fd < 0 { return }
+    let cid: u64 = s.next_did
+    s.next_did += 1
+    let _ = s.ctrl_inflight.insert(cid)
+    s.sock_out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    s.sock_out.push_u64(cid)
+    match target_did {
+        .Some(td) => {
+            s.sock_out.push_str(",\"method\":\"cancel\",\"params\":{\"id\":")
+            s.sock_out.push_u64(td)
+            s.sock_out.push_str("}}\n")
+        },
+        .None => s.sock_out.push_str(",\"method\":\"cancel\",\"params\":{\"all\":true}}\n"),
+    }
+}
+
+priv fn BatchState.cancel_queued_all(mut s: BatchState, why: str) needs { marrow.net.Sys } {
+    while s.ready_queue.pop_front() is .Some(cmd) {
+        let line: str = format_err_line(cmd.id_raw, cmd.seq, "cancelled", 0, -32800, why, "{\"cancelled\":true}")
+        s.emit(cmd.seq, cmd.id_norm, ST_CANCELLED, line)
+    }
+    let waiting: Vec<PendingCmd> = std.mem.take(mut s.waiting_deps)
+    for cmd in waiting {
+        let line: str = format_err_line(cmd.id_raw, cmd.seq, "cancelled", 0, -32800, why, "{\"cancelled\":true}")
+        s.emit(cmd.seq, cmd.id_norm, ST_CANCELLED, line)
+    }
+}
+
+priv fn BatchState.trigger_halt(mut s: BatchState, why: str) needs { marrow.net.Sys } {
+    if s.halting { return }
+    s.halting = true
+    s.in_open = false
+    s.halt_reason = why.clone()
+    s.halt_started_ms = marrow.net.Sys.now_ms()
+    s.cancel_queued_all(why)
+    if !s.inflight.is_empty() {
+        let keys: Vec<u64> = s.inflight.keys_view().to_vec()
+        for did in keys {
+            if s.inflight.remove(did) is .Some(inf) {
+                let c: InflightCmd = inf
+                c.cancel_sent = true
+                if c.cancel_reason.is_empty() { c.cancel_reason = why.clone() }
+                s.inflight.insert(did, c)
+            }
+        }
+        s.send_daemon_cancel(.None)
+    }
+}
+
+priv fn BatchState.cancel_by_id(mut s: BatchState, target_norm: str, why: str) needs { marrow.net.Sys } {
+    // 1. Check in-flight commands first.
+    if s.by_id_norm.lookup(target_norm) is .Some(did) {
+        if s.inflight.remove(did) is .Some(inf) {
+            let c: InflightCmd = inf
+            if !c.cancel_sent {
+                c.cancel_sent = true
+                c.cancel_reason = why.clone()
+                s.send_daemon_cancel(.Some(did))
+            }
+            s.inflight.insert(did, c)
+            return
+        }
+    }
+    // 2. Check ready_queue.
+    let kept_q: std.VecDeque<PendingCmd> = std.VecDeque.new()
+    let hit: bool = false
+    while s.ready_queue.pop_front() is .Some(cmd) {
+        if !hit && cmd.id_norm == target_norm {
+            hit = true
+            let line: str = format_err_line(cmd.id_raw, cmd.seq, "cancelled", 0, -32800, why, "{\"cancelled\":true}")
+            s.emit(cmd.seq, cmd.id_norm, ST_CANCELLED, line)
+        } else {
+            kept_q.push_back(move cmd)
+        }
+    }
+    s.ready_queue = kept_q
+    if hit {
+        s.resolve_deps()
+        return
+    }
+    // 3. Check waiting_deps.
+    let i: u64 = 0
+    while i < s.waiting_deps.len() {
+        if s.waiting_deps[i].id_norm == target_norm {
+            let cmd: PendingCmd = s.waiting_deps.remove(i) catch { _ => break }
+            let line: str = format_err_line(cmd.id_raw, cmd.seq, "cancelled", 0, -32800, why, "{\"cancelled\":true}")
+            s.emit(cmd.seq, cmd.id_norm, ST_CANCELLED, line)
+            s.resolve_deps()
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn BatchState.resolve_deps(mut s: BatchState) needs { marrow.net.Sys } {
+    if s.waiting_deps.is_empty() { return }
+    loop {
+        let changed: bool = false
+        let i: u64 = 0
+        while i < s.waiting_deps.len() {
+            let failed_dep: str = ""
+            let all_ok: bool = true
+            for dep in s.waiting_deps[i].deps {
+                match s.completed.lookup(dep) {
+                    .Some(st) => {
+                        if st != ST_OK {
+                            failed_dep = dep.clone()
+                            all_ok = false
+                            break
+                        }
+                    },
+                    .None => {
+                        all_ok = false
+                    },
+                }
+            }
+            if !failed_dep.is_empty() {
+                let cmd: PendingCmd = s.waiting_deps.remove(i) catch { _ => break }
+                let qdep: str = ""
+                marrow.dom.json_str(mut qdep, failed_dep)
+                let line: str = format_err_line(
+                    cmd.id_raw, cmd.seq, "skipped", 0, -32801,
+                    "skipped because dependency '$failed_dep' did not succeed",
+                    "{\"dependency\":$qdep}",
+                )
+                s.emit(cmd.seq, cmd.id_norm, ST_SKIPPED, line)
+                changed = true
+                continue
+            }
+            if all_ok {
+                let cmd: PendingCmd = s.waiting_deps.remove(i) catch { _ => break }
+                s.ready_queue.push_back(move cmd)
+                changed = true
+                continue
+            }
+            i += 1
+        }
+        if !changed { break }
+    }
+}
+
+priv fn BatchState.fail_unmet_deps(mut s: BatchState) needs { marrow.net.Sys } {
+    if s.waiting_deps.is_empty() { return }
+    let leftover: Vec<PendingCmd> = std.mem.take(mut s.waiting_deps)
+    for cmd in leftover {
+        let missing: str = ""
+        for dep in cmd.deps {
+            if s.completed.lookup(dep) != .Some(ST_OK) {
+                missing = dep.clone()
+                break
+            }
+        }
+        let qdep: str = ""
+        marrow.dom.json_str(mut qdep, missing)
+        let line: str = format_err_line(
+            cmd.id_raw, cmd.seq, "skipped", 0, -32801,
+            "skipped because dependency '$missing' was not satisfied",
+            "{\"dependency\":$qdep}",
+        )
+        s.emit(cmd.seq, cmd.id_norm, ST_SKIPPED, line)
+    }
+}
+
+priv fn BatchState.dispatch_ready(mut s: BatchState) needs { marrow.net.Sys } {
+    while s.can_dispatch() {
+        let .Some(cmd) = s.ready_queue.pop_front() else { break }
+        if s.sock_fd < 0 {
+            let line: str = format_err_line(cmd.id_raw, cmd.seq, "error", 0, -1, "lost connection to marrowd", "")
+            s.emit(cmd.seq, cmd.id_norm, ST_ERROR, line)
+            continue
+        }
+        let did: u64 = s.next_did
+        s.next_did += 1
+        let now: i64 = marrow.net.Sys.now_ms()
+        let deadline: i64 = if cmd.timeout_ms > 0 { now + cmd.timeout_ms.to_i64() } else { 0 }
+        s.sock_out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        s.sock_out.push_u64(did)
+        s.sock_out.push_str(",\"method\":")
+        let qm: str = ""
+        marrow.dom.json_str(mut qm, cmd.method)
+        s.sock_out.push_str(qm)
+        s.sock_out.push_str(",\"params\":")
+        s.sock_out.push_str(cmd.params_json)
+        s.sock_out.push_str("}\n")
+        if !cmd.id_norm.is_empty() { s.by_id_norm.insert(cmd.id_norm.clone(), did) }
+        s.inflight.insert(did, InflightCmd {
+            seq: cmd.seq, id_raw: cmd.id_raw, id_norm: cmd.id_norm,
+            started_ms: now, deadline_ms: deadline, cancel_sent: false, cancel_reason: "",
+        })
+    }
+}
+
+priv fn BatchState.handle_input_line(mut s: BatchState, raw: str) needs { marrow.net.Sys } {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() { return }
+    s.total_lines_seen += 1
+    let seq_peek: u64 = s.next_seq
+    match parse_input_line(seq_peek, trimmed, s.default_timeout_ms) {
+        .CancelAll => {
+            s.cancel_queued_all("cancelled by control directive")
+            if !s.inflight.is_empty() {
+                let keys: Vec<u64> = s.inflight.keys_view().to_vec()
+                for did in keys {
+                    if s.inflight.remove(did) is .Some(inf) {
+                        let c: InflightCmd = inf
+                        c.cancel_sent = true
+                        c.cancel_reason = "cancelled by control directive"
+                        s.inflight.insert(did, c)
+                    }
+                }
+                s.send_daemon_cancel(.None)
+            }
+        },
+        .CancelId(target) => {
+            s.cancel_by_id(target, "cancelled by control directive")
+        },
+        .Bad(id_raw, msg) => {
+            let seq: u64 = s.next_seq
+            s.next_seq += 1
+            let line: str = format_err_line(id_raw, seq, "error", 0, -32700, msg, "")
+            s.emit(seq, "", ST_ERROR, line)
+            if s.stop_on_error { s.trigger_halt("cancelled due to --stop-on-error") }
+        },
+        .Cmd(cmd) => {
+            s.next_seq += 1
+            if s.record_mode { s.recorded_cmds.push(cmd.raw_line.clone()) }
+            if cmd.deps.is_empty() {
+                s.ready_queue.push_back(move cmd)
+            } else {
+                s.waiting_deps.push(move cmd)
+                s.resolve_deps()
+            }
+        },
+    }
+}
+
+priv fn BatchState.drain_input_lines(mut s: BatchState) needs { marrow.net.Sys } {
+    while s.can_parse() {
+        let .Some(nl) = find_nl(s.in_buf, s.in_at) else {
+            if s.in_buf.len() - s.in_at > MAX_INPUT_LINE {
+                let seq: u64 = s.next_seq
+                s.next_seq += 1
+                s.in_buf.clear()
+                s.in_at = 0
+                let line: str = format_err_line("null", seq, "error", 0, -32600, "input line exceeds 8 MiB", "")
+                s.emit(seq, "", ST_ERROR, line)
+                if s.stop_on_error { s.trigger_halt("cancelled due to --stop-on-error") }
+            }
+            break
+        }
+        let end: u64 = if nl > s.in_at && s.in_buf[nl - 1] == 13 { nl - 1 } else { nl }
+        let line: str = std.text.from_utf8_lossy(s.in_buf.view_of()[s.in_at..end])
+        s.in_at = nl + 1
+        s.handle_input_line(line)
+        s.dispatch_ready()
+    }
+    if !s.in_open && s.can_parse() && s.in_at < s.in_buf.len() {
+        let tail: str = std.text.from_utf8_lossy(s.in_buf.view_of()[s.in_at..s.in_buf.len()])
+        s.in_buf.clear()
+        s.in_at = 0
+        s.handle_input_line(tail)
+        s.dispatch_ready()
+    }
+    if s.in_at == s.in_buf.len() {
+        s.in_buf.clear()
+        s.in_at = 0
+    } else if s.in_at >= 4096 {
+        s.in_buf.drop_front(s.in_at)
+        s.in_at = 0
+    }
+}
+
+priv fn BatchState.check_timeouts(mut s: BatchState) needs { marrow.net.Sys } {
+    let now: i64 = marrow.net.Sys.now_ms()
+    let expired: Vec<u64> = []
+    for k in s.inflight.keys_view() {
+        let .Some(inf) = s.inflight.get_view(k) else { continue }
+        if inf.deadline_ms > 0 && now >= inf.deadline_ms {
+            expired.push(k)
+        }
+    }
+    for did in expired {
+        if s.inflight.remove(did) is .Some(inf) {
+            if !inf.id_norm.is_empty() { let _ = s.by_id_norm.remove(inf.id_norm) }
+            if !inf.cancel_sent { s.send_daemon_cancel(.Some(did)) }
+            let elapsed: i64 = if s.det_elapsed { 0 } else { std.num.max(now - inf.started_ms, 0) }
+            let total_ms: i64 = std.num.max(inf.deadline_ms - inf.started_ms, 0)
+            let line: str = format_err_line(
+                inf.id_raw, inf.seq, "error", elapsed, -32008,
+                "request timed out after $total_ms ms",
+                "{\"timeout\":true,\"cancelled\":true}",
+            )
+            s.emit(inf.seq, inf.id_norm, ST_ERROR, line)
+            s.resolve_deps()
+            if s.stop_on_error { s.trigger_halt("cancelled due to --stop-on-error") }
+        }
+    }
+    // If halting (signal or --stop-on-error) and daemon hasn't replied to cancels within 500 ms, finalize locally.
+    if s.halting && !s.inflight.is_empty() && now - s.halt_started_ms >= 500 {
+        let keys: Vec<u64> = s.inflight.keys_view().to_vec()
+        keys.sort()
+        for did in keys {
+            if s.inflight.remove(did) is .Some(inf) {
+                if !inf.id_norm.is_empty() { let _ = s.by_id_norm.remove(inf.id_norm) }
+                let elapsed: i64 = if s.det_elapsed { 0 } else { std.num.max(now - inf.started_ms, 0) }
+                let why: str = if !inf.cancel_reason.is_empty() { inf.cancel_reason } else { s.halt_reason.clone() }
+                let line: str = format_err_line(inf.id_raw, inf.seq, "cancelled", elapsed, -32800, why, "{\"cancelled\":true}")
+                s.emit(inf.seq, inf.id_norm, ST_CANCELLED, line)
+            }
+        }
+        s.resolve_deps()
+    }
+}
+
+priv fn BatchState.drop_sock(mut s: BatchState, why: str) needs { marrow.net.Sys } {
+    if s.sock_fd >= 0 { marrow.net.Sys.close(s.sock_fd) }
+    s.sock_fd = -1
+    s.sock_inp.clear()
+    s.sock_inp_at = 0
+    s.sock_out.clear()
+    s.sock_out_at = 0
+    s.ctrl_inflight.clear()
+    let now: i64 = marrow.net.Sys.now_ms()
+    let keys: Vec<u64> = s.inflight.keys_view().to_vec()
+    keys.sort()
+    for did in keys {
+        if s.inflight.remove(did) is .Some(inf) {
+            if !inf.id_norm.is_empty() { let _ = s.by_id_norm.remove(inf.id_norm) }
+            let elapsed: i64 = if s.det_elapsed { 0 } else { std.num.max(now - inf.started_ms, 0) }
+            let line: str = format_err_line(inf.id_raw, inf.seq, "error", elapsed, -1, why, "")
+            s.emit(inf.seq, inf.id_norm, ST_ERROR, line)
+        }
+    }
+    s.resolve_deps()
+}
+
+priv fn BatchState.flush_sock(mut s: BatchState) needs { marrow.net.Sys } {
+    while s.sock_fd >= 0 && s.sock_out_at < s.sock_out.len() {
+        let n: i64 = marrow.net.Sys.send(s.sock_fd, s.sock_out.view_of()[s.sock_out_at..s.sock_out.len()])
+        if n > 0 {
+            s.sock_out_at += n.to_u64()
+            continue
+        }
+        if n == -11 || n == -4 { return }
+        s.drop_sock("lost the connection to marrowd")
+        return
+    }
+    if s.sock_out_at == s.sock_out.len() && s.sock_out.len() > 0 {
+        s.sock_out.clear()
+        s.sock_out_at = 0
+    }
+}
+
+priv fn BatchState.read_sock(mut s: BatchState) needs { marrow.net.Sys } {
+    if s.sock_fd < 0 { return }
+    for _i in 0..32u32 {
+        let n: i64 = marrow.net.Sys.recv(s.sock_fd, mut s.read_buf)
+        if n > 0 {
+            s.sock_inp.push_bytes(s.read_buf.view_of()[0..n.to_u64()])
+            continue
+        }
+        if n == -11 || n == -4 { break }
+        s.drop_sock("marrowd closed the connection")
+        return
+    }
+    let now: i64 = marrow.net.Sys.now_ms()
+    loop {
+        let .Some(end) = find_nl(s.sock_inp, s.sock_inp_at) else { break }
+        let line: str = std.text.from_utf8_lossy(s.sock_inp.view_of()[s.sock_inp_at..end])
+        s.sock_inp_at = end + 1
+        let (rid, res) = parse_daemon_reply(line)
+        let .Some(did) = rid else { continue }
+        if s.ctrl_inflight.remove(did) { continue }
+        let .Some(inf) = s.inflight.remove(did) else { continue }
+        if !inf.id_norm.is_empty() { let _ = s.by_id_norm.remove(inf.id_norm) }
+        let elapsed: i64 = if s.det_elapsed { 0 } else { std.num.max(now - inf.started_ms, 0) }
+        match res {
+            .Ok(result_json) => {
+                let out_line: str = format_ok_line(inf.id_raw, inf.seq, elapsed, result_json)
+                s.emit(inf.seq, inf.id_norm, ST_OK, out_line)
+            },
+            .Err(e) => {
+                let is_cancel: bool = e.code == -32800 || inf.cancel_sent
+                let st_name: str = if is_cancel { "cancelled" } else { "error" }
+                let st_code: u8 = if is_cancel { ST_CANCELLED } else { ST_ERROR }
+                let msg: str = if is_cancel && !inf.cancel_reason.is_empty() { inf.cancel_reason } else { e.message }
+                let out_line: str = format_err_line(inf.id_raw, inf.seq, st_name, elapsed, e.code, msg, e.data)
+                s.emit(inf.seq, inf.id_norm, st_code, out_line)
+                if !is_cancel && s.stop_on_error {
+                    s.trigger_halt("cancelled due to --stop-on-error")
+                }
+            },
+        }
+        s.resolve_deps()
+    }
+    if s.sock_inp_at == s.sock_inp.len() {
+        s.sock_inp.clear()
+        s.sock_inp_at = 0
+    } else if s.sock_inp_at >= 4096 {
+        s.sock_inp.drop_front(s.sock_inp_at)
+        s.sock_inp_at = 0
+    }
+}
+
+priv fn BatchState.flush_out(mut s: BatchState) -> bool needs { marrow.net.Sys } {
+    while s.out_at < s.out_buf.len() {
+        let chunk_end: u64 = std.num.min(s.out_at + 65536, s.out_buf.len())
+        let n: i64 = marrow.net.Sys.fd_write(s.out_fd, s.out_buf.view_of()[s.out_at..chunk_end])
+        if n > 0 {
+            s.out_at += n.to_u64()
+            continue
+        }
+        if n == -4 { continue }
+        if n == -11 { return true }
+        s.out_broken = true
+        return false
+    }
+    if s.out_buf.len() > 0 {
+        s.out_buf.clear()
+        s.out_at = 0
+    }
+    true
+}
+
+priv fn BatchState.poll_timeout_ms(s: BatchState) -> i32 needs { marrow.net.Sys } {
+    let now: i64 = marrow.net.Sys.now_ms()
+    let best: i64 = -1
+    if s.halting && !s.inflight.is_empty() {
+        best = std.num.max(500 - (now - s.halt_started_ms), 1)
+    }
+    for k in s.inflight.keys_view() {
+        let .Some(inf) = s.inflight.get_view(k) else { continue }
+        if inf.deadline_ms > 0 {
+            let left: i64 = std.num.max(inf.deadline_ms - now, 0)
+            if best < 0 || left < best { best = left }
+        }
+    }
+    best.to_i32()
+}
+
+priv fn fail_stderr(e: Fault) -> u8 needs { std.sys.Stdio } {
+    let m: str = ""
+    marrow.dom.json_str(mut m, e.message)
+    if e.data.is_empty() {
+        std.sys.Stdio.eprintln("{\"error\":{\"code\":${e.code},\"message\":$m}}")
+    } else {
+        std.sys.Stdio.eprintln("{\"error\":{\"code\":${e.code},\"message\":$m,\"data\":${e.data}}}")
+    }
+    if e.code == 2 { 2 } else { 1 }
+}
+
+/// Runs the streaming JSONL batch executor.
+pub fn batch(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, marrow.net.Sys, marrow.daemon.HeavySys } {
+    let opts: BatchOpts = parse_opts(args) catch { e => return fail_stderr(e) }
+    if opts.help {
+        std.sys.Stdio.write_out("$BATCH_USAGE\n") catch { _ => {} }
+        return 0
+    }
+    let rec_abs: str = abs_path(opts.record_path)
+    let rpl_abs: str = abs_path(opts.replay_path)
+
+    // Open single persistent Unix socket to marrowd.
+    let sock_fd: i32 = marrow.net.Sys.dial_unix(std.bytes.of_str(socket))
+    if sock_fd < 0 {
+        return fail_stderr(Fault { code: -1, message: "cannot reach marrowd at $socket; start it with: MARROW_MASTER_KEY=... marrowd" })
+    }
+    let _ = marrow.net.Sys.set_nonblock(sock_fd)
+
+    // Open input and output file descriptors.
+    let in_fd: i32 = 0
+    let in_owned: bool = false
+    if !opts.input_path.is_empty() {
+        in_fd = marrow.net.Sys.open_read(std.bytes.of_str(opts.input_path))
+        if in_fd < 0 {
+            marrow.net.Sys.close(sock_fd)
+            return fail_stderr(Fault { code: 1, message: "cannot open input file: ${opts.input_path}" })
+        }
+        in_owned = true
+    }
+    let out_fd: i32 = 1
+    let out_owned: bool = false
+    if !opts.output_path.is_empty() {
+        out_fd = marrow.net.Sys.open_write_private(std.bytes.of_str(opts.output_path), 0)
+        if out_fd < 0 {
+            if in_owned { marrow.net.Sys.close(in_fd) }
+            marrow.net.Sys.close(sock_fd)
+            return fail_stderr(Fault { code: 1, message: "cannot create output file: ${opts.output_path}" })
+        }
+        out_owned = true
+    }
+
+    // Set non-blocking mode on pipe/socket stdio fds (never TTYs) and restore flags on exit.
+    let in_orig_fl: i32 = -1
+    if !in_owned && marrow.net.Sys.fd_is_stream(in_fd) != 0 {
+        in_orig_fl = marrow.net.Sys.fd_getfl(in_fd)
+        let _ = marrow.net.Sys.set_nonblock(in_fd)
+    }
+    let out_orig_fl: i32 = -1
+    if !out_owned && marrow.net.Sys.fd_is_stream(out_fd) != 0 {
+        out_orig_fl = marrow.net.Sys.fd_getfl(out_fd)
+        let _ = marrow.net.Sys.set_nonblock(out_fd)
+    }
+
+    let stop_fd: i32 = marrow.net.Sys.event_new()
+    marrow.net.Sys.stop_on_signal(stop_fd)
+
+    let sock_inp: Vec<u8> = Vec.with_capacity(16384)
+    let sock_inp_at: u64 = 0
+    let read_buf: Vec<u8> = Vec.filled(16384, 0)
+    let next_did: u64 = 1
+    let det_elapsed: bool = false
+    let record_mode: bool = !rec_abs.is_empty()
+    let replay_mode: bool = !rpl_abs.is_empty()
+    let ordered: bool = opts.ordered || replay_mode
+
+    // Control handshake over the SAME persistent socket (zero extra connections).
+    let setup_res: Result<(), Fault> = try {
+        if record_mode {
+            let p: str = if opts.has_seed {
+                "{\"seed\":${opts.replay_seed},\"base_unix_ms\":${marrow.net.Sys.unix_ms()}}"
+            } else {
+                "{\"base_unix_ms\":${marrow.net.Sys.unix_ms()}}"
+            }
+            let _ = sync_rpc(sock_fd, next_did, "replay.start_record", p, mut sock_inp, mut sock_inp_at, mut read_buf)?
+            next_did += 1
+            det_elapsed = true
+        } else if replay_mode {
+            let qp: str = ""
+            marrow.dom.json_str(mut qp, rpl_abs)
+            let _ = sync_rpc(sock_fd, next_did, "replay.start_replay", "{\"path\":$qp}", mut sock_inp, mut sock_inp_at, mut read_buf)?
+            next_did += 1
+            det_elapsed = true
+        } else {
+            let info: str = sync_rpc(sock_fd, next_did, "replay.info", "{}", mut sock_inp, mut sock_inp_at, mut read_buf)?
+            next_did += 1
+            if info.contains("\"mode\":2") { det_elapsed = true }
+        }
+    }
+    if setup_res is .Err(e) {
+        if in_orig_fl >= 0 { let _ = marrow.net.Sys.fd_setfl(in_fd, in_orig_fl) }
+        if out_orig_fl >= 0 { let _ = marrow.net.Sys.fd_setfl(out_fd, out_orig_fl) }
+        if in_owned { marrow.net.Sys.close(in_fd) }
+        if out_owned { marrow.net.Sys.close(out_fd) }
+        marrow.net.Sys.close(stop_fd)
+        marrow.net.Sys.close(sock_fd)
+        return fail_stderr(e)
+    }
+
+    let sha_ctx: u64 = if record_mode { marrow.net.Sys.sha256_new() } else { 0 }
+    let s: BatchState = BatchState {
+        sock_fd, in_fd, in_owned, in_open: true, in_eof_checked_tape: false,
+        out_fd, out_owned, out_orig_fl, in_orig_fl, stop_fd,
+        in_buf: Vec.with_capacity(16384), in_at: 0,
+        sock_inp, sock_inp_at,
+        sock_out: Vec.with_capacity(8192), sock_out_at: 0,
+        out_buf: Vec.with_capacity(32768), out_at: 0,
+        read_buf,
+        inflight: Map.new(), by_id_norm: Map.new(), ctrl_inflight: Set.new(),
+        ready_queue: std.VecDeque.new(), waiting_deps: [],
+        ordered_buf: Map.new(), ordered_bytes: 0, next_emit_seq: 1,
+        completed: Map.new(), completed_ring: std.VecDeque.new(),
+        max_inflight: opts.max_inflight, ordered, stop_on_error: opts.stop_on_error,
+        default_timeout_ms: opts.default_timeout_ms, det_elapsed, record_mode,
+        replay_path: rpl_abs.clone(), use_tape_cmds_on_empty: replay_mode && opts.input_path.is_empty(),
+        halting: false, halt_reason: "", halt_started_ms: 0,
+        next_seq: 1, next_did, total_lines_seen: 0,
+        sha_ctx, out_lines: 0, recorded_cmds: [], out_broken: false,
+    }
+
+    let fds: Vec<i32> = Vec.with_capacity(4)
+    let events: Vec<u8> = Vec.with_capacity(4)
+    loop {
+        s.drain_input_lines()
+        s.resolve_deps()
+        s.dispatch_ready()
+        s.check_timeouts()
+        s.flush_sock()
+        if s.sock_fd >= 0 { s.read_sock() }
+        // Re-dispatch immediately after replies free inflight slots (zero unnecessary poll stalls).
+        s.drain_input_lines()
+        s.resolve_deps()
+        s.dispatch_ready()
+        s.flush_sock()
+        if !s.flush_out() { break }
+
+        // If stdin ended empty under `--replay TAPE.jsonl` (without `--input`), replay the tape's command log.
+        if !s.in_open && s.use_tape_cmds_on_empty && !s.in_eof_checked_tape && s.total_lines_seen == 0 && s.in_at == s.in_buf.len() {
+            s.in_eof_checked_tape = true
+            if (try marrow.net.replay_tape_commands(s.replay_path)).ok() is .Some(tcmds) {
+                for cl in tcmds {
+                    s.in_buf.push_str(cl)
+                    s.in_buf.push('\n')
+                }
+                if !s.in_buf.is_empty() { continue }
+            }
+        }
+
+        // Deadlock-free resolution of unmet/cyclic dependencies once input is exhausted and nothing runs.
+        if !s.in_open && s.in_at == s.in_buf.len() && s.inflight.is_empty() && s.ready_queue.is_empty() && !s.waiting_deps.is_empty() {
+            s.fail_unmet_deps()
+            if !s.flush_out() { break }
+            continue
+        }
+
+        let work_done: bool = !s.in_open
+            && (s.halting || s.in_at == s.in_buf.len())
+            && s.inflight.is_empty()
+            && s.ready_queue.is_empty()
+            && s.waiting_deps.is_empty()
+            && s.ordered_buf.is_empty()
+            && s.sock_out_at == s.sock_out.len()
+            && s.out_at == s.out_buf.len()
+        if work_done { break }
+
+        // If more complete input lines are already buffered AND backpressure allows parsing, loop without sleeping!
+        if s.can_parse() && find_nl(s.in_buf, s.in_at).is_some() { continue }
+
+        fds.clear()
+        events.clear()
+        let stop_idx: i32 = 0
+        fds.push(s.stop_fd)
+        events.push(1)
+
+        let in_idx: i32 = -1
+        if s.in_open && s.can_parse() && find_nl(s.in_buf, s.in_at).is_none() {
+            in_idx = fds.len().to_i32()
+            fds.push(s.in_fd)
+            events.push(1)
+        }
+        let sock_idx: i32 = -1
+        if s.sock_fd >= 0 {
+            sock_idx = fds.len().to_i32()
+            fds.push(s.sock_fd)
+            events.push(1 | (if s.sock_out_at < s.sock_out.len() { 2 } else { 0 }))
+        }
+        let out_idx: i32 = -1
+        if s.out_at < s.out_buf.len() {
+            out_idx = fds.len().to_i32()
+            fds.push(s.out_fd)
+            events.push(2)
+        }
+
+        let wait_ms: i32 = s.poll_timeout_ms()
+        let _ = marrow.net.Sys.poll(fds, mut events, wait_ms)
+
+        if events[stop_idx.to_u64()] != 0 {
+            marrow.net.Sys.event_clear(s.stop_fd)
+            s.trigger_halt("interrupted by signal")
+        }
+        if in_idx >= 0 && events[in_idx.to_u64()] != 0 {
+            let n: i64 = marrow.net.Sys.fd_read(s.in_fd, mut s.read_buf)
+            if n > 0 { s.in_buf.push_bytes(s.read_buf.view_of()[0..n.to_u64()]) }
+            else if n == 0 { s.in_open = false }
+            else if n != -11 && n != -4 { s.in_open = false }
+        }
+        if sock_idx >= 0 && events[sock_idx.to_u64()] != 0 {
+            let ev: u8 = events[sock_idx.to_u64()]
+            if ev & 2 != 0 { s.flush_sock() }
+            if ev & 1 != 0 { s.read_sock() }
+        }
+        if out_idx >= 0 && events[out_idx.to_u64()] != 0 {
+            if !s.flush_out() { break }
+        }
+    }
+
+    // Drain any remaining cancel RPC acks briefly before finalizing record/replay.
+    if s.sock_fd >= 0 && (!s.ctrl_inflight.is_empty() || s.sock_out_at < s.sock_out.len()) {
+        let until: i64 = marrow.net.Sys.now_ms() + 300
+        while s.sock_fd >= 0 && (!s.ctrl_inflight.is_empty() || s.sock_out_at < s.sock_out.len()) && marrow.net.Sys.now_ms() < until {
+            s.flush_sock()
+            s.read_sock()
+            if s.sock_fd < 0 || (s.ctrl_inflight.is_empty() && s.sock_out_at == s.sock_out.len()) { break }
+            let ev: Vec<u8> = [1 | (if s.sock_out_at < s.sock_out.len() { 2 } else { 0 })]
+            let _ = marrow.net.Sys.poll([s.sock_fd], mut ev, 20)
+        }
+    }
+
+    // Finalize --record or --replay cleanly over the same persistent socket.
+    let final_err: Option<Fault> = .None
+    if record_mode {
+        let dig_hex: str = ""
+        if s.sha_ctx != 0 {
+            let raw_sha: Vec<u8> = Vec.filled(32, 0)
+            marrow.net.Sys.sha256_final(s.sha_ctx, mut raw_sha)
+            s.sha_ctx = 0
+            let hv: Vec<u8> = Vec.with_capacity(64)
+            for b in raw_sha { hv.push_hex(b.to_u64(), 2, .Lower) }
+            dig_hex = std.text.from_utf8_lossy(hv)
+        }
+        if s.sock_fd >= 0 {
+            let qp: str = ""
+            marrow.dom.json_str(mut qp, rec_abs)
+            let stop_res: Result<str, Fault> = try sync_rpc(s.sock_fd, s.next_did, "replay.stop_record", "{\"path\":$qp}", mut s.sock_inp, mut s.sock_inp_at, mut s.read_buf)
+            s.next_did += 1
+            match stop_res {
+                .Ok(_) => {
+                    marrow.net.replay_append_batch_meta(rec_abs, s.recorded_cmds, dig_hex, s.out_lines) catch { e => {
+                        final_err = .Some(Fault { code: 1, message: "failed appending batch metadata to tape: ${marrow.daemon.net_text(e)}" })
+                    } }
+                },
+                .Err(e) => final_err = .Some(e),
+            }
+        }
+    } else if replay_mode && s.sock_fd >= 0 {
+        let _ = try sync_rpc(s.sock_fd, s.next_did, "replay.stop_replay", "{}", mut s.sock_inp, mut s.sock_inp_at, mut s.read_buf)
+    }
+    if s.sha_ctx != 0 { marrow.net.Sys.sha256_free(s.sha_ctx) }
+
+    // Restore original stdio blocking flags before final flush & close.
+    if s.in_orig_fl >= 0 { let _ = marrow.net.Sys.fd_setfl(s.in_fd, s.in_orig_fl) }
+    if s.out_orig_fl >= 0 { let _ = marrow.net.Sys.fd_setfl(s.out_fd, s.out_orig_fl) }
+    if !s.out_broken { let _ = s.flush_out() }
+    if s.in_owned { marrow.net.Sys.close(s.in_fd) }
+    if s.out_owned { marrow.net.Sys.close(s.out_fd) }
+    marrow.net.Sys.close(s.stop_fd)
+    if s.sock_fd >= 0 { marrow.net.Sys.close(s.sock_fd) }
+
+    match final_err {
+        .Some(e) => fail_stderr(e),
+        .None => 0,
+    }
+}
+
+// ---- Unit Tests ----
+
+test "jsonl parser handles commands, depends_on, cancel directives, and malformed lines" {
+    match parse_input_line(1, "{\"id\":1,\"method\":\"open\",\"params\":{\"profile\":\"p1\",\"url\":\"http://a.test\"},\"timeout_ms\":5000,\"depends_on\":[0,\"init\"]}", 0) {
+        .Cmd(c) => {
+            assert c.seq == 1 && c.id_raw == "1" && c.id_norm == "1" && c.method == "open"
+            assert c.timeout_ms == 5000 && c.deps.len() == 2 && c.deps[0] == "0" && c.deps[1] == "init"
+        },
+        _ => assert false,
+    }
+    match parse_input_line(2, "{\"cancel\":\"req-9\"}", 0) {
+        .CancelId(t) => assert t == "req-9",
+        _ => assert false,
+    }
+    match parse_input_line(3, "{\"cancel\":42}", 0) {
+        .CancelId(t) => assert t == "42",
+        _ => assert false,
+    }
+    match parse_input_line(4, "{\"cancel_all\":true}", 0) {
+        .CancelAll => {},
+        _ => assert false,
+    }
+    match parse_input_line(5, "{not valid json", 0) {
+        .Bad(id_raw, msg) => assert id_raw == "null" && msg.contains("invalid JSON"),
+        _ => assert false,
+    }
+    match parse_input_line(6, "{\"id\":\"x\",\"params\":[]}", 0) {
+        .Bad(id_raw, _) => assert id_raw == "\"x\"",
+        _ => assert false,
+    }
+}
+
+test "jsonl structured output lines format ok, error, cancelled, and skipped cleanly" {
+    let ok_s: str = format_ok_line("1", 1, 12, "{\"status\":200}")
+    assert ok_s == "{\"id\":1,\"seq\":1,\"ok\":true,\"status\":\"ok\",\"elapsed_ms\":12,\"result\":{\"status\":200}}"
+    let err_s: str = format_err_line("\"a\"", 2, "cancelled", 5, -32800, "cancelled", "{\"cancelled\":true}")
+    assert err_s == "{\"id\":\"a\",\"seq\":2,\"ok\":false,\"status\":\"cancelled\",\"elapsed_ms\":5,\"error\":{\"code\":-32800,\"message\":\"cancelled\",\"data\":{\"cancelled\":true}}}"
+    let sk_s: str = format_err_line("3", 3, "skipped", 0, -32801, "upstream failed", "{\"dependency\":\"a\"}")
+    assert sk_s.contains("\"ok\":false") && sk_s.contains("\"status\":\"skipped\"")
+}

@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,8 +23,12 @@
 #include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+
+/* 0 = off (zero overhead), 1 = deterministic record, 2 = offline replay (fail-closed egress). */
+static _Atomic int32_t g_det_mode = 0;
 
 void mw_net_init(void) {
     signal(SIGPIPE, SIG_IGN);
@@ -52,6 +57,7 @@ static int cstr(const uint8_t *p, size_t n, char *out, size_t cap) {
 }
 
 int32_t mw_dial(const uint8_t *ip, size_t n, uint32_t port) {
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 2) return -ENETUNREACH;
     char s[64];
     struct sockaddr_storage ss = {0};
     socklen_t len;
@@ -214,6 +220,7 @@ int32_t mw_poll(const int32_t *fds, size_t n, uint8_t *ev, size_t en, int32_t ti
 }
 
 int64_t mw_resolve(const uint8_t *host, size_t n, uint8_t *out, size_t cap) {
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 2) return -1;
     char s[256];
     if (!cstr(host, n, s, sizeof s)) return -1;
     struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_ADDRCONFIG}, *res = NULL;
@@ -404,4 +411,475 @@ void mw_private_output(void) {
         struct stat st;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid()) (void)!fchmod(fd, 0600);
     }
+}
+
+/* ---- Streaming file descriptors & flag helpers ---- */
+
+int32_t mw_open_read(const uint8_t *path, size_t n) {
+    char pbuf[4096];
+    if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
+    int fd = open(pbuf, O_RDONLY | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t mw_open_write_private(const uint8_t *path, size_t n, int32_t append) {
+    char pbuf[4096];
+    if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (append ? O_APPEND : O_TRUNC);
+    int fd = open(pbuf, flags, 0600);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
+        if (fchmod(fd, 0600) != 0) {
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+    }
+    return fd;
+}
+
+int32_t mw_fd_getfl(int32_t fd) {
+    int f = fcntl(fd, F_GETFL, 0);
+    return f < 0 ? -errno : f;
+}
+
+int32_t mw_fd_setfl(int32_t fd, int32_t flags) {
+    if (flags < 0) return -EINVAL;
+    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -errno;
+}
+
+int32_t mw_fd_is_stream(int32_t fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return 0;
+    return (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) ? 1 : 0;
+}
+
+/* ---- Per-lane cooperative script-fuel cancellation ---- */
+
+static _Atomic uint64_t g_lane_cancel[256];
+static _Atomic uint64_t g_lane_conn[256];
+static _Atomic uint64_t g_lane_job[256];
+static _Thread_local int32_t tl_lane_idx = -1;
+static _Thread_local uint64_t tl_lane_seen = 0;
+
+void mw_lane_bind(int32_t lane, uint64_t conn, uint64_t job_hash) {
+    tl_lane_idx = (lane >= 0 && lane < 256) ? lane : -1;
+    if (tl_lane_idx >= 0) {
+        tl_lane_seen = atomic_load_explicit(&g_lane_cancel[tl_lane_idx], memory_order_acquire);
+        atomic_store_explicit(&g_lane_job[tl_lane_idx], job_hash, memory_order_relaxed);
+        atomic_store_explicit(&g_lane_conn[tl_lane_idx], conn, memory_order_release);
+    }
+}
+
+void mw_lane_unbind(int32_t lane) {
+    if (lane >= 0 && lane < 256) {
+        atomic_store_explicit(&g_lane_conn[lane], 0, memory_order_release);
+        atomic_store_explicit(&g_lane_job[lane], 0, memory_order_relaxed);
+    }
+    tl_lane_idx = -1;
+}
+
+void mw_lane_cancel_bump(int32_t lane, uint64_t conn, uint64_t job_hash) {
+    if (lane < 0 || lane >= 256) return;
+    uint64_t cur_conn = atomic_load_explicit(&g_lane_conn[lane], memory_order_acquire);
+    if (cur_conn == 0 || cur_conn != conn) return;
+    if (job_hash != 0) {
+        uint64_t cur_job = atomic_load_explicit(&g_lane_job[lane], memory_order_relaxed);
+        if (cur_job != job_hash) return;
+    }
+    atomic_fetch_add_explicit(&g_lane_cancel[lane], 1, memory_order_release);
+}
+
+int32_t mw_lane_cancelled(void) {
+    if (tl_lane_idx < 0) return 0;
+    return atomic_load_explicit(&g_lane_cancel[tl_lane_idx], memory_order_relaxed) != tl_lane_seen ? 1 : 0;
+}
+
+/* ---- Deterministic virtual clock & per-profile SplitMix64 PRNG ---- */
+
+typedef struct {
+    uint64_t profile_id;
+    uint64_t prng;
+    int64_t  mono_ms;
+    int64_t  unix_ms;
+    uint8_t  used;
+} DetProfile;
+
+static pthread_mutex_t g_det_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_det_seed = 0;
+static int64_t  g_det_base_unix = 0;
+static int64_t  g_det_base_mono = 1000000;
+static uint64_t g_det_now_calls = 0;
+static uint64_t g_det_rng_calls = 0;
+static DetProfile *g_det_tab = NULL;
+static size_t g_det_cap = 0;
+static size_t g_det_len = 0;
+static _Thread_local uint64_t tl_det_profile = 0;
+
+static uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static size_t det_hash(uint64_t key, size_t mask) {
+    uint64_t h = key * 0x9e3779b97f4a7c15ULL;
+    h ^= h >> 33;
+    return (size_t)(h & (uint64_t)mask);
+}
+
+static DetProfile *det_get_locked(uint64_t pid) {
+    if (g_det_cap == 0 || (g_det_len + 1) * 2 >= g_det_cap) {
+        size_t ncap = g_det_cap == 0 ? 64 : g_det_cap * 2;
+        DetProfile *ntab = calloc(ncap, sizeof *ntab);
+        if (ntab != NULL) {
+            size_t nmask = ncap - 1;
+            for (size_t i = 0; i < g_det_cap; i++) {
+                if (!g_det_tab[i].used) continue;
+                size_t at = det_hash(g_det_tab[i].profile_id, nmask);
+                while (ntab[at].used) at = (at + 1) & nmask;
+                ntab[at] = g_det_tab[i];
+            }
+            free(g_det_tab);
+            g_det_tab = ntab;
+            g_det_cap = ncap;
+        } else if (g_det_cap == 0) {
+            return NULL;
+        }
+    }
+    size_t mask = g_det_cap - 1;
+    size_t at = det_hash(pid, mask);
+    while (g_det_tab[at].used) {
+        if (g_det_tab[at].profile_id == pid) return &g_det_tab[at];
+        at = (at + 1) & mask;
+    }
+    uint64_t s = g_det_seed ^ (pid * 0x9e3779b97f4a7c15ULL);
+    (void)splitmix64_next(&s);
+    g_det_tab[at].profile_id = pid;
+    g_det_tab[at].prng = s;
+    g_det_tab[at].mono_ms = g_det_base_mono;
+    g_det_tab[at].unix_ms = g_det_base_unix;
+    g_det_tab[at].used = 1;
+    g_det_len++;
+    return &g_det_tab[at];
+}
+
+void mw_det_configure(int32_t mode, uint64_t seed, int64_t base_unix_ms, int64_t base_mono_ms) {
+    pthread_mutex_lock(&g_det_mu);
+    free(g_det_tab);
+    g_det_tab = NULL;
+    g_det_cap = 0;
+    g_det_len = 0;
+    g_det_seed = seed;
+    g_det_base_unix = base_unix_ms;
+    g_det_base_mono = base_mono_ms > 0 ? base_mono_ms : 1000000;
+    g_det_now_calls = 0;
+    g_det_rng_calls = 0;
+    atomic_store_explicit(&g_det_mode, mode, memory_order_release);
+    pthread_mutex_unlock(&g_det_mu);
+}
+
+int32_t mw_det_mode(void) { return atomic_load_explicit(&g_det_mode, memory_order_relaxed); }
+
+uint64_t mw_det_seed(void) {
+    pthread_mutex_lock(&g_det_mu);
+    uint64_t s = g_det_seed;
+    pthread_mutex_unlock(&g_det_mu);
+    return s;
+}
+
+int64_t mw_det_base_unix_ms(void) {
+    pthread_mutex_lock(&g_det_mu);
+    int64_t v = g_det_base_unix;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+int64_t mw_det_base_mono_ms(void) {
+    pthread_mutex_lock(&g_det_mu);
+    int64_t v = g_det_base_mono;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+void mw_det_bind(uint64_t profile_id) { tl_det_profile = profile_id; }
+
+int64_t mw_det_now_ms(void) {
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 0) return mw_now_ms();
+    pthread_mutex_lock(&g_det_mu);
+    g_det_now_calls++;
+    DetProfile *p = det_get_locked(tl_det_profile);
+    int64_t v = p != NULL ? p->mono_ms : g_det_base_mono;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+int64_t mw_det_unix_ms(void) {
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 0) return mw_unix_ms();
+    pthread_mutex_lock(&g_det_mu);
+    g_det_now_calls++;
+    DetProfile *p = det_get_locked(tl_det_profile);
+    int64_t v = p != NULL ? p->unix_ms : g_det_base_unix;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+void mw_det_advance(int64_t target_mono_ms) {
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 0) return;
+    pthread_mutex_lock(&g_det_mu);
+    DetProfile *p = det_get_locked(tl_det_profile);
+    if (p != NULL && target_mono_ms > p->mono_ms) {
+        int64_t delta = target_mono_ms - p->mono_ms;
+        p->mono_ms += delta;
+        p->unix_ms += delta;
+    }
+    pthread_mutex_unlock(&g_det_mu);
+}
+
+uint64_t mw_det_random_u64(void) {
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 0) {
+        uint64_t v = 0;
+        (void)RAND_bytes((uint8_t *)&v, sizeof v);
+        return v;
+    }
+    pthread_mutex_lock(&g_det_mu);
+    g_det_rng_calls++;
+    DetProfile *p = det_get_locked(tl_det_profile);
+    uint64_t v = p != NULL ? splitmix64_next(&p->prng) : 0;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+void mw_det_random_bytes(uint8_t *out, size_t n) {
+    if (out == NULL || n == 0) return;
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 0) {
+        (void)RAND_bytes(out, n);
+        return;
+    }
+    pthread_mutex_lock(&g_det_mu);
+    g_det_rng_calls++;
+    DetProfile *p = det_get_locked(tl_det_profile);
+    size_t i = 0;
+    while (i < n) {
+        uint64_t v = p != NULL ? splitmix64_next(&p->prng) : 0;
+        for (int b = 0; b < 8 && i < n; b++, i++) {
+            out[i] = (uint8_t)((v >> (56 - b * 8)) & 0xFF);
+        }
+    }
+    pthread_mutex_unlock(&g_det_mu);
+}
+
+uint64_t mw_det_now_calls(void) {
+    pthread_mutex_lock(&g_det_mu);
+    uint64_t v = g_det_now_calls;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+uint64_t mw_det_rng_calls(void) {
+    pthread_mutex_lock(&g_det_mu);
+    uint64_t v = g_det_rng_calls;
+    pthread_mutex_unlock(&g_det_mu);
+    return v;
+}
+
+/* ---- Cross-thread Replay / Record HTTP fixture store ---- */
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+} TapeBlob;
+
+typedef struct {
+    uint8_t *k1;
+    size_t   k1_len;
+    uint8_t *k2;
+    size_t   k2_len;
+    uint8_t *payload;
+    size_t   payload_len;
+    uint8_t  consumed;
+} ReplayEntry;
+
+static pthread_mutex_t g_tape_mu = PTHREAD_MUTEX_INITIALIZER;
+static TapeBlob *g_rec_items = NULL;
+static size_t g_rec_len = 0;
+static size_t g_rec_cap = 0;
+
+static ReplayEntry *g_rpl_items = NULL;
+static size_t g_rpl_len = 0;
+static size_t g_rpl_cap = 0;
+
+static uint8_t *dup_bytes(const uint8_t *p, size_t n) {
+    if (n == 0) return NULL;
+    uint8_t *copy = malloc(n);
+    if (copy != NULL) memcpy(copy, p, n);
+    return copy;
+}
+
+void mw_tape_rec_clear(void) {
+    pthread_mutex_lock(&g_tape_mu);
+    for (size_t i = 0; i < g_rec_len; i++) free(g_rec_items[i].data);
+    free(g_rec_items);
+    g_rec_items = NULL;
+    g_rec_len = 0;
+    g_rec_cap = 0;
+    pthread_mutex_unlock(&g_tape_mu);
+}
+
+int32_t mw_tape_rec_push(const uint8_t *line, size_t n) {
+    if (line == NULL || n == 0) return -EINVAL;
+    pthread_mutex_lock(&g_tape_mu);
+    if (g_rec_len == g_rec_cap) {
+        size_t ncap = g_rec_cap == 0 ? 64 : g_rec_cap * 2;
+        TapeBlob *nb = realloc(g_rec_items, ncap * sizeof *nb);
+        if (nb == NULL) {
+            pthread_mutex_unlock(&g_tape_mu);
+            return -ENOMEM;
+        }
+        g_rec_items = nb;
+        g_rec_cap = ncap;
+    }
+    uint8_t *copy = dup_bytes(line, n);
+    if (copy == NULL) {
+        pthread_mutex_unlock(&g_tape_mu);
+        return -ENOMEM;
+    }
+    g_rec_items[g_rec_len].data = copy;
+    g_rec_items[g_rec_len].len = n;
+    g_rec_len++;
+    pthread_mutex_unlock(&g_tape_mu);
+    return 0;
+}
+
+uint64_t mw_tape_rec_count(void) {
+    pthread_mutex_lock(&g_tape_mu);
+    uint64_t n = (uint64_t)g_rec_len;
+    pthread_mutex_unlock(&g_tape_mu);
+    return n;
+}
+
+size_t mw_tape_rec_len(uint64_t idx) {
+    pthread_mutex_lock(&g_tape_mu);
+    size_t n = idx < (uint64_t)g_rec_len ? g_rec_items[idx].len : 0;
+    pthread_mutex_unlock(&g_tape_mu);
+    return n;
+}
+
+size_t mw_tape_rec_copy(uint64_t idx, uint8_t *out, size_t cap) {
+    pthread_mutex_lock(&g_tape_mu);
+    size_t n = 0;
+    if (idx < (uint64_t)g_rec_len && out != NULL) {
+        n = g_rec_items[idx].len;
+        if (n > cap) n = cap;
+        if (n > 0) memcpy(out, g_rec_items[idx].data, n);
+    }
+    pthread_mutex_unlock(&g_tape_mu);
+    return n;
+}
+
+void mw_tape_rpl_clear(void) {
+    pthread_mutex_lock(&g_tape_mu);
+    for (size_t i = 0; i < g_rpl_len; i++) {
+        free(g_rpl_items[i].k1);
+        free(g_rpl_items[i].k2);
+        free(g_rpl_items[i].payload);
+    }
+    free(g_rpl_items);
+    g_rpl_items = NULL;
+    g_rpl_len = 0;
+    g_rpl_cap = 0;
+    pthread_mutex_unlock(&g_tape_mu);
+}
+
+int32_t mw_tape_rpl_add(const uint8_t *k1, size_t k1_n, const uint8_t *k2, size_t k2_n,
+                        const uint8_t *payload, size_t payload_n) {
+    if (k1 == NULL || k1_n == 0 || payload == NULL || payload_n == 0) return -EINVAL;
+    pthread_mutex_lock(&g_tape_mu);
+    if (g_rpl_len == g_rpl_cap) {
+        size_t ncap = g_rpl_cap == 0 ? 64 : g_rpl_cap * 2;
+        ReplayEntry *ne = realloc(g_rpl_items, ncap * sizeof *ne);
+        if (ne == NULL) {
+            pthread_mutex_unlock(&g_tape_mu);
+            return -ENOMEM;
+        }
+        g_rpl_items = ne;
+        g_rpl_cap = ncap;
+    }
+    uint8_t *c1 = dup_bytes(k1, k1_n);
+    uint8_t *c2 = k2_n > 0 ? dup_bytes(k2, k2_n) : NULL;
+    uint8_t *cp = dup_bytes(payload, payload_n);
+    if (c1 == NULL || (k2_n > 0 && c2 == NULL) || cp == NULL) {
+        free(c1);
+        free(c2);
+        free(cp);
+        pthread_mutex_unlock(&g_tape_mu);
+        return -ENOMEM;
+    }
+    g_rpl_items[g_rpl_len].k1 = c1;
+    g_rpl_items[g_rpl_len].k1_len = k1_n;
+    g_rpl_items[g_rpl_len].k2 = c2;
+    g_rpl_items[g_rpl_len].k2_len = k2_n;
+    g_rpl_items[g_rpl_len].payload = cp;
+    g_rpl_items[g_rpl_len].payload_len = payload_n;
+    g_rpl_items[g_rpl_len].consumed = 0;
+    g_rpl_len++;
+    pthread_mutex_unlock(&g_tape_mu);
+    return 0;
+}
+
+static int bytes_eq(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    return an == bn && (an == 0 || memcmp(a, b, an) == 0);
+}
+
+int64_t mw_tape_rpl_match(const uint8_t *k1, size_t k1_n, const uint8_t *k2, size_t k2_n) {
+    pthread_mutex_lock(&g_tape_mu);
+    int64_t hit = -1;
+    for (size_t i = 0; i < g_rpl_len; i++) {
+        if (g_rpl_items[i].consumed) continue;
+        if (bytes_eq(g_rpl_items[i].k1, g_rpl_items[i].k1_len, k1, k1_n)) {
+            g_rpl_items[i].consumed = 1;
+            hit = (int64_t)i;
+            break;
+        }
+    }
+    if (hit < 0 && k2 != NULL && k2_n > 0) {
+        for (size_t i = 0; i < g_rpl_len; i++) {
+            if (g_rpl_items[i].consumed) continue;
+            if (bytes_eq(g_rpl_items[i].k2, g_rpl_items[i].k2_len, k2, k2_n) ||
+                bytes_eq(g_rpl_items[i].k1, g_rpl_items[i].k1_len, k2, k2_n)) {
+                g_rpl_items[i].consumed = 1;
+                hit = (int64_t)i;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_tape_mu);
+    return hit;
+}
+
+size_t mw_tape_rpl_len(uint64_t idx) {
+    pthread_mutex_lock(&g_tape_mu);
+    size_t n = idx < (uint64_t)g_rpl_len ? g_rpl_items[idx].payload_len : 0;
+    pthread_mutex_unlock(&g_tape_mu);
+    return n;
+}
+
+size_t mw_tape_rpl_copy(uint64_t idx, uint8_t *out, size_t cap) {
+    pthread_mutex_lock(&g_tape_mu);
+    size_t n = 0;
+    if (idx < (uint64_t)g_rpl_len && out != NULL) {
+        n = g_rpl_items[idx].payload_len;
+        if (n > cap) n = cap;
+        if (n > 0) memcpy(out, g_rpl_items[idx].payload, n);
+    }
+    pthread_mutex_unlock(&g_tape_mu);
+    return n;
+}
+
+void mw_tape_rpl_reset(void) {
+    pthread_mutex_lock(&g_tape_mu);
+    for (size_t i = 0; i < g_rpl_len; i++) g_rpl_items[i].consumed = 0;
+    pthread_mutex_unlock(&g_tape_mu);
 }

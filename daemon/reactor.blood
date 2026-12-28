@@ -32,6 +32,8 @@ priv struct Conn {
     ws_frag_buf: Vec<u8>
     /// True once a WebSocket Close control frame has been queued.
     ws_close_sent: bool
+    /// Active RPC request routes: encoded request id -> `-1` (fetcher) or `>= 0` (lane id).
+    routes: Map<str, i64>
 }
 
 const MAX_LINE: u64 = 8_388_608
@@ -121,6 +123,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, stop: i32) needs { marr
                     id: next, fd, kind: l.2, inp: [], inp_at: 0, out: [], out_at: 0,
                     pending: 0, closing: false, profile: 0, ws_browser: false,
                     ws_frag_op: 0, ws_frag_buf: [], ws_close_sent: false,
+                    routes: Map.new(),
                 })
                 next += 1
             }
@@ -175,9 +178,36 @@ priv fn Conn.write(mut c: Conn) needs { marrow.net.Sys } {
     if c.closing && c.pending == 0 { c.shut() }
 }
 
+/// Extracts the encoded `"id"` token from a JSON-RPC reply prefix `{"jsonrpc":"2.0","id":<id>,...}`.
+priv fn reply_id_token(text: str) -> Option<str> {
+    let pfx: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    if !text.starts_with(pfx) { return .None }
+    let b: [u8] = text
+    let i: u64 = pfx.len()
+    if i >= b.len() { return .None }
+    if b[i] == '"' {
+        let j: u64 = i + 1
+        let esc: bool = false
+        while j < b.len() {
+            if esc { esc = false }
+            else if b[j] == '\\' { esc = true }
+            else if b[j] == '"' { return .Some(text[i..j + 1].clone()) }
+            j += 1
+        }
+        return .None
+    }
+    let j: u64 = i
+    while j < b.len() && b[j] != ',' && b[j] != '}' { j += 1 }
+    if j > i { .Some(text[i..j].clone()) } else { .None }
+}
+
 /// Queues one command reply in this connection's framing.
 priv fn Conn.reply(mut c: Conn, text: str) {
     if c.pending > 0 { c.pending -= 1 }
+    if c.kind == Kind.Rpc && !c.routes.is_empty() {
+        if reply_id_token(text) is .Some(rid) { let _ = c.routes.remove(rid) }
+        if c.pending == 0 { c.routes.clear() }
+    }
     if c.kind == Kind.WebSocket {
         if c.out.len() - c.out_at > MAX_BACKLOG {
             c.closing = true
@@ -248,7 +278,7 @@ priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Conf
                 let line: Vec<u8> = c.inp.slice(from, end)
                 c.pending += 1
                 let conn: u64 = c.id
-                let now: Option<str> = receive(reader, hub, cfg, conn, line)
+                let now: Option<str> = receive(reader, hub, cfg, conn, line, mut c.routes)
                 if now is .Some(text) { c.reply(text) }
             }
             if c.inp_at == c.inp.len() {
@@ -303,7 +333,7 @@ priv fn parse_target_id(s: str) -> Option<u64> {
 }
 
 /// Validates one JSON-RPC request. Returns an immediate reply, or routes work to a lane/WAL/fetcher.
-priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, line: Vec<u8>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } {
+priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, line: Vec<u8>, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } {
     let v: std.json.Value = std.json.decode_value_bytes(line, 64) catch { _ => return .Some(error_text("null", Failure { code: -32700, message: "invalid JSON" }, false)) }
     let id: str = id_text(v.get_view("id")) ?? { return .Some(error_text("null", Failure { code: -32600, message: "invalid request: id must be a string or a number" }, false)) }
     if text_param(v, "jsonrpc") != "2.0" { return .Some(error_text(id, Failure { code: -32600, message: "invalid request: jsonrpc must be \"2.0\"" }, false)) }
@@ -313,7 +343,7 @@ priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, li
         if !(p is .Object { .. }) { return .Some(error_text(id, Failure { code: -32602, message: "params must be an object" }, false)) }
         params = p.to_owned()
     }
-    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, id, method, params)
+    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, id, method, params, mut routes)
     match r {
         .Ok(.Some(text)) => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$text}"),
         .Ok(.None) => .None,
@@ -374,9 +404,115 @@ priv fn checkpoint_meta_json(m: CheckpointMeta) -> str {
 
 priv fn need_profile(p: std.json.Value) -> u64 fails { Failure } { profile_param(p) ?? { fail Failure { code: -32602, message: "profile is required, as a number or \"p<number>\"" } } }
 
-priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value, mut routes: Map<str, i64>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
     match method {
         "stats" => .Some(hub.stats(cfg)),
+        "cancel" => {
+            let cancel_all: bool = if params.get_view("all") is .Some(b) { b.as_bool() ?? false } else { false }
+            if cancel_all {
+                let n: u64 = routes.len()
+                let hit_fetch: bool = false
+                let hit_lanes: Set<u64> = Set.new()
+                for v in routes.values_view() {
+                    if v < 0 { hit_fetch = true } else { let _ = hit_lanes.insert(v.to_u64()) }
+                }
+                if hit_fetch || n == 0 {
+                    hub.fetches.with_mutex { mut box => box.cancels.push((conn, "")) }
+                    marrow.net.Sys.event_set(cfg.fetch_wake)
+                }
+                for lid in hit_lanes.items_view() {
+                    if lid < cfg.threads {
+                        hub.lanes[lid].with_mutex { mut box => box.cancels.push((conn, "")) }
+                        marrow.net.Sys.lane_cancel_bump(lid.to_i32(), conn, 0)
+                        marrow.net.Sys.event_set(cfg.lane_wakes[lid])
+                    }
+                }
+                return .Some("{\"ok\":true,\"cancelled\":$n}")
+            }
+            let target: str = id_text(params.get_view("id")) ?? { fail Failure { code: -32602, message: "cancel requires \"id\" or \"all\": true" } }
+            let .Some(where) = routes.lookup(target) else {
+                return .Some("{\"ok\":true,\"cancelled\":false}")
+            }
+            if where < 0 {
+                hub.fetches.with_mutex { mut box => box.cancels.push((conn, target.clone())) }
+                marrow.net.Sys.event_set(cfg.fetch_wake)
+            } else {
+                let lid: u64 = where.to_u64()
+                if lid < cfg.threads {
+                    hub.lanes[lid].with_mutex { mut box => box.cancels.push((conn, target.clone())) }
+                    marrow.net.Sys.lane_cancel_bump(lid.to_i32(), conn, cancel_id_hash(target))
+                    marrow.net.Sys.event_set(cfg.lane_wakes[lid])
+                }
+            }
+            .Some("{\"ok\":true,\"cancelled\":true}")
+        },
+        "replay.info" => {
+            let mode: i32 = marrow.net.Sys.det_mode()
+            let seed: u64 = marrow.net.Sys.det_seed()
+            let rec_n: u64 = marrow.net.Sys.tape_rec_count()
+            .Some("{\"mode\":$mode,\"locked\":${if cfg.replay_locked { "true" } else { "false" }},\"seed\":$seed,\"recorded_fixtures\":$rec_n}")
+        },
+        "replay.start_record" => {
+            if cfg.replay_locked { fail Failure { code: -32005, message: "daemon is locked in offline replay mode" } }
+            let seed: u64 = match number_param(params, "seed") {
+                .Some(s) => s,
+                .None => {
+                    let rb: Vec<u8> = Vec.filled(8, 0)
+                    let _ = marrow.vault.Sys.random(mut rb)
+                    let s: u64 = 0
+                    for b in rb { s = (s << 8) | b.to_u64() }
+                    s
+                },
+            }
+            let base_unix: i64 = if params.get_view("base_unix_ms") is .Some(x) { x.as_i64() ?? marrow.net.Sys.unix_ms() } else { marrow.net.Sys.unix_ms() }
+            marrow.net.replay_begin_record(seed, base_unix)
+            hub.replay_noflush.with { a => a.store(0, .Release) }
+            hub.record_active.with { a => a.store(1, .Release) }
+            .Some("{\"ok\":true,\"seed\":$seed,\"base_unix_ms\":$base_unix}")
+        },
+        "replay.stop_record" => {
+            let dest: str = text_param(params, "path")
+            if dest.is_empty() { dest = cfg.record_path.clone() }
+            if dest.is_empty() { fail Failure { code: -32602, message: "path is required" } }
+            let out_sha: str = text_param(params, "output_sha256")
+            let out_lines: u64 = number_param(params, "output_lines") ?? 0
+            let n: u64 = marrow.net.replay_finish_record(dest, [], out_sha, out_lines) catch { e => fail Failure { code: -32010, message: net_text(e) } }
+            hub.record_active.with { a => a.store(0, .Release) }
+            let qpath: str = ""
+            marrow.dom.json_str(mut qpath, dest)
+            .Some("{\"ok\":true,\"fixtures\":$n,\"path\":$qpath}")
+        },
+        "replay.start_replay" => {
+            let tape: str = text_param(params, "path")
+            if tape.is_empty() { fail Failure { code: -32602, message: "path is required" } }
+            let hdr: marrow.net.TapeHeader = marrow.net.replay_load_and_arm(tape) catch { e => fail Failure { code: -32010, message: net_text(e) } }
+            hub.record_active.with { a => a.store(0, .Release) }
+            hub.replay_noflush.with { a => a.store(1, .Release) }
+            hub.replay_cookies.with_mutex { mut m => m.clear() }
+            hub.replay_profiles.with_mutex { mut m => m.clear() }
+            hub.tab_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
+            for i in 0..cfg.threads { marrow.net.Sys.event_set(cfg.lane_wakes[i]) }
+            let qsha: str = ""
+            marrow.dom.json_str(mut qsha, hdr.output_sha256)
+            .Some("{\"ok\":true,\"seed\":${hdr.seed},\"base_unix_ms\":${hdr.base_unix_ms},\"fixtures\":${hdr.fixtures},\"output_sha256\":$qsha}")
+        },
+        "replay.stop_replay" => {
+            hub.replay_cookies.with_mutex { mut m => m.clear() }
+            hub.replay_profiles.with_mutex { mut m => m.clear() }
+            hub.tab_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
+            for i in 0..cfg.threads { marrow.net.Sys.event_set(cfg.lane_wakes[i]) }
+            if cfg.replay_locked {
+                let seed: u64 = marrow.net.Sys.det_seed()
+                let bu: i64 = marrow.net.Sys.det_base_unix_ms()
+                let bm: i64 = marrow.net.Sys.det_base_mono_ms()
+                marrow.net.Sys.tape_rpl_reset()
+                marrow.net.Sys.det_configure(2, seed, bu, bm)
+                return .Some("{\"ok\":true,\"locked\":true}")
+            }
+            hub.replay_noflush.with { a => a.store(0, .Release) }
+            marrow.net.replay_disarm()
+            .Some("{\"ok\":true,\"locked\":false}")
+        },
         "profile.create" => {
             let count: u64 = number_param(params, "count") ?? 1
             if count == 0 || count > 100_000 { fail Failure { code: -32602, message: "count must be between 1 and 100000" } }
@@ -410,13 +546,28 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             }
             let p: marrow.vault.Profile = reader.load(want) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
             let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(p.id) }
+            let n_cookies: u64 = p.jar.cookies.len()
+            let n_local: u64 = p.local_storage.len()
+            let last_url: str = p.last_url.clone()
+            if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+                let ov: Option<(u64, u64, str)> = hub.replay_profiles.with_mutex { mut m => {
+                    let out: Option<(u64, u64, str)> = .None
+                    if m.get_view(p.id) is .Some(x) { out = .Some((x.0, x.1, x.2.clone())) }
+                    out
+                } }
+                if ov is .Some(x) {
+                    n_cookies = x.0
+                    n_local = x.1
+                    last_url = x.2
+                }
+            }
             // Counts and settings only: never cookie values, storage or proxy credentials.
             let out: str = "{\"profile\":\"p${p.id}\",\"proxied\":${!p.proxy_uri.is_empty()},\"accept_language\":"
             marrow.dom.json_str(mut out, p.accept_language)
             out.push(",\"timezone\":")
             marrow.dom.json_str(mut out, p.timezone)
-            out.push(",\"viewport\":[${p.viewport_w},${p.viewport_h}],\"cookies\":${p.jar.cookies.len()},\"local_storage\":${p.local_storage.len()},\"last_url\":")
-            marrow.dom.json_str(mut out, p.last_url)
+            out.push(",\"viewport\":[${p.viewport_w},${p.viewport_h}],\"cookies\":$n_cookies,\"local_storage\":$n_local,\"last_url\":")
+            marrow.dom.json_str(mut out, last_url)
             out.push(",\"live\":$is_live}")
             .Some(out)
         },
@@ -462,9 +613,11 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                     idem_key: idem_key.clone(), want_effects,
                 }) }
                 marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+                routes.insert(id.clone(), lane_id.to_i64())
                 return .None
             }
             queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects)?
+            routes.insert(id.clone(), -1)
             .None
         },
         "checkpoint.create" => {
@@ -480,6 +633,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.create", profile, params: p_val, cdp: false }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            routes.insert(id.clone(), lane_id.to_i64())
             .None
         },
         "checkpoint.list" => {
@@ -668,6 +822,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.discard", profile: spec_id, params: p_val, cdp: false }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            routes.insert(id.clone(), lane_id.to_i64())
             .None
         },
         "open" | "snapshot" | "act" | "eval" | "wait" | "console" | "html" | "screenshot" | "evict" => {
@@ -714,9 +869,11 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                         idem_key: idem_key.clone(), want_effects,
                     }) }
                     marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+                    routes.insert(id.clone(), lane_id.to_i64())
                     return .None
                 }
                 queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects)?
+                routes.insert(id.clone(), -1)
                 return .None
             }
             if method == "evict" && !is_spec_id(profile) {
@@ -729,6 +886,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
                 }
             }
             let lane_id: u64 = lane_for(profile, cfg.threads)
+            routes.insert(id.clone(), lane_id.to_i64())
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
                 conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false,
