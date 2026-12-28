@@ -362,22 +362,78 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
         },
         "fetch" => {
             let profile: u64 = need_profile(params)?
-            queue_fetch(hub, cfg, conn, id, profile, params)?
+            let url: str = text_param(params, "url")
+            if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
+            let idem_key: str = validate_idem_key(params)?
+            if !idem_key.is_empty() {
+                let hash: str = canonical_params_hash(profile, method, params)
+                let chk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(profile, idem_key, method, hash, conn, id) }
+                match chk {
+                    .Proceed => {},
+                    .Coalesced => return .None,
+                    .Conflict { original_method, in_flight } => fail idempotency_conflict_error(profile, idem_key, method, original_method, in_flight),
+                    .Hit { result_json, persisted_seq } => {
+                        let dedup: str = inject_deduplicated(result_json)
+                        let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+                        if persisted_seq > done {
+                            let wire: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$dedup}"
+                            let _ = hub.enqueue_wal(cfg, .None, conn, move wire)
+                            return .None
+                        }
+                        return .Some(dedup)
+                    },
+                }
+            }
+            let want_effects: bool = if params.get_view("effects") is .Some(v) { v.as_bool() ?? false } else { false }
+            queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects)?
             .None
         },
         "open" | "snapshot" | "act" | "eval" | "wait" | "console" | "html" | "screenshot" | "evict" => {
             let profile: u64 = need_profile(params)?
+            if method == "open" && text_param(params, "url").is_empty() {
+                fail Failure { code: -32602, message: "url is required" }
+            }
+            let supports_idem: bool = method == "open" || method == "act" || method == "eval" || method == "wait" || method == "evict"
+            let idem_key: str = if supports_idem { validate_idem_key(params)? } else { "" }
+            if !idem_key.is_empty() {
+                let hash: str = canonical_params_hash(profile, method, params)
+                let chk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(profile, idem_key, method, hash, conn, id) }
+                match chk {
+                    .Proceed => {},
+                    .Coalesced => return .None,
+                    .Conflict { original_method, in_flight } => fail idempotency_conflict_error(profile, idem_key, method, original_method, in_flight),
+                    .Hit { result_json, persisted_seq } => {
+                        let dedup: str = inject_deduplicated(result_json)
+                        let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+                        if persisted_seq > done {
+                            let wire: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$dedup}"
+                            let _ = hub.enqueue_wal(cfg, .None, conn, move wire)
+                            return .None
+                        }
+                        return .Some(dedup)
+                    },
+                }
+            }
+            let want_effects: bool = if params.get_view("effects") is .Some(v) { v.as_bool() ?? false } else { false }
             if method == "open" && text_param(params, "tier") == "1" {
-                queue_fetch(hub, cfg, conn, id, profile, params)?
+                queue_fetch(hub, cfg, conn, id, profile, params, idem_key, want_effects)?
                 return .None
             }
             if method == "evict" {
                 let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
-                if !is_live { return .Some("{\"evicted\":false}") }
+                if !is_live {
+                    let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("", "", 0)
+                    let res: str = format_result_with_effects("{\"evicted\":false}", eff, false, false, 0, true)
+                    hub.idem_finish_ok(cfg, profile, idem_key, res, 0)
+                    return .Some(res)
+                }
             }
             let lane_id: u64 = lane_for(profile, cfg.threads)
             hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false }) }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+                conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false,
+                idem_key: idem_key.clone(), want_effects,
+            }) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             .None
         },
@@ -385,7 +441,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
     }
 }
 
-priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: std.json.Value) needs { marrow.net.Sys } fails { Failure } {
+priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: std.json.Value, idem_key: str, want_effects: bool) needs { marrow.net.Sys } fails { Failure } {
     let url: str = text_param(p, "url")
     if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
     let method: str = text_param(p, "method")
@@ -402,6 +458,7 @@ priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: 
     let f: Fetch = Fetch {
         conn, id: id.clone(), profile, timeout_ms: timeout.to_i64(), want_body: if p.get_view("body_text") is .Some(b) { b.as_bool() ?? true } else { true },
         req: marrow.net.Request { method: if method.is_empty() { "GET" } else { std.text.ascii_upper_str(method) }, url, headers, body: std.bytes.of_str(body) },
+        idem_key: idem_key.clone(), want_effects,
     }
     hub.in_flight.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
     hub.fetches.with_mutex { mut box => box.fetches.push(f) }

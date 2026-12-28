@@ -247,6 +247,36 @@ pub fn Tab.mark_clean(mut t: Tab) {
     if t.vm.page.url != "about:blank" { t.saved_url = t.vm.page.url.clone() }
 }
 
+/// Resets the per-action effect log and snapshots current DOM/URL coordinates.
+pub fn Tab.begin_effects(mut t: Tab) -> EffectBaseline {
+    t.vm.page.effects.reset()
+    EffectBaseline {
+        page_gen: t.page_gen,
+        dom_version: t.vm.page.dom.version,
+        nodes_added: t.vm.page.dom.nodes_added,
+        nodes_removed: t.vm.page.dom.nodes_removed,
+        attrs_changed: t.vm.page.dom.attrs_changed,
+        text_changed: t.vm.page.dom.text_changed,
+        from_url: t.vm.page.url.clone(),
+        status: t.status,
+    }
+}
+
+/// Computes the exact state-effect delta since `b`.
+pub fn Tab.finish_effects(t: Tab, b: EffectBaseline) -> EffectDelta {
+    EffectDelta.from_tab(t, b)
+}
+
+priv fn Tab.absorb_cookies(mut t: Tab, r: marrow.net.Response, now: i64) {
+    let set_c: Vec<(str, str)> = []
+    let rem_c: Vec<(str, str)> = []
+    if marrow.net.absorb_tracked(mut t.vm.page.jar, r, now, mut set_c, mut rem_c) {
+        t.vm.page.dirty = true
+        for p in set_c { t.vm.page.effects.record_cookie_set(p.0, p.1) }
+        for p in rem_c { t.vm.page.effects.record_cookie_removed(p.0, p.1) }
+    }
+}
+
 priv fn languages_of(header: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in header.split(",") {
@@ -494,14 +524,23 @@ priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> m
         t.apply_extra_headers(mut req)
         marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now, site, true)
         let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
-        let id: u64 = t.client.send(req.clone(), t.who.proxy, left) catch { e => fail .Net(e) }
+        let id: u64 = t.client.send(req.clone(), t.who.proxy, left) catch { e => {
+            t.vm.page.effects.record_net(req.method, req.url, 0, true)
+            fail .Net(e)
+        } }
         while !t.client.ready().contains(id) { t.client.pump(1000, -1) }
-        let r: marrow.net.Response = t.client.take(id) catch { e => fail .Net(e) }
-        if marrow.net.absorb(mut t.vm.page.jar, r, now) { t.vm.page.dirty = true }
+        let r: marrow.net.Response = t.client.take(id) catch { e => {
+            t.vm.page.effects.record_net(req.method, req.url, 0, true)
+            fail .Net(e)
+        } }
+        t.vm.page.effects.record_net(req.method, req.url, r.status, false)
+        t.absorb_cookies(r, now)
         if marrow.net.redirect(r, req) is .Some(next) {
+            t.vm.page.effects.record_nav_hop()
             req = next.clone()
             continue
         }
+        t.vm.page.effects.record_nav_status(r.status)
         marrow.net.decompress(mut r) catch { e => fail .Net(e) }
         return r
     }
@@ -572,6 +611,7 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
     page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
     page.local = std.mem.take(mut old.page.local)
     page.session = std.mem.take(mut old.page.session)
+    page.effects = std.mem.replace(mut old.page.effects, EffectLog.new())
     page.dirty = old.page.dirty || (url != "about:blank" && url != t.saved_url)
     page.languages = old.page.languages.clone()
     page.timezone = old.page.timezone.clone()
@@ -1045,6 +1085,7 @@ priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, st
 
 /// Queues a failure for delivery from the event loop, never synchronously.
 priv fn Tab.reject_ex(mut t: Tab, call: Call, script: u32, mod_id: u32) {
+    t.vm.page.effects.record_net(call.method, call.url, 0, true)
     if mod_id != marrow.js.NONE {
         t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to fetch module: ${call.url}")
     } else if script == NIL {
@@ -1075,9 +1116,10 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         let f: Flight = t.flights.remove(i) catch { _ => continue }
         let net_kind: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else { "Fetch" }
         let r: marrow.net.Response = t.client.take(id) catch { e => {
-            t.vm.log.push("Request to ${f.req.url} failed: $e")
+            t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+            t.vm.log.push("Request to ${scrub_origin_path(f.req.url)} failed: $e")
             if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, net_kind, "$e") }
-            if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module ${f.req.url}: $e") }
+            if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module ${scrub_origin_path(f.req.url)}: $e") }
                 else if f.script == NIL { t.fail_fetch(f.call.id) }
             continue
         } }
@@ -1089,8 +1131,9 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             if !(f.call.method == "GET" || f.call.method == "HEAD" || f.call.method == "POST") && !listed(methods, f.call.method) && !(methods.contains("*") && !f.call.credentials) { ok = false }
             if f.call.preflight != "*" { for h in f.call.preflight.split(",") { if !listed(names, h) && !(names.contains("*") && !f.call.credentials) { ok = false } } }
             if !ok {
-                t.vm.log.push("CORS preflight refused for ${f.call.url}")
-                if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "CORS preflight refused for ${f.call.url}") }
+                t.vm.page.effects.record_net(f.call.method, f.call.url, 0, true)
+                t.vm.log.push("CORS preflight refused for ${scrub_origin_path(f.call.url)}")
+                if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "CORS preflight refused for ${scrub_origin_path(f.call.url)}") }
                     else { t.fail_fetch(f.call.id) }
                 continue
             }
@@ -1098,15 +1141,17 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             t.dispatch_ex(f.call, req, 0, 0, f.script, f.mod_id, f.mod_creds, true)
             continue
         }
-        if f.call.credentials { if marrow.net.absorb(mut t.vm.page.jar, r, marrow.net.Sys.unix_ms() / 1000) { t.vm.page.dirty = true } }
+        if f.call.credentials { t.absorb_cookies(r, marrow.net.Sys.unix_ms() / 1000) }
         let readable: bool = f.call.mode == 2 || !f.crossed || allowed(r, own, f.call.credentials)
         if marrow.net.redirect(r, f.req) is .Some(next) {
             let away: bool = f.crossed || origin_of(next.url) != own
             if f.hops >= 20 || !readable || (away && f.call.mode == 3) || (t.vm.page.url.starts_with("https:") && !next.url.starts_with("https:")) {
+                t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
                 if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to follow module redirect: ${f.call.url}") }
                     else if f.script == NIL { t.fail_fetch(f.call.id) }
                 continue
             }
+            t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
             let call: Call = f.call.clone()
             // A same-origin request that wanders off becomes a CORS request.
             if away && call.mode == 0 { call.mode = 1 }
@@ -1118,10 +1163,12 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         if !f.cdp_req_id.is_empty() { t.emit_net_resp(f.cdp_req_id, r, net_kind) }
         if f.mod_id != marrow.js.NONE {
             if !readable {
-                t.vm.log.push("Blocked by CORS: ${f.call.url}")
-                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module due to CORS: ${f.call.url}")
+                t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+                t.vm.log.push("Blocked by CORS: ${scrub_origin_path(f.call.url)}")
+                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module due to CORS: ${scrub_origin_path(f.call.url)}")
                 continue
             }
+            t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
             if r.status < 200 || r.status >= 300 {
                 t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module: HTTP ${r.status} for ${f.call.url}")
                 continue
@@ -1138,14 +1185,17 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         }
         let text: str = std.text.from_utf8_lossy(r.body)
         if f.script != NIL {
+            t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
             if r.status >= 200 && r.status < 300 { bodies.insert(f.script, text) }
             continue
         }
         if !readable {
-            t.vm.log.push("Blocked by CORS: ${f.call.url}")
+            t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+            t.vm.log.push("Blocked by CORS: ${scrub_origin_path(f.call.url)}")
             t.fail_fetch(f.call.id)
             continue
         }
+        t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
         let exposed: str = marrow.net.header(r.headers, "access-control-expose-headers") ?? ""
         let flat: Vec<marrow.js.Val> = []
         for h in r.headers {
@@ -1369,7 +1419,10 @@ priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, un
     t.apply_extra_headers(mut req)
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now, site, true)
     let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
-    t.client.send(req.clone(), t.who.proxy, left) catch { e => fail .Net(e) }
+    t.client.send(req.clone(), t.who.proxy, left) catch { e => {
+        t.vm.page.effects.record_net(req.method, req.url, 0, true)
+        fail .Net(e)
+    } }
 }
 
 priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs { marrow.net.Sys } fails { TabError } {
@@ -1604,6 +1657,7 @@ priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, sourc
     page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
     page.local = std.mem.take(mut old.page.local)
     page.session = std.mem.take(mut old.page.session)
+    page.effects = std.mem.replace(mut old.page.effects, EffectLog.new())
     page.dirty = old.page.dirty || (url != "about:blank" && url != t.saved_url)
     page.languages = old.page.languages.clone()
     page.timezone = old.page.timezone.clone()
@@ -1662,18 +1716,22 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             return .Some(std.num.clamp(left, 1, 250))
         }
         let resp: marrow.net.Response = t.client.take(r.doc_id) catch { e => {
+            t.vm.page.effects.record_net(r.doc_req.method, r.doc_req.url, 0, true)
             if !r.doc_cdp_req_id.is_empty() { t.emit_net_fail(r.doc_cdp_req_id, "Document", "$e") }
             fail .Net(e)
         } }
+        t.vm.page.effects.record_net(r.doc_req.method, r.doc_req.url, resp.status, false)
         let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
-        if marrow.net.absorb(mut t.vm.page.jar, resp, now_s) { t.vm.page.dirty = true }
+        t.absorb_cookies(resp, now_s)
         if marrow.net.redirect(resp, r.doc_req) is .Some(next) {
             r.doc_hop += 1
+            t.vm.page.effects.record_nav_hop()
             if r.doc_hop >= 20 { fail .Net(.TooManyRedirects) }
             r.doc_req = next.clone()
             r.doc_id = t.send_doc_hop(mut r.doc_req, r.doc_same, r.doc_until)?
             return .None
         }
+        t.vm.page.effects.record_nav_status(resp.status)
         marrow.net.decompress(mut resp) catch { e => fail .Net(e) }
         if !r.doc_cdp_req_id.is_empty() { t.emit_net_resp(r.doc_cdp_req_id, resp, "Document") }
         if resp.status == 204 || (marrow.net.header(resp.headers, "content-disposition") ?? "").starts_with("attachment") {

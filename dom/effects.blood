@@ -1,0 +1,574 @@
+/// Per-action state effect ledger: exact before/after deltas for DOM, navigation,
+/// web storage (key names only), cookies (domain + name only), scrubbed network requests,
+/// and vault persistence truth. Never leaks cookie values, storage values, or URL secrets.
+namespace marrow.dom
+
+pub const MAX_NET_EFFECTS: u64 = 32
+pub const MAX_STORAGE_EFFECTS: u64 = 256
+pub const MAX_COOKIE_EFFECTS: u64 = 128
+
+/// Domain + name of a mutated cookie. Values are NEVER stored or emitted.
+pub struct CookieEffect {
+    pub domain: str
+    pub name: str
+}
+
+/// Scrubbed summary of one HTTP request observed during an action.
+pub struct NetEffect {
+    pub method: str
+    pub origin_path: str
+    pub status: u32
+    pub ok: bool
+}
+
+/// Strips userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`) from a URL,
+/// returning only `origin + path` so query secrets and credentials are never leaked.
+pub fn scrub_origin_path(url: str) -> str {
+    if (try std.url.parse(url)).ok() is .Some(u) {
+        let origin: str = marrow.js.url_origin(u)
+        if origin != "null" {
+            let path: str = if u.path.is_empty() { "/" } else { u.path.clone() }
+            return "$origin$path"
+        }
+        let scheme: str = u.scheme.clone()
+        return if scheme.is_empty() { "" } else { "$scheme:" }
+    }
+    // Fallback for malformed URLs: cut query/fragment and strip any `://user:pass@` userinfo.
+    let cut_q: u64 = url.find("?") ?? url.len()
+    let cut_h: u64 = url.find("#") ?? url.len()
+    let end: u64 = std.num.min(cut_q, cut_h)
+    let base: str = url[0..end].clone()
+    if (try base.find("://")).ok() is .Some(sep) {
+        let after: u64 = sep + 3
+        let rest: str = base[after..].clone()
+        let slash: u64 = rest.find("/") ?? rest.len()
+        let auth: str = rest[0..slash].clone()
+        if (try auth.find("@")).ok() is .Some(at) {
+            return "${base[0..after]}${auth[at + 1..]}${rest[slash..]}"
+        }
+    }
+    base
+}
+
+/// Strips embedded `user:pass@` credentials from navigation URLs while keeping normal URLs intact.
+pub fn scrub_nav_url(url: str) -> str {
+    if (try url.find("://")).ok() is .Some(sep) {
+        let after: u64 = sep + 3
+        let rest: str = url[after..].clone()
+        let cut_s: u64 = rest.find("/") ?? rest.len()
+        let cut_q: u64 = rest.find("?") ?? rest.len()
+        let cut_h: u64 = rest.find("#") ?? rest.len()
+        let auth_end: u64 = std.num.min(cut_s, std.num.min(cut_q, cut_h))
+        let auth: str = rest[0..auth_end].clone()
+        if (try auth.find("@")).ok() is .Some(at) {
+            return "${url[0..after]}${auth[at + 1..]}${rest[auth_end..]}"
+        }
+    }
+    url.clone()
+}
+
+/// Live per-action accumulator stored on `Page` and preserved across document commits.
+/// Stays completely empty (zero heap allocations) during clean reads and DOM-only actions.
+pub struct EffectLog {
+    pub local_set: Vec<str>
+    pub local_removed: Vec<str>
+    pub local_cleared: bool
+    pub session_set: Vec<str>
+    pub session_removed: Vec<str>
+    pub session_cleared: bool
+    pub cookies_set: Vec<CookieEffect>
+    pub cookies_removed: Vec<CookieEffect>
+    pub net_count: u64
+    pub net_completed: u64
+    pub net_failed: u64
+    pub net_requests: Vec<NetEffect>
+    pub nav_hops: u32
+    pub nav_status: u32
+    pub has_nav_status: bool
+}
+
+pub fn EffectLog.new() -> EffectLog {
+    EffectLog {
+        local_set: [], local_removed: [], local_cleared: false,
+        session_set: [], session_removed: [], session_cleared: false,
+        cookies_set: [], cookies_removed: [],
+        net_count: 0, net_completed: 0, net_failed: 0, net_requests: [],
+        nav_hops: 0, nav_status: 0, has_nav_status: false,
+    }
+}
+
+pub fn EffectLog.reset(mut e: EffectLog) {
+    e.local_set.clear()
+    e.local_removed.clear()
+    e.local_cleared = false
+    e.session_set.clear()
+    e.session_removed.clear()
+    e.session_cleared = false
+    e.cookies_set.clear()
+    e.cookies_removed.clear()
+    e.net_count = 0
+    e.net_completed = 0
+    e.net_failed = 0
+    e.net_requests.clear()
+    e.nav_hops = 0
+    e.nav_status = 0
+    e.has_nav_status = false
+}
+
+priv fn push_unique_key(mut list: Vec<str>, key: str) {
+    if list.len() >= MAX_STORAGE_EFFECTS { return }
+    for x in list { if x == key { return } }
+    list.push(key.clone())
+}
+
+priv fn push_unique_cookie(mut list: Vec<CookieEffect>, domain: str, name: str) {
+    if list.len() >= MAX_COOKIE_EFFECTS { return }
+    for x in list { if x.domain == domain && x.name == name { return } }
+    list.push(CookieEffect { domain: domain.clone(), name: name.clone() })
+}
+
+pub fn EffectLog.record_storage_set(mut e: EffectLog, local: bool, key: str) {
+    if local { push_unique_key(mut e.local_set, key) } else { push_unique_key(mut e.session_set, key) }
+}
+
+pub fn EffectLog.record_storage_remove(mut e: EffectLog, local: bool, key: str) {
+    if local { push_unique_key(mut e.local_removed, key) } else { push_unique_key(mut e.session_removed, key) }
+}
+
+pub fn EffectLog.record_storage_clear(mut e: EffectLog, local: bool, removed_keys: Vec<str>) {
+    if removed_keys.is_empty() { return }
+    if local {
+        e.local_cleared = true
+        for k in removed_keys { push_unique_key(mut e.local_removed, k) }
+    } else {
+        e.session_cleared = true
+        for k in removed_keys { push_unique_key(mut e.session_removed, k) }
+    }
+}
+
+pub fn EffectLog.record_cookie_set(mut e: EffectLog, domain: str, name: str) {
+    push_unique_cookie(mut e.cookies_set, domain, name)
+}
+
+pub fn EffectLog.record_cookie_removed(mut e: EffectLog, domain: str, name: str) {
+    push_unique_cookie(mut e.cookies_removed, domain, name)
+}
+
+pub fn EffectLog.record_net(mut e: EffectLog, method: str, url: str, status: u32, failed: bool) {
+    e.net_count += 1
+    if failed { e.net_failed += 1 } else { e.net_completed += 1 }
+    let ok: bool = !failed && status >= 200 && status < 300
+    if e.net_requests.len() >= MAX_NET_EFFECTS {
+        let _ = try e.net_requests.remove(0)
+    }
+    e.net_requests.push(NetEffect {
+        method: std.text.ascii_upper_str(method),
+        origin_path: scrub_origin_path(url),
+        status: if failed { 0 } else { status },
+        ok,
+    })
+}
+
+pub fn EffectLog.record_nav_hop(mut e: EffectLog) { e.nav_hops += 1 }
+
+pub fn EffectLog.record_nav_status(mut e: EffectLog, status: u32) {
+    e.nav_status = status
+    e.has_nav_status = true
+}
+
+/// Snapshot of DOM counters and page coordinates taken immediately before an action runs.
+pub struct EffectBaseline {
+    pub page_gen: u64
+    pub dom_version: u64
+    pub nodes_added: u64
+    pub nodes_removed: u64
+    pub attrs_changed: u64
+    pub text_changed: u64
+    pub from_url: str
+    pub status: u32
+}
+
+pub fn EffectBaseline.empty() -> EffectBaseline {
+    EffectBaseline {
+        page_gen: 0, dom_version: 0, nodes_added: 0, nodes_removed: 0,
+        attrs_changed: 0, text_changed: 0, from_url: "", status: 0,
+    }
+}
+
+/// Complete before/after delta across all six effect categories for one action.
+pub struct EffectDelta {
+    pub dom_changed: bool
+    pub version_before: u64
+    pub version_after: u64
+    pub nodes_added: u64
+    pub nodes_removed: u64
+    pub attrs_changed: u64
+    pub text_changed: u64
+
+    pub nav_changed: bool
+    pub from_url: str
+    pub to_url: str
+    pub status: u32
+    pub redirected: bool
+    pub hops: u32
+
+    pub storage_changed: bool
+    pub local_set: Vec<str>
+    pub local_removed: Vec<str>
+    pub local_cleared: bool
+    pub session_set: Vec<str>
+    pub session_removed: Vec<str>
+    pub session_cleared: bool
+
+    pub cookies_changed: bool
+    pub cookies_set: Vec<CookieEffect>
+    pub cookies_removed: Vec<CookieEffect>
+
+    pub net_count: u64
+    pub net_completed: u64
+    pub net_failed: u64
+    pub net_requests: Vec<NetEffect>
+
+    pub dirty: bool
+    pub persisted: bool
+    pub vault_seq: u64
+}
+
+pub fn EffectDelta.empty(from_url: str, to_url: str, status: u32) -> EffectDelta {
+    EffectDelta {
+        dom_changed: false, version_before: 0, version_after: 0,
+        nodes_added: 0, nodes_removed: 0, attrs_changed: 0, text_changed: 0,
+        nav_changed: false, from_url: scrub_nav_url(from_url), to_url: scrub_nav_url(to_url),
+        status, redirected: false, hops: 0,
+        storage_changed: false, local_set: [], local_removed: [], local_cleared: false,
+        session_set: [], session_removed: [], session_cleared: false,
+        cookies_changed: false, cookies_set: [], cookies_removed: [],
+        net_count: 0, net_completed: 0, net_failed: 0, net_requests: [],
+        dirty: false, persisted: false, vault_seq: 0,
+    }
+}
+
+/// Computes the exact delta between `b` and `t`'s current state + accumulated `EffectLog`.
+pub fn EffectDelta.from_tab(t: Tab, b: EffectBaseline) -> EffectDelta {
+    let d: view Dom = t.vm.page.dom
+    let e: view EffectLog = t.vm.page.effects
+    let same_doc: bool = t.page_gen == b.page_gen
+    let version_before: u64 = b.dom_version
+    let version_after: u64 = d.version
+    let nodes_added: u64 = if same_doc { if d.nodes_added >= b.nodes_added { d.nodes_added - b.nodes_added } else { 0 } } else { d.nodes_added }
+    let nodes_removed: u64 = if same_doc { if d.nodes_removed >= b.nodes_removed { d.nodes_removed - b.nodes_removed } else { 0 } } else { d.nodes_removed }
+    let attrs_changed: u64 = if same_doc { if d.attrs_changed >= b.attrs_changed { d.attrs_changed - b.attrs_changed } else { 0 } } else { d.attrs_changed }
+    let text_changed: u64 = if same_doc { if d.text_changed >= b.text_changed { d.text_changed - b.text_changed } else { 0 } } else { d.text_changed }
+    let dom_changed: bool = !same_doc || version_after != version_before || nodes_added > 0 || nodes_removed > 0 || attrs_changed > 0 || text_changed > 0
+
+    let to_url: str = scrub_nav_url(t.vm.page.url)
+    let from_url: str = scrub_nav_url(b.from_url)
+    let nav_changed: bool = !same_doc || to_url != from_url
+    let status: u32 = if e.has_nav_status { e.nav_status } else { t.status }
+    let hops: u32 = e.nav_hops
+    let redirected: bool = hops > 0
+
+    let storage_changed: bool = !e.local_set.is_empty() || !e.local_removed.is_empty() || e.local_cleared
+        || !e.session_set.is_empty() || !e.session_removed.is_empty() || e.session_cleared
+    let cookies_changed: bool = !e.cookies_set.is_empty() || !e.cookies_removed.is_empty()
+
+    EffectDelta {
+        dom_changed, version_before, version_after, nodes_added, nodes_removed, attrs_changed, text_changed,
+        nav_changed, from_url, to_url, status, redirected, hops,
+        storage_changed,
+        local_set: e.local_set.clone(),
+        local_removed: e.local_removed.clone(),
+        local_cleared: e.local_cleared,
+        session_set: e.session_set.clone(),
+        session_removed: e.session_removed.clone(),
+        session_cleared: e.session_cleared,
+        cookies_changed,
+        cookies_set: e.cookies_set.clone(),
+        cookies_removed: e.cookies_removed.clone(),
+        net_count: e.net_count,
+        net_completed: e.net_completed,
+        net_failed: e.net_failed,
+        net_requests: e.net_requests.clone(),
+        dirty: t.is_dirty(),
+        persisted: false,
+        vault_seq: 0,
+    }
+}
+
+/// True iff any of DOM, navigation, storage, cookies, or network actually mutated/occurred.
+pub fn EffectDelta.any_changed(d: EffectDelta) -> bool {
+    d.dom_changed || d.nav_changed || d.storage_changed || d.cookies_changed || d.net_count > 0
+}
+
+pub fn EffectDelta.set_persistence(mut d: EffectDelta, dirty: bool, persisted: bool, vault_seq: u64) {
+    d.dirty = dirty
+    d.persisted = persisted
+    d.vault_seq = vault_seq
+}
+
+priv fn push_str_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        let q: str = ""
+        json_str(mut q, items[i])
+        out.push_str(q)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_cookie_list(mut out: std.bytes.Bytes, items: Vec<CookieEffect>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"domain\":")
+        let d: str = ""
+        json_str(mut d, items[i].domain)
+        out.push_str(d)
+        out.push_str(",\"name\":")
+        let n: str = ""
+        json_str(mut n, items[i].name)
+        out.push_str(n)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn push_net_list(mut out: std.bytes.Bytes, items: Vec<NetEffect>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"method\":")
+        let m: str = ""
+        json_str(mut m, items[i].method)
+        out.push_str(m)
+        out.push_str(",\"origin_path\":")
+        let op: str = ""
+        json_str(mut op, items[i].origin_path)
+        out.push_str(op)
+        out.push_str(",\"status\":")
+        out.push_u64(items[i].status.to_u64())
+        out.push_str(if items[i].ok { ",\"ok\":true}" } else { ",\"ok\":false}" })
+    }
+    out.push_byte(']')
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+/// Encodes everything up to `"vault_seq":` so callers can inject an atomically assigned WAL sequence
+/// number without formatting JSON while holding a lock.
+pub fn EffectDelta.to_json_prefix(d: EffectDelta, dirty: bool, persisted: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"dom\":{\"changed\":")
+    push_bool(mut out, d.dom_changed)
+    out.push_str(",\"version_before\":")
+    out.push_u64(d.version_before)
+    out.push_str(",\"version_after\":")
+    out.push_u64(d.version_after)
+    out.push_str(",\"nodes_added\":")
+    out.push_u64(d.nodes_added)
+    out.push_str(",\"nodes_removed\":")
+    out.push_u64(d.nodes_removed)
+    out.push_str(",\"attrs_changed\":")
+    out.push_u64(d.attrs_changed)
+    out.push_str(",\"text_changed\":")
+    out.push_u64(d.text_changed)
+    out.push_str("},\"navigation\":{\"changed\":")
+    push_bool(mut out, d.nav_changed)
+    out.push_str(",\"from_url\":")
+    let fu: str = ""
+    json_str(mut fu, d.from_url)
+    out.push_str(fu)
+    out.push_str(",\"to_url\":")
+    let tu: str = ""
+    json_str(mut tu, d.to_url)
+    out.push_str(tu)
+    out.push_str(",\"status\":")
+    out.push_u64(d.status.to_u64())
+    out.push_str(",\"redirected\":")
+    push_bool(mut out, d.redirected)
+    out.push_str(",\"hops\":")
+    out.push_u64(d.hops.to_u64())
+    out.push_str("},\"storage\":{\"changed\":")
+    push_bool(mut out, d.storage_changed)
+    out.push_str(",\"local_set\":")
+    push_str_list(mut out, d.local_set)
+    out.push_str(",\"local_removed\":")
+    push_str_list(mut out, d.local_removed)
+    out.push_str(",\"local_cleared\":")
+    push_bool(mut out, d.local_cleared)
+    out.push_str(",\"session_set\":")
+    push_str_list(mut out, d.session_set)
+    out.push_str(",\"session_removed\":")
+    push_str_list(mut out, d.session_removed)
+    out.push_str(",\"session_cleared\":")
+    push_bool(mut out, d.session_cleared)
+    out.push_str("},\"cookies\":{\"changed\":")
+    push_bool(mut out, d.cookies_changed)
+    out.push_str(",\"set\":")
+    push_cookie_list(mut out, d.cookies_set)
+    out.push_str(",\"removed\":")
+    push_cookie_list(mut out, d.cookies_removed)
+    out.push_str("},\"network\":{\"count\":")
+    out.push_u64(d.net_count)
+    out.push_str(",\"completed\":")
+    out.push_u64(d.net_completed)
+    out.push_str(",\"failed\":")
+    out.push_u64(d.net_failed)
+    out.push_str(",\"requests\":")
+    push_net_list(mut out, d.net_requests)
+    out.push_str("},\"persistence\":{\"dirty\":")
+    push_bool(mut out, dirty)
+    out.push_str(",\"persisted\":")
+    push_bool(mut out, persisted)
+    out.push_str(",\"vault_seq\":")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Encodes the complete `"effects"` JSON object.
+pub fn EffectDelta.to_json(d: EffectDelta) -> str {
+    "${d.to_json_prefix(d.dirty, d.persisted)}${d.vault_seq}}}"
+}
+
+test "scrub_origin_path strips credentials, query secrets and fragments" {
+    assert scrub_origin_path("https://alice:hunter2@api.example.com:8443/v1/charge?token=secret123&api_key=xyz#top") == "https://api.example.com:8443/v1/charge"
+    assert scrub_origin_path("http://127.0.0.1:9000/api/items?secret=1") == "http://127.0.0.1:9000/api/items"
+    assert scrub_origin_path("https://example.com/?password=abc") == "https://example.com/"
+    assert scrub_nav_url("https://bob:s3cr3t@example.com/path?ok=1") == "https://example.com/path?ok=1"
+    assert scrub_nav_url("http://127.0.0.1:8080/page?a=1") == "http://127.0.0.1:8080/page?a=1"
+}
+
+test "EffectLog enforces 32-request cap and deduplicates keys without storing values" {
+    let log: EffectLog = EffectLog.new()
+    for i in 0..45u64 {
+        log.record_net("post", "https://user:pw@example.test/api/$i?secret=tok$i", 200, false)
+    }
+    assert log.net_count == 45
+    assert log.net_completed == 45
+    assert log.net_failed == 0
+    assert log.net_requests.len() == MAX_NET_EFFECTS
+    assert log.net_requests[0].origin_path == "https://example.test/api/13"
+    assert log.net_requests[31].origin_path == "https://example.test/api/44"
+    assert log.net_requests[31].method == "POST"
+    assert log.net_requests[31].ok
+
+    log.record_storage_set(true, "theme")
+    log.record_storage_set(true, "theme")
+    log.record_cookie_set("example.test", "sid")
+    log.record_cookie_set("example.test", "sid")
+    assert log.local_set.len() == 1
+    assert log.cookies_set.len() == 1
+}
+
+test "Dom mutation counters ignore no-op attr sets/removes and track exact add/remove/attr/text deltas" {
+    let d: Dom = Dom.new()
+    let div: u32 = d.make(ELEMENT, "div", "")
+    let txt: u32 = d.make(TEXT, "", "hello")
+    assert d.version == 0 && d.nodes_added == 0 && d.nodes_removed == 0 && d.attrs_changed == 0
+    d.append(0, div)
+    d.append(div, txt)
+    assert d.nodes_added == 2 && d.nodes_removed == 0
+    let v1: u64 = d.version
+    // No-op re-insert in identical position must not bump counters.
+    d.append(div, txt)
+    assert d.version == v1 && d.nodes_added == 2 && d.nodes_removed == 0
+    // Set attr, then repeat with identical value (no-op), then modify, then remove, then remove again (no-op).
+    d.set_attr(div, "class", "a")
+    assert d.attrs_changed == 1
+    let v2: u64 = d.version
+    d.set_attr(div, "class", "a")
+    assert d.version == v2 && d.attrs_changed == 1
+    d.set_attr(div, "class", "b")
+    assert d.attrs_changed == 2
+    d.remove_attr(div, "missing")
+    assert d.attrs_changed == 2
+    d.remove_attr(div, "class")
+    assert d.attrs_changed == 3
+    let v3: u64 = d.version
+    d.remove_attr(div, "class")
+    assert d.version == v3 && d.attrs_changed == 3
+    // Clone detached does not bump counters.
+    let _ = d.clone_node(div, true)
+    assert d.version == v3 && d.nodes_added == 2 && d.nodes_removed == 0
+    // Detach removes node.
+    d.detach(txt)
+    assert d.nodes_removed == 1
+}
+
+test "Tab begin_effects/finish_effects tracks DOM, storage, cookies, navigation and redacts secrets" {
+    provide { marrow.net.Sys, marrow.vault.Sys } {
+        let prelude: BootSnap = prelude_boot()
+        provide { PageHost(prelude) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            let t: Tab = Tab.new(p, Limits { settle_ms: 50 })?
+            t.commit("https://effects.test/app", "", 200, "<!doctype html><html><body><div id='a' data-k='v1'>hi</div><ul id='l'></ul></body></html>")
+            t.mark_clean()
+            assert !t.is_dirty()
+
+            // No-op eval must leave everything unchanged and clean.
+            let b0: EffectBaseline = t.begin_effects()
+            let _ = t.eval("document.getElementById('a').setAttribute('data-k', 'v1'); document.getElementById('a').removeAttribute('nope'); 1+1")?
+            let d0: EffectDelta = t.finish_effects(b0)
+            assert !d0.any_changed() && !d0.dom_changed && !d0.dirty && !t.is_dirty()
+
+            // DOM add + attr + text mutation leaves profile clean (no vault dirty).
+            let b1: EffectBaseline = t.begin_effects()
+            let _ = t.eval("const li = document.createElement('li'); li.textContent = 'x'; document.getElementById('l').appendChild(li); document.getElementById('a').setAttribute('data-k', 'v2');")?
+            let d1: EffectDelta = t.finish_effects(b1)
+            assert d1.any_changed() && d1.dom_changed && d1.nodes_added >= 2 && d1.attrs_changed == 1 && d1.text_changed == 1
+            assert !d1.storage_changed && !d1.cookies_changed && !d1.nav_changed && !d1.dirty
+
+            // Storage set/noop/remove/clear + value redaction.
+            let b2: EffectBaseline = t.begin_effects()
+            let _ = t.eval("localStorage.setItem('tok', 'SECRET_LS_VAL'); sessionStorage.setItem('tmp', 'SECRET_SS_VAL');")?
+            let d2: EffectDelta = t.finish_effects(b2)
+            let j2: str = d2.to_json()
+            assert d2.any_changed() && !d2.dom_changed && d2.storage_changed && d2.dirty
+            assert d2.local_set == ["tok"] && d2.session_set == ["tmp"]
+            assert !j2.contains("SECRET_LS_VAL") && !j2.contains("SECRET_SS_VAL")
+            t.mark_clean()
+
+            let b3: EffectBaseline = t.begin_effects()
+            let _ = t.eval("localStorage.setItem('tok', 'SECRET_LS_VAL');")?
+            let d3: EffectDelta = t.finish_effects(b3)
+            assert !d3.any_changed() && !d3.storage_changed && !d3.dirty
+
+            let b4: EffectBaseline = t.begin_effects()
+            let _ = t.eval("localStorage.clear(); sessionStorage.clear();")?
+            let d4: EffectDelta = t.finish_effects(b4)
+            assert d4.storage_changed && d4.local_cleared && d4.session_cleared
+            assert d4.local_removed == ["tok"] && d4.session_removed == ["tmp"] && d4.dirty
+            t.mark_clean()
+
+            // Cookie set, identical no-op, delete, and missing delete + value redaction.
+            let b5: EffectBaseline = t.begin_effects()
+            let _ = t.eval("document.cookie = 'ck=COOKIE_SECRET_999; Path=/';")?
+            let d5: EffectDelta = t.finish_effects(b5)
+            let j5: str = d5.to_json()
+            assert d5.cookies_changed && d5.cookies_set.len() == 1 && d5.cookies_set[0].name == "ck" && d5.cookies_set[0].domain == "effects.test"
+            assert !j5.contains("COOKIE_SECRET_999") && d5.dirty
+            t.mark_clean()
+
+            let b6: EffectBaseline = t.begin_effects()
+            let _ = t.eval("document.cookie = 'ck=COOKIE_SECRET_999; Path=/'; document.cookie = 'missing=; Max-Age=0; Path=/';")?
+            let d6: EffectDelta = t.finish_effects(b6)
+            assert !d6.cookies_changed && !d6.dirty
+
+            let b7: EffectBaseline = t.begin_effects()
+            let _ = t.eval("document.cookie = 'ck=; Max-Age=0; Path=/';")?
+            let d7: EffectDelta = t.finish_effects(b7)
+            assert d7.cookies_changed && d7.cookies_removed.len() == 1 && d7.cookies_removed[0].name == "ck" && d7.dirty
+            t.mark_clean()
+
+            // SPA history.pushState navigation effect.
+            let b8: EffectBaseline = t.begin_effects()
+            let _ = t.eval("history.pushState({}, '', '/app/next');")?
+            let d8: EffectDelta = t.finish_effects(b8)
+            assert d8.any_changed() && d8.nav_changed && !d8.dom_changed
+            assert d8.from_url == "https://effects.test/app" && d8.to_url == "https://effects.test/app/next" && d8.dirty
+            t.close()
+        }
+    }
+}
