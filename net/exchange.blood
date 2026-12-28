@@ -46,6 +46,7 @@ priv enum Phase {
     SocksReply
     HttpConnect
     Tls
+    H2Ready
     Talk
     Done
 }
@@ -117,6 +118,33 @@ pub fn Exchange.quit(mut x: Exchange, move e: NetError) {
 }
 
 pub fn Exchange.finished(x: Exchange) -> bool { x.phase == Phase.Done }
+pub fn Exchange.is_h2_ready(x: Exchange) -> bool { x.phase == Phase.H2Ready }
+pub fn Exchange.is_secure(x: Exchange) -> bool { x.secure }
+
+/// Extracts the validated request parts when attaching directly to a pooled H2 connection.
+pub fn Exchange.take_parts(mut x: Exchange) -> (Request, str, i64) {
+    let empty: Request = Request { method: "", url: "", headers: [], body: [] }
+    let req: Request = std.mem.replace(mut x.req, empty)
+    let target: str = std.mem.replace(mut x.target, "")
+    (req, target, x.deadline)
+}
+
+/// Promotes a freshly negotiated TLS+ALPN `h2` exchange into a multiplexed `H2Conn`.
+pub fn Exchange.into_h2(mut x: Exchange, req_id: u64) -> H2Conn {
+    let key: str = x.key()
+    let fd: i32 = x.fd
+    let tls: u64 = x.tls
+    x.fd = -1
+    x.tls = 0
+    x.phase = .Done
+    let empty: Request = Request { method: "", url: "", headers: [], body: [] }
+    let req: Request = std.mem.replace(mut x.req, empty)
+    let target: str = std.mem.replace(mut x.target, "")
+    let authority: str = std.mem.replace(mut x.authority, "")
+    let conn: H2Conn = H2Conn.new(key, fd, tls, authority)
+    conn.open_stream(req_id, move req, target, x.deadline)
+    conn
+}
 
 /// Prepares an exchange without touching the network.
 pub fn Exchange.new(move req: Request, proxy: Option<Proxy>, deadline: i64) -> Exchange fails { NetError } {
@@ -220,6 +248,10 @@ pub fn Exchange.step(mut x: Exchange) needs { Sys } {
                     return x.quit(.Tls(std.text.from_utf8_lossy(buf.view_of()[0..n])))
                 }
                 x.h2 = Sys.tls_is_h2(x.tls) == 1
+                if x.h2 {
+                    x.phase = .H2Ready
+                    return
+                }
                 x.phase = .Talk
                 x.begin()
             },
@@ -675,4 +707,406 @@ priv fn Exchange.end_h2(mut x: Exchange) {
     x.reusable = !x.closing && x.body_at == x.req.body.len() && x.next_stream < 0x3FFF_FFFF
     x.next_stream += 2
     x.phase = .Done
+}
+
+// ---- Multiplexed HTTP/2 Connection ----
+
+priv struct H2Stream {
+    req_id: u64
+    stream_id: u32
+    req: Request
+    res: Response
+    body_at: u64
+    stream_window: i64
+    deadline: i64
+    done: bool
+    err: Option<NetError>
+}
+
+pub struct H2Conn {
+    pub key: str
+    priv fd: i32
+    priv tls: u64
+    priv authority: str
+    priv out: Vec<u8>
+    priv out_at: u64
+    priv inp: Vec<u8>
+    priv want: u8
+    priv hpack: Hpack
+    priv hdr_stream: u32
+    priv hdr_end_stream: bool
+    priv hdr_block: Vec<u8>
+    priv send_window: i64
+    priv peer_initial: i64
+    priv peer_frame: u64
+    priv max_streams: u32
+    priv next_stream: u32
+    pub closing: bool
+    pub dead: bool
+    pub idle_since: i64
+    priv streams: Vec<H2Stream>
+}
+
+pub fn H2Conn.new(key: str, fd: i32, tls: u64, authority: str) -> H2Conn {
+    let out: Vec<u8> = []
+    out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    let settings: Vec<u8> = []
+    for s in [(2u16, 0u32), (4u16, H2_WINDOW.to_u32()), (6u16, MAX_HEAD.to_u32())] {
+        settings.push_u16_be(s.0)
+        settings.push_u32_be(s.1)
+    }
+    frame(mut out, 4, 0, 0, settings)
+    let grow: Vec<u8> = []
+    grow.push_u32_be((H2_WINDOW - 65535).to_u32())
+    frame(mut out, 8, 0, 0, grow)
+    H2Conn {
+        key: key.clone(), fd, tls, authority: authority.clone(), out, out_at: 0, inp: [], want: 3, hpack: Hpack.new(),
+        hdr_stream: 0, hdr_end_stream: false, hdr_block: [],
+        send_window: 65535, peer_initial: 65535, peer_frame: 16384, max_streams: 100,
+        next_stream: 1, closing: false, dead: false, idle_since: 0, streams: [],
+    }
+}
+
+pub fn H2Conn.active_count(c: H2Conn) -> u64 {
+    let n: u64 = 0
+    for s in c.streams { if !s.done { n += 1 } }
+    n
+}
+
+pub fn H2Conn.is_empty(c: H2Conn) -> bool { c.streams.is_empty() }
+
+pub fn H2Conn.can_accept(c: H2Conn) -> bool {
+    !c.dead && !c.closing && c.next_stream < 0x3FFF_FFFF && c.active_count() < c.max_streams.to_u64()
+}
+
+pub fn H2Conn.needs_poll(c: H2Conn) -> bool {
+    !c.dead && (c.active_count() > 0 || c.out_at < c.out.len())
+}
+
+pub fn H2Conn.poll_fd(c: H2Conn) -> (i32, u8) { (c.fd, c.want) }
+
+pub fn H2Conn.earliest_deadline(c: H2Conn, now: i64, wait: i64) -> i64 {
+    let best: i64 = wait
+    for s in c.streams {
+        if !s.done { best = std.num.min(best, std.num.max(s.deadline - now, 0)) }
+    }
+    best
+}
+
+pub fn H2Conn.collect_ready(c: H2Conn, mut out: Vec<u64>) {
+    for s in c.streams { if s.done { out.push(s.req_id) } }
+}
+
+pub fn H2Conn.open_stream(mut c: H2Conn, req_id: u64, move req: Request, target: str, deadline: i64) {
+    let sid: u32 = c.next_stream
+    c.next_stream += 2
+    let fields: Vec<(str, str)> = [(":method", req.method.clone()), (":scheme", "https"), (":authority", c.authority.clone()), (":path", target.clone())]
+    for h in req.headers { if !hop_by_hop(h.0) { fields.push((marrow.vault.ascii_lower(h.0), h.1.clone())) } }
+    if req.body.len() > 0 { fields.push(("content-length", "${req.body.len()}")) }
+    let block: Vec<u8> = []
+    hpack_encode(fields, mut block)
+    let last: bool = req.body.is_empty()
+    let at: u64 = 0
+    loop {
+        let n: u64 = std.num.min(block.len() - at, 16384)
+        let done: bool = at + n == block.len()
+        frame(mut c.out, if at == 0 { 1 } else { 9 }, (if done { 4 } else { 0 }) | (if at == 0 && last { 1 } else { 0 }), sid, block.view_of()[at..at + n])
+        at += n
+        if done { break }
+    }
+    let url: str = req.url.clone()
+    c.streams.push(H2Stream {
+        req_id, stream_id: sid, req,
+        res: Response { status: 0, headers: [], body: [], url, http2: true },
+        body_at: 0, stream_window: c.peer_initial, deadline, done: false, err: .None,
+    })
+    c.idle_since = 0
+    c.want = 3
+    c.send_bodies()
+}
+
+priv fn H2Conn.send_bodies(mut c: H2Conn) {
+    for i in 0..c.streams.len() {
+        if c.streams[i].done || c.streams[i].body_at >= c.streams[i].req.body.len() { continue }
+        while c.streams[i].body_at < c.streams[i].req.body.len() {
+            let room: i64 = std.num.min(std.num.min(c.send_window, c.streams[i].stream_window), c.peer_frame.to_i64())
+            if room <= 0 { break }
+            let n: u64 = std.num.min(room.to_u64(), c.streams[i].req.body.len() - c.streams[i].body_at)
+            let part: Vec<u8> = c.streams[i].req.body.slice(c.streams[i].body_at, c.streams[i].body_at + n)
+            c.streams[i].body_at += n
+            let fin: u8 = if c.streams[i].body_at == c.streams[i].req.body.len() { 1 } else { 0 }
+            frame(mut c.out, 0, fin, c.streams[i].stream_id, part)
+            c.send_window -= n.to_i64()
+            c.streams[i].stream_window -= n.to_i64()
+        }
+    }
+}
+
+priv fn H2Conn.fail_all(mut c: H2Conn, e: NetError) needs { Sys } {
+    c.closing = true
+    c.dead = true
+    for i in 0..c.streams.len() {
+        if !c.streams[i].done {
+            c.streams[i].err = .Some(e.clone())
+            c.streams[i].done = true
+        }
+    }
+    c.close_sock()
+}
+
+priv fn H2Conn.close_sock(mut c: H2Conn) needs { Sys } {
+    if c.tls != 0 { Sys.tls_free(c.tls) }
+    if c.fd >= 0 { Sys.close(c.fd) }
+    c.tls = 0
+    c.fd = -1
+}
+
+pub fn H2Conn.close(mut c: H2Conn) needs { Sys } {
+    c.dead = true
+    c.closing = true
+    c.close_sock()
+}
+
+priv fn H2Conn.rst(mut c: H2Conn, sid: u32, code: u32) {
+    if c.dead { return }
+    let p: Vec<u8> = []
+    p.push_u32_be(code)
+    frame(mut c.out, 3, 0, sid, p)
+    c.want = 3
+}
+
+pub fn H2Conn.check_timeouts(mut c: H2Conn, now: i64) {
+    for i in 0..c.streams.len() {
+        if !c.streams[i].done && now >= c.streams[i].deadline {
+            let sid: u32 = c.streams[i].stream_id
+            c.streams[i].err = .Some(.Timeout)
+            c.streams[i].done = true
+            c.rst(sid, 8)
+        }
+    }
+}
+
+pub fn H2Conn.cancel(mut c: H2Conn, req_id: u64, now: i64) -> bool {
+    for i in 0..c.streams.len() {
+        if c.streams[i].req_id != req_id { continue }
+        let s: H2Stream = c.streams.remove(i) catch { _ => return true }
+        if !s.done { c.rst(s.stream_id, 8) }
+        if c.streams.is_empty() { c.idle_since = now }
+        return true
+    }
+    false
+}
+
+pub fn H2Conn.take(mut c: H2Conn, req_id: u64, now: i64) -> Option<Result<Response, NetError>> {
+    for i in 0..c.streams.len() {
+        if c.streams[i].req_id != req_id || !c.streams[i].done { continue }
+        let s: H2Stream = c.streams.remove(i) catch { _ => return .None }
+        if c.streams.is_empty() { c.idle_since = now }
+        if s.err is .Some(e) { return .Some(.Err(e)) }
+        return .Some(.Ok(s.res))
+    }
+    .None
+}
+
+pub fn H2Conn.step(mut c: H2Conn) needs { Sys } {
+    if c.dead { return }
+    let guard: u32 = 0
+    while !c.dead && guard < 256 {
+        guard += 1
+        if c.out_at < c.out.len() {
+            if !c.flush() { return }
+        }
+        if !c.fill() {
+            if c.out_at < c.out.len() && !c.dead {
+                if !c.flush() { return }
+            }
+            return
+        }
+        c.frames()
+    }
+    if !c.dead { c.want = 3 }
+}
+
+priv fn H2Conn.flush(mut c: H2Conn) -> bool needs { Sys } {
+    while c.out_at < c.out.len() {
+        let rest: [u8] = c.out.view_of()[c.out_at..std.num.min(c.out_at + 65536, c.out.len())]
+        let n: i64 = Sys.tls_write(c.tls, rest)
+        if n > 0 {
+            c.out_at += n.to_u64()
+            continue
+        }
+        if n == -2 {
+            // H2 uploads can stall on peer WINDOW_UPDATE, so keep reading too.
+            c.want = 3
+            return true
+        }
+        if n == -1 {
+            c.want = 1
+            return false
+        }
+        c.fail_all(.Connect("connection lost while sending"))
+        return false
+    }
+    c.out.clear()
+    c.out_at = 0
+    true
+}
+
+priv fn H2Conn.fill(mut c: H2Conn) -> bool needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    let n: i64 = Sys.tls_read(c.tls, mut buf)
+    if n > 0 {
+        buf.truncate(n.to_u64())
+        c.inp.append_copy(buf)
+        return true
+    }
+    if n == -1 {
+        c.want = if c.out_at < c.out.len() { 3 } else { 1 }
+        return false
+    }
+    if n == -2 {
+        c.want = 2
+        return false
+    }
+    if c.active_count() > 0 {
+        c.fail_all(.Connect("connection closed before the response ended"))
+    } else {
+        c.dead = true
+        c.closing = true
+        c.close_sock()
+    }
+    false
+}
+
+priv fn H2Conn.frames(mut c: H2Conn) needs { Sys } {
+    while !c.dead && c.inp.len() >= 9 {
+        let n: u64 = (c.inp[0].to_u64() << 16) | (c.inp[1].to_u64() << 8) | c.inp[2].to_u64()
+        if n > 16384 { return c.fail_all(.Protocol("oversized HTTP/2 frame")) }
+        if c.inp.len() < 9 + n { return }
+        let kind: u8 = c.inp[3]
+        let flags: u8 = c.inp[4]
+        let stream: u32 = be32(c.inp, 5) & 0x7FFF_FFFF
+        let p: Vec<u8> = c.inp.slice(9, 9 + n)
+        c.inp.drop_front(9 + n)
+        c.handle_frame(kind, flags, stream, p)
+    }
+}
+
+priv fn H2Conn.find_stream(c: H2Conn, sid: u32) -> Option<u64> {
+    for i in 0..c.streams.len() { if c.streams[i].stream_id == sid { return .Some(i) } }
+    .None
+}
+
+priv fn H2Conn.finish_stream(mut c: H2Conn, idx: u64) {
+    if c.streams[idx].res.status == 0 {
+        c.streams[idx].err = .Some(.Protocol("response without a status"))
+    }
+    c.streams[idx].done = true
+}
+
+priv fn H2Conn.handle_frame(mut c: H2Conn, kind: u8, flags: u8, stream: u32, p: Vec<u8>) needs { Sys } {
+    match kind {
+        0 => {
+            if p.len() > 0 {
+                let grow: Vec<u8> = []
+                grow.push_u32_be(p.len().to_u32())
+                frame(mut c.out, 8, 0, 0, grow)
+                if c.find_stream(stream) is .Some(i) {
+                    if !c.streams[i].done && flags & 1 == 0 { frame(mut c.out, 8, 0, stream, grow) }
+                }
+            }
+            let .Some(i) = c.find_stream(stream) else { return }
+            if c.streams[i].done { return }
+            let .Some(data) = unpad(p, flags, false) else { return c.fail_all(.Protocol("bad padding")) }
+            c.streams[i].res.body.append_copy(data)
+            if c.streams[i].res.body.len() > MAX_BODY {
+                c.streams[i].err = .Some(.TooLarge)
+                c.streams[i].done = true
+                c.rst(stream, 8)
+                return
+            }
+            if flags & 1 != 0 { c.finish_stream(i) }
+        },
+        1 | 9 => {
+            let part: Option<Vec<u8>> = if kind == 1 { unpad(p, flags, true) } else { .Some(p.clone()) }
+            let .Some(data) = part else { return c.fail_all(.Protocol("bad padding")) }
+            if kind == 1 {
+                c.hdr_stream = stream
+                c.hdr_end_stream = flags & 1 != 0
+            }
+            c.hdr_block.append_copy(data)
+            if c.hdr_block.len() > MAX_HEAD { return c.fail_all(.TooLarge) }
+            if flags & 4 == 0 { return }
+            let block: Vec<u8> = std.mem.take(mut c.hdr_block)
+            let fields: Vec<(str, str)> = c.hpack.decode(block) catch { _ => return c.fail_all(.Protocol("malformed header block")) }
+            let target_sid: u32 = c.hdr_stream
+            let end_s: bool = c.hdr_end_stream
+            let .Some(i) = c.find_stream(target_sid) else { return }
+            if c.streams[i].done { return }
+            let status: u32 = 0
+            for f in fields { if f.0 == ":status" { status = (std.num.parse_u64(f.1) ?? 0).to_u32() } }
+            if status >= 200 {
+                c.streams[i].res.status = status
+                for f in fields { if !f.0.starts_with(":") { c.streams[i].res.headers.push((f.0.clone(), f.1.clone())) } }
+            }
+            if end_s { c.finish_stream(i) }
+        },
+        3 => {
+            if p.len() != 4 { return }
+            let .Some(i) = c.find_stream(stream) else { return }
+            if c.streams[i].done { return }
+            let code: u32 = be32(p, 0)
+            if code == 0 && c.streams[i].res.status != 0 {
+                c.finish_stream(i)
+            } else {
+                c.streams[i].err = .Some(.Protocol("stream reset by peer (code $code)"))
+                c.streams[i].done = true
+            }
+        },
+        4 => {
+            if flags & 1 != 0 { return }
+            if p.len() % 6 != 0 { return c.fail_all(.Protocol("bad SETTINGS")) }
+            for i in 0..p.len() / 6 {
+                let id: u32 = (p[i * 6].to_u32() << 8) | p[i * 6 + 1].to_u32()
+                let v: u32 = be32(p, i * 6 + 2)
+                if id == 3 {
+                    c.max_streams = std.num.clamp(v, 1, 256)
+                } else if id == 4 {
+                    if v > 0x7FFF_FFFF { return c.fail_all(.Protocol("bad window")) }
+                    let delta: i64 = v.to_i64() - c.peer_initial
+                    for k in 0..c.streams.len() { c.streams[k].stream_window += delta }
+                    c.peer_initial = v.to_i64()
+                } else if id == 5 {
+                    if v >= 16384 && v <= 16777215 { c.peer_frame = std.num.min(v.to_u64(), 65536) }
+                }
+            }
+            frame(mut c.out, 4, 1, 0, [])
+            c.send_bodies()
+        },
+        6 => { if flags & 1 == 0 { frame(mut c.out, 6, 1, 0, p) } },
+        7 => {
+            if p.len() < 8 { return c.fail_all(.Protocol("bad GOAWAY")) }
+            c.closing = true
+            let last_sid: u32 = be32(p, 0) & 0x7FFF_FFFF
+            let code: u32 = be32(p, 4)
+            for i in 0..c.streams.len() {
+                if !c.streams[i].done && c.streams[i].stream_id > last_sid {
+                    c.streams[i].err = .Some(.Protocol("server is going away (code $code)"))
+                    c.streams[i].done = true
+                }
+            }
+        },
+        8 => {
+            if p.len() != 4 { return c.fail_all(.Protocol("bad WINDOW_UPDATE")) }
+            let by: i64 = (be32(p, 0) & 0x7FFF_FFFF).to_i64()
+            if stream == 0 {
+                c.send_window += by
+            } else if c.find_stream(stream) is .Some(i) {
+                c.streams[i].stream_window += by
+            }
+            c.send_bodies()
+        },
+        5 => c.fail_all(.Protocol("unexpected server push")),
+        _ => {},
+    }
 }

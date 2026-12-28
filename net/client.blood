@@ -4,16 +4,19 @@ namespace marrow.net
 pub struct Client {
     /// Live exchanges by caller-visible id. Finished ones stay until taken.
     priv live: Vec<(u64, Exchange)>
-    /// Finished connections worth reusing, with when they went idle.
+    /// Finished HTTP/1.1 connections worth reusing, with when they went idle.
     priv idle: Vec<(str, i64, Exchange)>
+    /// Pooled multiplexed HTTP/2 connections (shared across concurrent streams for the same key).
+    priv h2: Vec<H2Conn>
     priv dns: Map<str, str>
     priv next: u64
 }
 
 const MAX_IDLE: u64 = 16
 const IDLE_MS: i64 = 15_000
+const H2_TAG: u64 = 1 << 62
 
-pub fn Client.new() -> Client { Client { live: [], idle: [], dns: Map.new(), next: 1 } }
+pub fn Client.new() -> Client { Client { live: [], idle: [], h2: [], dns: Map.new(), next: 1 } }
 
 /// Starts a request and returns its id.
 pub fn Client.send(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64) -> u64 needs { Sys } fails { NetError } {
@@ -23,6 +26,27 @@ pub fn Client.send(mut c: Client, move req: Request, proxy: Option<Proxy>, timeo
     let id: u64 = c.next
     c.next += 1
     c.prune(now)
+    // Multiplex onto an existing HTTP/2 connection for the same origin + proxy when available.
+    if x.is_secure() {
+        let i: u64 = 0
+        while i < c.h2.len() {
+            if c.h2[i].key == key {
+                if c.h2[i].is_empty() && !c.h2[i].dead { c.h2[i].step() }
+                if c.h2[i].can_accept() {
+                    let (r, target, deadline) = x.take_parts()
+                    c.h2[i].open_stream(id, move r, target, deadline)
+                    c.h2[i].step()
+                    return id
+                }
+                if c.h2[i].is_empty() && (c.h2[i].dead || c.h2[i].closing) {
+                    let old: H2Conn = c.h2.remove(i) catch { _ => break }
+                    old.close()
+                    continue
+                }
+            }
+            i += 1
+        }
+    }
     for i in 0..c.idle.len() {
         if c.idle[i].0 == key {
             let old: (str, i64, Exchange) = c.idle.remove(i) catch { _ => break }
@@ -50,15 +74,43 @@ priv fn Client.prune(mut c: Client, now: i64) needs { Sys } {
             old.2.close()
         } else { i += 1 }
     }
+    let j: u64 = 0
+    let idle_h2: u64 = 0
+    while j < c.h2.len() {
+        if c.h2[j].is_empty() {
+            if c.h2[j].dead || c.h2[j].closing || (c.h2[j].idle_since > 0 && now - c.h2[j].idle_since > IDLE_MS) || idle_h2 >= MAX_IDLE {
+                let old: H2Conn = c.h2.remove(j) catch { _ => break }
+                old.close()
+                continue
+            }
+            idle_h2 += 1
+        }
+        j += 1
+    }
+}
+
+priv fn Client.promote_h2(mut c: Client) needs { Sys } {
+    let i: u64 = 0
+    while i < c.live.len() {
+        if c.live[i].1.is_h2_ready() {
+            let entry: (u64, Exchange) = c.live.remove(i) catch { _ => break }
+            let conn: H2Conn = entry.1.into_h2(entry.0)
+            conn.step()
+            c.h2.push(conn)
+            continue
+        }
+        i += 1
+    }
 }
 
 pub fn Client.busy(c: Client) -> u64 {
     let n: u64 = 0
     for l in c.live { if !l.1.finished() { n += 1 } }
+    for h in c.h2 { n += h.active_count() }
     n
 }
 
-/// Appends all unfinished exchanges' fds to a shared poll array, returning how many were added and
+/// Appends all unfinished exchanges' fds to a shared poll array, returning
 /// the earliest deadline delta (clamped to `wait`).
 pub fn Client.collect_poll(c: Client, mut fds: Vec<i32>, mut events: Vec<u8>, mut who: Vec<u64>, now: i64, wait: i64) -> i64 {
     let best: i64 = wait
@@ -70,16 +122,33 @@ pub fn Client.collect_poll(c: Client, mut fds: Vec<i32>, mut events: Vec<u8>, mu
         who.push(i)
         best = std.num.min(best, std.num.max(c.live[i].1.deadline - now, 0))
     }
+    for i in 0..c.h2.len() {
+        if !c.h2[i].needs_poll() { continue }
+        let (fd, want) = c.h2[i].poll_fd()
+        fds.push(fd)
+        events.push(want)
+        who.push(H2_TAG | i)
+        best = c.h2[i].earliest_deadline(now, best)
+    }
     best
 }
 
 /// Advances exchanges after an external `Sys.poll` over indices `from..from + who.len()`.
 pub fn Client.apply_poll(mut c: Client, events: [u8], from: u64, who: Vec<u64>, after: i64) needs { Sys } {
     for k in 0..who.len() {
-        let i: u64 = who[k]
-        if i >= c.live.len() || c.live[i].1.finished() { continue }
-        if events[from + k] != 0 { c.live[i].1.step() } else if after >= c.live[i].1.deadline { c.live[i].1.quit(.Timeout) }
+        let tag: u64 = who[k]
+        if tag & H2_TAG != 0 {
+            let i: u64 = tag & (H2_TAG - 1)
+            if i >= c.h2.len() || c.h2[i].dead { continue }
+            if events[from + k] != 0 { c.h2[i].step() }
+            c.h2[i].check_timeouts(after)
+        } else {
+            let i: u64 = tag
+            if i >= c.live.len() || c.live[i].1.finished() { continue }
+            if events[from + k] != 0 { c.live[i].1.step() } else if after >= c.live[i].1.deadline { c.live[i].1.quit(.Timeout) }
+        }
     }
+    c.promote_h2()
 }
 
 /// Waits up to `timeout_ms` for progress, also returning early when `wake` (an event fd, or -1)
@@ -89,15 +158,7 @@ pub fn Client.pump(mut c: Client, timeout_ms: i64, wake: i32) needs { Sys } {
     let events: Vec<u8> = []
     let who: Vec<u64> = []
     let now: i64 = Sys.now_ms()
-    let wait: i64 = timeout_ms
-    for i in 0..c.live.len() {
-        if c.live[i].1.finished() { continue }
-        let (fd, want) = c.live[i].1.poll_fd()
-        fds.push(fd)
-        events.push(want)
-        who.push(i)
-        wait = std.num.min(wait, std.num.max(c.live[i].1.deadline - now, 0))
-    }
+    let wait: i64 = c.collect_poll(mut fds, mut events, mut who, now, timeout_ms)
     if wake >= 0 {
         fds.push(wake)
         events.push(1)
@@ -105,16 +166,14 @@ pub fn Client.pump(mut c: Client, timeout_ms: i64, wake: i32) needs { Sys } {
     if fds.is_empty() && wait <= 0 { return }
     let _ = Sys.poll(fds, mut events, wait.to_i32())
     let after: i64 = Sys.now_ms()
-    for k in 0..who.len() {
-        let i: u64 = who[k]
-        if events[k] != 0 { c.live[i].1.step() } else if after >= c.live[i].1.deadline { c.live[i].1.quit(.Timeout) }
-    }
+    c.apply_poll(events, 0, who, after)
 }
 
 /// Ids whose exchange has finished.
 pub fn Client.ready(c: Client) -> Vec<u64> {
     let out: Vec<u64> = []
     for l in c.live { if l.1.finished() { out.push(l.0) } }
+    for h in c.h2 { h.collect_ready(mut out) }
     out
 }
 
@@ -126,6 +185,16 @@ pub fn Client.take(mut c: Client, id: u64) -> Response needs { Sys } fails { Net
         let r: Result<Response, NetError> = try l.1.take()
         if l.1.reusable && c.idle.len() < MAX_IDLE { c.idle.push((l.1.key(), Sys.now_ms(), l.1)) } else { l.1.close() }
         match r { .Ok(v) => return v, .Err(e) => fail e }
+    }
+    let now: i64 = Sys.now_ms()
+    for i in 0..c.h2.len() {
+        if c.h2[i].take(id, now) is .Some(res) {
+            if c.h2[i].is_empty() && (c.h2[i].dead || c.h2[i].closing) {
+                let old: H2Conn = c.h2.remove(i) catch { _ => break }
+                old.close()
+            }
+            match res { .Ok(v) => return v, .Err(e) => fail e }
+        }
     }
     fail .Protocol("no such request")
 }
@@ -139,13 +208,25 @@ pub fn Client.cancel(mut c: Client, id: u64) needs { Sys } {
             return
         }
     }
+    let now: i64 = Sys.now_ms()
+    for i in 0..c.h2.len() {
+        if c.h2[i].cancel(id, now) {
+            if c.h2[i].is_empty() && (c.h2[i].dead || c.h2[i].closing) {
+                let old: H2Conn = c.h2.remove(i) catch { _ => return }
+                old.close()
+            }
+            return
+        }
+    }
 }
 
 pub fn Client.close(mut c: Client) needs { Sys } {
     for l in mut c.live { l.1.close() }
     for l in mut c.idle { l.2.close() }
+    for h in mut c.h2 { h.close() }
     c.live.clear()
     c.idle.clear()
+    c.h2.clear()
 }
 
 // ---- Cookies, redirects, encodings ----
