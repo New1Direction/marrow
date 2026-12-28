@@ -1,0 +1,671 @@
+/// A live page: loading, the event loop, and what an agent does to it.
+namespace marrow.dom
+
+@derive(Eq, Show)
+pub enum TabError {
+    Net(marrow.net.NetError)
+    /// No element has this ref, or it left the page.
+    StaleRef(str)
+    NotInteractable(str)
+    Script(str)
+    BadAction(str)
+}
+
+@derive(Copy)
+pub struct Limits {
+    /// JavaScript heap cap, bytes.
+    pub heap: u64 = 33_554_432
+    /// Instructions one task may use before it is stopped.
+    pub fuel: u64 = 400_000_000
+    pub load_ms: i64 = 30_000
+    /// How long to let timers run on once the network is quiet.
+    pub settle_ms: i64 = 1_500
+}
+
+/// A request in progress on behalf of a page.
+priv struct Flight {
+    id: u64
+    call: Call
+    req: marrow.net.Request
+    /// 0 the request itself, 1 its CORS preflight.
+    stage: u8
+    hops: u32
+    /// The script element this loads, or `NIL` for `fetch`.
+    script: u32
+    /// Some hop left the page's origin.
+    crossed: bool
+}
+
+pub struct Tab {
+    pub vm: marrow.js.Vm
+    priv client: marrow.net.Client
+    pub who: marrow.net.Identity
+    /// As stored in the profile, for handing to another browser. Contains credentials.
+    pub proxy_uri: str
+    /// The page has its JavaScript environment. Pages without scripts get one on first use.
+    pub awake: bool
+    priv hooks: marrow.js.Val
+    priv flights: Vec<Flight>
+    priv refs: Map<u32, u32>
+    priv by_ref: Vec<u32>
+    pub limits: Limits
+    pub status: u32
+    /// A script hit its budget or heap cap, so no more scripts run on this page.
+    pub halted: bool
+}
+
+pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { marrow.net.Sys } fails { TabError } {
+    let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(profile.proxy_uri) catch { e => fail .Net(e) }
+    let t: Tab = Tab {
+        vm: marrow.js.Vm.new(limits.heap, limits.fuel), client: marrow.net.Client.new(),
+        who: marrow.net.Identity { proxy, accept_language: profile.accept_language.clone() }, proxy_uri: profile.proxy_uri.clone(), awake: false, hooks: marrow.js.UNDEF,
+        flights: [], refs: Map.new(), by_ref: [], limits, status: 0, halted: false,
+    }
+    t.vm.page.jar = profile.jar.clone()
+    t.vm.page.local = profile.local_storage.clone()
+    t.vm.page.session = profile.session_storage.clone()
+    t.vm.page.languages = languages_of(profile.accept_language)
+    t.vm.page.viewport = (profile.viewport_w, profile.viewport_h)
+    t
+}
+
+priv fn languages_of(header: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in header.split(",") {
+        let l: str = part[0..(part.find(";") ?? part.len())].trim().clone()
+        if !l.is_empty() && l != "*" { out.push(l) }
+    }
+    if out.is_empty() { ["en-US"] } else { out }
+}
+
+/// Copies what the page changed back into its profile.
+pub fn Tab.save_into(t: Tab, mut p: marrow.vault.Profile) {
+    p.jar = t.vm.page.jar.clone()
+    p.local_storage = t.vm.page.local.clone()
+    p.session_storage = t.vm.page.session.clone()
+    if t.vm.page.url != "about:blank" { p.last_url = t.vm.page.url.clone() }
+}
+
+pub fn Tab.close(mut t: Tab) needs { marrow.net.Sys } { t.client.close() }
+
+// ---- Calling into the page ----
+
+/// Runs a prelude hook as one task. Errors are the page's own and go to its console log.
+priv fn Tab.hook(mut t: Tab, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
+    if t.halted { return marrow.js.UNDEF }
+    t.vm.fuel = t.limits.fuel
+    let f: marrow.js.Val = t.vm.get_str(t.hooks, name) catch { _ => return marrow.js.UNDEF }
+    let hooks: marrow.js.Val = t.hooks
+    let r: marrow.js.Val = t.vm.call(f, hooks, args) catch { e => {
+        t.failed(e)
+        return marrow.js.UNDEF
+    } }
+    t.vm.roots.push(r)
+    t.microtasks()
+    let _ = try t.vm.roots.pop()
+    r
+}
+
+priv fn Tab.failed(mut t: Tab, e: marrow.js.Throw) {
+    if e.fatal {
+        t.halted = true
+        let why: str = t.vm.fatal.clone()
+        t.vm.log.push("Page scripts stopped: $why")
+    } else {
+        let shown: str = t.vm.error_text(t.vm.exc)
+        t.vm.log.push("Uncaught $shown")
+    }
+}
+
+priv fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
+    t.vm.drain() catch { e => {
+        t.failed(e)
+        return
+    } }
+    let lost: Vec<marrow.js.Val> = std.mem.take(mut t.vm.unhandled)
+    for p in lost {
+        let (_state, why) = t.vm.promise_state(p)
+        t.vm.roots.push(p)
+        let _ = t.hook("rejected", [p, why])
+        let _ = try t.vm.roots.pop()
+    }
+}
+
+/// Evaluates source text as one task.
+priv fn Tab.evaluate(mut t: Tab, source: str, url: str) needs { marrow.js.Host } {
+    if t.halted { return }
+    t.vm.fuel = t.limits.fuel
+    let _ = t.vm.run_script(source, url) catch { e => {
+        t.failed(e)
+        marrow.js.UNDEF
+    } }
+    t.microtasks()
+}
+
+// ---- Loading ----
+
+priv fn site_between(from: str, to: str) -> bool {
+    let .Some(a) = marrow.net.target_of(from) else { return false }
+    let .Some(b) = marrow.net.target_of(to) else { return false }
+    marrow.vault.site_of(a.host) == marrow.vault.site_of(b.host) && a.secure == b.secure
+}
+
+priv fn origin_of(url: str) -> str { if (try std.url.parse(url)).ok() is .Some(u) { marrow.js.url_origin(u) } else { "null" } }
+
+/// Fetches a document, following redirects. `from` is the page that caused it, or empty.
+priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> marrow.net.Response needs { marrow.net.Sys } fails { TabError } {
+    let req: marrow.net.Request = first
+    let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
+    let same: bool = from.is_empty() || site_between(from, req.url)
+    for _hop in 0..20u32 {
+        let now: i64 = marrow.net.Sys.unix_ms() / 1000
+        // A cross-site POST is a forgery risk, so it carries only `SameSite=None` cookies.
+        let site: marrow.vault.Site = if same { .Same } else if req.method == "GET" { .CrossNavigation } else { .CrossResource }
+        marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now, site, true)
+        let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
+        let id: u64 = t.client.send(req.clone(), t.who.proxy, left) catch { e => fail .Net(e) }
+        while !t.client.ready().contains(id) { t.client.pump(1000, -1) }
+        let r: marrow.net.Response = t.client.take(id) catch { e => fail .Net(e) }
+        marrow.net.absorb(mut t.vm.page.jar, r, now)
+        if marrow.net.redirect(r, req) is .Some(next) {
+            req = next.clone()
+            continue
+        }
+        marrow.net.decompress(mut r) catch { e => fail .Net(e) }
+        return r
+    }
+    fail .Net(.TooManyRedirects)
+}
+
+/// Opens a URL as if typed into the address bar.
+pub fn Tab.open(mut t: Tab, url: str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    let full: str = if url.contains("://") { url.clone() } else { "https://$url" }
+    t.navigate(Nav { url: full, replace: false, method: "GET", body: "", content_type: "" }, "")?
+    t.follow()?
+}
+
+/// Performs navigations pages ask for, until one settles.
+priv fn Tab.follow(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    for _i in 0..10u32 {
+        let .Some(n) = std.mem.replace(mut t.vm.page.nav, .None) else { return }
+        let from: str = t.vm.page.url.clone()
+        t.navigate(n, from)?
+    }
+}
+
+priv fn Tab.navigate(mut t: Tab, n: Nav, from: str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    let req: marrow.net.Request = marrow.net.Request { method: n.method.clone(), url: n.url.clone(), headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")], body: std.bytes.of_str(n.body) }
+    if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
+    if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
+    if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
+    let r: marrow.net.Response = t.document(move req, from)?
+    // 204 and downloads leave the current page in place.
+    if r.status == 204 || (marrow.net.header(r.headers, "content-disposition") ?? "").starts_with("attachment") { return }
+    let kind: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "text/html")
+    let text: str = decode_text(r.body, kind)
+    let html_like: bool = kind.contains("html") || kind.contains("xml")
+    if !html_like { text = "<html><head></head><body><pre>${text.replace("&", "&amp;").replace("<", "&lt;")}</pre></body></html>" }
+    let url: str = r.url.clone()
+    let at: u64 = n.url.find("#") ?? n.url.len()
+    if at < n.url.len() && !url.contains("#") { url.push(n.url[at..]) }
+    t.commit(url, if from.is_empty() { "" } else if origin_of(from) == origin_of(url) { from.clone() } else { "${origin_of(from)}/" }, r.status, text)
+}
+
+/// Body bytes as text. Pages are nearly always UTF-8; Latin-1 is the declared exception.
+priv fn decode_text(b: Vec<u8>, kind: str) -> str {
+    if (kind.contains("iso-8859-1") || kind.contains("windows-1252") || kind.contains("latin1")) && !std.bytes.is_valid_utf8(b) { return marrow.net.latin1(b) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Replaces the current page: a fresh engine, the parsed document, then its scripts.
+pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str) needs { marrow.js.Host, marrow.net.Sys } {
+    for f in t.flights { t.client.cancel(f.id) }
+    t.flights.clear()
+    t.refs = Map.new()
+    t.by_ref.clear()
+    t.status = status
+    t.halted = false
+    let old: marrow.js.Vm = std.mem.replace(mut t.vm, marrow.js.Vm.new(t.limits.heap, t.limits.fuel))
+    let page: Page = Page.blank()
+    page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
+    page.local = std.mem.take(mut old.page.local)
+    page.session = std.mem.take(mut old.page.session)
+    page.languages = old.page.languages.clone()
+    page.viewport = old.page.viewport
+    page.url = url.clone()
+    page.referrer = referrer.clone()
+    page.started = marrow.net.Sys.now_ms()
+    page.dom = parse(source, true)
+    t.vm.page = page
+    t.awake = false
+    if !scripted(t.vm.page.dom) { return t.refresh_tag() }
+    t.awake = true
+    if !t.boot() { return }
+    let scripts: Vec<u32> = []
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "script") && t.vm.page.ran.insert(n) { scripts.push(n) }
+        n = t.vm.page.dom.following(n, 0)
+    }
+    t.run_scripts(scripts)
+    if t.vm.page.nav.is_some() { return }
+    let done: marrow.js.Val = t.vm.h.str("complete")
+    let _ = t.hook("ready", [done])
+    t.refresh_tag()
+    t.settle()
+}
+
+/// Whether a document can run anything by itself.
+priv fn scripted(d: Dom) -> bool {
+    let n: u32 = d.following(0, 0)
+    while n != NIL {
+        if d.at(n).kind == ELEMENT {
+            if d.at(n).name == "script" { return true }
+            for a in d.at(n).attrs { if a.name.starts_with("on") { return true } }
+        }
+        n = d.following(n, 0)
+    }
+    false
+}
+
+/// Gives a script-free page its JavaScript environment, before an action or evaluation needs it.
+pub fn Tab.wake(mut t: Tab) needs { marrow.js.Host } {
+    if t.awake { return }
+    t.awake = true
+    if !t.boot() { return }
+    for state in ["interactive", "complete"] {
+        let s: marrow.js.Val = t.vm.h.str(state)
+        let _ = t.hook("ready", [s])
+    }
+}
+
+/// The prelude, compiled. Its test proves it compiles, so an empty unit is never seen in practice.
+pub fn prelude_unit() -> marrow.js.Unit { marrow.js.compile_source(PRELUDE) catch { _ => marrow.js.Unit { protos: [], strs: [] } } }
+
+/// Runs the prelude. False when even that failed.
+priv fn Tab.boot(mut t: Tab) -> bool needs { marrow.js.Host } {
+    let dollar: marrow.js.Val = bridge(mut t.vm)
+    t.vm.roots.push(dollar)
+    let .Some(code) = marrow.js.Host.boot(mut t.vm) else { return false }
+    let start: marrow.js.Val = t.vm.closure(code, marrow.js.NONE)
+    let make: marrow.js.Val = t.vm.call(start, marrow.js.UNDEF, []) catch { e => {
+        t.failed(e)
+        return false
+    } }
+    let global: marrow.js.Val = marrow.js.Val.obj_id(t.vm.r.global)
+    let hooks: marrow.js.Val = t.vm.call(make, marrow.js.UNDEF, [dollar, global]) catch { e => {
+        t.failed(e)
+        return false
+    } }
+    t.hooks = hooks
+    t.vm.pinned.push(hooks)
+    t.vm.roots.clear()
+    true
+}
+
+priv fn is_script_type(kind: str) -> bool {
+    let k: str = marrow.vault.ascii_lower(kind).trim().clone()
+    k.is_empty() || k == "text/javascript" || k == "application/javascript" || k == "application/x-javascript" || k == "text/ecmascript" || k == "application/ecmascript"
+}
+
+/// Fetches external scripts together, then runs everything in document order, deferred ones last.
+priv fn Tab.run_scripts(mut t: Tab, list: Vec<u32>) needs { marrow.js.Host, marrow.net.Sys } {
+    let now: Vec<u32> = []
+    let later: Vec<u32> = []
+    let bodies: Map<u32, str> = Map.new()
+    for id in list {
+        let kind: str = t.vm.page.dom.attr(id, "type") ?? ""
+        let module: bool = kind == "module"
+        if !module && !is_script_type(kind) { continue }
+        let src: str = t.vm.page.dom.attr(id, "src") ?? ""
+        if !src.is_empty() { t.request_script(id, src) }
+        if module || (!src.is_empty() && (t.vm.page.dom.has_attr(id, "defer") || t.vm.page.dom.has_attr(id, "async"))) { later.push(id) } else { now.push(id) }
+    }
+    let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
+    while t.script_flights() > 0 && marrow.net.Sys.now_ms() < until {
+        t.client.pump(250, -1)
+        t.land(mut bodies)
+    }
+    now.append_copy(later)
+    for id in now {
+        t.run_script(id, bodies)
+        if t.vm.page.nav.is_some() { return }
+    }
+    let s: marrow.js.Val = t.vm.h.str("interactive")
+    let _ = t.hook("ready", [s])
+}
+
+priv fn Tab.script_flights(t: Tab) -> u64 {
+    let n: u64 = 0
+    for f in t.flights { if f.script != NIL { n += 1 } }
+    n
+}
+
+priv fn Tab.run_script(mut t: Tab, id: u32, bodies: Map<u32, str>) needs { marrow.js.Host } {
+    let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
+    let source: str = ""
+    let url: str = t.vm.page.url.clone()
+    if external {
+        let .Some(b) = bodies.lookup(id) else {
+            let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+            return
+        }
+        source = b
+        if (try std.url.resolve(url, t.vm.page.dom.attr(id, "src") ?? "")).ok() is .Some(u) { url = u.text.clone() }
+    } else { source = t.vm.page.dom.text_of(id) }
+    if t.vm.page.dom.attr(id, "type") == .Some("module") {
+        // A bundled module without imports is a strict script with its own scope. One that does
+        // import fails to parse here, which the log reports.
+        source = "(async function () { 'use strict'; $source\n})()"
+    }
+    let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
+    t.evaluate(source, url)
+    let _ = t.hook("current", [marrow.js.Val.int(-1)])
+    if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.TRUE]) }
+}
+
+priv fn Tab.request_script(mut t: Tab, id: u32, src: str) needs { marrow.net.Sys } {
+    let base: str = t.base_url()
+    let .Some(u) = (try std.url.resolve(base, src)).ok() else { return }
+    let same: bool = origin_of(u.text) == t.vm.page.origin()
+    t.launch(Call { id: 0, method: "GET", url: u.text, headers: [], body: [], credentials: true, mode: if same { 0 } else { 2 }, preflight: "" }, id)
+}
+
+priv fn Tab.base_url(t: Tab) -> str {
+    let b: u32 = t.vm.page.dom.find(0, "base")
+    if b != NIL { if t.vm.page.dom.attr(b, "href") is .Some(h) { if (try std.url.resolve(t.vm.page.url, h)).ok() is .Some(u) { return u.text.clone() } } }
+    t.vm.page.url.clone()
+}
+
+/// `<meta http-equiv=refresh>` with a short delay counts as a navigation.
+priv fn Tab.refresh_tag(mut t: Tab) {
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "meta") && std.text.eq_ignore_ascii_case(t.vm.page.dom.attr(n, "http-equiv") ?? "", "refresh") {
+            let c: str = t.vm.page.dom.attr(n, "content") ?? ""
+            let cut: u64 = c.find(";") ?? { return }
+            let wait: f64 = std.num.parse_f64("${c[0..cut].trim()}.0") ?? 99.0
+            let rest: str = c[cut + 1..].trim().clone()
+            let raw: str = if std.text.ascii_lower_str(rest).starts_with("url=") { rest[4..].clone() } else { rest }
+            let to: str = raw.replace("'", "").replace("\"", "").trim().clone()
+            if wait <= 5.0 && t.vm.page.nav.is_none() {
+                if (try std.url.resolve(t.base_url(), to)).ok() is .Some(u) { t.vm.page.nav = .Some(Nav { url: u.text.clone(), replace: true, method: "GET", body: "", content_type: "" }) }
+            }
+            return
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
+}
+
+// ---- Network on behalf of the page ----
+
+/// Sends a page's request, or its preflight, under the same-origin policy.
+priv fn Tab.launch(mut t: Tab, call: Call, script: u32) needs { marrow.net.Sys } {
+    let own: str = t.vm.page.origin()
+    let cross: bool = origin_of(call.url) != own
+    // An https page may not pull content over http.
+    let mixed: bool = t.vm.page.url.starts_with("https:") && !call.url.starts_with("https:")
+    if mixed || (cross && call.mode == 3) { return t.reject(call, script) }
+    let req: marrow.net.Request = marrow.net.Request { method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: call.body.clone() }
+    let stage: u8 = if call.preflight.is_empty() { 0 } else { 1 }
+    if stage == 1 {
+        req = marrow.net.Request { method: "OPTIONS", url: call.url.clone(), headers: [("Access-Control-Request-Method", call.method.clone())], body: [] }
+        if call.preflight != "*" { req.headers.push(("Access-Control-Request-Headers", call.preflight.clone())) }
+    }
+    t.dispatch(call, req, stage, 0, script, cross)
+}
+
+priv fn Tab.dispatch(mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, crossed: bool) needs { marrow.net.Sys } {
+    let own: str = t.vm.page.origin()
+    let kept: Vec<(str, str)> = []
+    for h in req.headers { if h.0 != "Origin" && h.0 != "Referer" { kept.push((h.0.clone(), h.1.clone())) } }
+    req.headers = kept
+    if (crossed && call.mode == 1) || (req.method != "GET" && req.method != "HEAD") { req.headers.push(("Origin", own.clone())) }
+    let secure_down: bool = t.vm.page.url.starts_with("https:") && !req.url.starts_with("https:")
+    if !secure_down { req.headers.push(("Referer", if crossed { "$own/" } else { t.vm.page.url[0..(t.vm.page.url.find("#") ?? t.vm.page.url.len())].clone() })) }
+    let site: marrow.vault.Site = if site_between(t.vm.page.url, req.url) { .Same } else { .CrossResource }
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.unix_ms() / 1000, site, call.credentials && stage == 0)
+    let id: u64 = t.client.send(req.clone(), t.who.proxy, t.limits.load_ms) catch { _ => return t.reject(call, script) }
+    t.flights.push(Flight { id, call: call.clone(), req, stage, hops, script, crossed })
+}
+
+/// Queues a failure for delivery from the event loop, never synchronously.
+priv fn Tab.reject(mut t: Tab, call: Call, script: u32) { if script == NIL { t.vm.page.aborted.push(FAILED | call.id) } }
+
+const FAILED: u64 = 1 << 62
+
+/// Whether a cross-origin response may be read by the page.
+priv fn allowed(r: marrow.net.Response, own: str, credentials: bool) -> bool {
+    let to: str = marrow.net.header(r.headers, "access-control-allow-origin") ?? ""
+    if credentials { to == own && marrow.net.header(r.headers, "access-control-allow-credentials") == .Some("true") } else { to == "*" || to == own }
+}
+
+priv fn listed(value: str, name: str) -> bool {
+    for v in value.split(",") { if std.text.eq_ignore_ascii_case(v.trim(), name) { return true } }
+    false
+}
+
+/// Handles every finished request. Script bodies go to `bodies`; fetches go to the page.
+priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
+    for id in t.client.ready() {
+        let .Some(i) = t.flights.find_index({ f => f.id == id }) else {
+            t.client.cancel(id)
+            continue
+        }
+        let f: Flight = t.flights.remove(i) catch { _ => continue }
+        let r: marrow.net.Response = t.client.take(id) catch { e => {
+            t.vm.log.push("Request to ${f.req.url} failed: $e")
+            if f.script == NIL { t.fail_fetch(f.call.id) }
+            continue
+        } }
+        let own: str = t.vm.page.origin()
+        if f.stage == 1 {
+            let methods: str = marrow.net.header(r.headers, "access-control-allow-methods") ?? ""
+            let names: str = marrow.net.header(r.headers, "access-control-allow-headers") ?? ""
+            let ok: bool = r.status >= 200 && r.status < 300 && allowed(r, own, f.call.credentials)
+            if !(f.call.method == "GET" || f.call.method == "HEAD" || f.call.method == "POST") && !listed(methods, f.call.method) && !(methods.contains("*") && !f.call.credentials) { ok = false }
+            if f.call.preflight != "*" { for h in f.call.preflight.split(",") { if !listed(names, h) && !(names.contains("*") && !f.call.credentials) { ok = false } } }
+            if !ok {
+                t.vm.log.push("CORS preflight refused for ${f.call.url}")
+                t.fail_fetch(f.call.id)
+                continue
+            }
+            let req: marrow.net.Request = marrow.net.Request { method: f.call.method.clone(), url: f.call.url.clone(), headers: f.call.headers.clone(), body: f.call.body.clone() }
+            t.dispatch(f.call, req, 0, 0, f.script, true)
+            continue
+        }
+        if f.call.credentials { marrow.net.absorb(mut t.vm.page.jar, r, marrow.net.Sys.unix_ms() / 1000) }
+        let readable: bool = f.call.mode == 2 || !f.crossed || allowed(r, own, f.call.credentials)
+        if marrow.net.redirect(r, f.req) is .Some(next) {
+            let away: bool = f.crossed || origin_of(next.url) != own
+            if f.hops >= 20 || !readable || (away && f.call.mode == 3) || (t.vm.page.url.starts_with("https:") && !next.url.starts_with("https:")) {
+                if f.script == NIL { t.fail_fetch(f.call.id) }
+                continue
+            }
+            let call: Call = f.call.clone()
+            // A same-origin request that wanders off becomes a CORS request.
+            if away && call.mode == 0 { call.mode = 1 }
+            t.dispatch(call, next.clone(), 0, f.hops + 1, f.script, away)
+            continue
+        }
+        marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+        let text: str = std.text.from_utf8_lossy(r.body)
+        if f.script != NIL {
+            if r.status >= 200 && r.status < 300 { bodies.insert(f.script, text) }
+            continue
+        }
+        if !readable {
+            t.vm.log.push("Blocked by CORS: ${f.call.url}")
+            t.fail_fetch(f.call.id)
+            continue
+        }
+        let exposed: str = marrow.net.header(r.headers, "access-control-expose-headers") ?? ""
+        let flat: Vec<marrow.js.Val> = []
+        for h in r.headers {
+            let safe: bool = match h.0 { "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true, _ => false }
+            if h.0 == "set-cookie" || (f.crossed && !safe && !listed(exposed, h.0) && !(exposed == "*" && !f.call.credentials)) { continue }
+            flat.push(t.vm.h.str(h.0))
+            flat.push(t.vm.h.str(h.1))
+        }
+        let list: marrow.js.Val = t.vm.new_array(flat)
+        let args: Vec<marrow.js.Val> = [marrow.js.Val.size(f.call.id), marrow.js.Val.int(r.status.to_i64()), t.vm.h.str(reason(r.status)), t.vm.h.str(r.url), list, t.vm.h.str(text), marrow.js.UNDEF, marrow.js.Val.of_bool(f.crossed && f.call.mode == 2)]
+        let _ = t.hook("onFetch", args)
+    }
+}
+
+priv fn Tab.fail_fetch(mut t: Tab, id: u64) needs { marrow.js.Host } {
+    let why: marrow.js.Val = t.vm.h.str("network error")
+    let u: marrow.js.Val = marrow.js.UNDEF
+    let _ = t.hook("onFetch", [marrow.js.Val.size(id), u, u, u, u, u, why, u])
+}
+
+priv fn reason(status: u32) -> str {
+    match status { 200 => "OK", 201 => "Created", 204 => "No Content", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "" }
+}
+
+// ---- The event loop ----
+
+/// Runs timers, network events and inserted scripts until the page is quiet: nothing in flight
+/// and no timer about to fire. Bounded, so a page with a perpetual timer still settles.
+pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    let began: i64 = marrow.net.Sys.now_ms()
+    let quiet_since: i64 = began
+    let bodies: Map<u32, str> = Map.new()
+    loop {
+        if t.vm.page.nav.is_some() || t.halted { return }
+        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+        for id in std.mem.take(mut t.vm.page.aborted) {
+            if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
+                let f: Flight = t.flights.remove(i) catch { _ => continue }
+                t.client.cancel(f.id)
+            }
+        }
+        for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
+        let now: i64 = marrow.net.Sys.now_ms()
+        if t.due_timer(now) is .Some(id) {
+            let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
+            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() { return }
+            continue
+        }
+        if t.flights.len() > 0 { quiet_since = now }
+        if now - began > t.limits.load_ms { return }
+        let next: i64 = std.i64.MAX
+        for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
+        // Nothing in flight, and any timer is far off (or we have waited long enough): done.
+        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        t.client.pump(std.num.clamp(next, 1, 250), -1)
+        t.land(mut bodies)
+        for k in bodies.keys_view().to_vec() {
+            t.run_script(k, bodies)
+            let _ = bodies.remove(k)
+        }
+    }
+}
+
+/// Removes and returns the earliest timer that is due.
+priv fn Tab.due_timer(mut t: Tab, now: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..t.vm.page.timers.len() {
+        if t.vm.page.timers[i].1 > now { continue }
+        if best is .Some(b) { if t.vm.page.timers[i].1 >= t.vm.page.timers[b].1 { continue } }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    let x: (u64, i64) = t.vm.page.timers.remove(i) catch { _ => return .None }
+    .Some(x.0)
+}
+
+/// A script element added by script: inline ones run now, external ones once loaded.
+priv fn Tab.inserted(mut t: Tab, id: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let kind: str = t.vm.page.dom.attr(id, "type") ?? ""
+    if kind != "module" && !is_script_type(kind) { return }
+    let src: str = t.vm.page.dom.attr(id, "src") ?? ""
+    if src.is_empty() { t.run_script(id, Map.new()) } else { t.request_script(id, src) }
+}
+
+/// Drops garbage before the tab waits for its next instruction. The collector's own trigger lets the
+/// heap double, which suits a running script but wastes memory across many idle tabs.
+pub fn Tab.rest(mut t: Tab) {
+    if t.vm.h.bytes > t.vm.h.live + 262_144 { t.vm.collect() }
+}
+
+// ---- What agents do ----
+
+/// The element behind `@eN`, or the first match of a CSS selector.
+priv fn Tab.target(mut t: Tab, name: str) -> u32 fails { TabError } {
+    let id: u32 = NIL
+    if name.starts_with("@e") {
+        let n: u64 = std.num.parse_u64(name[2..]) ?? 0
+        if n >= 1 && n <= t.by_ref.len() { id = t.by_ref[n - 1] }
+    } else {
+        let s: Selector = Selector.parse(name) catch { _ => fail .BadAction("not a ref or a valid selector: $name") }
+        let hits: Vec<u32> = s.select(t.vm.page.dom, 0, 1)
+        if hits.len() > 0 { id = hits[0] }
+    }
+    if id == NIL || !t.vm.page.dom.within(id, 0) { fail .StaleRef(name.clone()) }
+    id
+}
+
+/// Performs `click`, `type`, `select` or `submit`, then lets the page settle.
+pub fn Tab.act(mut t: Tab, action: str, name: str, value: str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    let id: u32 = t.target(name)?
+    if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
+    if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
+    t.wake()
+    let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
+    let ok: marrow.js.Val = match action {
+        "click" => {
+            let _ = t.hook("click", [node])
+            marrow.js.TRUE
+        },
+        "type" => {
+            let editable: bool = t.vm.page.dom.is(id, "input") || t.vm.page.dom.is(id, "textarea") || t.vm.page.dom.has_attr(id, "contenteditable")
+            if !editable { fail .NotInteractable("$name does not accept text") }
+            if t.vm.page.dom.has_attr(id, "readonly") { fail .NotInteractable("$name is read-only") }
+            let v: marrow.js.Val = t.vm.h.str(value)
+            t.hook("type", [node, v])
+        },
+        "select" => {
+            let v: marrow.js.Val = t.vm.h.str(value)
+            t.hook("select", [node, v])
+        },
+        "submit" => t.hook("submit", [node]),
+        _ => fail .BadAction("unknown action: $action"),
+    }
+    if ok.same(marrow.js.FALSE) { fail .NotInteractable(if action == "select" { "$name has no option '$value'" } else { "$name is not part of a form" }) }
+    t.settle()
+    t.follow()?
+}
+
+/// Evaluates an expression and returns its value as JSON, waiting for a promise to settle.
+pub fn Tab.eval(mut t: Tab, source: str) -> str needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    if t.halted { fail .Script("this page's scripts were stopped; reload it first") }
+    t.wake()
+    t.vm.fuel = t.limits.fuel
+    let keep: u64 = t.vm.pinned.len()
+    let v: marrow.js.Val = t.vm.run_script(source, "marrow:eval") catch { e => {
+        let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+        if e.fatal { t.halted = true }
+        fail .Script(why)
+    } }
+    t.vm.pinned.push(v)
+    defer drop_pins(mut t.vm, keep)
+    t.microtasks()
+    t.settle()
+    if t.vm.page.nav.is_some() {
+        t.follow()?
+        return "null"
+    }
+    if t.vm.is_promise(v) {
+        let (state, inner) = t.vm.promise_state(v)
+        if state == 0 { fail .Script("the promise did not settle in time") }
+        if state == 2 { fail .Script(t.vm.error_text(inner)) }
+        v = inner
+        t.vm.pinned.push(v)
+    }
+    t.vm.fuel = t.limits.fuel
+    let out: Option<Vec<u8>> = t.vm.json_text(v, marrow.js.UNDEF, marrow.js.UNDEF) catch { _ => fail .Script(t.vm.error_text(t.vm.exc)) }
+    match out { .Some(b) => std.text.from_utf8_lossy(b), .None => "null" }
+}
+
+priv fn drop_pins(mut vm: marrow.js.Vm, keep: u64) { if vm.pinned.len() > keep { vm.pinned.truncate(keep) } }

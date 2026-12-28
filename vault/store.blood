@@ -1,0 +1,193 @@
+/// The SQLite-backed vault. Secrets are sealed with AES-256-GCM bound to their profile id.
+namespace marrow.vault
+
+@derive(Show)
+pub enum VaultError {
+    /// The master key does not match the one this vault was created with.
+    WrongKey
+    WeakKey
+    NoProfile(u64)
+    Damaged(u64)
+    Sqlite(str)
+}
+
+pub struct Vault {
+    priv db: DbHandle
+    priv key: Vec<u8>
+    priv sel: StmtHandle
+    priv ins: StmtHandle
+    priv upd: StmtHandle
+}
+
+const MIN_MASTER_KEY: u64 = 16
+
+const SCHEMA: str = """
+    PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=NORMAL;
+    PRAGMA cache_size=-4096;
+    PRAGMA mmap_size=0;
+    PRAGMA secure_delete=ON;
+    PRAGMA journal_size_limit=16777216;
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS profiles(
+      id INTEGER PRIMARY KEY,
+      accept_language TEXT NOT NULL,
+      timezone TEXT NOT NULL,
+      viewport_w INTEGER NOT NULL,
+      viewport_h INTEGER NOT NULL,
+      updated INTEGER NOT NULL,
+      secret BLOB NOT NULL);
+    """
+
+priv fn db_error(db: DbHandle) -> VaultError needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n: u64 = Sys.db_errmsg(db, mut buf)
+    .Sqlite(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+priv fn ok(db: DbHandle, rc: i32) needs { Sys } fails { VaultError } {
+    if rc < 0 { fail db_error(db) }
+}
+
+priv fn prepare(db: DbHandle, sql: str) -> StmtHandle needs { Sys } fails { VaultError } {
+    Sys.prepare(db, std.bytes.of_str(sql)) ?? { fail db_error(db) }
+}
+
+priv fn column(st: StmtHandle, col: i32) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled(Sys.col_len(st, col), 0)
+    let _ = Sys.col_copy(st, col, mut out)
+    out
+}
+
+priv fn aad(id: u64) -> Vec<u8> { std.bytes.of_str("profile:$id") }
+
+priv fn seal(key: Vec<u8>, bound: Vec<u8>, plain: Vec<u8>) -> Vec<u8> needs { Sys } fails { VaultError } {
+    let out: Vec<u8> = Vec.filled(plain.len() + 28, 0)
+    if Sys.seal(key, bound, plain, mut out) < 0 { fail .Sqlite("sealing failed") }
+    out
+}
+
+priv fn unseal(key: Vec<u8>, bound: Vec<u8>, sealed: Vec<u8>) -> Option<Vec<u8>> needs { Sys } {
+    if sealed.len() < 28 { return .None }
+    let out: Vec<u8> = Vec.filled(sealed.len() - 28, 0)
+    if Sys.open(key, bound, sealed, mut out) < 0 { .None } else { .Some(out) }
+}
+
+priv fn meta_get(db: DbHandle, name: str) -> Option<Vec<u8>> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(db, "SELECT v FROM meta WHERE k=?1")?
+    defer Sys.finalize(st)
+    ok(db, Sys.bind_text(st, 1, std.bytes.of_str(name)))?
+    let rc: i32 = Sys.step(st)
+    ok(db, rc)?
+    if rc == 1 { .Some(column(st, 0)) } else { .None }
+}
+
+priv fn meta_put(db: DbHandle, name: str, value: Vec<u8>) needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(db, "INSERT INTO meta(k,v) VALUES(?1,?2)")?
+    defer Sys.finalize(st)
+    ok(db, Sys.bind_text(st, 1, std.bytes.of_str(name)))?
+    ok(db, Sys.bind_blob(st, 2, value))?
+    ok(db, Sys.step(st))?
+}
+
+/// Opens or creates a vault. The database, `-wal` and `-shm` are all created `0600`.
+pub fn Vault.open(path: str, master_key: str) -> Vault needs { Sys } fails { VaultError } {
+    if master_key.len() < MIN_MASTER_KEY { fail .WeakKey }
+    let .Some(db) = Sys.db_open(std.bytes.of_str(path)) else { fail .Sqlite("cannot open $path") }
+    errdefer Sys.db_close(db)
+    ok(db, Sys.db_exec(db, std.bytes.of_str(SCHEMA)))?
+    let found: Option<Vec<u8>> = meta_get(db, "salt")?
+    let fresh: bool = found.is_none()
+    let salt: Vec<u8> = found ?? {
+        let s: Vec<u8> = Vec.filled(32, 0)
+        if Sys.random(mut s) < 0 { fail .Sqlite("no randomness") }
+        s
+    }
+    let key: Vec<u8> = Vec.filled(32, 0)
+    if Sys.derive_key(std.bytes.of_str(master_key), salt, mut key) < 0 { fail .Sqlite("key derivation failed") }
+    let bound: Vec<u8> = std.bytes.of_str("key-check")
+    if fresh {
+        ok(db, Sys.db_exec(db, std.bytes.of_str("BEGIN IMMEDIATE")))?
+        meta_put(db, "salt", salt)?
+        meta_put(db, "check", seal(key, bound, std.bytes.of_str("marrow"))?)?
+        ok(db, Sys.db_exec(db, std.bytes.of_str("COMMIT")))?
+    } else {
+        let sealed: Vec<u8> = meta_get(db, "check")? ?? []
+        if unseal(key, bound, sealed).is_none() { fail .WrongKey }
+    }
+    Vault {
+        db,
+        key,
+        sel: prepare(db, "SELECT accept_language,timezone,viewport_w,viewport_h,secret FROM profiles WHERE id=?1")?,
+        ins: prepare(db, "INSERT INTO profiles(accept_language,timezone,viewport_w,viewport_h,updated,secret,id) VALUES(?1,?2,?3,?4,?5,?6,?7)")?,
+        upd: prepare(db, "UPDATE profiles SET accept_language=?1,timezone=?2,viewport_w=?3,viewport_h=?4,updated=?5,secret=?6 WHERE id=?7")?,
+    }
+}
+
+pub fn Vault.close(move v: Vault) needs { Sys } {
+    Sys.finalize(v.sel)
+    Sys.finalize(v.ins)
+    Sys.finalize(v.upd)
+    Sys.db_close(v.db)
+}
+
+priv fn Vault.write(v: Vault, st: StmtHandle, p: Profile, now: i64) needs { Sys } fails { VaultError } {
+    let sealed: Vec<u8> = seal(v.key, aad(p.id), encode_secret(p))?
+    defer Sys.reset(st)
+    ok(v.db, Sys.bind_text(st, 1, std.bytes.of_str(p.accept_language)))?
+    ok(v.db, Sys.bind_text(st, 2, std.bytes.of_str(p.timezone)))?
+    ok(v.db, Sys.bind_i64(st, 3, p.viewport_w.to_i64()))?
+    ok(v.db, Sys.bind_i64(st, 4, p.viewport_h.to_i64()))?
+    ok(v.db, Sys.bind_i64(st, 5, now))?
+    ok(v.db, Sys.bind_blob(st, 6, sealed))?
+    ok(v.db, Sys.bind_i64(st, 7, p.id.to_i64()))?
+    ok(v.db, Sys.step(st))?
+}
+
+pub fn Vault.save(v: Vault, p: Profile, now: i64) needs { Sys } fails { VaultError } {
+    v.write(v.upd, p, now)?
+    if Sys.db_changes(v.db) != 1 { fail .NoProfile(p.id) }
+}
+
+/// Creates `count` profiles in one transaction and returns the first id. Proxies rotate.
+pub fn Vault.create(v: Vault, count: u64, proxies: Vec<str>, now: i64) -> u64 needs { Sys } fails { VaultError } {
+    ok(v.db, Sys.db_exec(v.db, std.bytes.of_str("BEGIN IMMEDIATE")))?
+    errdefer Sys.db_exec(v.db, std.bytes.of_str("ROLLBACK"))
+    let first: u64 = v.scalar("SELECT COALESCE(MAX(id),0) FROM profiles")? + 1
+    for i in 0..count {
+        let p: Profile = Profile.new(first + i)
+        if proxies.len() > 0 { p.proxy_uri = proxies[i % proxies.len()].clone() }
+        v.write(v.ins, p, now)?
+    }
+    ok(v.db, Sys.db_exec(v.db, std.bytes.of_str("COMMIT")))?
+    first
+}
+
+pub fn Vault.load(v: Vault, id: u64) -> Profile needs { Sys } fails { VaultError } {
+    let st: StmtHandle = v.sel
+    defer Sys.reset(st)
+    ok(v.db, Sys.bind_i64(st, 1, id.to_i64()))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 0 { fail .NoProfile(id) }
+    let p: Profile = Profile.new(id)
+    p.accept_language = std.text.from_utf8_lossy(column(st, 0))
+    p.timezone = std.text.from_utf8_lossy(column(st, 1))
+    p.viewport_w = Sys.col_i64(st, 2).to_u32()
+    p.viewport_h = Sys.col_i64(st, 3).to_u32()
+    let .Some(plain) = unseal(v.key, aad(id), column(st, 4)) else { fail .Damaged(id) }
+    decode_secret(mut p, move plain) catch { _ => fail .Damaged(id) }
+    p
+}
+
+priv fn Vault.scalar(v: Vault, sql: str) -> u64 needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, sql)?
+    defer Sys.finalize(st)
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 1 { Sys.col_i64(st, 0).to_u64() } else { 0 }
+}
+
+pub fn Vault.count(v: Vault) -> u64 needs { Sys } fails { VaultError } {
+    v.scalar("SELECT COUNT(*) FROM profiles")?
+}

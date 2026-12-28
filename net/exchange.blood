@@ -1,0 +1,678 @@
+/// One HTTP exchange as a state machine over a nonblocking socket.
+namespace marrow.net
+
+@derive(Eq, Show)
+pub enum NetError {
+    BadUrl
+    BadProxy
+    /// The name did not resolve. Never raised for proxied requests.
+    NoAddress(str)
+    Connect(str)
+    ProxyRefused(str)
+    Tls(str)
+    Protocol(str)
+    TooLarge
+    Timeout
+    TooManyRedirects
+}
+
+pub struct Request {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub struct Response {
+    pub status: u32
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    /// The final URL after redirects.
+    pub url: str
+    pub http2: bool
+}
+
+/// The first header of this name, matched case-insensitively.
+pub fn header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Dial
+    SocksHello
+    SocksAuth
+    SocksReply
+    HttpConnect
+    Tls
+    Talk
+    Done
+}
+
+@derive(Copy, Eq)
+priv enum BodyMode {
+    Head
+    Length
+    ChunkSize
+    ChunkData
+    ChunkEnd
+    Trailers
+    UntilClose
+}
+
+pub const MAX_BODY: u64 = 16_777_216
+const MAX_HEAD: u64 = 262_144
+const H2_WINDOW: u64 = 1_048_576
+
+pub struct Exchange {
+    priv phase: Phase
+    priv fd: i32
+    priv tls: u64
+    priv secure: bool
+    priv host: str
+    priv port: u32
+    /// `host[:port]` as the Host header and `:authority` want it.
+    priv authority: str
+    priv target: str
+    priv proxy: Option<Proxy>
+    priv req: Request
+    /// Bytes still to send.
+    priv out: Vec<u8>
+    priv out_at: u64
+    priv inp: Vec<u8>
+    /// 1 = waiting to read, 2 = to write.
+    priv want: u8
+    pub deadline: i64
+    priv res: Response
+    priv mode: BodyMode
+    priv left: u64
+    priv h2: bool
+    priv hpack: Option<Hpack>
+    priv block: Vec<u8>
+    priv end_stream: bool
+    priv send_window: i64
+    priv stream_window: i64
+    priv peer_initial: i64
+    priv peer_frame: u64
+    priv body_at: u64
+    /// The connection may be reused for another request to the same place.
+    pub reusable: bool
+    /// The peer announced it is closing this HTTP/2 connection.
+    priv closing: bool
+    priv next_stream: u32
+    pub result: Option<NetError>
+}
+
+/// Where a connection leads: two exchanges with equal keys may share one.
+pub fn Exchange.key(x: Exchange) -> str {
+    let via: str = if x.proxy is .Some(p) { "${p.user}:${p.pass}@${p.host}:${p.port}/${if p.kind is .Http { "h" } else { "s" }}" } else { "" }
+    "${if x.secure { "s" } else { "p" }}|${x.host}|${x.port}|$via"
+}
+
+pub fn Exchange.quit(mut x: Exchange, move e: NetError) {
+    x.result = .Some(e)
+    x.phase = .Done
+    x.reusable = false
+}
+
+pub fn Exchange.finished(x: Exchange) -> bool { x.phase == Phase.Done }
+
+/// Prepares an exchange without touching the network.
+pub fn Exchange.new(move req: Request, proxy: Option<Proxy>, deadline: i64) -> Exchange fails { NetError } {
+    let u: std.url.Url = std.url.parse(req.url) catch { _ => fail .BadUrl }
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() { fail .BadUrl }
+    let secure: bool = u.scheme == "https"
+    let port: u32 = if u.port is .Some(p) { p.to_u32() } else if secure { 443 } else { 80 }
+    let target: str = if u.query is .Some(q) { "${u.path}?$q" } else { u.path.clone() }
+    // A CR or LF in a header would let a page smuggle a second request.
+    for h in req.headers { if !clean(h.0, true) || !clean(h.1, false) { fail .Protocol("invalid header") } }
+    if !clean(req.method, true) { fail .Protocol("invalid method") }
+    Exchange {
+        phase: .Dial, fd: -1, tls: 0, secure, host: u.host.replace("[", "").replace("]", ""), port,
+        authority: marrow.js.url_host(u), target, proxy: proxy.clone(), out: [], out_at: 0, inp: [], want: 2, deadline,
+        res: Response { status: 0, headers: [], body: [], url: u.text.clone(), http2: false },
+        req, mode: .Head, left: 0, h2: false, hpack: .None, block: [], end_stream: false, send_window: 65535,
+        stream_window: 65535, peer_initial: 65535, peer_frame: 16384, body_at: 0, reusable: false, closing: false, next_stream: 1, result: .None,
+    }
+}
+
+priv fn clean(s: str, token: bool) -> bool {
+    if token && s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 13 || c == 10 || c == 0 || (token && (c <= 32 || c == ':' || c >= 127)) { return false }
+    }
+    true
+}
+
+/// Opens the connection. Resolves only when there is no proxy, and then only the target; with a
+/// proxy, only the proxy's own address.
+pub fn Exchange.start(mut x: Exchange, dns: Map<str, str>) needs { Sys } {
+    let host: str = if x.proxy is .Some(p) { p.host.clone() } else { x.host.clone() }
+    let port: u32 = if x.proxy is .Some(p) { p.port } else { x.port }
+    let ip: str = dns.lookup(host) ?? { return x.quit(.NoAddress(host)) }
+    let fd: i32 = Sys.dial(std.bytes.of_str(ip), port)
+    if fd < 0 { return x.quit(.Connect("cannot connect to $host:$port")) }
+    x.fd = fd
+    x.want = 2
+}
+
+/// The name this exchange needs resolved.
+pub fn Exchange.dial_host(x: Exchange) -> str { if x.proxy is .Some(p) { p.host.clone() } else { x.host.clone() } }
+
+/// Continues on a connection another exchange finished with.
+pub fn Exchange.adopt(mut x: Exchange, mut old: Exchange) needs { Sys } {
+    x.fd = old.fd
+    x.tls = old.tls
+    x.h2 = old.h2
+    x.hpack = std.mem.replace(mut old.hpack, .None)
+    x.next_stream = old.next_stream
+    x.send_window = old.send_window
+    x.peer_initial = old.peer_initial
+    x.stream_window = old.peer_initial
+    x.peer_frame = old.peer_frame
+    x.inp = std.mem.take(mut old.inp)
+    old.fd = -1
+    old.tls = 0
+    x.phase = .Talk
+    x.begin()
+}
+
+pub fn Exchange.close(mut x: Exchange) needs { Sys } {
+    if x.tls != 0 { Sys.tls_free(x.tls) }
+    if x.fd >= 0 { Sys.close(x.fd) }
+    x.tls = 0
+    x.fd = -1
+}
+
+pub fn Exchange.poll_fd(x: Exchange) -> (i32, u8) { (x.fd, x.want) }
+
+/// Takes the finished response, or its error.
+pub fn Exchange.take(mut x: Exchange) -> Response fails { NetError } {
+    if x.result is .Some(e) { fail e.clone() }
+    let empty: Response = Response { status: 0, headers: [], body: [], url: "", http2: false }
+    let r: Response = std.mem.replace(mut x.res, empty)
+    r.http2 = x.h2
+    r
+}
+
+/// Moves pending bytes both ways until the socket would block.
+pub fn Exchange.step(mut x: Exchange) needs { Sys } {
+    let guard: u32 = 0
+    while x.phase != Phase.Done && guard < 256 {
+        guard += 1
+        match x.phase {
+            .Dial => {
+                let e: i32 = Sys.sock_error(x.fd)
+                if e < 0 { return x.quit(.Connect("connection to ${x.dial_host()} failed (errno ${-e})")) }
+                x.after_dial()
+            },
+            .Tls => {
+                let r: i32 = Sys.tls_step(x.tls)
+                if r == 1 || r == 2 {
+                    x.want = r.to_u8()
+                    return
+                }
+                if r < 0 {
+                    let buf: Vec<u8> = Vec.filled(200, 0)
+                    let n: u64 = Sys.tls_error(x.tls, mut buf)
+                    return x.quit(.Tls(std.text.from_utf8_lossy(buf.view_of()[0..n])))
+                }
+                x.h2 = Sys.tls_is_h2(x.tls) == 1
+                x.phase = .Talk
+                x.begin()
+            },
+            _ => {
+                if x.out_at < x.out.len() {
+                    if !x.flush() { return }
+                    if x.phase != Phase.Talk || !x.h2 { continue }
+                }
+                if !x.fill() { return }
+                x.consume()
+            },
+        }
+    }
+    // Yield to other exchanges, but come straight back.
+    if x.phase != Phase.Done { x.want = 3 }
+}
+
+/// Sends what is queued. False when the socket is full or failed.
+priv fn Exchange.flush(mut x: Exchange) -> bool needs { Sys } {
+    while x.out_at < x.out.len() {
+        let rest: [u8] = x.out.view_of()[x.out_at..std.num.min(x.out_at + 65536, x.out.len())]
+        let n: i64 = if x.tls != 0 { Sys.tls_write(x.tls, rest) } else { Sys.send(x.fd, rest) }
+        if n > 0 {
+            x.out_at += n.to_u64()
+            continue
+        }
+        if (x.tls != 0 && n == -2) || (x.tls == 0 && (n == -11 || n == -4)) {
+            // An HTTP/2 upload can stall on the peer's window update, so read too.
+            x.want = 3
+            if x.h2 { return true }
+            x.want = 2
+            return false
+        }
+        if x.tls != 0 && n == -1 {
+            x.want = 1
+            return false
+        }
+        x.quit(.Connect("connection lost while sending"))
+        return false
+    }
+    x.out.clear()
+    x.out_at = 0
+    true
+}
+
+/// Reads once. False when nothing is ready, or the exchange ended.
+priv fn Exchange.fill(mut x: Exchange) -> bool needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    let n: i64 = if x.tls != 0 && x.phase == Phase.Talk { Sys.tls_read(x.tls, mut buf) } else { Sys.recv(x.fd, mut buf) }
+    if n > 0 {
+        buf.truncate(n.to_u64())
+        x.inp.append_copy(buf)
+        return true
+    }
+    let tls: bool = x.tls != 0 && x.phase == Phase.Talk
+    if (tls && n == -1) || (!tls && (n == -11 || n == -4)) {
+        x.want = if x.out_at < x.out.len() { 3 } else { 1 }
+        return false
+    }
+    if tls && n == -2 {
+        x.want = 2
+        return false
+    }
+    // End of stream: legitimate only for a body delimited by it.
+    if n == 0 && x.phase == Phase.Talk && !x.h2 && x.mode == BodyMode.UntilClose { x.phase = .Done } else {
+        x.quit(if x.phase == Phase.Talk { .Connect("connection closed before the response ended") } else { .ProxyRefused("proxy closed the connection") })
+    }
+    false
+}
+
+priv fn Exchange.after_dial(mut x: Exchange) needs { Sys } {
+    let .Some(p) = x.proxy.clone() else { return x.secure_or_talk() }
+    match p.kind {
+        .Socks5 => {
+            // Offer password authentication only when we have a password.
+            x.out = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+            x.phase = .SocksHello
+        },
+        .Http => {
+            // Plain HTTP through an HTTP proxy uses the absolute form; TLS needs a tunnel.
+            if !x.secure { return x.secure_or_talk() }
+            let at: str = if x.host.contains(":") { "[${x.host}]:${x.port}" } else { "${x.host}:${x.port}" }
+            let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+            if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") }
+            head.push("\r\n")
+            x.out = std.bytes.of_str(head)
+            x.phase = .HttpConnect
+        },
+    }
+}
+
+priv fn Exchange.secure_or_talk(mut x: Exchange) needs { Sys } {
+    if !x.secure {
+        x.phase = .Talk
+        return x.begin()
+    }
+    x.tls = Sys.tls_new(x.fd, std.bytes.of_str(x.host), 1)
+    if x.tls == 0 { return x.quit(.Tls("cannot start TLS")) }
+    x.phase = .Tls
+}
+
+priv fn Exchange.consume(mut x: Exchange) needs { Sys } {
+    match x.phase {
+        .SocksHello => {
+            if x.inp.len() < 2 { return }
+            let method: u8 = x.inp[1]
+            if x.inp[0] != 5 || method == 0xFF { return x.quit(.ProxyRefused("SOCKS5 proxy accepted no authentication method")) }
+            x.inp.drop_front(2)
+            if method == 2 {
+                let .Some(p) = x.proxy.clone() else { return }
+                x.out = [1, p.user.len().to_u8()]
+                x.out.push_str(p.user)
+                x.out.push(p.pass.len().to_u8())
+                x.out.push_str(p.pass)
+                x.phase = .SocksAuth
+            } else { x.socks_connect() }
+        },
+        .SocksAuth => {
+            if x.inp.len() < 2 { return }
+            if x.inp[1] != 0 { return x.quit(.ProxyRefused("SOCKS5 proxy rejected the credentials")) }
+            x.inp.drop_front(2)
+            x.socks_connect()
+        },
+        .SocksReply => {
+            if x.inp.len() < 5 { return }
+            if x.inp[1] != 0 { return x.quit(.ProxyRefused("SOCKS5 connect failed (code ${x.inp[1]})")) }
+            let n: u64 = match x.inp[3] { 1 => 10, 4 => 22, _ => 7 + x.inp[4].to_u64() }
+            if x.inp.len() < n { return }
+            x.inp.drop_front(n)
+            x.secure_or_talk()
+        },
+        .HttpConnect => {
+            let .Some(end) = head_end(x.inp) else {
+                if x.inp.len() > MAX_HEAD { x.quit(.ProxyRefused("oversized proxy reply")) }
+                return
+            }
+            let line: str = latin1(x.inp.view_of()[0..std.num.min(end, 80)])
+            let parts: Vec<str> = line.split(" ")
+            if parts.len() < 2 || !parts[1].starts_with("2") { return x.quit(.ProxyRefused("proxy answered ${if parts.len() > 1 { parts[1][0..std.num.min(parts[1].len(), 3)] } else { "nothing usable" }} to CONNECT")) }
+            x.inp.drop_front(end)
+            x.secure_or_talk()
+        },
+        .Talk => { if x.h2 { x.h2_frames() } else { x.h1_parse() } },
+        _ => {},
+    }
+}
+
+/// Asks the proxy to connect by name, so the lookup happens at its end.
+priv fn Exchange.socks_connect(mut x: Exchange) {
+    if x.host.len() > 255 { return x.quit(.BadUrl) }
+    x.out = [5, 1, 0, 3, x.host.len().to_u8()]
+    x.out.push_str(x.host)
+    x.out.push_u16_be(x.port.to_u16())
+    x.phase = .SocksReply
+}
+
+/// Index just past the blank line, if the head is complete.
+priv fn head_end(b: Vec<u8>) -> Option<u64> {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+/// Queues the request on an established connection.
+priv fn Exchange.begin(mut x: Exchange) {
+    x.want = 3
+    if x.h2 { return x.h2_begin() }
+    let absolute: bool = !x.secure && (if x.proxy is .Some(p) { p.kind is .Http } else { false })
+    let line: str = if absolute { "http://${x.authority}${x.target}" } else { x.target.clone() }
+    let head: str = "${x.req.method} $line HTTP/1.1\r\nHost: ${x.authority}\r\n"
+    if absolute {
+        if x.proxy is .Some(p) { if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
+    }
+    for h in x.req.headers {
+        if hop_by_hop(h.0) { continue }
+        head.push("${h.0}: ${h.1}\r\n")
+    }
+    if x.req.body.len() > 0 || x.req.method == "POST" || x.req.method == "PUT" || x.req.method == "PATCH" { head.push("Content-Length: ${x.req.body.len()}\r\n") }
+    head.push("\r\n")
+    x.out = std.bytes.of_str(head)
+    x.out.append_copy(x.req.body)
+}
+
+/// Headers the connection itself controls; a page may not set them.
+priv fn hop_by_hop(name: str) -> bool {
+    for n in ["host", "connection", "content-length", "transfer-encoding", "keep-alive", "upgrade", "te", "proxy-connection", "proxy-authorization"] {
+        if std.text.eq_ignore_ascii_case(name, n) { return true }
+    }
+    false
+}
+
+// ---- HTTP/1.1 ----
+
+priv fn Exchange.no_body(x: Exchange) -> bool { x.req.method == "HEAD" || x.res.status == 204 || x.res.status == 304 }
+
+priv fn Exchange.h1_parse(mut x: Exchange) {
+    loop {
+        match x.mode {
+            .Head => {
+                let .Some(end) = head_end(x.inp) else {
+                    if x.inp.len() > MAX_HEAD { x.quit(.TooLarge) }
+                    return
+                }
+                let head: str = latin1(x.inp.view_of()[0..end])
+                x.inp.drop_front(end)
+                let lines: Vec<str> = head.split("\r\n")
+                let first: str = lines[0].clone()
+                if first.len() < 12 || !first.starts_with("HTTP/1.") { return x.quit(.Protocol("malformed status line")) }
+                let status: u32 = (std.num.parse_u64(first[9..12]) ?? 0).to_u32()
+                if status < 100 { return x.quit(.Protocol("malformed status line")) }
+                // Interim responses are followed by the real one.
+                if status < 200 { continue }
+                x.res.status = status
+                x.res.headers.clear()
+                for i in 1..lines.len() {
+                    let cut: u64 = lines[i].find(":") ?? continue
+                    x.res.headers.push((marrow.vault.ascii_lower(lines[i][0..cut]), lines[i][cut + 1..].trim().clone()))
+                }
+                let conn: str = marrow.vault.ascii_lower(header(x.res.headers, "connection") ?? "")
+                x.reusable = first.starts_with("HTTP/1.1") && !conn.contains("close")
+                if x.no_body() { return x.end_h1() }
+                let te: str = marrow.vault.ascii_lower(header(x.res.headers, "transfer-encoding") ?? "")
+                if te.contains("chunked") { x.mode = .ChunkSize } else if header(x.res.headers, "content-length") is .Some(n) {
+                    x.left = std.num.parse_u64(n) ?? { return x.quit(.Protocol("bad content-length")) }
+                    if x.left > MAX_BODY { return x.quit(.TooLarge) }
+                    x.mode = .Length
+                } else {
+                    x.reusable = false
+                    x.mode = .UntilClose
+                }
+            },
+            .Length | .ChunkData => {
+                let n: u64 = std.num.min(x.left, x.inp.len())
+                x.res.body.append_copy(x.inp.slice(0, n))
+                x.inp.drop_front(n)
+                x.left -= n
+                if x.res.body.len() > MAX_BODY { return x.quit(.TooLarge) }
+                if x.left > 0 { return }
+                if x.mode == BodyMode.Length { return x.end_h1() }
+                x.mode = .ChunkEnd
+            },
+            .UntilClose => {
+                x.res.body.append_copy(x.inp)
+                x.inp.clear()
+                if x.res.body.len() > MAX_BODY { x.quit(.TooLarge) }
+                return
+            },
+            .ChunkEnd | .ChunkSize | .Trailers => {
+                let nl: Option<u64> = x.inp.find_index({ c => c == 10 })
+                let .Some(at) = nl else {
+                    if x.inp.len() > 8192 { x.quit(.Protocol("oversized chunk header")) }
+                    return
+                }
+                let line: str = latin1(x.inp.view_of()[0..at]).trim().clone()
+                x.inp.drop_front(at + 1)
+                if x.mode == BodyMode.ChunkEnd {
+                    x.mode = .ChunkSize
+                    continue
+                }
+                if x.mode == BodyMode.Trailers {
+                    if line.is_empty() { return x.end_h1() }
+                    continue
+                }
+                let hex: str = line[0..(line.find(";") ?? line.len())].trim().clone()
+                let size: u64 = 0
+                if hex.is_empty() || hex.len() > 8 { return x.quit(.Protocol("bad chunk size")) }
+                for i in 0..hex.len() {
+                    let .Some(d) = marrow.js.hex_value(hex.byte(i)) else { return x.quit(.Protocol("bad chunk size")) }
+                    size = size * 16 + d.to_u64()
+                }
+                x.left = size
+                x.mode = if size == 0 { .Trailers } else { .ChunkData }
+            },
+        }
+    }
+}
+
+priv fn Exchange.end_h1(mut x: Exchange) {
+    // Bytes after the response mean the peer and we disagree on framing.
+    if x.inp.len() > 0 { x.reusable = false }
+    x.phase = .Done
+}
+
+// ---- HTTP/2 ----
+
+priv fn frame(mut out: Vec<u8>, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    out.push_u24_be(payload.len().to_u32())
+    out.push(kind)
+    out.push(flags)
+    out.push_u32_be(stream)
+    out.append_copy(payload.to_vec())
+}
+
+priv fn Exchange.h2_begin(mut x: Exchange) {
+    if x.hpack.is_none() {
+        x.hpack = .Some(Hpack.new())
+        x.out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        let settings: Vec<u8> = []
+        // No server push; a one-megabyte window per stream.
+        for s in [(2u16, 0u32), (4u16, H2_WINDOW.to_u32()), (6u16, MAX_HEAD.to_u32())] {
+            settings.push_u16_be(s.0)
+            settings.push_u32_be(s.1)
+        }
+        frame(mut x.out, 4, 0, 0, settings)
+        let grow: Vec<u8> = []
+        grow.push_u32_be((H2_WINDOW - 65535).to_u32())
+        frame(mut x.out, 8, 0, 0, grow)
+    }
+    let fields: Vec<(str, str)> = [(":method", x.req.method.clone()), (":scheme", "https"), (":authority", x.authority.clone()), (":path", x.target.clone())]
+    for h in x.req.headers { if !hop_by_hop(h.0) { fields.push((marrow.vault.ascii_lower(h.0), h.1.clone())) } }
+    if x.req.body.len() > 0 { fields.push(("content-length", "${x.req.body.len()}")) }
+    let block: Vec<u8> = []
+    hpack_encode(fields, mut block)
+    let last: bool = x.req.body.is_empty()
+    let at: u64 = 0
+    let stream: u32 = x.next_stream
+    loop {
+        let n: u64 = std.num.min(block.len() - at, 16384)
+        let done: bool = at + n == block.len()
+        frame(mut x.out, if at == 0 { 1 } else { 9 }, (if done { 4 } else { 0 }) | (if at == 0 && last { 1 } else { 0 }), stream, block.view_of()[at..at + n])
+        at += n
+        if done { break }
+    }
+    x.h2_send_body()
+}
+
+/// Queues as much of the body as both flow-control windows allow.
+priv fn Exchange.h2_send_body(mut x: Exchange) {
+    while x.body_at < x.req.body.len() {
+        let room: i64 = std.num.min(std.num.min(x.send_window, x.stream_window), x.peer_frame.to_i64())
+        if room <= 0 { return }
+        let n: u64 = std.num.min(room.to_u64(), x.req.body.len() - x.body_at)
+        let part: Vec<u8> = x.req.body.slice(x.body_at, x.body_at + n)
+        x.body_at += n
+        frame(mut x.out, 0, if x.body_at == x.req.body.len() { 1 } else { 0 }, x.next_stream, part)
+        x.send_window -= n.to_i64()
+        x.stream_window -= n.to_i64()
+    }
+}
+
+priv fn be32(b: Vec<u8>, at: u64) -> u32 { (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32() }
+
+priv fn Exchange.h2_frames(mut x: Exchange) {
+    while x.phase != Phase.Done && x.inp.len() >= 9 {
+        let n: u64 = (x.inp[0].to_u64() << 16) | (x.inp[1].to_u64() << 8) | x.inp[2].to_u64()
+        if n > 16384 { return x.quit(.Protocol("oversized HTTP/2 frame")) }
+        if x.inp.len() < 9 + n { return }
+        let kind: u8 = x.inp[3]
+        let flags: u8 = x.inp[4]
+        let stream: u32 = be32(x.inp, 5) & 0x7FFF_FFFF
+        let p: Vec<u8> = x.inp.slice(9, 9 + n)
+        x.inp.drop_front(9 + n)
+        x.h2_frame(kind, flags, stream, p)
+    }
+}
+
+/// Strips padding (and, on HEADERS, priority) from a payload.
+priv fn unpad(p: Vec<u8>, flags: u8, priority: bool) -> Option<Vec<u8>> {
+    let from: u64 = 0
+    let pad: u64 = 0
+    if flags & 8 != 0 {
+        if p.is_empty() { return .None }
+        pad = p[0].to_u64()
+        from = 1
+    }
+    if priority && flags & 32 != 0 { from += 5 }
+    if from + pad > p.len() { return .None }
+    .Some(p.slice(from, p.len() - pad))
+}
+
+priv fn Exchange.h2_frame(mut x: Exchange, kind: u8, flags: u8, stream: u32, p: Vec<u8>) {
+    let mine: bool = stream == x.next_stream
+    match kind {
+        0 => {
+            // Every byte, padding included, is returned to both windows at once.
+            if p.len() > 0 {
+                let grow: Vec<u8> = []
+                grow.push_u32_be(p.len().to_u32())
+                frame(mut x.out, 8, 0, 0, grow)
+                if mine && flags & 1 == 0 { frame(mut x.out, 8, 0, stream, grow) }
+            }
+            if !mine { return }
+            let .Some(data) = unpad(p, flags, false) else { return x.quit(.Protocol("bad padding")) }
+            x.res.body.append_copy(data)
+            if x.res.body.len() > MAX_BODY { return x.quit(.TooLarge) }
+            if flags & 1 != 0 { x.end_h2() }
+        },
+        1 | 9 => {
+            // Another stream's headers must still be decoded to keep the table in step.
+            let part: Option<Vec<u8>> = if kind == 1 { unpad(p, flags, true) } else { .Some(p.clone()) }
+            let .Some(data) = part else { return x.quit(.Protocol("bad padding")) }
+            if kind == 1 { x.end_stream = flags & 1 != 0 }
+            x.block.append_copy(data)
+            if x.block.len() > MAX_HEAD { return x.quit(.TooLarge) }
+            if flags & 4 == 0 { return }
+            let block: Vec<u8> = std.mem.take(mut x.block)
+            let hp: Hpack = std.mem.replace(mut x.hpack, .None) ?? { return x.quit(.Protocol("no header state")) }
+            let fields: Vec<(str, str)> = hp.decode(block) catch { _ => return x.quit(.Protocol("malformed header block")) }
+            x.hpack = .Some(hp)
+            if !mine { return }
+            let status: u32 = 0
+            for f in fields { if f.0 == ":status" { status = (std.num.parse_u64(f.1) ?? 0).to_u32() } }
+            if status >= 200 {
+                x.res.status = status
+                for f in fields { if !f.0.starts_with(":") { x.res.headers.push((f.0.clone(), f.1.clone())) } }
+            }
+            if x.end_stream { x.end_h2() }
+        },
+        3 => {
+            if !mine || p.len() != 4 { return }
+            let code: u32 = be32(p, 0)
+            // NO_ERROR after a full response only stops our upload.
+            if code == 0 && x.res.status != 0 { x.end_h2() } else { x.quit(.Protocol("stream reset by peer (code $code)")) }
+        },
+        4 => {
+            if flags & 1 != 0 { return }
+            if p.len() % 6 != 0 { return x.quit(.Protocol("bad SETTINGS")) }
+            for i in 0..p.len() / 6 {
+                let id: u32 = (p[i * 6].to_u32() << 8) | p[i * 6 + 1].to_u32()
+                let v: u32 = be32(p, i * 6 + 2)
+                if id == 4 {
+                    if v > 0x7FFF_FFFF { return x.quit(.Protocol("bad window")) }
+                    x.stream_window += v.to_i64() - x.peer_initial
+                    x.peer_initial = v.to_i64()
+                } else if id == 5 { if v >= 16384 && v <= 16777215 { x.peer_frame = std.num.min(v.to_u64(), 65536) } }
+            }
+            frame(mut x.out, 4, 1, 0, [])
+            x.h2_send_body()
+        },
+        6 => { if flags & 1 == 0 { frame(mut x.out, 6, 1, 0, p) } },
+        7 => {
+            if p.len() < 8 { return x.quit(.Protocol("bad GOAWAY")) }
+            x.reusable = false
+            x.closing = true
+            if be32(p, 0) & 0x7FFF_FFFF < x.next_stream { x.quit(.Protocol("server is going away (code ${be32(p, 4)})")) }
+        },
+        8 => {
+            if p.len() != 4 { return x.quit(.Protocol("bad WINDOW_UPDATE")) }
+            let by: i64 = (be32(p, 0) & 0x7FFF_FFFF).to_i64()
+            if stream == 0 { x.send_window += by } else if mine { x.stream_window += by }
+            x.h2_send_body()
+        },
+        5 => x.quit(.Protocol("unexpected server push")),
+        _ => {},
+    }
+}
+
+priv fn Exchange.end_h2(mut x: Exchange) {
+    if x.res.status == 0 { return x.quit(.Protocol("response without a status")) }
+    x.reusable = !x.closing && x.body_at == x.req.body.len() && x.next_stream < 0x3FFF_FFFF
+    x.next_stream += 2
+    x.phase = .Done
+}

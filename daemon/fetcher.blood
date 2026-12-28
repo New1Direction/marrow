@@ -1,0 +1,143 @@
+/// Tier 1: plain HTTP for many profiles on one thread, with no page and no scripts.
+namespace marrow.daemon
+
+priv struct Live {
+    id: u64
+    job: Fetch
+    req: marrow.net.Request
+    who: marrow.net.Identity
+    jar: marrow.vault.Jar
+    /// Cookies received, to be merged into whatever holds the profile when this ends.
+    got: Vec<(str, marrow.vault.Target)>
+    until: i64
+    hops: u32
+}
+
+pub fn fetcher(move w: WorkerArg) needs { marrow.net.Sys, marrow.vault.Sys } {
+    let state: view Shared<Mutex<State>> = w.state
+    let cfg: view Config = w.cfg
+    let c: marrow.net.Client = marrow.net.Client.new()
+    let live: Vec<Live> = []
+    loop {
+        let incoming: Vec<(Fetch, Result<(marrow.net.Identity, marrow.vault.Jar), Failure>)> = state.with_mutex { mut s =>
+            let out: Vec<(Fetch, Result<(marrow.net.Identity, marrow.vault.Jar), Failure>)> = []
+            for f in move std.mem.take(mut s.fetches) {
+                let who: Result<(marrow.net.Identity, marrow.vault.Jar), Failure> = try identity(s, f.profile)
+                out.push((f, who))
+            }
+            out
+        }
+        let stopping: bool = state.with_mutex { mut s => s.stopping }
+        let replies: Vec<(Fetch, str, Vec<(str, marrow.vault.Target)>, bool)> = []
+        for x in move incoming {
+            let (f, who) = x
+            match who {
+                .Err(e) => replies.push((f, error_text(f.id, e, false), [], false)),
+                .Ok(pair) => {
+                    let l: Live = Live { id: 0, req: f.req.clone(), who: marrow.net.Identity { proxy: pair.0.proxy.clone(), accept_language: pair.0.accept_language.clone() }, jar: pair.1.clone(), got: [], until: marrow.net.Sys.now_ms() + f.timeout_ms, hops: 0, job: f }
+                    if start(mut c, mut l) is .Some(e) { replies.push((l.job, error_text(l.job.id, e, false), [], false)) } else { live.push(l) }
+                },
+            }
+        }
+        if stopping { break }
+        // A request refused before it was sent already has its answer, so do not sleep on it.
+        c.pump(if replies.len() > 0 { 0 } else if live.is_empty() { 60_000 } else { 1000 }, cfg.fetch_wake)
+        marrow.net.Sys.event_clear(cfg.fetch_wake)
+        for id in c.ready() {
+            let .Some(i) = live.find_index({ l => l.id == id }) else {
+                c.cancel(id)
+                continue
+            }
+            let l: Live = live.remove(i) catch { _ => continue }
+            step(mut c, move l, id, mut live, mut replies)
+        }
+        if replies.is_empty() { continue }
+        state.with_mutex { mut s => for r in move replies { settle(mut s, r) } }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+    c.close()
+    w.release()
+}
+
+/// Whose request this is: the live tab's jar when there is one, else the vault's.
+priv fn identity(s: State, id: u64) -> (marrow.net.Identity, marrow.vault.Jar) needs { marrow.vault.Sys } fails { Failure } {
+    let p: marrow.vault.Profile = s.vault.load(id) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+    let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(p.proxy_uri) catch { e => fail Failure { code: -32010, message: net_text(e) } }
+    let jar: marrow.vault.Jar = p.jar.clone()
+    if s.slots.get_view(id) is .Some(slot) { if slot.tab is .Some(t) { jar = t.vm.page.jar.clone() } }
+    (marrow.net.Identity { proxy, accept_language: p.accept_language.clone() }, jar)
+}
+
+priv fn start(mut c: marrow.net.Client, mut l: Live) -> Option<Failure> needs { marrow.net.Sys } {
+    marrow.net.dress(mut l.req, l.who, l.jar, marrow.net.Sys.unix_ms() / 1000)
+    l.id = c.send(l.req.clone(), l.who.proxy, std.num.max(l.until - marrow.net.Sys.now_ms(), 1)) catch { e => return .Some(Failure { code: -32010, message: "network: ${net_text(e)}" }) }
+    .None
+}
+
+priv fn step(mut c: marrow.net.Client, move l0: Live, id: u64, mut live: Vec<Live>, mut replies: Vec<(Fetch, str, Vec<(str, marrow.vault.Target)>, bool)>) needs { marrow.net.Sys } {
+    let l: Live = l0
+    let r: marrow.net.Response = c.take(id) catch { e => {
+        replies.push((l.job, error_text(l.job.id, Failure { code: -32010, message: "network: ${net_text(e)}" }, false), l.got, false))
+        return
+    } }
+    marrow.net.absorb(mut l.jar, r, marrow.net.Sys.unix_ms() / 1000)
+    if marrow.net.target_of(r.url) is .Some(t) { for h in r.headers { if h.0 == "set-cookie" { l.got.push((h.1.clone(), t.clone())) } } }
+    if marrow.net.redirect(r, l.req) is .Some(next) {
+        l.hops += 1
+        l.req = next.clone()
+        let e: Option<Failure> = if l.hops > 20 { .Some(Failure { code: -32010, message: "network: too many redirects" }) } else { start(mut c, mut l) }
+        if e is .Some(f) { replies.push((l.job, error_text(l.job.id, f, false), l.got, false)) } else { live.push(l) }
+        return
+    }
+    marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+    replies.push((l.job, render(l.job, r), l.got, true))
+}
+
+priv fn render(f: Fetch, r: marrow.net.Response) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":${f.id},\"result\":{\"status\":${r.status},\"url\":"
+    marrow.dom.json_str(mut out, r.url)
+    out.push(",\"http2\":${r.http2},\"headers\":{")
+    let first: bool = true
+    for h in r.headers {
+        // Cookie values stay in the vault.
+        if h.0 == "set-cookie" || h.0 == "authorization" { continue }
+        if !first { out.push(",") }
+        first = false
+        marrow.dom.json_str(mut out, h.0)
+        out.push(":")
+        marrow.dom.json_str(mut out, h.1)
+    }
+    let text: str = std.text.from_utf8_lossy(r.body)
+    out.push("},\"bytes\":${r.body.len()}")
+    if challenge(r.status, r.headers, text) { out.push(",\"challenge\":true") }
+    if f.want_body {
+        out.push(",\"body\":")
+        marrow.dom.json_str(mut out, text)
+    }
+    out.push("}}")
+    out
+}
+
+/// Queues the reply and merges received cookies into the tab or the vault.
+priv fn settle(mut s: State, r: (Fetch, str, Vec<(str, marrow.vault.Target)>, bool)) needs { marrow.net.Sys, marrow.vault.Sys } {
+    s.tier1 += 1
+    s.in_flight -= 1
+    if !r.3 { s.errors += 1 }
+    s.out.push((r.0.conn, r.1.clone()))
+    if r.2.is_empty() { return }
+    let now: i64 = marrow.net.Sys.unix_ms() / 1000
+    let id: u64 = r.0.profile
+    if s.slots.remove(id) is .Some(found) {
+        let slot: Slot = found
+        if std.mem.replace(mut slot.tab, .None) is .Some(have) {
+            let t: marrow.dom.Tab = have
+            for g in r.2 { if marrow.vault.parse_set_cookie(g.0, g.1, now) is .Some(k) { t.vm.page.jar.store(k.clone(), now) } }
+            slot.tab = .Some(t)
+        } else { for g in r.2 { slot.cookies.push((g.0.clone(), g.1.clone())) } }
+        s.slots.insert(id, slot)
+    }
+    // The vault copy is updated too, so the cookies survive a crash.
+    let p: marrow.vault.Profile = s.vault.load(id) catch { _ => return }
+    for g in r.2 { if marrow.vault.parse_set_cookie(g.0, g.1, now) is .Some(k) { p.jar.store(k.clone(), now) } }
+    s.vault.save(p, now) catch { _ => s.errors += 1 }
+}

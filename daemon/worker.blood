@@ -1,0 +1,287 @@
+/// Tab threads: each takes one job at a time and has its profile to itself while it runs.
+namespace marrow.daemon
+
+pub struct WorkerArg {
+    pub state: Shared<Mutex<State>>
+    pub cfg: Config
+    /// The compiled prelude every page starts from.
+    pub prelude: Shared<marrow.js.Unit>
+}
+
+/// Releases a thread's shares of what it was given.
+pub fn WorkerArg.release(move w: WorkerArg) {
+    let WorkerArg { state, prelude, .. } = move w
+    Shared.release_mutex(move state)
+    Shared.release(move prelude)
+}
+
+/// A failed job: a stable code for programs, a message for people.
+pub struct Failure {
+    pub code: i64
+    pub message: str
+}
+
+pub fn text_param(p: std.json.Value, name: str) -> str { if p.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// Runs until the daemon stops.
+pub fn work(move w: WorkerArg) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    w.prelude.with { unit => host(w.state, w.cfg, unit) }
+    w.release()
+}
+
+priv fn host(state: Shared<Mutex<State>>, cfg: Config, unit: marrow.js.Unit) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } { provide { marrow.dom.PageHost(unit) } { serve(state, cfg) } }
+
+priv fn serve(state: Shared<Mutex<State>>, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    loop {
+        marrow.net.Sys.sem_wait(cfg.sem)
+        let taken: Option<(Job, Option<marrow.dom.Tab>, Option<marrow.vault.Profile>, Option<marrow.dom.Tab>)> = state.with_mutex { mut s => claim(mut s, cfg) }
+        let .Some(got) = taken else {
+            let done: bool = state.with_mutex { mut s => s.stopping }
+            if done { break }
+            continue
+        }
+        let (job, live, profile, evicted) = got
+        if evicted is .Some(old) {
+            let gone: marrow.dom.Tab = old
+            gone.close()
+        }
+        let tab: Option<marrow.dom.Tab> = live
+        let r: Result<str, Failure> = try run_job(job, mut tab, profile, cfg)
+        let shed: Vec<marrow.dom.Tab> = state.with_mutex { mut s => finish(mut s, job, tab, r, cfg) }
+        for t in mut shed { t.close() }
+        let many: bool = shed.len() > 0
+        shed.clear()
+        if many { marrow.net.Sys.trim() }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+}
+
+/// Picks the next runnable job, with its tab, or its profile when one must be mounted, and any
+/// tab evicted to make room.
+priv fn claim(mut s: State, cfg: Config) -> Option<(Job, Option<marrow.dom.Tab>, Option<marrow.vault.Profile>, Option<marrow.dom.Tab>)> needs { marrow.net.Sys, marrow.vault.Sys } {
+    let .Some(job) = s.jobs.pop_front() else { return .None }
+    s.tick += 1
+    let tick: u64 = s.tick
+    if s.slots.contains(job.profile) {
+        let .Some(slot) = s.slots.remove(job.profile) else { return .None }
+        let id: u64 = job.profile
+        if slot.busy {
+            slot.waiting.push(job)
+            s.slots.insert(id, slot)
+            return .None
+        }
+        slot.busy = true
+        slot.used = tick
+        let tab: Option<marrow.dom.Tab> = std.mem.replace(mut slot.tab, .None)
+        s.slots.insert(id, slot)
+        return .Some((job, tab, .None, .None))
+    }
+    let evicted: Option<marrow.dom.Tab> = if s.slots.len() >= cfg.max_workers { s.evict_one() } else { .None }
+    let t0: u64 = std.perf.now_ns()
+    let profile: marrow.vault.Profile = s.vault.load(job.profile) catch { e => {
+        s.errors += 1
+        s.out.push((job.conn, reply_error(job, Failure { code: -32001, message: vault_text(e) })))
+        marrow.net.Sys.event_set(cfg.wake)
+        return .None
+    } }
+    s.mounts += 1
+    s.swapped(std.perf.now_ns() - t0)
+    s.slots.insert(job.profile, Slot { tab: .None, busy: true, used: tick, waiting: [], cookies: [] })
+    .Some((job, .None, .Some(profile), evicted))
+}
+
+pub fn vault_text(e: marrow.vault.VaultError) -> str {
+    match e {
+        .NoProfile(id) => "no such profile: $id",
+        .Damaged(id) => "profile $id cannot be decrypted",
+        .WrongKey => "MARROW_MASTER_KEY does not match this vault",
+        .WeakKey => "MARROW_MASTER_KEY must be at least 16 characters",
+        .Sqlite(m) => "vault error: $m",
+    }
+}
+
+/// Returns a tab to its slot, saves it, queues the reply, and sheds idle tabs if memory is high.
+priv fn finish(mut s: State, job: Job, move tab: Option<marrow.dom.Tab>, r: Result<str, Failure>, cfg: Config) -> Vec<marrow.dom.Tab> needs { marrow.net.Sys, marrow.vault.Sys } {
+    let shed: Vec<marrow.dom.Tab> = []
+    if s.slots.remove(job.profile) is .Some(found) {
+        let slot: Slot = found
+        for j in move std.mem.take(mut slot.waiting) {
+            s.jobs.push_front(j)
+            marrow.net.Sys.sem_post(cfg.sem)
+        }
+        if tab is .Some(back) {
+            let t: marrow.dom.Tab = back
+            let now: i64 = marrow.net.Sys.unix_ms() / 1000
+            for c in slot.cookies { if marrow.vault.parse_set_cookie(c.0, c.1, now) is .Some(k) { t.vm.page.jar.store(k.clone(), now) } }
+            slot.cookies.clear()
+            // Durable after every job, so a crash costs at most the job that was running.
+            s.flush(job.profile, t) catch { _ => s.errors += 1 }
+            if job.method == "evict" {
+                s.evictions += 1
+                shed.push(t)
+            } else {
+                slot.tab = .Some(t)
+                slot.busy = false
+                s.slots.insert(job.profile, slot)
+            }
+        }
+    }
+    s.tier2 += 1
+    match r {
+        .Ok(text) => s.out.push((job.conn, reply_ok(job, text))),
+        .Err(e) => {
+            s.errors += 1
+            s.out.push((job.conn, reply_error(job, e)))
+        },
+    }
+    if marrow.vault.Sys.rss_bytes().to_u64() > cfg.max_rss {
+        // Heavy pages: give memory back a few idle tabs at a time.
+        for _i in 0..4u32 { if s.evict_one() is .Some(t) { shed.push(t) } }
+    }
+    shed
+}
+
+pub fn reply_ok(job: Job, text: str) -> str { if job.cdp { "{\"id\":${job.id},\"result\":$text}" } else { "{\"jsonrpc\":\"2.0\",\"id\":${job.id},\"result\":$text}" } }
+
+pub fn reply_error(job: Job, e: Failure) -> str { error_text(job.id, e, job.cdp) }
+
+pub fn error_text(id: str, e: Failure, cdp: bool) -> str {
+    let out: str = if cdp { "{\"id\":$id,\"error\":{\"code\":${e.code},\"message\":" } else { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${e.code},\"message\":" }
+    marrow.dom.json_str(mut out, e.message)
+    out.push("}}")
+    out
+}
+
+priv fn tab_failure(e: marrow.dom.TabError) -> Failure {
+    match e {
+        .Net(n) => Failure { code: -32010, message: "network: ${net_text(n)}" },
+        .StaleRef(r) => Failure { code: -32011, message: "no element for $r on the current page; take a new snapshot" },
+        .NotInteractable(m) => Failure { code: -32012, message: m.clone() },
+        .Script(m) => Failure { code: -32013, message: "script: $m" },
+        .BadAction(m) => Failure { code: -32602, message: m.clone() },
+    }
+}
+
+/// Never includes the proxy's credentials: only its host appears in these messages.
+pub fn net_text(e: marrow.net.NetError) -> str {
+    match e {
+        .BadUrl => "invalid URL", .BadProxy => "invalid proxy URI (use http://, socks5:// or socks5h://)", .NoAddress(h) => "cannot resolve $h",
+        .Connect(m) => m.clone(), .ProxyRefused(m) => m.clone(), .Tls(m) => "TLS: $m", .Protocol(m) => m.clone(),
+        .TooLarge => "response is too large", .Timeout => "timed out", .TooManyRedirects => "too many redirects",
+    }
+}
+
+/// Carries out one job on its tab, mounting it first when needed.
+priv fn run_job(job: Job, mut tab: Option<marrow.dom.Tab>, profile: Option<marrow.vault.Profile>, cfg: Config) -> str needs { marrow.js.Host, marrow.net.Sys, HeavyBrowserAdapter } fails { Failure } {
+    let last: str = ""
+    let t: marrow.dom.Tab = if std.mem.replace(mut tab, .None) is .Some(have) { have } else {
+        let .Some(p) = profile else { fail Failure { code: -32603, message: "the profile could not be mounted" } }
+        last = p.last_url.clone()
+        marrow.dom.Tab.new(p, cfg.limits) catch { e => fail tab_failure(e) }
+    }
+    let r: Result<str, Failure> = try perform(job, mut t, last)
+    t.rest()
+    tab = .Some(t)
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn perform(job: Job, mut t: marrow.dom.Tab, last: str) -> str needs { marrow.js.Host, marrow.net.Sys, HeavyBrowserAdapter } fails { Failure } {
+    let p: view std.json.Value = job.params
+    if job.method == "evict" { return "{\"evicted\":true}" }
+    if job.method == "open" {
+        let url: str = text_param(p, "url")
+        if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
+        let tier: str = text_param(p, "tier")
+        if tier == "3" { return heavy(mut t, url)? }
+        // `auto` runs a JavaScript engine only for pages that have something to run.
+        t.open(url) catch { e => fail tab_failure(e) }
+        if tier == "2" { t.wake() }
+        return summary(mut t, if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true })
+    }
+    // A profile that was evicted resumes at its last page. Its old refs no longer exist.
+    if t.vm.page.url == "about:blank" && !last.is_empty() {
+        t.open(last) catch { e => fail tab_failure(e) }
+        if job.method == "act" && text_param(p, "ref").starts_with("@e") {
+            fail Failure { code: -32011, message: "this profile had been swapped out and its page was reloaded; take a new snapshot" }
+        }
+    }
+    match job.method {
+        "snapshot" => t.snapshot(),
+        "act" => {
+            let action: str = text_param(p, "action")
+            let on: str = text_param(p, "ref")
+            if action == "eval" { return eval(mut t, on)? }
+            t.act(action, on, text_param(p, "value")) catch { e => fail tab_failure(e) }
+            summary(mut t, if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true })
+        },
+        "eval" => eval(mut t, text_param(p, "expression"))?,
+        "console" => {
+            let out: str = "{\"lines\":["
+            for i in 0..t.vm.log.len() {
+                if i > 0 { out.push(",") }
+                marrow.dom.json_str(mut out, t.vm.log[i])
+            }
+            out.push("]}")
+            out
+        },
+        "html" => {
+            let out: str = "{\"html\":"
+            marrow.dom.json_str(mut out, t.vm.page.dom.html(0, false))
+            out.push("}")
+            out
+        },
+        "cdp" => cdp_call(mut t, p)?,
+        _ => fail Failure { code: -32601, message: "unknown method: ${job.method}" },
+    }
+}
+
+priv fn eval(mut t: marrow.dom.Tab, source: str) -> str needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    let v: str = t.eval(source) catch { e => fail tab_failure(e) }
+    "{\"value\":$v}"
+}
+
+priv fn summary(mut t: marrow.dom.Tab, full: bool) -> str needs { marrow.net.Sys } {
+    let body: str = t.vm.page.dom.text_of(0)
+    let blocked: bool = challenge(t.status, [], if body.len() < 20_000 { t.vm.page.dom.html(0, false) } else { "" })
+    let s: str = if full { t.snapshot() } else {
+        let out: str = "{\"url\":"
+        marrow.dom.json_str(mut out, t.vm.page.url)
+        out.push(",\"status\":${t.status}}")
+        out
+    }
+    "${s[0..s.len() - 1]},\"tier\":${if t.awake { "2" } else { "1" }}${if blocked { ",\"challenge\":true" } else { "" }}}"
+}
+
+/// Tier 3: another browser renders, Marrow parses the result without running its scripts again.
+priv fn heavy(mut t: marrow.dom.Tab, url: str) -> str needs { marrow.js.Host, marrow.net.Sys, HeavyBrowserAdapter } fails { Failure } {
+    let page: HeavyPage = HeavyBrowserAdapter.render(HeavyRequest { url: url.clone(), proxy_uri: t.proxy_uri.clone(), accept_language: t.who.accept_language.clone(), timeout_ms: 60_000 }) catch { HeavyError { message } => fail Failure { code: -32020, message } }
+    let d: marrow.dom.Dom = marrow.dom.parse(page.html, false)
+    let n: u32 = d.following(0, 0)
+    while n != marrow.dom.NIL {
+        let next: u32 = d.following(n, 0)
+        if d.is(n, "script") { d.set_attr(n, "type", "text/plain") }
+        n = next
+    }
+    t.commit(page.url, "", page.status, d.html(0, false))
+    t.snapshot()
+}
+
+/// Renders a page that reports what it was asked for, with a script that must not run here.
+priv layer HeavyBrowserAdapter.Echo: HeavyBrowserAdapter {
+    fn render(req: HeavyRequest) -> HeavyPage fails { HeavyError } { HeavyPage { url: req.url.clone(), status: 200, html: "<h1>via ${req.proxy_uri}</h1><script>document.body.textContent = 'ran twice'</script>" } }
+}
+
+test "tier 3 keeps a live tab's proxy and does not rerun scripts" {
+    let prelude: marrow.js.Unit = marrow.dom.prelude_unit()
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.dom.PageHost(prelude), HeavyBrowserAdapter.Echo } {
+        let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+        p.proxy_uri = "socks5h://127.0.0.1:9"
+        let t: marrow.dom.Tab = marrow.dom.Tab.new(p, marrow.dom.Limits {})?
+        for _i in 0..2u32 {
+            let s: str = heavy(mut t, "https://example.test/")?
+            assert s.contains("via socks5h://127.0.0.1:9")
+            assert !s.contains("ran twice")
+        }
+        t.close()
+    }
+}

@@ -1,0 +1,122 @@
+/// `marrowd`: the daemon.
+namespace marrow.daemon
+
+const USAGE: str = """
+    usage: marrowd [--socket PATH] [--vault PATH] [--max-workers N] [--threads N]
+                   [--max-rss-mb N] [--js-heap-mb N] [--settle-ms N] [--cdp-port N]
+
+    MARROW_MASTER_KEY must hold the vault key (16 characters or more).
+    """
+
+priv fn flag(args: Vec<str>, name: str, default: u64) -> u64 fails { Failure } {
+    for i in 0..args.len() {
+        if args[i] != name { continue }
+        if i + 1 >= args.len() { fail Failure { code: 2, message: "$name needs a value" } }
+        return std.num.parse_u64(args[i + 1]) catch { _ => fail Failure { code: 2, message: "$name needs a whole number" } }
+    }
+    default
+}
+
+priv fn option(args: Vec<str>, name: str, default: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() } }
+    default.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter.None } {
+        let args: Vec<str> = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out("$USAGE\n") catch { _ => {} }
+            return 0
+        }
+        marrow.net.Sys.low_memory()
+        marrow.net.Sys.private_output()
+        run(args) catch { Failure { code, message } => {
+            std.sys.Stdio.eprintln("marrowd: $message")
+            return code.to_u8()
+        } }
+        0
+    }
+}
+
+priv fn known(args: Vec<str>) fails { Failure } {
+    let i: u64 = 0
+    while i < args.len() {
+        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--max-rss-mb", "--js-heap-mb", "--settle-ms", "--cdp-port"]
+        if !names.contains(args[i]) { fail Failure { code: 2, message: "unknown option: ${args[i]}" } }
+        i += 2
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Threads, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } fails { Failure } {
+    known(args)?
+    let key: str = std.sys.Env.var("MARROW_MASTER_KEY") ?? { fail Failure { code: 2, message: "MARROW_MASTER_KEY is not set" } }
+    marrow.net.Sys.init()
+    let _ = marrow.vault.Sys.umask_private()
+    if std.sys.Env.var("MARROW_CA_FILE") is .Some(ca) { if marrow.net.Sys.tls_trust(std.bytes.of_str(ca)) != 0 { fail Failure { code: 2, message: "cannot read MARROW_CA_FILE" } } }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let path: str = option(args, "--vault", "$home/.marrow/vault.db")
+    if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
+    let max_workers: u64 = std.num.clamp(flag(args, "--max-workers", 64)?, 1, 4096)
+    let token: Vec<u8> = Vec.filled(16, 0)
+    let _ = marrow.vault.Sys.random(mut token)
+    let hex: Vec<u8> = []
+    for b in token { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let cfg: Config = Config {
+        socket: option(args, "--socket", "/tmp/marrowd.sock"), vault: path.clone(), max_workers,
+        // No more threads than tabs, so a mount can always find an idle tab to evict.
+        threads: std.num.min(std.num.clamp(flag(args, "--threads", 64)?, 1, 256), max_workers),
+        max_rss: flag(args, "--max-rss-mb", 450)? * 1_048_576, cdp_port: flag(args, "--cdp-port", 0)?.to_u32(),
+        limits: marrow.dom.Limits { heap: flag(args, "--js-heap-mb", 32)? * 1_048_576, settle_ms: flag(args, "--settle-ms", 1500)?.to_i64() },
+        wake: marrow.net.Sys.event_new(), fetch_wake: marrow.net.Sys.event_new(), sem: marrow.net.Sys.sem_new(), token: std.text.from_utf8_lossy(hex),
+    }
+    let vault: marrow.vault.Vault = marrow.vault.Vault.open(path, key) catch { e => fail Failure { code: 1, message: vault_text(e) } }
+    let listener: i32 = marrow.net.Sys.listen_unix(std.bytes.of_str(cfg.socket))
+    if listener < 0 { fail Failure { code: 1, message: if listener == -98 { "another marrowd is already listening on ${cfg.socket}" } else { "cannot listen on ${cfg.socket} (errno ${-listener})" } } }
+    let cdp: i32 = if cfg.cdp_port == 0 { -1 } else { marrow.net.Sys.listen_tcp(cfg.cdp_port) }
+    if cfg.cdp_port != 0 && cdp < 0 { fail Failure { code: 1, message: "cannot listen on CDP port ${cfg.cdp_port}" } }
+    let stop: i32 = marrow.net.Sys.event_new()
+    marrow.net.Sys.stop_on_signal(stop)
+    std.sys.Stdio.eprintln("marrowd: listening on ${cfg.socket}, ${vault.count() ?? 0} profiles, up to $max_workers live tabs")
+    // The token goes to a 0600 file, not to logs.
+    if cdp >= 0 {
+        let at: str = "${cfg.socket}.cdp"
+        std.sys.Fs.write(at, std.bytes.of_str("http://127.0.0.1:${cfg.cdp_port}/${cfg.token}/json\n")) catch { _ => {} }
+        let _ = marrow.vault.Sys.chmod_private(std.bytes.of_str(at))
+        std.sys.Stdio.eprintln("marrowd: CDP endpoint written to $at")
+    }
+
+    let state: Shared<Mutex<State>> = Shared.new_mutex(State.new(move vault))
+    let prelude: Shared<marrow.js.Unit> = Shared.new(marrow.dom.prelude_unit())
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    for i in 0..cfg.threads + 1 {
+        let arg: WorkerArg = WorkerArg { state: state.share(), cfg: cfg.clone(), prelude: prelude.share() }
+        let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(8_388_608) }
+        let r = if i == 0 { std.sys.Thread.spawn(move arg, opts, { move a => fetcher(move a) }) } else { std.sys.Thread.spawn(move arg, opts, { move a => work(move a) }) }
+        match move r {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: back, .. } = move e
+                back.release()
+            },
+        }
+    }
+    reactor(WorkerArg { state: state.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, stop)
+    // Wake everyone so they see `stopping`, then write every live tab back.
+    marrow.net.Sys.event_set(cfg.fetch_wake)
+    for _i in 0..cfg.threads { marrow.net.Sys.sem_post(cfg.sem) }
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    Shared.release(move prelude)
+    marrow.net.Sys.close(listener)
+    std.sys.Fs.remove(cfg.socket) catch { _ => {} }
+    Shared.release_mutex_with(move state) { move s =>
+        let last: State = s
+        while last.evict_one() is .Some(t) {
+            let tab: marrow.dom.Tab = t
+            tab.close()
+        }
+        let State { vault: v, .. } = move last
+        marrow.vault.Vault.close(move v)
+    }
+    std.sys.Stdio.eprintln("marrowd: stopped cleanly")
+}

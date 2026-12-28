@@ -1,0 +1,2000 @@
+/// AST to bytecode, in one pass per function.
+namespace marrow.js
+
+pub enum Lit {
+    Num(f64)
+    Str(u32)
+}
+
+/// Compiled but not yet bound to a heap: names are indices into `Unit.strs`.
+pub struct Proto {
+    pub ops: Vec<u32>
+    pub lits: Vec<Lit>
+    /// Positions in `ops` holding a name index the loader replaces with an atom.
+    pub name_at: Vec<u32>
+    pub locals: u32
+    pub length: u32
+    pub name: u32
+    pub kind: FuncKind
+    pub is_async: bool
+    pub is_gen: bool
+    pub strict: bool
+    pub start: u32
+    pub end: u32
+    /// Per upvalue: `slot << 1 | 1` for the parent's local, `index << 1` for the parent's upvalue.
+    pub ups: Vec<u32>
+    /// Alternating pc and source position, for error locations.
+    pub lines: Vec<u32>
+}
+
+pub struct Unit {
+    pub protos: Vec<Proto>
+    pub strs: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq)
+priv enum VarKind {
+    Var
+    Let
+    Const
+    /// A named function expression's own name: assignment is ignored, or throws in strict code.
+    SelfName
+}
+
+@derive(Copy)
+priv struct VarInfo {
+    name: u32
+    slot: u32
+    kind: VarKind
+    /// Code after the initializer needs no dead-zone check within the same function.
+    ready: bool
+}
+
+priv struct Scope {
+    vars: Vec<VarInfo>
+    /// Case clauses can skip initializers, so readiness is never assumed.
+    is_switch: bool
+    /// The hidden variable holding a `with` statement's object, or 0.
+    with_name: u32
+}
+
+@derive(Copy, Eq)
+priv enum ExitKind { Loop, Switch, Label, Iter, Finally, Try, Discard }
+
+/// Something a `break`, `continue` or `return` must unwind through.
+priv struct Exit {
+    kind: ExitKind
+    label: u32
+    breaks: Vec<u32>
+    continues: Vec<u32>
+    /// The finalizer block, for `Finally`.
+    block: u32
+    is_async: bool
+}
+
+@derive(Copy)
+priv struct UpInfo {
+    name: u32
+    kind: VarKind
+}
+
+priv struct Fn {
+    ops: Vec<u32>
+    lits: Vec<Lit>
+    name_at: Vec<u32>
+    lines: Vec<u32>
+    scopes: Vec<Scope>
+    exits: Vec<Exit>
+    captured: Vec<bool>
+    ups: Vec<u32>
+    up_info: Vec<UpInfo>
+    kind: FuncKind
+    is_async: bool
+    is_gen: bool
+    strict: bool
+    /// Slot of the script completion value, or `NONE`.
+    result: u32
+    /// Slots of lazily created implicit bindings, or `NONE`.
+    args_slot: u32
+    target_slot: u32
+    callee_slot: u32
+}
+
+priv struct Compiler {
+    t: Ast
+    fns: Vec<Fn>
+    out: Vec<Proto>
+    /// Name for the next anonymous function, or 0.
+    hint: u32
+    /// A `#name` no enclosing class declares, reported once compilation ends.
+    lost_private: u32
+    /// Collect only `var` declarations, not the functions sloppy blocks also hoist.
+    real_vars: bool
+    /// Names the next block may not declare: its catch parameter's.
+    reserved: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Ref {
+    /// 0 global, 1 local, 2 upvalue.
+    place: u8
+    index: u32
+    kind: VarKind
+    ready: bool
+}
+
+const THIS_SLOT: u32 = 0
+const PRIV_NAME: u32 = 0x8000_0000
+const TOO_BIG: u64 = 1 << 23
+
+/// Compiles a script. `declare` lists nothing: top-level bindings go to the global environment.
+pub fn compile(move t: Ast) -> Unit fails { SyntaxError } {
+    let c: Compiler = Compiler { t, fns: [], out: [], hint: 0, lost_private: 0, real_vars: false, reserved: [] }
+    let _ = c.function(0, 0, false)?
+    if c.lost_private != 0 {
+        let shown: str = std.text.from_utf8_lossy(c.t.strs[c.lost_private.to_u64()])
+        return c.fail_at<Unit>("Private field '#$shown' must be declared in an enclosing class", 0)?
+    }
+    let Compiler { t: tree, out, .. } = move c
+    Unit { protos: out, strs: tree.strs }
+}
+
+priv fn Compiler.top(c: Compiler) -> u64 { c.fns.len() - 1 }
+
+priv fn Compiler.emit(mut c: Compiler, op: u32, arg: u32) {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].ops.push(op | (arg << 8))
+}
+
+priv fn Compiler.emit_name(mut c: Compiler, op: u32, arg: u32, name: u32) {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].ops.push(op | (arg << 8))
+    let at: u32 = c.fns[f].ops.len().to_u32()
+    c.fns[f].name_at.push(at)
+    c.fns[f].ops.push(name)
+}
+
+priv fn Compiler.here(c: Compiler) -> u32 { c.fns[c.top()].ops.len().to_u32() }
+
+/// Emits a jump and returns where its target goes.
+priv fn Compiler.jump(mut c: Compiler, op: u32) -> u32 {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].ops.push(op)
+    c.fns[f].ops.push(0)
+    (c.fns[f].ops.len() - 1).to_u32()
+}
+
+priv fn Compiler.jump_to(mut c: Compiler, op: u32, target: u32) {
+    let at: u32 = c.jump(op)
+    c.fns[c.fns.len() - 1].ops[at.to_u64()] = target
+}
+
+priv fn Compiler.land(mut c: Compiler, at: u32) {
+    let target: u32 = c.here()
+    c.fns[c.fns.len() - 1].ops[at.to_u64()] = target
+}
+
+priv fn Compiler.land_all(mut c: Compiler, all: Vec<u32>) { for at in all { c.land(at) } }
+
+priv fn Compiler.mark_line(mut c: Compiler, pos: u32) {
+    let pc: u32 = c.here()
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].lines.push(pc)
+    c.fns[f].lines.push(pos)
+}
+
+priv fn Compiler.fail_at<T>(_c: Compiler, message: str, pos: u32) -> T fails { SyntaxError } {
+    fail SyntaxError { message: message.clone(), pos }
+}
+
+// ---- Scopes ----
+
+priv fn Compiler.push_scope(mut c: Compiler) {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].scopes.push(Scope { vars: [], is_switch: false, with_name: 0 })
+}
+
+priv fn Compiler.pop_scope(mut c: Compiler) {
+    let f: u64 = c.fns.len() - 1
+    let _ = try c.fns[f].scopes.pop()
+}
+
+priv fn Compiler.new_slot(mut c: Compiler) -> u32 {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].captured.push(false)
+    (c.fns[f].captured.len() - 1).to_u32()
+}
+
+priv fn Compiler.declare(mut c: Compiler, name: u32, kind: VarKind) -> u32 {
+    let slot: u32 = c.new_slot()
+    let f: u64 = c.fns.len() - 1
+    let s: u64 = c.fns[f].scopes.len() - 1
+    c.fns[f].scopes[s].vars.push(VarInfo { name, slot, kind, ready: kind == VarKind.Var || kind == VarKind.SelfName })
+    slot
+}
+
+priv fn Compiler.set_ready(mut c: Compiler, name: u32) {
+    let f: u64 = c.fns.len() - 1
+    let s: u64 = c.fns[f].scopes.len()
+    while s > 0 {
+        s -= 1
+        for i in 0..c.fns[f].scopes[s].vars.len() {
+            if c.fns[f].scopes[s].vars[i].name == name {
+                if !c.fns[f].scopes[s].is_switch { c.fns[f].scopes[s].vars[i].ready = true }
+                return
+            }
+        }
+    }
+}
+
+priv fn Compiler.find_local(c: Compiler, f: u64, name: u32) -> Option<VarInfo> {
+    let s: u64 = c.fns[f].scopes.len()
+    while s > 0 {
+        s -= 1
+        let vars: view Vec<VarInfo> = c.fns[f].scopes[s].vars
+        let i: u64 = vars.len()
+        while i > 0 {
+            i -= 1
+            if vars[i].name == name { return .Some(vars[i]) }
+        }
+    }
+    .None
+}
+
+/// The upvalue index of `name` seen from function `f`, capturing through every level between.
+priv fn Compiler.capture(mut c: Compiler, f: u64, name: u32) -> Option<(u32, VarKind)> {
+    for i in 0..c.fns[f].up_info.len() {
+        if c.fns[f].up_info[i].name == name { return .Some((i.to_u32(), c.fns[f].up_info[i].kind)) }
+    }
+    if f == 0 { return .None }
+    let link: u32 = 0
+    let kind: VarKind = .Var
+    c.implicit(f - 1, name)
+    if c.find_local(f - 1, name) is .Some(v) {
+        c.fns[f - 1].captured[v.slot.to_u64()] = true
+        link = (v.slot << 1) | 1
+        kind = v.kind
+    } else {
+        let .Some(up) = c.capture(f - 1, name) else { return .None }
+        link = up.0 << 1
+        kind = up.1
+    }
+    c.fns[f].ups.push(link)
+    c.fns[f].up_info.push(UpInfo { name, kind })
+    .Some(((c.fns[f].ups.len() - 1).to_u32(), kind))
+}
+
+/// Creates `arguments`, `new.target` or the callee binding of a non-arrow function on first use.
+priv fn Compiler.implicit(mut c: Compiler, f: u64, name: u32) {
+    if c.fns[f].kind == FuncKind.Arrow || f == 0 { return }
+    if name == W_ARGUMENTS && c.fns[f].args_slot == NONE && c.fns[f].kind != FuncKind.Init {
+        if c.find_local(f, name).is_some() { return }
+        c.fns[f].args_slot = c.implicit_slot(f, name)
+    } else if name == W_NEW && c.fns[f].target_slot == NONE {
+        c.fns[f].target_slot = c.implicit_slot(f, name)
+    } else if name == W_CLASS && c.fns[f].callee_slot == NONE {
+        c.fns[f].callee_slot = c.implicit_slot(f, name)
+    }
+}
+
+priv fn Compiler.implicit_slot(mut c: Compiler, f: u64, name: u32) -> u32 {
+    c.fns[f].captured.push(false)
+    let slot: u32 = (c.fns[f].captured.len() - 1).to_u32()
+    c.fns[f].scopes[0].vars.push(VarInfo { name, slot, kind: .Var, ready: true })
+    slot
+}
+
+priv fn Compiler.resolve(mut c: Compiler, name: u32) -> Ref {
+    let f: u64 = c.fns.len() - 1
+    c.implicit(f, name)
+    if c.find_local(f, name) is .Some(v) { return Ref { place: 1, index: v.slot, kind: v.kind, ready: v.ready } }
+    if c.capture(f, name) is .Some(up) { return Ref { place: 2, index: up.0, kind: up.1, ready: false } }
+    Ref { place: 0, index: 0, kind: .Var, ready: true }
+}
+
+priv fn needs_check(r: Ref) -> bool { !r.ready && (r.kind == VarKind.Let || r.kind == VarKind.Const) }
+
+/// A failed dead-zone check reports the name in the word that follows.
+priv fn Compiler.tdz_name(mut c: Compiler, name: u32) { c.emit_name(O_TDZ_NAME, 0, name & 0x7FFF_FFFF) }
+
+/// Hidden names of the `with` objects between here and the binding of `name`, innermost first.
+priv fn Compiler.withs(c: Compiler, name: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if name & 0xC000_0000 != 0 || name == W_THIS || name == W_NEW || name == W_CLASS { return out }
+    let f: u64 = c.fns.len()
+    while f > 0 {
+        f -= 1
+        let s: u64 = c.fns[f].scopes.len()
+        while s > 0 {
+            s -= 1
+            for v in c.fns[f].scopes[s].vars { if v.name == name { return out } }
+            if c.fns[f].scopes[s].with_name != 0 { out.push(c.fns[f].scopes[s].with_name) }
+        }
+    }
+    out
+}
+
+priv fn Compiler.load(mut c: Compiler, name: u32) {
+    let ends: Vec<u32> = []
+    for w in c.withs(name) {
+        c.load_plain(w)
+        c.emit_name(O_WITH_HAS, 0, name)
+        let no: u32 = c.jump(O_JF)
+        c.emit_name(O_FIELD, 0, name)
+        ends.push(c.jump(O_JMP))
+        c.land(no)
+        c.emit(O_POP, 0)
+    }
+    c.load_plain(name)
+    c.land_all(ends)
+}
+
+/// Pushes `[fn this]` for a call by name, whose `this` is the `with` object that supplied it.
+priv fn Compiler.load_callee(mut c: Compiler, name: u32) {
+    let ends: Vec<u32> = []
+    for w in c.withs(name) {
+        c.load_plain(w)
+        c.emit_name(O_WITH_HAS, 0, name)
+        let no: u32 = c.jump(O_JF)
+        c.emit_name(O_FIELD2, 0, name)
+        c.emit(O_SWAP, 0)
+        ends.push(c.jump(O_JMP))
+        c.land(no)
+        c.emit(O_POP, 0)
+    }
+    c.load_plain(name)
+    c.emit(O_UNDEF, 0)
+    c.land_all(ends)
+}
+
+priv fn Compiler.load_plain(mut c: Compiler, name: u32) {
+    let r: Ref = c.resolve(name)
+    let check: bool = needs_check(r)
+    match r.place {
+        0 => {
+            if name & PRIV_NAME != 0 {
+                c.lost_private = name & 0x7FFF_FFFF
+                c.emit(O_UNDEF, 0)
+            } else if name == W_UNDEFINED { c.emit(O_UNDEF, 0) } else { c.emit_name(O_GLOBAL, 0, name) }
+        },
+        1 => c.emit(if check { O_GET_TDZ } else { O_GET }, r.index),
+        _ => c.emit(if check { O_UP_TDZ } else { O_UP }, r.index),
+    }
+    if check { c.tdz_name(name) }
+}
+
+/// Assigns the top of the stack to a declared or global name, popping it.
+priv fn Compiler.store(mut c: Compiler, name: u32) {
+    let ends: Vec<u32> = []
+    for w in c.withs(name) {
+        c.load_plain(w)
+        c.emit_name(O_WITH_HAS, 0, name)
+        let no: u32 = c.jump(O_JF)
+        c.emit(O_SWAP, 0)
+        c.emit_name(O_SET_FIELD, if c.fns[c.top()].strict { 1 } else { 0 }, name)
+        c.emit(O_POP, 0)
+        ends.push(c.jump(O_JMP))
+        c.land(no)
+        c.emit(O_POP, 0)
+    }
+    c.store_plain(name)
+    c.land_all(ends)
+}
+
+priv fn Compiler.store_plain(mut c: Compiler, name: u32) {
+    let r: Ref = c.resolve(name)
+    let strict: bool = c.fns[c.top()].strict
+    if r.kind == VarKind.SelfName {
+        if strict { c.emit(O_THROW_KIND, 0) } else { c.emit(O_POP, 0) }
+        return
+    }
+    if r.kind == VarKind.Const {
+        // The dead zone is checked before the assignment error.
+        if !r.ready {
+            c.emit(if r.place == 1 { O_GET_TDZ } else { O_UP_TDZ }, r.index)
+            c.tdz_name(name)
+            c.emit(O_POP, 0)
+        }
+        c.emit(O_THROW_KIND, 0)
+        return
+    }
+    let check: bool = needs_check(r)
+    match r.place {
+        0 => c.emit_name(O_SET_GLOBAL, if strict { 1 } else { 0 }, name),
+        1 => c.emit(if check { O_SET_TDZ } else { O_SET }, r.index),
+        _ => c.emit(if check { O_SET_UP_TDZ } else { O_SET_UP }, r.index),
+    }
+    if check { c.tdz_name(name) }
+}
+
+/// Initializes a lexical binding with the top of the stack, popping it.
+priv fn Compiler.init(mut c: Compiler, name: u32) {
+    let f: u64 = c.fns.len() - 1
+    if c.find_local(f, name) is .Some(v) {
+        c.emit(O_INIT, v.slot)
+        c.set_ready(name)
+    } else {
+        c.emit_name(O_INIT_GLOBAL, 0, name)
+    }
+}
+
+// ---- Declarations ----
+
+/// `var` names and, in sloppy code, block functions, without entering nested functions.
+priv fn Compiler.var_names(c: Compiler, n: u32, nested: bool, mut out: Vec<u32>) {
+    if n == 0 { return }
+    let x: Node = c.t.at(n)
+    match x.tag {
+        .Var => { if x.op == VAR_VAR { bound_names(c.t, n, mut out) } },
+        .FuncDecl => { if nested && !c.real_vars && !c.fns[c.top()].strict { out.push(x.a) } },
+        .If => {
+            c.var_names(x.b, true, mut out)
+            c.var_names(x.c, true, mut out)
+        },
+        .For => {
+            c.var_names(x.a, true, mut out)
+            c.var_names(x.d, true, mut out)
+        },
+        .ForIn | .ForOf => {
+            c.var_names(x.a, true, mut out)
+            c.var_names(x.c, true, mut out)
+        },
+        .While | .DoWhile | .Labeled | .With => c.var_names(x.b, true, mut out),
+        .Try => {
+            c.var_names(x.a, true, mut out)
+            c.var_names(x.c, true, mut out)
+            c.var_names(x.d, true, mut out)
+        },
+        .Block => { for i in 0..x.b { c.var_names(c.t.kid(x, i), true, mut out) } },
+        .Switch => {
+            for i in 0..x.b {
+                let k: Node = c.t.at(c.t.kid(x, i))
+                for j in 0..k.b { c.var_names(c.t.kid(k, j), true, mut out) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Declares `let`, `const`, `class` and block-level functions, then hoists the functions.
+priv fn Compiler.open_block(mut c: Compiler, items: Vec<u32>, is_function_body: bool) fails { SyntaxError } {
+    let f: u64 = c.fns.len() - 1
+    let s: u64 = c.fns[f].scopes.len() - 1
+    let seen: Vec<u32> = c.fns[f].scopes[s].vars.map { v => if v.kind == VarKind.Var && !is_function_body { v.name } else { 0 } }
+    let lexical: Vec<u32> = []
+    let loose: Vec<u32> = []
+    seen.append_copy(std.mem.take(mut c.reserved))
+    for n in items {
+        let x: Node = c.t.at(n)
+        let names: Vec<u32> = []
+        let kind: VarKind = .Let
+        if x.tag == Tag.Var && x.op != VAR_VAR {
+            bound_names(c.t, n, mut names)
+            if x.op == VAR_CONST { kind = .Const }
+        } else if x.tag == Tag.ClassDecl {
+            names.push(c.t.extra[(c.t.at(x.a).a + c.t.at(x.a).b).to_u64()])
+        } else if x.tag == Tag.FuncDecl && !is_function_body {
+            let f2: view Func = c.t.funcs[x.b.to_u64()]
+            let plain: bool = !f2.is_async && !f2.is_gen
+            // Sloppy blocks tolerate repeated plain functions, and nothing else.
+            if lexical.contains(x.a) && (c.fns[f].strict || !plain || !loose.contains(x.a)) { return c.redeclared(x.a, x.pos)? }
+            if seen.contains(x.a) { return c.redeclared(x.a, x.pos)? }
+            if plain { loose.push(x.a) }
+            if !lexical.contains(x.a) { c.emit(O_FRESH_U, c.declare(x.a, .Var)) }
+            lexical.push(x.a)
+            continue
+        }
+        for name in names {
+            if lexical.contains(name) || seen.contains(name) { return c.redeclared(name, x.pos)? }
+            lexical.push(name)
+            c.emit(O_FRESH, c.declare(name, kind))
+        }
+    }
+    let vars: Vec<u32> = []
+    c.real_vars = true
+    if lexical.len() > 0 { for n in items { c.var_names(n, false, mut vars) } }
+    c.real_vars = false
+    for v in vars { if lexical.contains(v) { return c.redeclared(v, 0)? } }
+    c.hoist_functions(items, is_function_body)?
+}
+
+priv fn Compiler.redeclared(c: Compiler, name: u32, pos: u32) fails { SyntaxError } {
+    let shown: str = std.text.from_utf8_lossy(c.t.strs[name.to_u64()])
+    c.fail_at<()>("Identifier '$shown' has already been declared", pos)?
+}
+
+priv fn Compiler.hoist_functions(mut c: Compiler, items: Vec<u32>, is_function_body: bool) fails { SyntaxError } {
+    for n in items {
+        let x: Node = c.t.at(n)
+        if x.tag != Tag.FuncDecl { continue }
+        let id: u32 = c.function(x.b, x.a, false)?
+        c.emit(O_CLOSURE, id)
+        if is_function_body { c.store(x.a) } else if c.find_local(c.top(), x.a) is .Some(v) { c.emit(O_INIT, v.slot) }
+    }
+}
+
+// ---- Functions ----
+
+/// Compiles function `id` of the tree and returns its proto index.
+priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool) -> u32 fails { SyntaxError } {
+    let info: view Func = c.t.funcs[id.to_u64()]
+    let kind: FuncKind = info.kind
+    let is_async: bool = info.is_async
+    let is_gen: bool = info.is_gen
+    let strict: bool = info.strict
+    let body: u32 = info.body
+    let expr_body: bool = info.expr_body
+    let params_at: u32 = info.params_at
+    let params_n: u32 = info.params_n
+    let start: u32 = info.start
+    let end: u32 = info.end
+    let simple: bool = info.simple_params
+    let is_script: bool = c.fns.len() == 0
+    c.open_function(kind, is_async, is_gen, strict)
+    c.hint = 0
+    let length: u32 = 0
+    if is_script {
+        let slot: u32 = c.new_slot()
+        c.fns[0].result = slot
+        c.script_body(body)?
+        c.emit(O_GET, slot)
+        c.emit(O_RETURN, 0)
+    } else {
+        if self_named {
+            let slot: u32 = c.declare(name, .SelfName)
+            c.emit(O_CALLEE, 0)
+            c.emit(O_INIT, slot)
+        }
+        if kind != FuncKind.Arrow {
+            // Placeholders, patched in `close_function` once the body shows what it uses.
+            for _i in 0..6u32 { c.emit(O_NOP, 0) }
+        }
+        let names: Vec<u32> = []
+        for i in 0..params_n { bound_names(c.t, c.t.extra[(params_at + i).to_u64()], mut names) }
+        for w in names {
+            if c.find_scope(0, w) { continue }
+            let slot: u32 = c.declare(w, if simple { .Var } else { .Let })
+            c.emit(if simple { O_FRESH_U } else { O_FRESH }, slot)
+        }
+        let counting: bool = true
+        for i in 0..params_n {
+            let p: u32 = c.t.extra[(params_at + i).to_u64()]
+            let x: Node = c.t.at(p)
+            if x.tag == Tag.Spread {
+                counting = false
+                c.emit(O_REST, i)
+                c.pattern(x.a, 1)?
+            } else {
+                if x.tag == Tag.Assign { counting = false }
+                if counting { length += 1 }
+                c.emit(O_ARG, i)
+                c.pattern(p, 1)?
+            }
+        }
+        if is_gen { c.emit(O_GEN_START, 0) }
+        if expr_body {
+            c.expr(body)?
+            c.emit(O_RETURN, 0)
+        } else {
+            let x: Node = c.t.at(body)
+            let items: Vec<u32> = c.items(x)
+            let vars: Vec<u32> = []
+            for n in items { c.var_names(n, false, mut vars) }
+            for n in items { if c.t.at(n).tag == Tag.FuncDecl { vars.push(c.t.at(n).a) } }
+            for w in vars {
+                if c.find_scope(0, w) { continue }
+                let slot: u32 = c.declare(w, .Var)
+                c.emit(O_FRESH_U, slot)
+            }
+            // `let` may not repeat a parameter, but lives in its own scope above the vars.
+            c.push_scope()
+            c.open_block(items, true)?
+            let inner: Vec<u32> = c.fns[c.top()].scopes[1].vars.map({ v => v.name })
+            for w in inner { if names.contains(w) { c.redeclared(w, start)? } }
+            for n in items { c.statement(n)? }
+            c.pop_scope()
+            c.emit(O_UNDEF, 0)
+            c.finish_return()
+        }
+    }
+    c.close_function(name, length, start, end)
+}
+
+priv fn Compiler.find_scope(c: Compiler, s: u64, name: u32) -> bool {
+    // A function expression's own name does not stop a parameter or variable from shadowing it.
+    for v in c.fns[c.top()].scopes[s].vars { if v.name == name && v.kind != VarKind.SelfName { return true } }
+    false
+}
+
+priv fn Compiler.items(c: Compiler, x: Node) -> Vec<u32> {
+    c.t.extra.slice(x.a.to_u64(), (x.a + x.b).to_u64())
+}
+
+priv fn Compiler.open_function(mut c: Compiler, kind: FuncKind, is_async: bool, is_gen: bool, strict: bool) {
+    c.fns.push(Fn {
+        ops: [], lits: [], name_at: [], lines: [], scopes: [Scope { vars: [], is_switch: false, with_name: 0 }], exits: [],
+        captured: [], ups: [], up_info: [], kind, is_async, is_gen, strict, result: NONE,
+        args_slot: NONE, target_slot: NONE, callee_slot: NONE,
+    })
+    if kind != FuncKind.Arrow {
+        // Slot 0 is `this`. A derived constructor's is uninitialized until `super()` returns.
+        let slot: u32 = c.declare(W_THIS, if kind == FuncKind.DerivedCtor { .Let } else { .Var })
+        if kind == FuncKind.DerivedCtor { c.emit(O_FRESH, slot) } else {
+            c.emit(O_THIS, if strict { 1 } else { 0 })
+            c.emit(O_INIT, slot)
+        }
+        if kind == FuncKind.Ctor {
+            c.emit(O_GET, slot)
+            c.emit(O_CALLEE, 0)
+            c.emit(O_RUN_FIELDS, 0)
+        }
+    }
+}
+
+/// Finalizes the innermost function: patches captured slots and implicit bindings.
+priv fn Compiler.close_function(mut c: Compiler, name: u32, length: u32, start: u32, end: u32) -> u32 {
+    let f: Fn = c.fns.pop() catch { _ => return 0 }
+    // Implicit bindings fill the first run of NOPs, which only non-arrow functions have.
+    let hole: u64 = 0
+    while hole < f.ops.len() && f.ops[hole] != O_NOP {
+        hole += if f.ops[hole] & 0xFF >= OP_WIDE { 2 } else { 1 }
+    }
+    for pair in [(f.args_slot, O_ARGUMENTS), (f.target_slot, O_NEW_TARGET), (f.callee_slot, O_CALLEE)] {
+        if pair.0 == NONE { continue }
+        f.ops[hole] = pair.1
+        f.ops[hole + 1] = O_INIT | (pair.0 << 8)
+        hole += 2
+    }
+    let i: u64 = 0
+    while i < f.ops.len() {
+        let word: u32 = f.ops[i]
+        let op: u32 = word & 0xFF
+        if op >= O_GET && op <= O_RENEW && f.captured[(word >> 8).to_u64()] { f.ops[i] = word + 8 }
+        i += if op >= OP_WIDE { 2 } else { 1 }
+    }
+    c.out.push(Proto {
+        ops: f.ops, lits: f.lits, name_at: f.name_at, locals: f.captured.len().to_u32(), length, name,
+        kind: f.kind, is_async: f.is_async, is_gen: f.is_gen, strict: f.strict, start, end, ups: f.ups, lines: f.lines,
+    })
+    (c.out.len() - 1).to_u32()
+}
+
+priv fn Compiler.script_body(mut c: Compiler, body: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(body)
+    let items: Vec<u32> = c.items(x)
+    let vars: Vec<u32> = []
+    for n in items { c.var_names(n, false, mut vars) }
+    let lexical: Vec<u32> = []
+    for n in items {
+        let s: Node = c.t.at(n)
+        let names: Vec<u32> = []
+        if s.tag == Tag.Var && s.op != VAR_VAR { bound_names(c.t, n, mut names) }
+            else if s.tag == Tag.ClassDecl { names.push(c.t.extra[(c.t.at(s.a).a + c.t.at(s.a).b).to_u64()]) }
+        for w in names {
+            if lexical.contains(w) || vars.contains(w) { c.redeclared(w, s.pos)? }
+            lexical.push(w)
+            c.emit_name(O_DECLARE, if s.tag == Tag.Var && s.op == VAR_CONST { 3 } else { 2 }, w)
+        }
+    }
+    for w in vars { c.emit_name(O_DECLARE, 0, w) }
+    for n in items {
+        let s: Node = c.t.at(n)
+        if s.tag != Tag.FuncDecl { continue }
+        if lexical.contains(s.a) { c.redeclared(s.a, s.pos)? }
+        let id: u32 = c.function(s.b, s.a, false)?
+        c.emit(O_CLOSURE, id)
+        c.emit_name(O_DECLARE, 1, s.a)
+    }
+    for n in items { c.statement(n)? }
+}
+
+/// Emits the return sequence for the value on the stack, once every enclosing exit has unwound.
+priv fn Compiler.finish_return(mut c: Compiler) {
+    let kind: FuncKind = c.fns[c.top()].kind
+    if kind == FuncKind.Ctor || kind == FuncKind.DerivedCtor {
+        // The slot is read unchecked: `O_RETURN_CTOR` reports a missing `super()` itself.
+        c.emit(O_GET, THIS_SLOT)
+        c.emit(O_SWAP, 0)
+        c.emit(O_RETURN_CTOR, 0)
+    } else {
+        c.emit(O_RETURN, 0)
+    }
+}
+
+// ---- Statements ----
+
+priv fn Compiler.block(mut c: Compiler, n: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(n)
+    if x.tag != Tag.Block { return c.statement(n)? }
+    let items: Vec<u32> = c.items(x)
+    c.push_scope()
+    c.open_block(items, false)?
+    for i in items { c.statement(i)? }
+    c.pop_scope()
+}
+
+priv fn Compiler.push_exit(mut c: Compiler, kind: ExitKind, label: u32) {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].exits.push(Exit { kind, label, breaks: [], continues: [], block: 0, is_async: false })
+}
+
+priv fn Compiler.pop_exit(mut c: Compiler) -> Exit {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].exits.pop() catch { _ => Exit { kind: .Try, label: 0, breaks: [], continues: [], block: 0, is_async: false } }
+}
+
+/// Leaves the exits above `keep`, emitting their cleanup. `depth` values sit above their operands.
+priv fn Compiler.unwind(mut c: Compiler, keep: u64, has_value: bool) fails { SyntaxError } {
+    let f: u64 = c.fns.len() - 1
+    let removed: Vec<Exit> = []
+    while c.fns[f].exits.len() > keep {
+        let e: Exit = c.pop_exit()
+        match e.kind {
+            .Try => c.emit(O_POP_TRY, 0),
+            .Iter => {
+                c.emit(O_POP_TRY, 0)
+                // [iter next value?] -> [value?]
+                if has_value {
+                    c.emit(O_PICK, 2)
+                    c.emit(O_PICK, 2)
+                }
+                c.close_iter(e.is_async)
+                if has_value {
+                    c.emit(O_DROP, 1)
+                    c.emit(O_DROP, 1)
+                }
+            },
+            .Discard => c.emit(if has_value { O_DROP } else { O_POP }, if has_value { 1 } else { 0 }),
+            .Finally => {
+                c.emit(O_POP_TRY, 0)
+                c.block(e.block)?
+            },
+            _ => {},
+        }
+        removed.push(move e)
+    }
+    // The code after the jump is still inside them.
+    while (try removed.pop()).ok() is .Some(e) { c.fns[f].exits.push(move e) }
+}
+
+priv fn Compiler.close_iter(mut c: Compiler, is_async: bool) {
+    if !is_async { return c.emit(O_ITER_CLOSE, 0) }
+    c.emit(O_ITER_CLOSE, 1)
+    c.emit(O_AWAIT, 0)
+    c.emit(O_POP, 0)
+}
+
+priv fn Compiler.exit_jump(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let f: u64 = c.fns.len() - 1
+    let is_break: bool = x.tag == Tag.Break
+    let i: u64 = c.fns[f].exits.len()
+    while i > 0 {
+        i -= 1
+        let e: view Exit = c.fns[f].exits[i]
+        let hit: bool = if x.a != 0 {
+            // `continue label` targets the loop the label names, whose own label list is just inside.
+            e.kind == ExitKind.Label && e.label == x.a
+        } else {
+            e.kind == ExitKind.Loop || (is_break && e.kind == ExitKind.Switch)
+        }
+        if !hit { continue }
+        let target: u64 = i
+        if x.a != 0 && !is_break {
+            if e.block == 0 { return c.fail_at<()>("Illegal continue statement: label does not denote an iteration statement", x.pos)? }
+            target = i + 1
+            while target < c.fns[f].exits.len() && c.fns[f].exits[target].kind == ExitKind.Label { target += 1 }
+            // A `for-of` puts its iterator between the label and the loop.
+            while target < c.fns[f].exits.len() && c.fns[f].exits[target].kind != ExitKind.Loop { target += 1 }
+            if target >= c.fns[f].exits.len() { return c.fail_at<()>("Illegal continue statement", x.pos)? }
+        }
+        c.unwind(target + 1, false)?
+        let at: u32 = c.jump(O_JMP)
+        if is_break { c.fns[f].exits[target].breaks.push(at) } else { c.fns[f].exits[target].continues.push(at) }
+        return
+    }
+    c.fail_at<()>("Illegal break or continue", x.pos)?
+}
+
+/// Compiles a loop body with `label` targets, returning the break and continue jumps.
+priv fn Compiler.body_of_loop(mut c: Compiler, body: u32) -> Exit fails { SyntaxError } {
+    c.push_exit(.Loop, 0)
+    c.block(body)?
+    c.pop_exit()
+}
+
+priv fn Compiler.statement(mut c: Compiler, n: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(n)
+    if c.here().to_u64() > TOO_BIG { return c.fail_at<()>("Function is too large", x.pos)? }
+    let f: u64 = c.fns.len() - 1
+    match x.tag {
+        .Empty | .FuncDecl => {
+            // Sloppy block functions also assign the function-level variable of the same name.
+            if x.tag == Tag.FuncDecl && !c.fns[f].strict { c.annex_b(x.a) }
+        },
+        .Expr => {
+            c.expr(x.a)?
+            if c.fns[f].result != NONE { c.emit(O_SET, c.fns[f].result) } else { c.emit(O_POP, 0) }
+        },
+        .Var => {
+            for i in 0..x.b {
+                let d: Node = c.t.at(c.t.kid(x, i))
+                if d.b == 0 {
+                    if x.op == VAR_VAR { continue }
+                    c.emit(O_UNDEF, 0)
+                } else {
+                    c.named_expr(d.b, d.a)?
+                }
+                c.pattern(d.a, if x.op == VAR_VAR { 0 } else { 1 })?
+            }
+        },
+        .ClassDecl => {
+            let name: u32 = c.t.extra[(c.t.at(x.a).a + c.t.at(x.a).b).to_u64()]
+            c.class(x.a)?
+            c.init(name)
+        },
+        .Block => c.block(n)?,
+        .If => {
+            c.expr(x.a)?
+            let no: u32 = c.jump(O_JF)
+            c.block(x.b)?
+            if x.c != 0 {
+                let end: u32 = c.jump(O_JMP)
+                c.land(no)
+                c.block(x.c)?
+                c.land(end)
+            } else {
+                c.land(no)
+            }
+        },
+        .While => {
+            let top: u32 = c.here()
+            c.expr(x.a)?
+            let out: u32 = c.jump(O_JF)
+            let e: Exit = c.body_of_loop(x.b)?
+            c.land_all(e.continues)
+            c.jump_to(O_LOOP, top)
+            c.land(out)
+            c.land_all(e.breaks)
+        },
+        .DoWhile => {
+            let top: u32 = c.here()
+            let e: Exit = c.body_of_loop(x.b)?
+            c.land_all(e.continues)
+            c.expr(x.a)?
+            let out: u32 = c.jump(O_JF)
+            c.jump_to(O_LOOP, top)
+            c.land(out)
+            c.land_all(e.breaks)
+        },
+        .For => {
+            c.check_loop_vars(x.a, x.d)?
+            c.for_loop(x)?
+        },
+        .ForOf => {
+            c.check_loop_vars(x.a, x.c)?
+            c.for_of(x)?
+        },
+        .ForIn => {
+            c.check_loop_vars(x.a, x.c)?
+            c.for_in(x)?
+        },
+        .Return => {
+            if x.a != 0 { c.expr(x.a)? } else { c.emit(O_UNDEF, 0) }
+            if c.fns[f].is_async && c.fns[f].is_gen && x.a != 0 { c.await_top() }
+            c.unwind(0, true)?
+            c.finish_return()
+        },
+        .Break | .Continue => c.exit_jump(x)?,
+        .Throw => {
+            c.expr(x.a)?
+            c.mark_line(x.pos)
+            c.emit(O_THROW, 0)
+        },
+        .Try => c.try_statement(x)?,
+        .Switch => c.switch(x)?,
+        .With => {
+            c.expr(x.a)?
+            c.emit(O_TO_OBJ, 0)
+            c.push_scope()
+            let hidden: u32 = c.hidden_var()
+            c.push_scope()
+            c.fns[f].scopes[c.fns[f].scopes.len() - 1].with_name = hidden
+            c.block(x.b)?
+            c.pop_scope()
+            c.pop_scope()
+        },
+        .Labeled => {
+            c.push_exit(.Label, x.a)
+            let target: Node = c.t.at(x.b)
+            while target.tag == Tag.Labeled { target = c.t.at(target.b) }
+            let is_loop: bool = target.tag == Tag.For || target.tag == Tag.ForIn || target.tag == Tag.ForOf || target.tag == Tag.While || target.tag == Tag.DoWhile
+            // `block` doubles as "labels a loop", which `continue` requires.
+            c.fns[f].exits[c.fns[f].exits.len() - 1].block = if is_loop { 1 } else { 0 }
+            c.statement(x.b)?
+            let e: Exit = c.pop_exit()
+            c.land_all(e.breaks)
+        },
+        _ => c.fail_at<()>("Unsupported statement", x.pos)?,
+    }
+}
+
+priv fn Compiler.annex_b(mut c: Compiler, name: u32) {
+    let f: u64 = c.fns.len() - 1
+    let s: u64 = c.fns[f].scopes.len()
+    // Only a function in a nested block has a separate outer variable.
+    let limit: u64 = if f == 0 { 1 } else { 2 }
+    if s <= limit { return }
+    let .Some(inner) = c.find_local(f, name) else { return }
+    if f == 0 {
+        c.emit(O_GET, inner.slot)
+        c.emit_name(O_SET_GLOBAL, 0, name)
+        return
+    }
+    for v in c.fns[f].scopes[0].vars.clone() {
+        if v.name == name && v.slot != inner.slot {
+            c.emit(O_GET, inner.slot)
+            c.emit(O_SET, v.slot)
+            return
+        }
+    }
+}
+
+priv fn Compiler.for_loop(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let head: Node = c.t.at(x.a)
+    let slots: Vec<u32> = []
+    c.push_scope()
+    if x.a != 0 && head.tag == Tag.Var {
+        if head.op != VAR_VAR {
+            let names: Vec<u32> = []
+            bound_names(c.t, x.a, mut names)
+            for w in names {
+                let slot: u32 = c.declare(w, if head.op == VAR_CONST { .Const } else { .Let })
+                c.emit(O_FRESH, slot)
+                if head.op == VAR_LET { slots.push(slot) }
+            }
+        }
+        c.statement(x.a)?
+    } else if x.a != 0 {
+        c.expr(x.a)?
+        c.emit(O_POP, 0)
+    }
+    for s in slots { c.emit(O_RENEW, s) }
+    let top: u32 = c.here()
+    let out: u32 = NONE
+    if x.b != 0 {
+        c.expr(x.b)?
+        out = c.jump(O_JF)
+    }
+    let e: Exit = c.body_of_loop(x.d)?
+    c.land_all(e.continues)
+    for s in slots { c.emit(O_RENEW, s) }
+    if x.c != 0 {
+        c.expr(x.c)?
+        c.emit(O_POP, 0)
+    }
+    c.jump_to(O_LOOP, top)
+    if out != NONE { c.land(out) }
+    c.land_all(e.breaks)
+    c.pop_scope()
+}
+
+/// Binds the loop value on the stack to a `for-in` or `for-of` head.
+priv fn Compiler.loop_target(mut c: Compiler, head: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(head)
+    if x.tag != Tag.Var { return c.pattern(head, 0)? }
+    let target: u32 = c.t.at(c.t.kid(x, 0)).a
+    if x.op == VAR_VAR { return c.pattern(target, 0)? }
+    let names: Vec<u32> = []
+    bound_names(c.t, head, mut names)
+    for w in names { c.emit(O_FRESH, c.declare(w, if x.op == VAR_CONST { .Const } else { .Let })) }
+    c.pattern(target, 1)?
+}
+
+/// A `var` in a loop's body may not reuse one of its head's lexical names.
+priv fn Compiler.check_loop_vars(mut c: Compiler, head: u32, body: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(head)
+    if head == 0 || x.tag != Tag.Var || x.op == VAR_VAR { return }
+    let names: Vec<u32> = []
+    bound_names(c.t, head, mut names)
+    let vars: Vec<u32> = []
+    c.real_vars = true
+    c.var_names(body, true, mut vars)
+    c.real_vars = false
+    for i in 0..names.len() {
+        if vars.contains(names[i]) || names[i] == W_LET { c.redeclared(names[i], x.pos)? }
+        for k in 0..i { if names[k] == names[i] { c.redeclared(names[i], x.pos)? } }
+    }
+}
+
+/// Evaluates a loop's source with its own names in their dead zone.
+priv fn Compiler.loop_source(mut c: Compiler, head: u32, source: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(head)
+    c.push_scope()
+    if x.tag == Tag.Var && x.op != VAR_VAR {
+        let names: Vec<u32> = []
+        bound_names(c.t, head, mut names)
+        for w in names { c.emit(O_FRESH, c.declare(w, .Let)) }
+    }
+    c.expr(source)?
+    c.pop_scope()
+}
+
+priv fn Compiler.for_of(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let is_async: bool = x.flag == 1
+    let f: u64 = c.fns.len() - 1
+    c.loop_source(x.a, x.b)?
+    c.mark_line(c.t.at(x.b).pos)
+    c.emit(O_ITER, if is_async { 1 } else { 0 })
+    let top: u32 = c.here()
+    let out: u32 = 0
+    if is_async {
+        c.emit(O_ITER_CALL, 0)
+        c.await_top()
+        c.emit(O_CHECK_OBJ, 0)
+        out = c.jump(O_UNPACK)
+    } else {
+        out = c.jump(O_ITER_STEP)
+    }
+    // An exception in the body closes the iterator, then continues.
+    let handler: u32 = c.jump(O_TRY)
+    c.push_exit(.Iter, 0)
+    c.fns[f].exits[c.fns[f].exits.len() - 1].is_async = is_async
+    c.push_scope()
+    c.loop_target(x.a)?
+    // `continue` keeps the iterator, so the loop's own exit sits above it.
+    c.push_exit(.Loop, 0)
+    c.block(x.c)?
+    let inner: Exit = c.pop_exit()
+    c.pop_scope()
+    c.land_all(inner.continues)
+    let _ = c.pop_exit()
+    c.emit(O_POP_TRY, 0)
+    c.jump_to(O_LOOP, top)
+    // Breaks from the body still hold the try region and the iterator.
+    c.land_all(inner.breaks)
+    c.emit(O_POP_TRY, 0)
+    c.close_iter(is_async)
+    let after_break: u32 = c.jump(O_JMP)
+    c.land(handler)
+    // [iter next error]
+    c.emit(O_ROT3, 0)
+    if is_async {
+        c.emit(O_ITER_CLOSE, 3)
+        c.emit(O_AWAIT, 0)
+        c.emit(O_POP, 0)
+    } else {
+        c.emit(O_ITER_CLOSE, 2)
+    }
+    c.emit(O_THROW, 1)
+    c.land(out)
+    // Finished: [iter next], under the final value in the async case.
+    if is_async { c.emit(O_POP, 0) }
+    c.emit(O_POP, 0)
+    c.emit(O_POP, 0)
+    c.land(after_break)
+}
+
+priv fn Compiler.for_in(mut c: Compiler, x: Node) fails { SyntaxError } {
+    c.loop_source(x.a, x.b)?
+    c.emit(O_FOR_IN, 0)
+    c.push_exit(.Discard, 0)
+    c.push_exit(.Discard, 0)
+    let top: u32 = c.here()
+    let out: u32 = c.jump(O_ITER_STEP)
+    c.push_scope()
+    c.loop_target(x.a)?
+    let e: Exit = c.body_of_loop(x.c)?
+    c.pop_scope()
+    c.land_all(e.continues)
+    c.jump_to(O_LOOP, top)
+    c.land(out)
+    c.land_all(e.breaks)
+    let _ = c.pop_exit()
+    let _ = c.pop_exit()
+    c.emit(O_POP, 0)
+    c.emit(O_POP, 0)
+}
+
+priv fn Compiler.try_statement(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let f: u64 = c.fns.len() - 1
+    let has_finally: bool = x.d != 0
+    let on_throw: u32 = 0
+    if has_finally {
+        on_throw = c.jump(O_TRY)
+        c.push_exit(.Finally, 0)
+        c.fns[f].exits[c.fns[f].exits.len() - 1].block = x.d
+    }
+    if x.c != 0 {
+        let handler: u32 = c.jump(O_TRY)
+        c.push_exit(.Try, 0)
+        c.block(x.a)?
+        let _ = c.pop_exit()
+        c.emit(O_POP_TRY, 0)
+        let end: u32 = c.jump(O_JMP)
+        c.land(handler)
+        c.push_scope()
+        if x.b != 0 {
+            let names: Vec<u32> = []
+            bound_names(c.t, x.b, mut names)
+            for w in names { c.emit(O_FRESH, c.declare(w, .Let)) }
+            c.pattern(x.b, 1)?
+            c.reserved = names
+        } else {
+            c.emit(O_POP, 0)
+        }
+        c.block(x.c)?
+        c.pop_scope()
+        c.land(end)
+    } else {
+        c.block(x.a)?
+    }
+    if !has_finally { return }
+    let _ = c.pop_exit()
+    c.emit(O_POP_TRY, 0)
+    c.block(x.d)?
+    let done: u32 = c.jump(O_JMP)
+    c.land(on_throw)
+    // The pending exception stays on the stack while the finalizer runs.
+    c.push_exit(.Discard, 0)
+    c.block(x.d)?
+    let _ = c.pop_exit()
+    c.emit(O_THROW, 1)
+    c.land(done)
+}
+
+priv fn Compiler.switch(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let f: u64 = c.fns.len() - 1
+    c.expr(x.c)?
+    c.push_scope()
+    c.fns[f].scopes[c.fns[f].scopes.len() - 1].is_switch = true
+    let all: Vec<u32> = []
+    for i in 0..x.b {
+        let k: Node = c.t.at(c.t.kid(x, i))
+        for j in 0..k.b { all.push(c.t.kid(k, j)) }
+    }
+    c.open_block(all, false)?
+    let entries: Vec<u32> = []
+    for i in 0..x.b {
+        let k: Node = c.t.at(c.t.kid(x, i))
+        if k.c == 0 {
+            entries.push(0)
+            continue
+        }
+        c.expr(k.c)?
+        entries.push(c.jump(O_JCASE))
+    }
+    c.emit(O_POP, 0)
+    let otherwise: u32 = c.jump(O_JMP)
+    c.push_exit(.Switch, 0)
+    let has_default: bool = false
+    for i in 0..x.b {
+        let k: Node = c.t.at(c.t.kid(x, i))
+        if k.c == 0 {
+            has_default = true
+            c.land(otherwise)
+        } else {
+            c.land(entries[i.to_u64()])
+        }
+        for j in 0..k.b { c.statement(c.t.kid(k, j))? }
+    }
+    if !has_default { c.land(otherwise) }
+    let e: Exit = c.pop_exit()
+    c.land_all(e.breaks)
+    c.pop_scope()
+}
+
+// ---- Patterns ----
+
+/// Stores the value on top of the stack into a pattern, popping it. `mode` 1 initializes lexical
+/// bindings; 0 assigns.
+priv fn Compiler.pattern(mut c: Compiler, n: u32, mode: u8) fails { SyntaxError } {
+    let x: Node = c.t.at(n)
+    match x.tag {
+        .Ident => { if mode == 1 { c.init(x.a) } else { c.store(x.a) } },
+        .Member => {
+            c.expr(x.a)?
+            c.emit(O_SWAP, 0)
+            c.emit_name(O_SET_FIELD, 0, x.b)
+            c.emit(O_POP, 0)
+        },
+        .Index | .Private => {
+            c.expr(x.a)?
+            if x.tag == Tag.Index { c.expr(x.b)? } else { c.load(x.b | PRIV_NAME) }
+            c.emit(O_ROT3, 0)
+            c.emit(O_ROT3, 0)
+            c.emit(if x.tag == Tag.Index { O_SET_ELEM } else { O_SET_PRIV }, 0)
+            c.emit(O_POP, 0)
+        },
+        .Assign => {
+            let given: u32 = c.jump(O_JUNDEF)
+            let done: u32 = c.jump(O_JMP)
+            c.land(given)
+            c.named_expr(x.b, x.a)?
+            c.land(done)
+            c.pattern(x.a, mode)?
+        },
+        .Array => {
+            c.mark_line(x.pos)
+            c.emit(O_ITER, 0)
+            let handler: u32 = c.jump(O_TRY)
+            for i in 0..x.b {
+                let k: u32 = c.t.kid(x, i)
+                let kid: Node = c.t.at(k)
+                if kid.tag == Tag.Spread {
+                    c.emit(O_ITER_REST, 0)
+                    c.pattern(kid.a, mode)?
+                } else {
+                    let t: Node = if kid.tag == Tag.Assign { c.t.at(kid.a) } else { kid }
+                    if t.tag == Tag.Member || t.tag == Tag.Index || t.tag == Tag.Private {
+                        // The target's object and key are evaluated before the iterator advances.
+                        c.target_operands(t)?
+                        c.emit(O_ITER_VAL, if t.tag == Tag.Member && !c.is_super(t) { 1 } else { 2 })
+                        if kid.tag == Tag.Assign {
+                            let given: u32 = c.jump(O_JUNDEF)
+                            let done: u32 = c.jump(O_JMP)
+                            c.land(given)
+                            c.expr(kid.b)?
+                            c.land(done)
+                        }
+                        c.target_store(t)
+                        c.emit(O_POP, 0)
+                        continue
+                    }
+                    c.emit(O_ITER_VAL, 0)
+                    if kid.tag == Tag.Hole { c.emit(O_POP, 0) } else { c.pattern(k, mode)? }
+                }
+            }
+            c.emit(O_POP_TRY, 0)
+            c.emit(O_ITER_DONE, 0)
+            let done: u32 = c.jump(O_JMP)
+            c.land(handler)
+            c.emit(O_ROT3, 0)
+            c.emit(O_ITER_DONE, 2)
+            c.emit(O_THROW, 1)
+            c.land(done)
+        },
+        .Object => {
+            c.mark_line(x.pos)
+            c.emit(O_CHECK_OBJ, 1)
+            let has_rest: bool = x.b > 0 && c.t.at(c.t.kid(x, x.b - 1)).tag == Tag.Spread
+            // With a rest element, the used keys pile up under the source: [keys.. source].
+            for i in 0..x.b {
+                let k: Node = c.t.at(c.t.kid(x, i))
+                if k.tag == Tag.Spread {
+                    c.emit(O_REST_PROPS, x.b - 1)
+                    c.pattern(k.a, mode)?
+                    return
+                }
+                if k.flag & PF_COMPUTED != 0 || has_rest {
+                    if k.flag & PF_COMPUTED != 0 { c.expr(k.a)? } else { c.key_literal(k.a)? }
+                    c.emit(O_TO_KEY, 0)
+                    if has_rest {
+                        // [source key] -> [key source value]
+                        c.emit(O_SWAP, 0)
+                        c.emit(O_DUP2, 0)
+                        c.emit(O_SWAP, 0)
+                        c.emit(O_ELEM, 0)
+                    } else {
+                        c.emit(O_ELEM2, 0)
+                    }
+                } else if c.t.at(k.a).tag == Tag.Str {
+                    c.emit_name(O_FIELD2, 0, c.t.at(k.a).a)
+                } else {
+                    c.expr(k.a)?
+                    c.emit(O_ELEM2, 0)
+                }
+                c.pattern(k.b, mode)?
+            }
+            c.emit(O_POP, 0)
+        },
+        _ => c.fail_at<()>("Invalid destructuring target", x.pos)?,
+    }
+}
+
+priv fn Compiler.key_literal(mut c: Compiler, n: u32) fails { SyntaxError } { c.expr(n)? }
+
+// ---- Expressions ----
+
+priv fn Compiler.literal(mut c: Compiler, move v: Lit) {
+    let f: u64 = c.fns.len() - 1
+    c.fns[f].lits.push(move v)
+    let at: u32 = (c.fns[f].lits.len() - 1).to_u32()
+    c.emit(O_CONST, at)
+}
+
+/// An anonymous function or class takes the name of the identifier it is assigned to.
+priv fn Compiler.named_expr(mut c: Compiler, value: u32, target: u32) fails { SyntaxError } {
+    let t: Node = c.t.at(target)
+    c.hint = if t.tag == Tag.Ident && t.flag & PAREN == 0 { t.a } else { 0 }
+    let v: Node = c.t.at(value)
+    if !(v.tag == Tag.Func || v.tag == Tag.Class) { c.hint = 0 }
+    c.expr(value)?
+    c.hint = 0
+}
+
+priv fn Compiler.await_top(mut c: Compiler) { c.emit(O_AWAIT, 0) }
+
+priv fn Compiler.expr(mut c: Compiler, n: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(n)
+    let hint: u32 = c.hint
+    c.hint = 0
+    let outs_none: Vec<u32> = []
+    match x.tag {
+        .Num => {
+            let v: f64 = c.t.nums[x.a.to_u64()]
+            if v >= 0.0 && v < 8388608.0 && v.trunc() == v { c.emit(O_INT, v.to_u32()) } else { c.literal(.Num(v)) }
+        },
+        .Str => c.literal(.Str(x.a)),
+        .Ident => {
+            if x.a != W_UNDEFINED { c.mark_line(x.pos) }
+            c.load(x.a)
+        },
+        .This => c.load(W_THIS),
+        .Null => c.emit(O_NULL, 0),
+        .True => c.emit(O_TRUE, 0),
+        .False => c.emit(O_FALSE, 0),
+        .Template => {
+            c.literal(.Str(c.t.kid(x, 0)))
+            for i in 1..x.b {
+                c.expr(c.t.kid(x, i * 3 - 1))?
+                c.emit(O_TO_STR, 0)
+                c.emit(O_ADD, 0)
+                if c.t.strs[c.t.kid(x, i * 3).to_u64()].len() > 0 {
+                    c.literal(.Str(c.t.kid(x, i * 3)))
+                    c.emit(O_ADD, 0)
+                }
+            }
+        },
+        .Tagged => c.tagged(x)?,
+        .Regex => {
+            c.literal(.Str(x.a))
+            c.literal(.Str(x.b))
+            c.emit(O_REGEX, 0)
+        },
+        .Array => {
+            c.emit(O_ARRAY, 0)
+            for i in 0..x.b { c.array_item(c.t.kid(x, i))? }
+        },
+        .Object => c.object(x)?,
+        .Func => {
+            let own: u32 = c.t.funcs[x.a.to_u64()].name
+            let id: u32 = c.function(x.a, if own != 0 { own } else { hint }, x.b == 1)?
+            c.emit(O_CLOSURE, id)
+        },
+        .Class => {
+            c.hint = hint
+            c.class(n)?
+        },
+        .Unary => c.unary(x)?,
+        .Update => c.update(x)?,
+        .Binary => {
+            c.expr(x.a)?
+            c.expr(x.b)?
+            c.mark_line(x.pos)
+            c.binary_op(x.op)
+        },
+        .And | .Or | .Nullish => {
+            c.expr(x.a)?
+            let end: u32 = c.jump(if x.tag == Tag.And { O_JF_KEEP } else if x.tag == Tag.Or { O_JT_KEEP } else { O_JNN_KEEP })
+            c.expr(x.b)?
+            c.land(end)
+        },
+        .Assign => c.assign(x)?,
+        .Cond => {
+            c.expr(x.a)?
+            let no: u32 = c.jump(O_JF)
+            c.expr(x.b)?
+            let end: u32 = c.jump(O_JMP)
+            c.land(no)
+            c.expr(x.c)?
+            c.land(end)
+        },
+        .Call => c.call(x, mut outs_none)?,
+        .New => {
+            c.expr(x.c)?
+            c.arguments(x, O_NEW, O_NEW_ARR)?
+        },
+        .Member | .Index | .Private => c.access(x, false, mut outs_none)?,
+        .PrivateIn => {
+            c.expr(x.a)?
+            c.load(x.b | PRIV_NAME)
+            c.emit(O_HAS_PRIV, 0)
+        },
+        .Chain => {
+            let outs: Vec<u32> = []
+            c.chain(x.a, false, mut outs)?
+            c.land_all(outs)
+        },
+        .Seq => {
+            for i in 0..x.b {
+                if i > 0 { c.emit(O_POP, 0) }
+                c.expr(c.t.kid(x, i))?
+            }
+        },
+        .Yield => c.yield_expr(x)?,
+        .Await => {
+            c.expr(x.a)?
+            c.await_top()
+        },
+        .NewTarget => c.load(W_NEW),
+        .Import => {
+            c.expr(x.a)?
+            c.emit(O_IMPORT, 0)
+        },
+        .ImportMeta => c.emit(O_OBJECT, 0),
+        _ => c.fail_at<()>("Unexpected expression", x.pos)?,
+    }
+}
+
+priv fn Compiler.binary_op(mut c: Compiler, op: u8) {
+    match op {
+        OP_ADD => c.emit(O_ADD, 0),
+        OP_SUB => c.emit(O_SUB, 0),
+        OP_LT => c.emit(O_LT, 0),
+        OP_SEQ => c.emit(O_SEQ, 0),
+        _ => c.emit(O_BIN, op.to_u32()),
+    }
+}
+
+priv fn Compiler.array_item(mut c: Compiler, k: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(k)
+    if x.tag == Tag.Hole {
+        c.emit(O_HOLE, 0)
+    } else if x.tag == Tag.Spread {
+        c.expr(x.a)?
+        c.emit(O_SPREAD, 0)
+    } else {
+        c.expr(k)?
+        c.emit(O_PUSH, 0)
+    }
+}
+
+/// Arguments on the stack, or in one array when any is spread.
+priv fn Compiler.arguments(mut c: Compiler, x: Node, plain: u32, spread: u32) fails { SyntaxError } {
+    let any: bool = false
+    for i in 0..x.b { if c.t.at(c.t.kid(x, i)).tag == Tag.Spread { any = true } }
+    if any {
+        c.emit(O_ARRAY, 0)
+        for i in 0..x.b { c.array_item(c.t.kid(x, i))? }
+        c.mark_line(x.pos)
+        c.emit(spread, 0)
+    } else {
+        for i in 0..x.b { c.expr(c.t.kid(x, i))? }
+        c.mark_line(x.pos)
+        c.emit(plain, x.b)
+    }
+}
+
+/// Evaluates a member access. With `keep`, leaves `[object value]` for a method call.
+priv fn Compiler.access(mut c: Compiler, x: Node, keep: bool, mut outs: Vec<u32>) fails { SyntaxError } {
+    if c.t.at(x.a).tag == Tag.Super {
+        c.load(W_THIS)
+        if keep { c.emit(O_DUP, 0) }
+        if x.tag == Tag.Member { c.literal(.Str(x.b)) } else { c.expr(x.b)? }
+        c.emit(O_SUPER, 0)
+        return
+    }
+    c.chain(x.a, false, mut outs)?
+    if x.flag & 127 == OPTIONAL { outs.push(c.jump(O_JNULL)) }
+    match x.tag {
+        .Member => {
+            c.mark_line(x.pos)
+            c.emit_name(if keep { O_FIELD2 } else { O_FIELD }, 0, x.b)
+        },
+        .Index => {
+            c.expr(x.b)?
+            c.mark_line(x.pos)
+            c.emit(if keep { O_ELEM2 } else { O_ELEM }, 0)
+        },
+        _ => {
+            if keep { c.emit(O_DUP, 0) }
+            c.load(x.b | PRIV_NAME)
+            c.emit(O_PRIV, 0)
+        },
+    }
+}
+
+/// An expression inside an optional chain: short circuits collect in `outs`.
+priv fn Compiler.chain(mut c: Compiler, n: u32, _keep: bool, mut outs: Vec<u32>) fails { SyntaxError } {
+    let x: Node = c.t.at(n)
+    if x.flag & PAREN != 0 { return c.expr(n)? }
+    match x.tag {
+        .Member | .Index | .Private => c.access(x, false, mut outs)?,
+        .Call => c.call(x, mut outs)?,
+        _ => c.expr(n)?,
+    }
+}
+
+priv fn Compiler.call(mut c: Compiler, x: Node, mut outs: Vec<u32>) fails { SyntaxError } {
+    let callee: Node = c.t.at(x.c)
+    if callee.tag == Tag.Super {
+        c.load(W_CLASS)
+        c.load(W_NEW)
+        c.arguments(x, O_SUPER_CALL, O_SUPER_ARR)?
+        // Binding `this` twice is an error, which the slot's dead zone detects.
+        c.emit(O_DUP, 0)
+        let r: Ref = c.resolve(W_THIS)
+        if r.place == 1 { c.emit(O_GET, r.index) } else { c.emit(O_UP, r.index) }
+        c.emit(O_THROW_KIND, 2)
+        if r.place == 1 { c.emit(O_INIT, r.index) } else { c.emit(O_SET_UP, r.index) }
+        c.load(W_THIS)
+        c.load(W_CLASS)
+        c.emit(O_RUN_FIELDS, 0)
+        return
+    }
+    if callee.flag & PAREN == 0 && (callee.tag == Tag.Member || callee.tag == Tag.Index || callee.tag == Tag.Private) {
+        c.access(callee, true, mut outs)?
+        // [object fn] -> [fn object]
+        if x.flag & 127 == OPTIONAL {
+            // On a nullish callee the object under it must go too.
+            let ok: u32 = c.jump(O_JNN_KEEP)
+            c.emit(O_POP, 0)
+            c.emit(O_UNDEF, 0)
+            outs.push(c.jump(O_JMP))
+            c.land(ok)
+        }
+        c.emit(O_SWAP, 0)
+    } else if callee.tag == Tag.Ident && x.flag & 127 != OPTIONAL && c.withs(callee.a).len() > 0 {
+        c.load_callee(callee.a)
+    } else {
+        c.chain(x.c, false, mut outs)?
+        if x.flag & 127 == OPTIONAL { outs.push(c.jump(O_JNULL)) }
+        c.emit(O_UNDEF, 0)
+    }
+    c.arguments(x, O_CALL, O_CALL_ARR)?
+}
+
+priv fn Compiler.tagged(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let tag: Node = c.t.at(x.a)
+    if tag.flag & PAREN == 0 && (tag.tag == Tag.Member || tag.tag == Tag.Index || tag.tag == Tag.Private) {
+        let outs_none: Vec<u32> = []
+        c.access(tag, true, mut outs_none)?
+        c.emit(O_SWAP, 0)
+    } else {
+        c.expr(x.a)?
+        c.emit(O_UNDEF, 0)
+    }
+    let q: Node = c.t.at(x.b)
+    for i in 0..q.b {
+        let cooked: u32 = c.t.kid(q, i * 3)
+        if cooked == NONE { c.emit(O_UNDEF, 0) } else { c.literal(.Str(cooked)) }
+        c.literal(.Str(c.t.kid(q, i * 3 + 1)))
+    }
+    // One template object per site: the op caches it by pc.
+    c.emit(O_TEMPLATE, q.b)
+    for i in 1..q.b { c.expr(c.t.kid(q, i * 3 - 1))? }
+    c.mark_line(x.pos)
+    c.emit(O_CALL, q.b)
+}
+
+priv fn Compiler.object(mut c: Compiler, x: Node) fails { SyntaxError } {
+    c.emit(O_OBJECT, 0)
+    for i in 0..x.b {
+        let p: Node = c.t.at(c.t.kid(x, i))
+        if p.tag == Tag.Spread {
+            c.expr(p.a)?
+            c.emit(O_COPY_PROPS, 0)
+            continue
+        }
+        let key: Node = c.t.at(p.a)
+        let how: u32 = match p.op { PROP_METHOD => 1, PROP_GET => 2, PROP_SET => 3, _ => 0 }
+        if key.tag == Tag.Str && p.flag & PF_COMPUTED == 0 {
+            if key.a == 57 && p.op == PROP_INIT && p.flag & PF_SHORTHAND == 0 {
+                c.expr(p.b)?
+                c.emit(O_SET_PROTO, 0)
+                continue
+            }
+            c.hint = key.a
+            let v: Node = c.t.at(p.b)
+            if !(v.tag == Tag.Func || v.tag == Tag.Class) { c.hint = 0 }
+            c.expr(p.b)?
+            c.emit_name(O_DEF_FIELD, how, key.a)
+        } else {
+            c.expr(p.a)?
+            c.emit(O_TO_KEY, 0)
+            c.expr(p.b)?
+            c.emit(O_NAME_FN, how)
+            c.emit(O_DEF_ELEM, how)
+        }
+    }
+}
+
+priv fn Compiler.unary(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let t: Node = c.t.at(x.a)
+    if x.op == OP_TYPEOF && t.tag == Tag.Ident {
+        let r: Ref = c.resolve(t.a)
+        if r.place == 0 && t.a != W_UNDEFINED && c.withs(t.a).is_empty() { c.emit_name(O_GLOBAL_SOFT, 0, t.a) } else { c.load(t.a) }
+        c.emit(O_UN, OP_TYPEOF.to_u32())
+        return
+    }
+    if x.op == OP_DELETE {
+        match t.tag {
+            .Member | .Index => {
+                if c.t.at(t.a).tag == Tag.Super { return c.fail_at<()>("Unsupported reference to 'super'", x.pos)? }
+                c.expr(t.a)?
+                let strict: u32 = if c.fns[c.top()].strict { 1 } else { 0 }
+                if t.tag == Tag.Member { c.emit_name(O_DEL_FIELD, strict, t.b) } else {
+                    c.expr(t.b)?
+                    c.emit(O_DEL_ELEM, strict)
+                }
+            },
+            .Chain => {
+                let outs: Vec<u32> = []
+                let m: Node = c.t.at(t.a)
+                if m.tag != Tag.Member && m.tag != Tag.Index { return c.fail_at<()>("Unsupported delete", x.pos)? }
+                c.chain(m.a, false, mut outs)?
+                if m.flag & 127 == OPTIONAL { outs.push(c.jump(O_JNULL)) }
+                if m.tag == Tag.Member { c.emit_name(O_DEL_FIELD, 0, m.b) } else {
+                    c.expr(m.b)?
+                    c.emit(O_DEL_ELEM, 0)
+                }
+                let end: u32 = c.jump(O_JMP)
+                c.land_all(outs)
+                c.emit(O_POP, 0)
+                c.emit(O_TRUE, 0)
+                c.land(end)
+            },
+            .Ident => c.emit(O_FALSE, 0),
+            _ => {
+                c.expr(x.a)?
+                c.emit(O_POP, 0)
+                c.emit(O_TRUE, 0)
+            },
+        }
+        return
+    }
+    c.expr(x.a)?
+    match x.op {
+        OP_NOT => c.emit(O_NOT, 0),
+        OP_VOID => {
+            c.emit(O_POP, 0)
+            c.emit(O_UNDEF, 0)
+        },
+        _ => c.emit(O_UN, x.op.to_u32()),
+    }
+}
+
+/// Pushes the operands of a member target: `[object]`, or `[object key]`.
+priv fn Compiler.target_operands(mut c: Compiler, t: Node) fails { SyntaxError } {
+    if c.t.at(t.a).tag == Tag.Super {
+        c.load(W_THIS)
+        if t.tag == Tag.Member { c.literal(.Str(t.b)) } else { c.expr(t.b)? }
+        return
+    }
+    c.expr(t.a)?
+    if t.tag == Tag.Index { c.expr(t.b)? } else if t.tag == Tag.Private { c.load(t.b | PRIV_NAME) }
+}
+
+priv fn Compiler.is_super(c: Compiler, t: Node) -> bool { t.tag != Tag.Ident && c.t.at(t.a).tag == Tag.Super }
+
+/// Reads the target whose operands are on the stack, keeping them.
+priv fn Compiler.target_load(mut c: Compiler, t: Node) {
+    if c.is_super(t) {
+        c.emit(O_DUP2, 0)
+        c.emit(O_SUPER, 0)
+    } else if t.tag == Tag.Member {
+        c.emit(O_DUP, 0)
+        c.mark_line(t.pos)
+        c.emit_name(O_FIELD, 0, t.b)
+    } else {
+        c.emit(O_DUP2, 0)
+        c.mark_line(t.pos)
+        c.emit(if t.tag == Tag.Index { O_ELEM } else { O_PRIV }, 0)
+    }
+}
+
+/// [operands.. value] -> [value]
+priv fn Compiler.target_store(mut c: Compiler, t: Node) {
+    c.mark_line(t.pos)
+    if c.is_super(t) { c.emit(O_SET_SUPER, 0) }
+        else if t.tag == Tag.Member { c.emit_name(O_SET_FIELD, if c.fns[c.top()].strict { 1 } else { 0 }, t.b) }
+        else { c.emit(if t.tag == Tag.Index { O_SET_ELEM } else { O_SET_PRIV }, if c.fns[c.top()].strict { 1 } else { 0 }) }
+}
+
+priv fn Compiler.assign(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let t: Node = c.t.at(x.a)
+    let short: bool = x.op >= OP_LAND
+    if x.op == 0 && (t.tag == Tag.Array || t.tag == Tag.Object) {
+        c.expr(x.b)?
+        c.emit(O_DUP, 0)
+        return c.pattern(x.a, 0)?
+    }
+    if t.tag == Tag.Ident {
+        if x.op == 0 {
+            c.named_expr(x.b, x.a)?
+        } else if short {
+            c.load(t.a)
+            let end: u32 = c.jump(if x.op == OP_LAND { O_JF_KEEP } else if x.op == OP_LOR { O_JT_KEEP } else { O_JNN_KEEP })
+            c.named_expr(x.b, x.a)?
+            c.emit(O_DUP, 0)
+            c.store(t.a)
+            c.land(end)
+            return
+        } else {
+            c.load(t.a)
+            c.expr(x.b)?
+            c.binary_op(x.op)
+        }
+        c.emit(O_DUP, 0)
+        c.store(t.a)
+        return
+    }
+    c.target_operands(t)?
+    // The key converts once, before the read, however many times it is used.
+    if x.op != 0 && t.tag == Tag.Index { c.emit(O_TO_KEY, 1) }
+    let width: u32 = if t.tag == Tag.Member && !c.is_super(t) { 1 } else { 2 }
+    if x.op == 0 {
+        c.expr(x.b)?
+        return c.target_store(t)
+    }
+    c.target_load(t)
+    if !short {
+        c.expr(x.b)?
+        c.binary_op(x.op)
+        return c.target_store(t)
+    }
+    let skip: u32 = c.jump(if x.op == OP_LAND { O_JF_KEEP } else if x.op == OP_LOR { O_JT_KEEP } else { O_JNN_KEEP })
+    c.expr(x.b)?
+    c.target_store(t)
+    let end: u32 = c.jump(O_JMP)
+    c.land(skip)
+    for _i in 0..width { c.emit(O_DROP, 1) }
+    c.land(end)
+}
+
+/// `Update`: `b` = 1 for prefix.
+priv fn Compiler.update(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let t: Node = c.t.at(x.a)
+    let step: u32 = if x.op == OP_ADD { O_INC } else { O_DEC }
+    if t.tag == Tag.Ident {
+        c.load(t.a)
+        if x.b == 0 {
+            c.emit(O_NUMERIC, 0)
+            c.emit(O_DUP, 0)
+            c.emit(step, 0)
+        } else {
+            c.emit(step, 0)
+            c.emit(O_DUP, 0)
+        }
+        c.store(t.a)
+        return
+    }
+    c.target_operands(t)?
+    if t.tag == Tag.Index { c.emit(O_TO_KEY, 1) }
+    c.target_load(t)
+    if x.b == 1 {
+        c.emit(step, 0)
+        return c.target_store(t)
+    }
+    c.emit(O_NUMERIC, 0)
+    // Tuck the old value under the operands: it is the result.
+    c.emit(O_DUP, 0)
+    c.emit(if t.tag == Tag.Member && !c.is_super(t) { O_ROT3 } else { O_ROT4 }, 0)
+    c.emit(step, 0)
+    c.target_store(t)
+    c.emit(O_POP, 0)
+}
+
+/// After a suspension: `[value mode]`, where a `return` request runs the function's own exits.
+priv fn Compiler.after_yield(mut c: Compiler) fails { SyntaxError } {
+    let next: u32 = c.jump(O_JNEXT)
+    if c.fns[c.top()].is_async { c.await_top() }
+    c.unwind(0, true)?
+    c.finish_return()
+    c.land(next)
+}
+
+priv fn Compiler.yield_expr(mut c: Compiler, x: Node) fails { SyntaxError } {
+    let is_async: bool = c.fns[c.top()].is_async
+    if x.b == 0 {
+        if x.a != 0 { c.expr(x.a)? } else { c.emit(O_UNDEF, 0) }
+        if is_async { c.await_top() }
+        c.emit(O_YIELD, 0)
+        return c.after_yield()?
+    }
+    // yield*: [iter next value mode] drives the inner iterator until it is done.
+    c.expr(x.a)?
+    c.emit(O_ITER, if is_async { 1 } else { 0 })
+    c.emit(O_UNDEF, 0)
+    c.emit(O_INT, 0)
+    let top: u32 = c.here()
+    // [iter next result was_return]
+    c.emit(O_DELEGATE, if is_async { 1 } else { 0 })
+    if is_async {
+        c.emit(O_SWAP, 0)
+        c.await_top()
+        c.emit(O_SWAP, 0)
+    }
+    c.emit(O_SWAP, 0)
+    c.emit(O_CHECK_OBJ, 0)
+    let done: u32 = c.jump(O_UNPACK)
+    // [iter next was_return value]
+    c.emit(O_DROP, 1)
+    c.emit(O_YIELD, 1)
+    c.jump_to(O_LOOP, top)
+    c.land(done)
+    // [iter next was_return value]
+    c.emit(O_DROP, 3)
+    c.emit(O_DROP, 2)
+    c.emit(O_SWAP, 0)
+    let normal: u32 = c.jump(O_JNEXT)
+    c.unwind(0, true)?
+    c.finish_return()
+    c.land(normal)
+}
+
+// ---- Classes ----
+
+priv fn Compiler.class(mut c: Compiler, n: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(n)
+    let own_name: u32 = c.t.extra[(x.a + x.b).to_u64()]
+    let start: u32 = c.t.extra[(x.a + x.b + 1).to_u64()]
+    let end: u32 = c.t.extra[(x.a + x.b + 2).to_u64()]
+    let name: u32 = if own_name != 0 { own_name } else { c.hint }
+    let f: u64 = c.fns.len() - 1
+    let was_strict: bool = c.fns[f].strict
+    c.fns[f].strict = true
+    c.hint = 0
+    c.push_scope()
+    if own_name != 0 { c.emit(O_FRESH, c.declare(own_name, .Const)) }
+    // The heritage cannot see this class's private names.
+    if x.c != 0 { c.expr(x.c)? } else { c.emit(O_EMPTY, 0) }
+    let members: Vec<u32> = c.items(x)
+    let seen: Vec<(u32, u8)> = []
+    for m in members {
+        let p: Node = c.t.at(m)
+        if p.flag & PF_PRIVATE == 0 { continue }
+        let text: u32 = c.t.at(p.a).a
+        let part: u8 = if p.op == PROP_GET { 1 } else if p.op == PROP_SET { 2 } else { 3 }
+        for s in seen { if s.0 == text && s.1 & part != 0 { return c.fail_at<()>("Private name has already been declared", p.pos)? } }
+        if !seen.contains((text, 1)) && !seen.contains((text, 2)) {
+            let slot: u32 = c.declare(text | PRIV_NAME, .Var)
+            c.literal(.Str(text))
+            c.emit(O_NEW_PRIV, 0)
+            c.emit(O_FRESH_U, slot)
+            c.emit(O_INIT, slot)
+        }
+        seen.push((text, part))
+    }
+    let ctor: u32 = if x.d != 0 { c.function(x.d, name, false)? } else { c.default_ctor(name, x.c != 0) }
+    c.out[ctor.to_u64()].start = start
+    c.out[ctor.to_u64()].end = end
+    c.emit(O_CLASS, ctor)
+    // Methods first; fields, private methods and static parts are collected for later.
+    // Hidden variables carry computed keys and private methods into the initializer.
+    let fields: Vec<(u32, u32)> = []
+    let statics: Vec<(u32, u32)> = []
+    for m in members {
+        let p: Node = c.t.at(m)
+        let is_static: bool = p.flag & PF_STATIC != 0
+        let how: u32 = match p.op { PROP_METHOD => 1, PROP_GET => 2, PROP_SET => 3, _ => 0 }
+        let is_private: bool = p.flag & PF_PRIVATE != 0
+        if how != 0 && !is_private {
+            if is_static { c.emit(O_SWAP, 0) }
+            c.member_key(p)?
+            c.expr(p.b)?
+            c.emit(O_NAME_FN, how)
+            c.emit(O_DEF_ELEM, how + 8)
+            if is_static { c.emit(O_SWAP, 0) }
+            continue
+        }
+        let hidden: u32 = 0
+        if how != 0 {
+            // `super` in a private method needs the same home object as a public one.
+            if is_static { c.emit(O_PICK, 1) } else { c.emit(O_DUP, 0) }
+            c.expr(p.b)?
+            c.emit(O_SET_HOME, 0)
+            hidden = c.hidden_var()
+        } else if p.flag & PF_COMPUTED != 0 {
+            c.expr(p.a)?
+            c.emit(O_TO_KEY, 0)
+            hidden = c.hidden_var()
+        }
+        if is_static { statics.push((m, hidden)) } else { fields.push((m, hidden)) }
+    }
+    if fields.len() > 0 {
+        let id: u32 = c.field_function(fields)?
+        c.emit(O_DUP, 0)
+        c.emit(O_CLOSURE, id)
+        c.emit(O_SET_HOME, 0)
+        c.emit(O_SET_FIELDS, 0)
+    }
+    // [ctor proto] -> [ctor]; the class binding is live before static parts run.
+    if own_name != 0 {
+        c.emit(O_PICK, 1)
+        c.init(own_name)
+    }
+    if statics.len() > 0 {
+        let id: u32 = c.field_function(statics)?
+        c.emit(O_PICK, 1)
+        c.emit(O_CLOSURE, id)
+        c.emit(O_SET_HOME, 0)
+        c.emit(O_PICK, 2)
+        c.emit(O_CALL, 0)
+        c.emit(O_POP, 0)
+    }
+    c.emit(O_POP, 0)
+    c.pop_scope()
+    c.fns[f].strict = was_strict
+}
+
+/// Pops the top of the stack into a fresh unnamed variable and returns its pseudo-name.
+priv fn Compiler.hidden_var(mut c: Compiler) -> u32 {
+    let slot: u32 = c.new_slot()
+    let f: u64 = c.fns.len() - 1
+    // No source name can reach this value: string ids are far smaller.
+    let name: u32 = 0x4000_0000 | (f.to_u32() << 20) | slot
+    let s: u64 = c.fns[f].scopes.len() - 1
+    c.fns[f].scopes[s].vars.push(VarInfo { name, slot, kind: .Var, ready: true })
+    c.emit(O_FRESH_U, slot)
+    c.emit(O_INIT, slot)
+    name
+}
+
+priv fn Compiler.member_key(mut c: Compiler, p: Node) fails { SyntaxError } {
+    c.expr(p.a)?
+    if p.flag & PF_COMPUTED != 0 || c.t.at(p.a).tag == Tag.Num { c.emit(O_TO_KEY, 0) }
+}
+
+/// A function that defines fields and private methods on `this`, in order.
+priv fn Compiler.field_function(mut c: Compiler, parts: Vec<(u32, u32)>) -> u32 fails { SyntaxError } {
+    c.open_function(.Init, false, false, true)
+    for _i in 0..6u32 { c.emit(O_NOP, 0) }
+    // Private methods exist before any initializer runs.
+    for pass in 0..2u32 {
+        for part in parts {
+            let p: Node = c.t.at(part.0)
+            let is_method: bool = p.op == PROP_METHOD || p.op == PROP_GET || p.op == PROP_SET
+            if is_method != (pass == 0) { continue }
+            if p.op == PROP_STATIC_BLOCK {
+                let id: u32 = c.function(c.t.at(p.b).a, 0, false)?
+                c.load(W_THIS)
+                c.emit(O_CLOSURE, id)
+                c.emit(O_SET_HOME, 0)
+                c.load(W_THIS)
+                c.emit(O_CALL, 0)
+                c.emit(O_POP, 0)
+                continue
+            }
+            c.load(W_THIS)
+            let is_private: bool = p.flag & PF_PRIVATE != 0
+            if is_private { c.load(c.t.at(p.a).a | PRIV_NAME) }
+                else if part.1 != 0 { c.load(part.1) }
+                else { c.member_key(p)? }
+            if is_method { c.load(part.1) }
+                else if p.b == 0 { c.emit(O_UNDEF, 0) }
+                else {
+                    // The initializer's own function node is inlined: its body is one expression.
+                    let v: u32 = c.t.funcs[c.t.at(p.b).a.to_u64()].body
+                    if c.t.at(p.a).tag == Tag.Str && p.flag & PF_COMPUTED == 0
+                        && (c.t.at(v).tag == Tag.Func || c.t.at(v).tag == Tag.Class) { c.hint = c.t.at(p.a).a }
+                    c.expr(v)?
+                    if p.flag & PF_COMPUTED != 0 { c.emit(O_NAME_FN, 0) }
+                }
+            let how: u32 = match p.op { PROP_METHOD => 1, PROP_GET => 2, PROP_SET => 3, _ => 0 }
+            c.emit(if is_private { O_DEF_PRIV } else { O_DEF_ELEM }, how)
+            c.emit(O_POP, 0)
+        }
+    }
+    c.emit(O_UNDEF, 0)
+    c.emit(O_RETURN, 0)
+    c.close_function(0, 0, 0, 0)
+}
+
+priv fn Compiler.default_ctor(mut c: Compiler, name: u32, derived: bool) -> u32 {
+    c.open_function(if derived { .DerivedCtor } else { .Ctor }, false, false, true)
+    for _i in 0..6u32 { c.emit(O_NOP, 0) }
+    if derived {
+        c.load(W_CLASS)
+        c.load(W_NEW)
+        c.emit(O_REST, 0)
+        c.emit(O_SUPER_ARR, 0)
+        c.emit(O_INIT, THIS_SLOT)
+        c.emit(O_GET, THIS_SLOT)
+        c.load(W_CLASS)
+        c.emit(O_RUN_FIELDS, 0)
+    }
+    c.emit(O_UNDEF, 0)
+    c.finish_return()
+    c.close_function(name, 0, 0, 0)
+}
