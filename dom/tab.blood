@@ -11,6 +11,8 @@ pub enum TabError {
     NotInteractable(str)
     Script(str)
     BadAction(str)
+    /// Blocked by speculative network egress firewall: `(policy, method, url)`.
+    SpeculativeBlocked(str, str, str)
 }
 
 @derive(Copy)
@@ -152,6 +154,12 @@ pub struct Tab {
     pub compiled_scripts: Map<str, (str, str)>
     pub next_script_id: u64
     pub cdp_events: Vec<(u32, str, str)>
+    /// Speculative exploration & side-effect firewall (inert with zero overhead when `.Live` / `false`).
+    pub net_policy: NetPolicy = .Live
+    pub speculative: bool = false
+    pub parent_profile: u64 = 0
+    pub blocked_requests: u64 = 0
+    priv blocked_fetches: Vec<(u64, str)>
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -212,6 +220,7 @@ pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { mar
         ctx_seq: 0, next_ctx_id: 1, isolated_worlds: [], nav_history: [], nav_index: -1, next_nav_entry: 1,
         next_req_id: 1, next_obj_id: 1, obj_groups: Map.new(), compiled_scripts: Map.new(), next_script_id: 1,
         cdp_events: [],
+        net_policy: .Live, speculative: false, parent_profile: 0, blocked_requests: 0, blocked_fetches: [],
     }
     t.vm.page.jar = profile.jar.clone()
     t.vm.page.local = profile.local_storage.clone()
@@ -239,7 +248,18 @@ pub fn Tab.to_profile(t: Tab) -> marrow.vault.Profile {
 }
 
 pub fn Tab.is_dirty(t: Tab) -> bool {
+    if t.speculative { return false }
     t.vm.page.dirty || (t.vm.page.url != "about:blank" && t.vm.page.url != t.saved_url)
+}
+
+/// Checks `t.net_policy` before any external HTTP request. Logs and fails with `SpeculativeBlocked` when refused.
+priv fn Tab.check_net(mut t: Tab, method: str, url: str) fails { TabError } {
+    if t.net_policy.allows(method) { return }
+    let policy: str = t.net_policy.as_str()
+    let m: str = std.text.ascii_upper_str(method)
+    t.blocked_requests += 1
+    t.vm.log.push("SpeculativeBlocked: $policy policy blocked $m $url")
+    fail .SpeculativeBlocked(policy, m, url.clone())
 }
 
 pub fn Tab.mark_clean(mut t: Tab) {
@@ -488,6 +508,7 @@ priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> m
     let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
     let same: bool = from.is_empty() || site_between(from, req.url)
     for _hop in 0..20u32 {
+        t.check_net(req.method, req.url)?
         let now: i64 = marrow.net.Sys.unix_ms() / 1000
         // A cross-site POST is a forgery risk, so it carries only `SameSite=None` cookies.
         let site: marrow.vault.Site = if same { .Same } else if req.method == "GET" { .CrossNavigation } else { .CrossResource }
@@ -553,6 +574,7 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
     t.pending_mod_scripts.clear()
+    t.blocked_fetches.clear()
     t.refs = Map.new()
     t.by_ref.clear()
     t.page_gen += 1
@@ -1007,6 +1029,19 @@ priv fn Tab.launch(mut t: Tab, call: Call, script: u32) needs { marrow.net.Sys }
 }
 
 priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_creds: bool) needs { marrow.net.Sys } {
+    if !t.net_policy.allows(call.method) {
+        let policy: str = t.net_policy.as_str()
+        let m: str = std.text.ascii_upper_str(call.method)
+        let msg: str = "SpeculativeBlocked: $policy policy blocked $m ${call.url}"
+        t.blocked_requests += 1
+        t.vm.log.push(msg.clone())
+        if mod_id != marrow.js.NONE {
+            t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+        } else if script == NIL {
+            t.blocked_fetches.push((call.id, msg))
+        }
+        return
+    }
     let own: str = t.vm.page.origin()
     let cross: bool = origin_of(call.url) != own
     // An https page may not pull content over http.
@@ -1101,6 +1136,16 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         if f.call.credentials { if marrow.net.absorb(mut t.vm.page.jar, r, marrow.net.Sys.unix_ms() / 1000) { t.vm.page.dirty = true } }
         let readable: bool = f.call.mode == 2 || !f.crossed || allowed(r, own, f.call.credentials)
         if marrow.net.redirect(r, f.req) is .Some(next) {
+            if !t.net_policy.allows(next.method) {
+                let policy: str = t.net_policy.as_str()
+                let m: str = std.text.ascii_upper_str(next.method)
+                let msg: str = "SpeculativeBlocked: $policy policy blocked $m ${next.url}"
+                t.blocked_requests += 1
+                t.vm.log.push(msg.clone())
+                if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, msg) }
+                    else if f.script == NIL { t.fail_fetch_reason(f.call.id, msg) }
+                continue
+            }
             let away: bool = f.crossed || origin_of(next.url) != own
             if f.hops >= 20 || !readable || (away && f.call.mode == 3) || (t.vm.page.url.starts_with("https:") && !next.url.starts_with("https:")) {
                 if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to follow module redirect: ${f.call.url}") }
@@ -1165,7 +1210,11 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
 }
 
 priv fn Tab.fail_fetch(mut t: Tab, id: u64) needs { marrow.js.Host } {
-    let why: marrow.js.Val = t.vm.h.str("network error")
+    t.fail_fetch_reason(id, "network error")
+}
+
+priv fn Tab.fail_fetch_reason(mut t: Tab, id: u64, msg: str) needs { marrow.js.Host } {
+    let why: marrow.js.Val = t.vm.h.str(msg)
     let u: marrow.js.Val = marrow.js.UNDEF
     let _ = t.hook("onFetch", [marrow.js.Val.size(id), u, u, u, u, u, why, u])
 }
@@ -1185,6 +1234,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     loop {
         if t.vm.page.nav.is_some() || t.halted { return }
         for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
         for id in std.mem.take(mut t.vm.page.aborted) {
             if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
                 let f: Flight = t.flights.remove(i) catch { _ => continue }
@@ -1364,6 +1414,7 @@ priv fn drop_pins(mut vm: marrow.js.Vm, keep: u64) { if vm.pinned.len() > keep {
 // ---- Non-blocking async progression for sharded daemon lanes ----
 
 priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64) -> u64 needs { marrow.net.Sys } fails { TabError } {
+    t.check_net(req.method, req.url)?
     let now: i64 = marrow.net.Sys.unix_ms() / 1000
     let site: marrow.vault.Site = if same { .Same } else if req.method == "GET" { .CrossNavigation } else { .CrossResource }
     t.apply_extra_headers(mut req)
@@ -1585,6 +1636,7 @@ priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, sourc
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
     t.pending_mod_scripts.clear()
+    t.blocked_fetches.clear()
     t.refs = Map.new()
     t.by_ref.clear()
     t.page_gen += 1
@@ -1777,6 +1829,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             continue
         }
         for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
         for id in std.mem.take(mut t.vm.page.aborted) {
             if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
                 let f: Flight = t.flights.remove(i) catch { _ => continue }
@@ -1972,6 +2025,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
             let _ = w.bodies.remove(k)
         }
         for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
         for id in std.mem.take(mut t.vm.page.aborted) {
             if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
                 let f: Flight = t.flights.remove(i) catch { _ => continue }

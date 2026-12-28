@@ -321,6 +321,57 @@ priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, li
     }
 }
 
+priv fn parse_vault_profile_str(t: str) -> Option<u64> {
+    if t.is_empty() { return .None }
+    let from: u64 = if t.starts_with("p") { 1 } else { 0 }
+    let n: u64 = (try std.num.parse_u64(t[from..])).ok() ?? { return .None }
+    if n == 0 || is_spec_id(n) { .None } else { .Some(n) }
+}
+
+priv fn valid_spec_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let b: [u8] = name
+    let c0: u8 = b[0]
+    let ok0: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+    if !ok0 { return false }
+    for c in b {
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn resolve_profile_field(hub: Hub, p: std.json.Value, field: str) -> Option<(u64, str)> {
+    if number_param(p, field) is .Some(n) {
+        return if n > 0 && !is_spec_id(n) { .Some((n, "p$n")) } else { .None }
+    }
+    let t: str = text_param(p, field)
+    if t.is_empty() { return .None }
+    let sc: u64 = hub.spec_count.with { a => a.load(.Relaxed) }
+    if sc > 0 {
+        let hit: Option<u64> = hub.checkpoints.with_mutex { mut st => st.spec_by_name.lookup(t) }
+        if hit is .Some(sid) { return .Some((sid, t)) }
+    }
+    if parse_vault_profile_str(t) is .Some(n) { return .Some((n, "p$n")) }
+    .None
+}
+
+priv fn need_profile_ex(hub: Hub, p: std.json.Value) -> (u64, str) fails { Failure } {
+    resolve_profile_field(hub, p, "profile") ?? { fail Failure { code: -32602, message: "profile is required, as a number, \"p<number>\", or active speculative branch name" } }
+}
+
+pub fn speculative_blocked_failure(policy: str, method: str, url: str) -> Failure {
+    let m: str = std.text.ascii_upper_str(method)
+    let safe_url: str = sanitize_diag(url)
+    let msg: str = "SpeculativeBlocked: $policy policy blocked $m $safe_url"
+    let data: str = "{\"reason\":\"speculative_blocked\",\"speculative_blocked\":true,\"policy\":${quoted(policy)},\"method\":${quoted(m)},\"url\":${quoted(safe_url)},\"hint\":\"speculative branch uses $policy net_policy; promote the branch or fork with --net-policy live to permit mutations\"}"
+    Failure { code: -32015, message: msg, data }
+}
+
+priv fn checkpoint_meta_json(m: CheckpointMeta) -> str {
+    "{\"checkpoint_id\":${quoted(m.checkpoint_id)},\"profile\":${quoted(m.profile)},\"label\":${quoted(m.label)},\"url\":${quoted(m.url)},\"bytes\":${m.bytes},\"created_ms\":${m.created_ms}}"
+}
+
 priv fn need_profile(p: std.json.Value) -> u64 fails { Failure } { profile_param(p) ?? { fail Failure { code: -32602, message: "profile is required, as a number or \"p<number>\"" } } }
 
 priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
@@ -347,7 +398,16 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             .None
         },
         "profile.get" => {
-            let want: u64 = need_profile(params)?
+            let (want, _pname) = need_profile_ex(hub, params)?
+            if is_spec_id(want) {
+                let info: Option<(str, str, str, u64)> = hub.checkpoints.with_mutex { mut st => {
+                    if st.spec_by_id.get_view(want) is .Some(se) {
+                        .Some((se.name.clone(), se.parent_name.clone(), se.net_policy.as_str(), se.lane))
+                    } else { .None }
+                } }
+                let .Some((sname, par, pol, ln)) = info else { fail Failure { code: -32001, message: "no such speculative profile" } }
+                return .Some("{\"profile\":${quoted(sname)},\"speculative\":true,\"parent\":${quoted(par)},\"net_policy\":${quoted(pol)},\"lane\":$ln,\"live\":true}")
+            }
             let p: marrow.vault.Profile = reader.load(want) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
             let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(p.id) }
             // Counts and settings only: never cookie values, storage or proxy credentials.
@@ -361,17 +421,250 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: 
             .Some(out)
         },
         "fetch" => {
-            let profile: u64 = need_profile(params)?
+            let (profile, _pname) = need_profile_ex(hub, params)?
+            if is_spec_id(profile) {
+                let url: str = text_param(params, "url")
+                if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
+                let req_m: str = text_param(params, "method")
+                let eff_m: str = if req_m.is_empty() { "GET" } else { std.text.ascii_upper_str(req_m) }
+                let pol: Option<marrow.dom.NetPolicy> = hub.checkpoints.with_mutex { mut st => {
+                    if st.spec_by_id.get_view(profile) is .Some(se) { .Some(se.net_policy) } else { .None }
+                } }
+                let .Some(policy) = pol else { fail Failure { code: -32001, message: "no such speculative profile" } }
+                if !policy.allows(eff_m) { fail speculative_blocked_failure(policy.as_str(), eff_m, url) }
+                let lane_id: u64 = lane_for(profile, cfg.threads)
+                hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "spec_fetch", profile, params: params.clone(), cdp: false }) }
+                marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+                return .None
+            }
             queue_fetch(hub, cfg, conn, id, profile, params)?
             .None
         },
+        "checkpoint.create" => {
+            let (profile, pname) = need_profile_ex(hub, params)?
+            if !is_spec_id(profile) {
+                let live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
+                if !live { let _ = reader.load(profile) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
+            }
+            let label: str = text_param(params, "label")
+            let p_str: str = "{\"profile\":${quoted(pname)},\"label\":${quoted(label)}}"
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => params.clone() }
+            let lane_id: u64 = lane_for(profile, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.create", profile, params: p_val, cdp: false }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            .None
+        },
+        "checkpoint.list" => {
+            let filter_pid: Option<u64> = .None
+            let filter_name: str = ""
+            if params.get_view("profile").is_some() {
+                if resolve_profile_field(hub, params, "profile") is .Some((fid, fnm)) {
+                    filter_pid = .Some(fid)
+                    filter_name = fnm
+                } else {
+                    filter_name = text_param(params, "profile")
+                }
+            }
+            let out: str = hub.checkpoints.with_mutex { mut st => {
+                let rows: Vec<CheckpointMeta> = []
+                for k in st.entries.keys_view() {
+                    let .Some(e) = st.entries.get_view(k) else { continue }
+                    if filter_pid is .Some(fid) {
+                        if e.meta.profile_id != fid && e.meta.profile != filter_name { continue }
+                    } else if !filter_name.is_empty() && e.meta.profile != filter_name {
+                        continue
+                    }
+                    rows.push(CheckpointMeta {
+                        checkpoint_id: e.meta.checkpoint_id.clone(), profile_id: e.meta.profile_id,
+                        profile: e.meta.profile.clone(), label: e.meta.label.clone(),
+                        url: e.meta.url.clone(), bytes: e.meta.bytes, created_ms: e.meta.created_ms,
+                    })
+                }
+                rows.sort_by { a, b =>
+                    if a.created_ms != b.created_ms { a.created_ms.cmp(b.created_ms) } else { a.checkpoint_id.cmp(b.checkpoint_id) }
+                }
+                let json: str = "{\"checkpoints\":["
+                for i in 0..rows.len() {
+                    if i > 0 { json.push(",") }
+                    json.push(checkpoint_meta_json(rows[i]))
+                }
+                json.push("],\"count\":${rows.len()},\"total_bytes\":${st.total_bytes},\"max_checkpoints\":${st.max_checkpoints},\"max_bytes\":${st.max_bytes}}")
+                json
+            } }
+            .Some(out)
+        },
+        "checkpoint.delete" => {
+            let cid: str = text_param(params, "checkpoint_id")
+            if cid.is_empty() { fail Failure { code: -32602, message: "checkpoint_id is required" } }
+            let freed: Option<u64> = hub.checkpoints.with_mutex { mut st => st.delete(cid) }
+            let .Some(bytes) = freed else { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
+            marrow.net.Sys.trim()
+            .Some("{\"deleted\":true,\"checkpoint_id\":${quoted(cid)},\"freed_bytes\":$bytes}")
+        },
+        "checkpoint.restore" => {
+            let (profile, pname) = need_profile_ex(hub, params)?
+            let cid: str = text_param(params, "checkpoint_id")
+            if cid.is_empty() { fail Failure { code: -32602, message: "checkpoint_id is required" } }
+            let exists: bool = hub.checkpoints.with_mutex { mut st => st.entries.contains(cid) }
+            if !exists { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
+            if !is_spec_id(profile) {
+                let live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
+                if !live { let _ = reader.load(profile) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
+            }
+            let p_str: str = "{\"profile\":${quoted(pname)},\"checkpoint_id\":${quoted(cid)}}"
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => params.clone() }
+            let lane_id: u64 = lane_for(profile, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.restore", profile, params: p_val, cdp: false }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            .None
+        },
+        "checkpoint.fork" => {
+            let (src_id, src_name) = need_profile_ex(hub, params)?
+            let cid: str = text_param(params, "checkpoint_id")
+            let speculative: bool = if params.get_view("speculative") is .Some(b) { b.as_bool() ?? false } else { false }
+            let pol_raw: str = text_param(params, "net_policy")
+            let net_policy: marrow.dom.NetPolicy = if pol_raw.is_empty() {
+                if speculative { .ReadOnly } else { .Live }
+            } else {
+                marrow.dom.NetPolicy.parse(pol_raw) ?? { fail Failure { code: -32602, message: "net_policy must be readonly, offline, or live" } }
+            }
+            let into_raw: str = if number_param(params, "into") is .Some(n) { "p$n" } else { text_param(params, "into") }
+            if !cid.is_empty() {
+                let exists: bool = hub.checkpoints.with_mutex { mut st => st.entries.contains(cid) }
+                if !exists { fail Failure { code: -32001, message: "no such checkpoint: $cid" } }
+            } else if !is_spec_id(src_id) {
+                let live: bool = hub.meta.with_mutex { mut m => m.live.contains(src_id) }
+                if !live { let _ = reader.load(src_id) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
+            } else {
+                let exists: bool = hub.checkpoints.with_mutex { mut st => st.spec_by_id.contains(src_id) }
+                if !exists { fail Failure { code: -32001, message: "no such speculative profile: $src_name" } }
+            }
+            let target_id: u64 = 0
+            let target_name: str = ""
+            if speculative {
+                if !into_raw.is_empty() {
+                    if !valid_spec_name(into_raw) { fail Failure { code: -32602, message: "invalid target branch name: $into_raw" } }
+                    if into_raw == src_name { fail Failure { code: -32602, message: "speculative target cannot match source profile $src_name" } }
+                    if parse_vault_profile_str(into_raw) is .Some(vn) {
+                        let live_v: bool = hub.meta.with_mutex { mut m => m.live.contains(vn) }
+                        if live_v { fail Failure { code: -32602, message: "target $into_raw is an active vaulted profile; choose a distinct speculative branch name" } }
+                    }
+                }
+                let now_ms: i64 = marrow.net.Sys.unix_ms()
+                let is_live_fork: bool = cid.is_empty()
+                let res: Result<(u64, str), str> = hub.checkpoints.with_mutex { mut st => {
+                    if st.spec_by_id.len() >= st.max_speculative {
+                        return .Err("speculative branch limit reached (${st.max_speculative})")
+                    }
+                    let seq: u64 = st.next_spec_seq
+                    let tname: str = if into_raw.is_empty() { "spec$seq" } else { into_raw.clone() }
+                    if st.spec_by_name.contains(tname) {
+                        return .Err("speculative branch '$tname' already exists; discard it first")
+                    }
+                    st.next_spec_seq += 1
+                    let sid: u64 = SPEC_BASE + seq
+                    let lane: u64 = lane_for(sid, cfg.threads)
+                    st.spec_by_name.insert(tname.clone(), sid)
+                    st.spec_by_id.insert(sid, SpecEntry {
+                        id: sid, name: tname.clone(), parent_id: src_id, parent_name: src_name.clone(),
+                        lane, net_policy, created_ms: now_ms, pending: is_live_fork,
+                    })
+                    .Ok((sid, tname))
+                } }
+                match res {
+                    .Err(msg) => fail Failure { code: -32014, message: msg },
+                    .Ok(pair) => {
+                        target_id = pair.0
+                        target_name = pair.1
+                        hub.spec_count.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    },
+                }
+            } else {
+                if into_raw.is_empty() { fail Failure { code: -32602, message: "into target profile is required for non-speculative fork" } }
+                let tid: u64 = parse_vault_profile_str(into_raw) ?? { fail Failure { code: -32602, message: "non-speculative fork target must be a vaulted profile (e.g. p2)" } }
+                let _ = reader.load(tid) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+                target_id = tid
+                target_name = "p$tid"
+            }
+            let pol_s: str = net_policy.as_str()
+            if !cid.is_empty() {
+                let p_str: str = "{\"checkpoint_id\":${quoted(cid)},\"source\":${quoted(src_name)},\"target_name\":${quoted(target_name)},\"parent_id\":$src_id,\"speculative\":${if speculative { "true" } else { "false" }},\"net_policy\":${quoted(pol_s)}}"
+                let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+                let lane_id: u64 = lane_for(target_id, cfg.threads)
+                hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.install_from_cp", profile: target_id, params: p_val, cdp: false }) }
+                marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            } else {
+                let p_str: str = "{\"target_id\":$target_id,\"target_name\":${quoted(target_name)},\"source\":${quoted(src_name)},\"speculative\":${if speculative { "true" } else { "false" }},\"net_policy\":${quoted(pol_s)}}"
+                let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+                let lane_id: u64 = lane_for(src_id, cfg.threads)
+                hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.fork_live", profile: src_id, params: p_val, cdp: false }) }
+                marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            }
+            .None
+        },
+        "checkpoint.promote" => {
+            let (spec_id, spec_name) = need_profile_ex(hub, params)?
+            if !is_spec_id(spec_id) { fail Failure { code: -32602, message: "$spec_name is not a speculative profile" } }
+            let default_parent: Option<u64> = hub.checkpoints.with_mutex { mut st => {
+                if st.spec_by_id.get_view(spec_id) is .Some(se) { .Some(se.parent_id) } else { .None }
+            } }
+            let .Some(def_par) = default_parent else { fail Failure { code: -32001, message: "no such speculative profile: $spec_name" } }
+            let parent_id: u64 = def_par
+            if params.get_view("into").is_some() {
+                let into_raw: str = if number_param(params, "into") is .Some(n) { "p$n" } else { text_param(params, "into") }
+                parent_id = parse_vault_profile_str(into_raw) ?? { fail Failure { code: -32602, message: "promote --into must name a vaulted profile (e.g. p1)" } }
+            }
+            if parent_id == 0 || is_spec_id(parent_id) {
+                fail Failure { code: -32602, message: "promote target must be a vaulted profile (pass --into pN)" }
+            }
+            let _ = reader.load(parent_id) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+            let p_str: str = "{\"parent_id\":$parent_id,\"source\":${quoted(spec_name)}}"
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+            let lane_id: u64 = lane_for(spec_id, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.promote_src", profile: spec_id, params: p_val, cdp: false }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            .None
+        },
+        "checkpoint.discard" => {
+            let (spec_id, spec_name) = need_profile_ex(hub, params)?
+            if !is_spec_id(spec_id) { fail Failure { code: -32602, message: "$spec_name is not a speculative profile" } }
+            let exists: bool = hub.checkpoints.with_mutex { mut st => st.spec_by_id.contains(spec_id) }
+            if !exists { fail Failure { code: -32001, message: "no such speculative profile: $spec_name" } }
+            let p_str: str = "{\"name\":${quoted(spec_name)}}"
+            let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+            let lane_id: u64 = lane_for(spec_id, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "checkpoint.discard", profile: spec_id, params: p_val, cdp: false }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            .None
+        },
         "open" | "snapshot" | "act" | "eval" | "wait" | "console" | "html" | "screenshot" | "evict" => {
-            let profile: u64 = need_profile(params)?
+            let (profile, _pname) = need_profile_ex(hub, params)?
             if method == "open" && text_param(params, "tier") == "1" {
+                if is_spec_id(profile) {
+                    let url: str = text_param(params, "url")
+                    if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
+                    let pol: Option<marrow.dom.NetPolicy> = hub.checkpoints.with_mutex { mut st => {
+                        if st.spec_by_id.get_view(profile) is .Some(se) { .Some(se.net_policy) } else { .None }
+                    } }
+                    let .Some(policy) = pol else { fail Failure { code: -32001, message: "no such speculative profile" } }
+                    if !policy.allows("GET") { fail speculative_blocked_failure(policy.as_str(), "GET", url) }
+                    let lane_id: u64 = lane_for(profile, cfg.threads)
+                    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: "spec_fetch", profile, params: params.clone(), cdp: false }) }
+                    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+                    return .None
+                }
                 queue_fetch(hub, cfg, conn, id, profile, params)?
                 return .None
             }
-            if method == "evict" {
+            if method == "evict" && !is_spec_id(profile) {
                 let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
                 if !is_live { return .Some("{\"evicted\":false}") }
             }
