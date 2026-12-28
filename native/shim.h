@@ -197,6 +197,7 @@ int32_t  mw_wasm_mod_type_sig(uint64_t mod, uint32_t type_idx, uint8_t *types_ou
 int32_t  mw_wasm_types_match(uint64_t mod_a, uint32_t func_a, uint64_t mod_b, uint32_t type_b);
 
 uint64_t mw_wasm_global_new(uint8_t valtype, uint8_t is_mut, uint64_t init_bits);
+uint64_t mw_wasm_global_clone(uint64_t g);
 void     mw_wasm_global_retain(uint64_t g);
 void     mw_wasm_global_release(uint64_t g);
 uint64_t mw_wasm_global_get(uint64_t g);

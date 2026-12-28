@@ -180,6 +180,9 @@ pub struct Tab {
     priv frame_flights: Vec<FrameFlight>
     priv frame_refs: Option<Map<u64, u32>>
     priv by_ref_frame: Vec<u32>
+    /// Live cooperative Web Workers and in-flight worker requests (empty when unused -> zero idle overhead).
+    pub workers: Vec<WorkerSlot>
+    priv worker_flights: Vec<WorkerFlight>
     /// Optional declarative session policy & dry-run interception (boxed in 0-len Vec; 0 heap when unused).
     pub guard: Vec<TabGuard> = []
     /// True when the most recent `act type` targeted a `<input type="password">` element (for trace scrubbing).
@@ -247,6 +250,7 @@ pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { mar
         net_policy: .Live, speculative: false, parent_profile: 0, blocked_requests: 0, blocked_fetches: [],
         ws_list: [], sse_list: [], stream_rbuf: [],
         frames: [], frame_flights: [], frame_refs: .None, by_ref_frame: [],
+        workers: [], worker_flights: [],
     }
     t.vm.page.jar = profile.jar.clone()
     t.vm.page.local = profile.local_storage.clone()
@@ -576,6 +580,7 @@ pub fn Tab.save_into(t: Tab, mut p: marrow.vault.Profile) {
 pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     t.close_streams()
     t.close_frames()
+    t.close_workers()
     t.vm.close_wasm()
     t.client.close()
 }
@@ -586,10 +591,13 @@ pub fn Tab.cancel_inflight(mut t: Tab) needs { marrow.net.Sys } {
     t.flights.clear()
     for ff in t.frame_flights { t.client.cancel(ff.net_id) }
     t.frame_flights.clear()
+    for wf in t.worker_flights { t.client.cancel(wf.net_id) }
+    t.worker_flights.clear()
     t.pending_mod_scripts.clear()
     t.vm.page.calls.clear()
     t.vm.page.scripts.clear()
     t.vm.page.frame_cmds.clear()
+    t.vm.page.worker_cmds.clear()
     t.vm.pending_imports.clear()
     t.vm.page.nav = .None
     t.vm.fuel = 0
@@ -800,7 +808,7 @@ priv fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host } {
     }
 }
 
-priv fn Tab.failed(mut t: Tab, e: marrow.js.Throw) {
+pub fn Tab.failed(mut t: Tab, e: marrow.js.Throw) {
     if e.fatal {
         t.halted = true
         let why: str = t.vm.fatal.clone()
@@ -813,7 +821,7 @@ priv fn Tab.failed(mut t: Tab, e: marrow.js.Throw) {
     }
 }
 
-priv fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
+pub fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
     t.vm.drain() catch { e => {
         t.failed(e)
         return
@@ -962,6 +970,7 @@ pub fn Tab.commit_with_type(mut t: Tab, url: str, referrer: str, status: u32, so
     t.flights.clear()
     t.close_streams()
     t.close_frames()
+    t.close_workers()
     t.pending_mod_scripts.clear()
     t.blocked_fetches.clear()
     t.refs = Map.new()
@@ -1036,6 +1045,10 @@ pub fn Tab.commit_with_type(mut t: Tab, url: str, referrer: str, status: u32, so
         t.finish_deferred_iframes()
         t.land_frame_flights()
         let _ = t.pump_frames()
+    }
+    if !t.workers.is_empty() || !t.worker_flights.is_empty() || !t.vm.page.worker_cmds.is_empty() {
+        t.land_worker_flights()
+        let _ = t.pump_workers()
     }
     if t.vm.page.nav.is_some() { return }
     if t.cdp_active {
@@ -1338,10 +1351,14 @@ priv fn Tab.pump_modules(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         let cur_id: u32 = t.vm.pending_imports[i].mod_id
         if cur_id == marrow.js.NONE {
             let url: str = t.vm.pending_imports[i].url.clone()
-            let mod_id: u32 = t.fetch_module_url(url, false)
+            let fid: u32 = t.vm.pending_imports[i].frame_id
+            let fw_obj: u32 = t.vm.pending_imports[i].global_obj
+            let mod_id: u32 = if fid > 0 { t.fetch_frame_module_url(fid, url, false, fw_obj) } else { t.fetch_module_url(url, false) }
             t.vm.pending_imports[i].mod_id = mod_id
         } else {
-            t.fetch_module_deps(cur_id, false)
+            let fid: u32 = t.vm.pending_imports[i].frame_id
+            let fw_obj: u32 = t.vm.pending_imports[i].global_obj
+            if fid > 0 { t.fetch_frame_module_deps(fid, cur_id, false, fw_obj) } else { t.fetch_module_deps(cur_id, false) }
         }
     }
     if !t.vm.pending_imports.is_empty() {
@@ -1641,7 +1658,7 @@ priv fn listed(value: str, name: str) -> bool {
 /// Handles every finished request. Script bodies go to `bodies`; fetches go to the page.
 priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
     for id in t.client.ready() {
-        if t.is_frame_flight(id) { continue }
+        if t.is_frame_flight(id) || t.is_worker_flight(id) { continue }
         let .Some(i) = t.flights.find_index({ f => f.id == id }) else {
             t.client.cancel(id)
             continue
@@ -2040,6 +2057,10 @@ pub fn Tab.drain_live_streams(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
         t.land_frame_flights()
         let _ = t.pump_frames()
     }
+    if !t.workers.is_empty() || !t.worker_flights.is_empty() || !t.vm.page.worker_cmds.is_empty() {
+        t.land_worker_flights()
+        let _ = t.pump_workers()
+    }
     if t.ws_list.is_empty() && t.sse_list.is_empty() && t.vm.page.ws_cmds.is_empty() && t.vm.page.sse_cmds.is_empty() { return }
     t.drain_stream_cmds()
     let fds: Vec<i32> = []
@@ -2096,29 +2117,34 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         t.deliver_stream_events()
         t.land_frame_flights()
         if t.pump_frames() { continue }
+        t.land_worker_flights()
+        if t.pump_workers() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
             let (fb, _fn) = t.frame_work_status(now)
-            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb { return }
+            let (wb, _wn) = t.worker_work_status(now)
+            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb { return }
             continue
         }
         let (f_busy, f_next) = t.frame_work_status(now)
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() { quiet_since = now }
+        let (w_busy, w_next) = t.worker_work_status(now)
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() { quiet_since = now }
         if now - began > t.limits.load_ms { return }
-        let next: i64 = f_next
+        let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - quiet_since <= t.limits.settle_ms)
         // Nothing in flight, and any timer is far off (or we have waited long enough): done.
-        if !stream_busy && !f_busy && t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
-        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() { continue }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && !stream_busy && next <= 500 {
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() { continue }
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
             continue
         }
         t.pump_all(std.num.clamp(next, 1, 250))
         t.land(mut bodies)
         t.land_frame_flights()
+        t.land_worker_flights()
         for k in bodies.keys_view().to_vec() {
             t.run_script(k, bodies)
             let _ = bodies.remove(k)
@@ -2126,6 +2152,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         t.pump_modules()
         t.deliver_stream_events()
         let _ = t.pump_frames()
+        let _ = t.pump_workers()
     }
 }
 
@@ -2153,15 +2180,37 @@ priv fn Tab.inserted(mut t: Tab, id: u32) needs { marrow.js.Host, marrow.net.Sys
                 let fid: u32 = t.frames[i].frame_id
                 let furl: str = t.frames[i].url.clone()
                 let forig: str = t.frames[i].origin.clone()
+                let fw_obj: u32 = t.frames[i].frame_win_obj
                 let si: u64 = (di - 1).to_u64()
                 if si >= t.vm.page.sub_doms.len() { return }
                 let kind: str = marrow.vault.ascii_lower(t.vm.page.sub_doms[si].attr(li, "type") ?? "").trim().clone()
+                let base: str = frame_base_url(t.vm.page.sub_doms[si], furl, t.base_url())
+                if kind == "importmap" {
+                    if (t.vm.page.sub_doms[si].attr(li, "src") ?? "").is_empty() {
+                        let text: str = t.vm.page.sub_doms[si].text_of(li)
+                        let imap: marrow.js.ImportMap = match std.mem.replace(mut t.frames[i].import_map, .None) {
+                            .Some(m) => m,
+                            .None => marrow.js.ImportMap.empty(),
+                        }
+                        if imap.parse_and_merge(text, base) is .Err(msg) { t.vm.log.push(msg) }
+                        t.frames[i].import_map = .Some(imap)
+                    }
+                    return
+                }
+                if kind == "module" {
+                    let mod_id: u32 = t.start_frame_module_element(fid, di, li, base, fw_obj)
+                    if t.vm.module_graph_ready(mod_id) == 0 {
+                        if t.frame_index(fid) is .Some(i2) { t.frames[i2].pending_mod_scripts.push((li, mod_id)) }
+                    } else {
+                        t.run_frame_module_script(di, li, mod_id)
+                    }
+                    return
+                }
                 if !is_script_type(kind) || t.vm.page.sub_doms[si].has_attr(li, "nomodule") { return }
                 let ssrc: str = t.vm.page.sub_doms[si].attr(li, "src") ?? ""
                 if ssrc.is_empty() {
                     t.run_dynamic_same_script(fid, li)
                 } else {
-                    let base: str = frame_base_url(t.vm.page.sub_doms[si], furl, t.base_url())
                     let _ = t.request_frame_script(fid, li, base, ssrc, FF_SAME_SCRIPT, forig)
                 }
                 return
@@ -2215,7 +2264,7 @@ pub fn Tab.target_in(mut t: Tab, name: str) -> (u32, u32) fails { TabError } {
             return (0, id)
         }
         let .Some(idx) = t.frame_index(fid) else { fail .StaleRef(name.clone()) }
-        if !t.vm.page.dom.connected(t.frames[idx].owner_node) { fail .StaleRef(name.clone()) }
+        if !t.frame_owner_connected(t.frames[idx].owner_node) { fail .StaleRef(name.clone()) }
         if t.frames[idx].same_origin {
             let sd: u32 = t.frames[idx].sub_doc
             if sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id) { fail .StaleRef(name.clone()) }
@@ -2245,7 +2294,7 @@ pub fn Tab.was_detached_ref(t: Tab, name: str) -> bool {
     let fid: u32 = if n - 1 < t.by_ref_frame.len() { t.by_ref_frame[n - 1] } else { 0 }
     if fid == 0 { return !t.vm.page.dom.connected(id) }
     let .Some(idx) = t.frame_index(fid) else { return true }
-    if !t.vm.page.dom.connected(t.frames[idx].owner_node) { return true }
+    if !t.frame_owner_connected(t.frames[idx].owner_node) { return true }
     if t.frames[idx].same_origin {
         let sd: u32 = t.frames[idx].sub_doc
         return sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id)
@@ -2283,6 +2332,7 @@ pub fn Tab.act(mut t: Tab, action: str, name: str, value: str) needs { marrow.js
         return
     }
     if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
+    if t.vm.page.dom.is_inert(id) { fail .NotInteractable("$name is inert") }
     if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
     t.wake()
     let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
@@ -2532,6 +2582,7 @@ pub fn Tab.start_act(mut t: Tab, action: str, name: str, value: str) -> AsyncRun
         return r
     }
     if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
+    if t.vm.page.dom.is_inert(id) { fail .NotInteractable("$name is inert") }
     if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
     t.wake()
     let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
@@ -2618,6 +2669,7 @@ priv fn Tab.commit_async_with_type(mut t: Tab, url: str, referrer: str, status: 
     t.flights.clear()
     t.close_streams()
     t.close_frames()
+    t.close_workers()
     t.pending_mod_scripts.clear()
     t.blocked_fetches.clear()
     t.refs = Map.new()
@@ -2787,6 +2839,10 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             t.land_frame_flights()
             let _ = t.pump_frames()
         }
+        if !t.workers.is_empty() || !t.worker_flights.is_empty() || !t.vm.page.worker_cmds.is_empty() {
+            t.land_worker_flights()
+            let _ = t.pump_workers()
+        }
         if t.cdp_active {
             let ts1: str = cdp_ts()
             t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts1}")
@@ -2842,6 +2898,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         // r.stage == 3: settle
         t.land(mut r.bodies)
         t.land_frame_flights()
+        t.land_worker_flights()
         for k in r.bodies.keys_view().to_vec() {
             t.run_script(k, r.bodies)
             let _ = r.bodies.remove(k)
@@ -2863,31 +2920,34 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         t.drain_stream_cmds()
         t.deliver_stream_events()
         if t.pump_frames() { continue }
+        if t.pump_workers() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
             let (fb, _fn) = t.frame_work_status(now)
-            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb {
+            let (wb, _wn) = t.worker_work_status(now)
+            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb {
                 r.stage = 0
                 continue
             }
             continue
         }
         let (f_busy, f_next) = t.frame_work_status(now)
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() { r.quiet_since = now }
+        let (w_busy, w_next) = t.worker_work_status(now)
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() { r.quiet_since = now }
         if now - r.began > t.limits.load_ms {
             r.stage = 0
             continue
         }
-        let next: i64 = f_next
+        let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
-        if !stream_busy && !f_busy && t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
             r.stage = 0
             continue
         }
-        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() { continue }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && !stream_busy && next <= 500 {
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() { continue }
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
             continue
         }
@@ -2974,7 +3034,7 @@ priv fn Tab.has_visible_match(t: Tab, sel: Selector) -> bool {
         n = d.following(n, 0)
     }
     for fr in t.frames {
-        if !fr.loaded || !d.connected(fr.owner_node) || !d.visible(fr.owner_node) { continue }
+        if !fr.loaded || !t.frame_owner_visible(fr.owner_node) { continue }
         if fr.same_origin && fr.sub_doc > 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
             let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
             let m: u32 = sd.following(0, 0)
@@ -3046,7 +3106,7 @@ pub fn Tab.visible_text(t: Tab) -> str {
     let out: str = ""
     collect_visible_text(d, root, mut out, 0, false)
     for fr in t.frames {
-        if !fr.loaded || !d.connected(fr.owner_node) || !d.visible(fr.owner_node) { continue }
+        if !fr.loaded || !t.frame_owner_visible(fr.owner_node) { continue }
         if fr.same_origin && fr.sub_doc > 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
             let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
             let sb: u32 = sd.find_body()
@@ -3079,11 +3139,12 @@ priv fn Tab.wait_matches(t: Tab, w: WaitRun, now: i64) -> bool {
     }
     if w.idle {
         let (f_busy, f_next) = t.frame_work_status(now)
-        if w.nav_run.stage != 0 || t.vm.page.nav.is_some() || !t.flights.is_empty() || !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() || t.has_active_stream_work() || f_busy {
+        let (w_busy, w_next) = t.worker_work_status(now)
+        if w.nav_run.stage != 0 || t.vm.page.nav.is_some() || !t.flights.is_empty() || !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() || t.has_active_stream_work() || f_busy || w_busy {
             return false
         }
         if !t.halted {
-            let next: i64 = f_next
+            let next: i64 = std.num.min(f_next, w_next)
             for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
             if next <= 500 && now - w.quiet_since <= t.limits.settle_ms { return false }
         }
@@ -3117,6 +3178,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
         }
         t.land(mut w.bodies)
         t.land_frame_flights()
+        t.land_worker_flights()
         for k in w.bodies.keys_view().to_vec() {
             t.run_script(k, w.bodies)
             let _ = w.bodies.remove(k)
@@ -3134,6 +3196,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
         t.drain_stream_cmds()
         t.deliver_stream_events()
         if t.pump_frames() { continue }
+        if t.pump_workers() { continue }
         if std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
             if w.nav_run.nav_hops > 0 {
                 w.nav_run.nav_hops -= 1
@@ -3143,7 +3206,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
             }
         }
         let now: i64 = marrow.net.Sys.det_now_ms()
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() { w.quiet_since = now }
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() { w.quiet_since = now }
         if t.wait_matches(w, now) {
             w.ok = true
             w.matched = w.matched_label()
@@ -3160,21 +3223,22 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
                 continue
             }
         }
-        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.vm.page.nav.is_some() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() {
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.vm.page.nav.is_some() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() {
             continue
         }
-        if t.halted && t.flights.is_empty() && t.frame_flights.is_empty() && !t.has_open_streams() {
+        if t.halted && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && !t.has_open_streams() {
             w.ok = false
             w.reason = "scripts stopped"
             return .None
         }
         let left: i64 = std.num.max(w.until - now, 1)
         let (_fb, f_next) = t.frame_work_status(now)
-        let next: i64 = std.num.min(left, std.num.max(f_next, 1))
+        let (_wb, w_next) = t.worker_work_status(now)
+        let next: i64 = std.num.min(left, std.num.max(std.num.min(f_next, w_next), 1))
         if !t.halted {
             for x in t.vm.page.timers { next = std.num.min(next, std.num.max(x.1 - now, 1)) }
         }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && !t.has_open_streams() {
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && !t.has_open_streams() {
             marrow.net.Sys.det_advance(now + next)
             continue
         }

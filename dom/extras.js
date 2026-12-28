@@ -1,5 +1,5 @@
 // Lazy DOM/Web Platform extras, compiled once per page only when first accessed.
-(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0, Event, EventTarget, MessageEvent, ArrayBuffer, handlers, ShadowRoot, Document, makeNode, nodes, EVENTS, report, invoke, setTimeout, setInterval, clearTimeout, clearInterval, incShadow, getView, clear, sub, toIndex, isBufSrc, HTMLFormElement, listOf, start, calls, Headers, Request, ProgressEvent, setHasObs, multipart) {
+(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0, Event, EventTarget, MessageEvent, ArrayBuffer, handlers, ShadowRoot, Document, makeNode, nodes, EVENTS, report, invoke, setTimeout, setInterval, clearTimeout, clearInterval, incShadow, getView, clear, sub, toIndex, isBufSrc, HTMLFormElement, listOf, start, calls, Headers, Request, ProgressEvent, setHasObs, multipart, readBlobUrl, snapshotBlobs) {
 'use strict';
 const { DataView, TextEncoder, TextDecoder, Blob, File, FormData, FormDataEvent } = W;
 
@@ -440,6 +440,15 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
   const edit = (fn, data, it) => { if (e.disabled || e.readOnly) return; if (e.isContentEditable && !('value' in e)) e.textContent = fn(e.textContent); else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, fn(e.value)); } else return; fire(e, new W.InputEvent('input', { bubbles: true, data, inputType: it, composed: true })); };
   if (kind === 'keyDown' || kind === 'rawKeyDown') {
     if (!fire(e, new W.KeyboardEvent('keydown', o))) return;
+    if (key === 'Escape') {
+      const openPops = $.topLayer(4, 0);
+      for (let i = openPops.length - 1; i >= 0; i--) {
+        const pop = wrap(openPops[i]);
+        if (pop && pop.popover === 'auto') { popoverHide(pop); return; }
+      }
+      const mid = $.topLayer(5, 0);
+      if (mid >= 0) { const md = wrap(mid); if (md) dialogRequestClose(md, undefined, false); return; }
+    }
     if (key === 'Backspace') edit(v => v.slice(0, -1), null, 'deleteContentBackward');
     else if (key === 'Enter') { if (e.localName === 'textarea') edit(v => v + '\n', '\n', 'insertLineBreak'); else if (e.localName === 'input' && e.form) e.form.requestSubmit(); else if (e.localName === 'button' || e.localName === 'a') e.click(); }
     else if (text && kind === 'keyDown') { fire(e, new W.KeyboardEvent('keypress', o)); edit(v => v + text, text, 'insertText'); }
@@ -745,27 +754,33 @@ const fireShadow = (t, ev) => {
   }
   const hasRel = 'relatedTarget' in ev && ev.relatedTarget instanceof Node;
   const origRel = hasRel ? ev.relatedTarget : null;
+  const prevEv = W.event;
+  W.event = ev;
   ev._path = path; ev._stop = 0;
-  for (let i = path.length - 1; i > 0 && !ev._stop; i--) {
-    const cur = path[i], rt = retarget(t, cur);
-    ev.target = rt; if (hasRel) ev.relatedTarget = retarget(origRel, cur);
-    ev.eventPhase = rt === cur ? 2 : 1;
-    invoke(cur, ev, 1);
+  try {
+    for (let i = path.length - 1; i > 0 && !ev._stop; i--) {
+      const cur = path[i], rt = retarget(t, cur);
+      ev.target = rt; if (hasRel) ev.relatedTarget = retarget(origRel, cur);
+      ev.eventPhase = rt === cur ? 2 : 1;
+      invoke(cur, ev, 1);
+    }
+    if (!ev._stop) {
+      ev.target = t; if (hasRel) ev.relatedTarget = origRel ? retarget(origRel, t) : ev.relatedTarget;
+      ev.eventPhase = 2;
+      invoke(t, ev, 2);
+    }
+    for (let i = 1; i < path.length && !ev._stop; i++) {
+      const cur = path[i], rt = retarget(t, cur);
+      const atT = rt === cur;
+      if (!ev.bubbles && !atT) continue;
+      ev.target = rt; if (hasRel) ev.relatedTarget = retarget(origRel, cur);
+      ev.eventPhase = atT ? 2 : 3;
+      invoke(cur, ev, 3);
+    }
+  } finally {
+    ev.eventPhase = 0; ev.currentTarget = null; ev._path = [];
+    W.event = prevEv;
   }
-  if (!ev._stop) {
-    ev.target = t; if (hasRel) ev.relatedTarget = origRel ? retarget(origRel, t) : ev.relatedTarget;
-    ev.eventPhase = 2;
-    invoke(t, ev, 2);
-  }
-  for (let i = 1; i < path.length && !ev._stop; i++) {
-    const cur = path[i], rt = retarget(t, cur);
-    const atT = rt === cur;
-    if (!ev.bubbles && !atT) continue;
-    ev.target = rt; if (hasRel) ev.relatedTarget = retarget(origRel, cur);
-    ev.eventPhase = atT ? 2 : 3;
-    invoke(cur, ev, 3);
-  }
-  ev.eventPhase = 0; ev.currentTarget = null; ev._path = [];
   if (t instanceof Node && t.getRootNode() instanceof ShadowRoot) ev.target = retarget(t, document);
   else ev.target = t;
   if (hasRel) ev.relatedTarget = origRel;
@@ -790,6 +805,7 @@ const checkTargetOrigin = o => {
   if (to !== '*' && to !== '/') { try { new URL(to); } catch { throw new DOMException(`Failed to execute 'postMessage': Invalid target origin '${to}' in a call to 'postMessage'.`, 'SyntaxError'); } }
   return to;
 };
+const TA_CTORS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', null, 'BigInt64Array', 'BigUint64Array'];
 const pmWrap = (v, seen) => {
   if (v === undefined) return { __pm: 'u' };
   if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
@@ -798,10 +814,22 @@ const pmWrap = (v, seen) => {
   if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException('Value could not be cloned.', 'DataCloneError');
   if (v instanceof Date) return { __pm: 'd', v: v.getTime() };
   if (v instanceof RegExp) return { __pm: 're', s: v.source, f: v.flags };
+  if (v instanceof Error) return { __pm: 'err', n: String(v.name || 'Error'), m: String(v.message || '') };
+  if (v instanceof Blob) {
+    if (v._ab) return { __pm: 'blob', t: v.type || '', b: Array.from(new W.Uint8Array(v._ab)) };
+    return { __pm: 'blob', t: v.type || '', s: String(v._t || '') };
+  }
   if ($.abIs(v)) return { __pm: 'ab', v: Array.from(new W.Uint8Array(v)) };
-  if ($.taKind(v) === 1) return { __pm: 'u8', v: Array.from(v) };
+  const tk = $.taKind(v);
+  if (tk >= 0) {
+    const ab = $.taBuf(v), off = $.taOff(v), blen = tk === 9 ? $.taLen(v) : v.byteLength;
+    const raw = Array.from(new W.Uint8Array(ab, off, blen));
+    return { __pm: 'ta', k: tk, v: raw };
+  }
   if (seen.has(v)) throw new DOMException('Cyclic value could not be cloned.', 'DataCloneError');
   seen.add(v);
+  if (v instanceof Map) { const e = []; for (const [mk, mv] of v) e.push([pmWrap(mk, seen), pmWrap(mv, seen)]); seen.delete(v); return { __pm: 'map', e }; }
+  if (v instanceof Set) { const e = []; for (const sv of v) e.push(pmWrap(sv, seen)); seen.delete(v); return { __pm: 'set', e }; }
   if (Array.isArray(v)) { const out = v.map(x => pmWrap(x, seen)); seen.delete(v); return out; }
   const obj = {};
   for (const k of Object.keys(v)) obj[k] = pmWrap(v[k], seen);
@@ -820,8 +848,18 @@ const pmUnwrap = v => {
     if (v.__pm === 'bi') return BigInt(v.v);
     if (v.__pm === 'd') return new Date(v.v);
     if (v.__pm === 're') return new RegExp(v.s, v.f);
+    if (v.__pm === 'err') { const C = W[v.n] && W[v.n].prototype instanceof Error ? W[v.n] : Error; const e = new C(v.m); e.name = v.n; return e; }
+    if (v.__pm === 'blob') return 'b' in v ? new Blob([new W.Uint8Array(v.b)], { type: v.t }) : new Blob([v.s], { type: v.t });
     if (v.__pm === 'ab') return new W.Uint8Array(v.v).buffer;
     if (v.__pm === 'u8') return new W.Uint8Array(v.v);
+    if (v.__pm === 'ta') {
+      const ab = new W.Uint8Array(v.v).buffer;
+      if (v.k === 9) return new DataView(ab);
+      const C = TA_CTORS[v.k] && W[TA_CTORS[v.k]];
+      return C ? new C(ab) : new W.Uint8Array(ab);
+    }
+    if (v.__pm === 'map') { const m = new Map(); for (const [mk, mv] of v.e) m.set(pmUnwrap(mk), pmUnwrap(mv)); return m; }
+    if (v.__pm === 'set') { const s = new Set(); for (const sv of v.e) s.add(pmUnwrap(sv)); return s; }
   }
   const obj = {};
   for (const k of Object.keys(v)) obj[k] = pmUnwrap(v[k]);
@@ -881,8 +919,11 @@ const getCrossProxy = (fid, isParent) => {
   return p;
 };
 class FrameWindow extends EventTarget {
-  get window() { return this; } get self() { return this; } get frames() { return this; }
-  get parent() { return W; } get top() { return W; } get length() { return 0; }
+  get window() { return this; } get self() { return this; }
+  get frames() { return this._fp || (this._fp = makeFramesProxyFor(this, this._fid)); }
+  get parent() { const pd = this._el ? (this._el[ID] >>> 22) : 0; return pd > 0 ? subWin(pd) : W; }
+  get top() { return W; }
+  get length() { return $.frame(10, this._fid); }
   get closed() { return !this._el || !this._el.isConnected; }
   get frameElement() { return this._el; }
   get document() { return this._doc; }
@@ -937,7 +978,15 @@ const ensureSameOriginFrame = (el, fid, subDocIdx) => {
   let fw = frameWins.get(fid);
   if (!fw || fw._doc !== doc) {
     fw = new FrameWindow();
-    def(fw, { _fid: fid, _sd: subDocIdx, _el: el, _doc: doc, _loc: makeFrameLocation(fid, doc) });
+    def(fw, {
+      _fid: fid, _sd: subDocIdx, _el: el, _doc: doc, _loc: makeFrameLocation(fid, doc), _fp: null,
+      fetch: (i, o) => FrameWindow.prototype.fetch.call(fw, i, o),
+      postMessage: (d, o) => FrameWindow.prototype.postMessage.call(fw, d, o),
+      setTimeout: (f, ms, ...a) => FrameWindow.prototype.setTimeout.call(fw, f, ms, ...a),
+      setInterval: (f, ms, ...a) => FrameWindow.prototype.setInterval.call(fw, f, ms, ...a),
+      clearTimeout: id => clearTimeout(id),
+      clearInterval: id => clearInterval(id),
+    });
     frameWins.set(fid, fw);
   } else {
     def(fw, { _el: el, _sd: subDocIdx });
@@ -946,44 +995,41 @@ const ensureSameOriginFrame = (el, fid, subDocIdx) => {
   return fw;
 };
 const frameWinFromEntry = (fid, ownerId, sameOrigin, subDocIdx) => sameOrigin && subDocIdx > 0 ? ensureSameOriginFrame(wrap(ownerId), fid, subDocIdx) : getCrossProxy(fid, false);
-const getFramesProxy = () => {
-  if (framesProxy) return framesProxy;
-  framesProxy = new Proxy(W, {
-    get(t, k) {
-      if (k === 'length') return $.frame(10);
-      if (typeof k === 'string') {
-        if (/^\d+$/.test(k)) {
-          if ($.frame(1) !== 0) return undefined;
-          const list = $.frame(9), idx = +k * 7;
-          return idx >= list.length ? undefined : frameWinFromEntry(list[idx], list[idx + 1], list[idx + 2], list[idx + 3]);
-        }
-        if (!(k in t) && $.frame(1) === 0) {
-          const list = $.frame(9);
-          for (let i = 0; i < list.length; i += 7) if (list[i + 4] === k) return frameWinFromEntry(list[i], list[i + 1], list[i + 2], list[i + 3]);
-        }
+const makeFramesProxyFor = (targetWin, parentFid) => new Proxy(targetWin, {
+  get(t, k) {
+    if (k === 'length') return $.frame(10, parentFid);
+    if (typeof k === 'string') {
+      if (/^\d+$/.test(k)) {
+        if ($.frame(1) !== 0) return undefined;
+        const list = $.frame(9, parentFid), idx = +k * 7;
+        return idx >= list.length ? undefined : frameWinFromEntry(list[idx], list[idx + 1], list[idx + 2], list[idx + 3]);
       }
-      return Reflect.get(t, k, t);
-    },
-    has(t, k) {
-      if (typeof k === 'string' && $.frame(1) === 0) {
-        const list = $.frame(9);
-        if (/^\d+$/.test(k) && +k * 7 < list.length) return true;
-        for (let i = 0; i < list.length; i += 7) if (list[i + 4] === k) return true;
+      if (!(k in t) && $.frame(1) === 0) {
+        const list = $.frame(9, parentFid);
+        for (let i = 0; i < list.length; i += 7) if (list[i + 4] === k) return frameWinFromEntry(list[i], list[i + 1], list[i + 2], list[i + 3]);
       }
-      return k in t;
     }
-  });
-  return framesProxy;
-};
+    return Reflect.get(t, k, t);
+  },
+  has(t, k) {
+    if (typeof k === 'string' && $.frame(1) === 0) {
+      const list = $.frame(9, parentFid);
+      if (/^\d+$/.test(k) && +k * 7 < list.length) return true;
+      for (let i = 0; i < list.length; i += 7) if (list[i + 4] === k) return true;
+    }
+    return k in t;
+  }
+});
+const getFramesProxy = () => framesProxy || (framesProxy = makeFramesProxyFor(W, 0));
 const iframeWin = el => {
-  if (!el.isConnected || (el[ID] >>> 22) !== 0) return null;
+  if (!el.isConnected) return null;
   let info = $.frame(8, el[ID]);
   if (!info) { $.frame(5, el[ID]); info = $.frame(8, el[ID]); }
   if (!info) return null;
   return info[1] && info[2] > 0 ? ensureSameOriginFrame(el, info[0], info[2]) : getCrossProxy(info[0], false);
 };
 const iframeDoc = el => {
-  if (!el.isConnected || (el[ID] >>> 22) !== 0) return null;
+  if (!el.isConnected) return null;
   let info = $.frame(8, el[ID]);
   if (!info) { $.frame(5, el[ID]); info = $.frame(8, el[ID]); }
   if (!info) return null;
@@ -1014,7 +1060,7 @@ const postMessageW = (d, o) => {
   if (!pmAllows(to, sOrig, rOrig)) return;
   setTimeout(() => fire(W, new MessageEvent('message', { data, origin: sOrig, source: sender })), 0);
 };
-const initSameOriginFrame = (ownerId, fid, subDocIdx) => { ensureSameOriginFrame(wrap(ownerId), fid, subDocIdx); };
+const initSameOriginFrame = (ownerId, fid, subDocIdx) => ensureSameOriginFrame(wrap(ownerId), fid, subDocIdx);
 const runFrameScript = (fid, packedScriptId, source, url, external) => {
   const fw = frameWins && frameWins.get(fid);
   if (!fw) return;
@@ -1070,14 +1116,171 @@ const initChildFrame = opaque => {
     Object.defineProperty(Document.prototype, 'cookie', { get: dc, set: dc, configurable: true });
   }
 };
+// ---- Lazy Cooperative Web Workers & BroadcastChannel ----
+const workerMap = new Map();
+let nextWorkerId = 1;
+class Worker extends EventTarget {
+  constructor(scriptURL, opts = {}) {
+    if (arguments.length === 0) throw new TypeError("Failed to construct 'Worker': 1 argument required");
+    super();
+    const type = opts && opts.type !== undefined ? String(opts.type) : 'classic';
+    if (type !== 'classic' && type !== 'module') throw new TypeError(`Failed to construct 'Worker': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+    const name = opts && opts.name !== undefined ? String(opts.name) : '';
+    let u;
+    try { u = new URL(String(scriptURL), document.baseURI); } catch { throw new DOMException(`Failed to construct 'Worker': Invalid URL '${scriptURL}'.`, 'SyntaxError'); }
+    const isBlob = u.protocol === 'blob:';
+    if (!isBlob && u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${$.frame(4)}'.`, 'SecurityError');
+    const orig = $.frame(4);
+    if (u.origin !== orig || orig === 'null') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
+    const inlineSrc = isBlob ? readBlobUrl(u.href) : null;
+    if (isBlob && inlineSrc === null) throw new DOMException(`Failed to construct 'Worker': Unknown blob URL '${u.href}'.`, 'NetworkError');
+    const id = nextWorkerId++;
+    def(this, { _id: id, _term: false });
+    workerMap.set(id, this);
+    const ok = $.worker(0, id, u.href, type === 'module', name, inlineSrc, snapshotBlobs());
+    if (ok === false) {
+      workerMap.delete(id);
+      this._term = true;
+      throw new DOMException('Nested workers are not supported.', 'NotSupportedError');
+    }
+  }
+  postMessage(data, transfer) {
+    void transfer;
+    if (this._term) return;
+    $.worker(1, this._id, pmEncode(data));
+  }
+  terminate() {
+    if (this._term) return;
+    this._term = true;
+    workerMap.delete(this._id);
+    $.worker(2, this._id);
+  }
+  get [Symbol.toStringTag]() { return 'Worker'; }
+}
+handlers(Worker.prototype, ['message', 'messageerror', 'error']);
+
+let _workerOrigin = '';
+const initWorkerScope = (wid, name, isMod, orig) => {
+  _workerOrigin = String(orig || '');
+  const locUrl = () => $.url();
+  const wloc = {};
+  for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(wloc, k, { enumerable: true, configurable: true, get() { try { return new URL(locUrl())[k]; } catch { return ''; } } });
+  Object.defineProperties(wloc, {
+    href: { enumerable: true, configurable: true, get: locUrl },
+    origin: { enumerable: true, configurable: true, get: () => _workerOrigin || (new URL(locUrl()).origin) },
+    toString: { value: locUrl, configurable: true }
+  });
+  for (const k of ['window', 'document', 'localStorage', 'sessionStorage', 'history', 'screen', 'frames', 'parent', 'top', 'frameElement', 'opener']) { try { delete W[k]; } catch {} }
+  Object.defineProperty(W, 'location', { get: () => wloc, configurable: true, enumerable: true });
+  Object.defineProperty(W, 'origin', { get: () => _workerOrigin, configurable: true, enumerable: true });
+  def(W, {
+    self: W,
+    name: String(name || ''),
+    postMessage(data, transfer) { void transfer; $.worker(3, pmEncode(data)); },
+    close() { $.worker(4); },
+    importScripts(...urls) {
+      if (isMod) throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().", 'TypeError');
+      for (const raw of urls) {
+        const src = $.worker(5, String(raw));
+        (0, eval)(src);
+      }
+    }
+  });
+  handlers(W, ['message', 'messageerror', 'error', 'rejectionhandled', 'unhandledrejection']);
+  void wid;
+};
+const onWorkerMsg = (wid, payloadJson) => {
+  const w = workerMap.get(wid);
+  if (!w || w._term) return;
+  const data = pmDecode(payloadJson);
+  fire(w, new MessageEvent('message', { data, origin: '' }));
+};
+const onWorkerErr = (wid, message) => {
+  const w = workerMap.get(wid);
+  if (!w || w._term) return;
+  fire(w, new W.ErrorEvent('error', { cancelable: true, message: String(message || 'Worker error') }));
+};
+const deliverToWorker = payloadJson => {
+  const data = pmDecode(payloadJson);
+  fire(W, new MessageEvent('message', { data, origin: '' }));
+};
+
+let bcRegistry = null;
+class BroadcastChannel extends EventTarget {
+  constructor(name) {
+    if (arguments.length === 0) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required");
+    super();
+    this.name = String(name);
+    const key = $.frame(4) + '\0' + this.name;
+    def(this, { _k: key, _closed: false });
+    if (!bcRegistry) bcRegistry = new Map();
+    let set = bcRegistry.get(key);
+    if (!set) { set = new Set(); bcRegistry.set(key, set); }
+    set.add(this);
+  }
+  postMessage(data) {
+    if (this._closed) throw new DOMException('Channel is closed', 'InvalidStateError');
+    const encoded = pmEncode(data), orig = $.frame(4), self = this;
+    const set = bcRegistry && bcRegistry.get(this._k);
+    if (!set) return;
+    for (const peer of [...set]) {
+      if (peer === self || peer._closed) continue;
+      setTimeout(() => { if (!peer._closed) fire(peer, new MessageEvent('message', { data: pmDecode(encoded), origin: orig })); }, 0);
+    }
+  }
+  close() {
+    if (this._closed) return;
+    this._closed = true;
+    const set = bcRegistry && bcRegistry.get(this._k);
+    if (set) { set.delete(this); if (set.size === 0) bcRegistry.delete(this._k); }
+  }
+  get [Symbol.toStringTag]() { return 'BroadcastChannel'; }
+}
+handlers(BroadcastChannel.prototype, ['message', 'messageerror']);
+
+class MessagePort extends EventTarget {
+  constructor() { super(); def(this, { _peer: null, _closed: false, _started: false, _q: [] }); }
+  start() {
+    if (this._started || this._closed) return;
+    this._started = true;
+    const q = this._q.splice(0);
+    for (const d of q) setTimeout(() => { if (!this._closed) fire(this, new MessageEvent('message', { data: d })); }, 0);
+  }
+  close() { this._closed = true; this._q.length = 0; }
+  postMessage(data) {
+    const peer = this._peer;
+    if (this._closed || !peer || peer._closed) return;
+    const cloned = pmDecode(pmEncode(data));
+    if (peer._started || peer.onmessage) {
+      peer._started = true;
+      setTimeout(() => { if (!peer._closed) fire(peer, new MessageEvent('message', { data: cloned })); }, 0);
+    } else peer._q.push(cloned);
+  }
+  get [Symbol.toStringTag]() { return 'MessagePort'; }
+}
+handlers(MessagePort.prototype, ['message', 'messageerror']);
+class MessageChannel {
+  constructor() {
+    this.port1 = new MessagePort();
+    this.port2 = new MessagePort();
+    def(this.port1, { _peer: this.port2 });
+    def(this.port2, { _peer: this.port1 });
+  }
+  get [Symbol.toStringTag]() { return 'MessageChannel'; }
+}
+
 const ext = (op, a, b, c, d, e, f) => {
   if (op === 0) onWs(a, b, c, d, e);
   else if (op === 1) onSse(a, b, c, d, e, f);
-  else if (op === 2) initSameOriginFrame(a, b, c);
+  else if (op === 2) return initSameOriginFrame(a, b, c);
   else if (op === 3) runFrameScript(a, b, c, d, e);
   else if (op === 4) frameReady(a, b);
   else if (op === 6) onPostMessage(a, b, c, d);
   else if (op === 7) initChildFrame(a);
+  else if (op === 8) initWorkerScope(a, b, c, d);
+  else if (op === 9) onWorkerMsg(a, b);
+  else if (op === 10) onWorkerErr(a, b);
+  else if (op === 11) deliverToWorker(a);
 };
 
 // ---- Lazy Form Submission, XHR & Observers ----
@@ -1238,6 +1441,233 @@ const evalMedia = raw => {
 };
 const matchMedia = q => { const s = String(q); return new MediaQueryList(s, evalMedia(s)); };
 
+// ---- Lazy <dialog>, HTML Popover API, Attr/NamedNodeMap, DOMTokenList.supports & Iterator helpers ----
+const ToggleEvent = sub('ToggleEvent', Event, { oldState: '', newState: '' });
+class Attr {
+  constructor(e, n, v = '') { def(this, { ownerElement: e || null, _v: String(v) }); this.name = String(n); }
+  get nodeType() { return 2; }
+  get localName() { return this.name; } get nodeName() { return this.name; }
+  get value() { return this.ownerElement ? (this.ownerElement.getAttribute(this.name) || '') : this._v; }
+  set value(v) { v = String(v); if (this.ownerElement) this.ownerElement.setAttribute(this.name, v); else def(this, { _v: v }); }
+  get nodeValue() { return this.value; } set nodeValue(v) { this.value = v; }
+  get textContent() { return this.value; } set textContent(v) { this.value = v; }
+  get specified() { return true; }
+}
+const setAttrNode = (el, a) => {
+  if (!(a instanceof Attr)) throw new TypeError("Failed to execute 'setAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
+  const prev = el.hasAttribute(a.name) ? new Attr(null, a.name, el.getAttribute(a.name)) : null;
+  const val = a.value;
+  el.setAttribute(a.name, val);
+  def(a, { ownerElement: el, _v: val });
+  return prev;
+};
+const removeAttrNode = (el, a) => {
+  if (!(a instanceof Attr)) throw new TypeError("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
+  if (a.ownerElement !== el || !el.hasAttribute(a.name)) throw new DOMException('The node provided is not owned by this element.', 'NotFoundError');
+  const val = el.getAttribute(a.name) || '';
+  el.removeAttribute(a.name);
+  def(a, { ownerElement: null, _v: val });
+  return a;
+};
+const makeAttrsMap = el => {
+  const api = {
+    get length() { return el.getAttributeNames().length; },
+    item(i) { const ns = el.getAttributeNames(), n = ns[Math.trunc(Number(i))]; return n === undefined ? null : new Attr(el, n); },
+    getNamedItem(n) { return el.getAttributeNode(n); },
+    getNamedItemNS(ns, n) { void ns; return el.getAttributeNode(n); },
+    setNamedItem(a) { return el.setAttributeNode(a); },
+    setNamedItemNS(a) { return el.setAttributeNode(a); },
+    removeNamedItem(n) { const a = el.getAttributeNode(n); if (!a) throw new DOMException(`No attribute named '${n}'.`, 'NotFoundError'); return el.removeAttributeNode(a); },
+    removeNamedItemNS(ns, n) { void ns; return this.removeNamedItem(n); },
+    *[Symbol.iterator]() { for (const n of el.getAttributeNames()) yield new Attr(el, n); }
+  };
+  return new Proxy(api, {
+    get(t, k, r) {
+      if (k in t) return typeof t[k] === 'function' ? t[k].bind(t) : Reflect.get(t, k, r);
+      if (typeof k === 'string') {
+        if (/^\d+$/.test(k)) { const ns = el.getAttributeNames(), i = +k; return i < ns.length ? new Attr(el, ns[i]) : undefined; }
+        const a = el.getAttributeNode(k);
+        if (a) return a;
+      }
+      return undefined;
+    },
+    has(t, k) {
+      if (k in t) return true;
+      if (typeof k === 'string') {
+        if (/^\d+$/.test(k)) return +k < el.getAttributeNames().length;
+        return el.hasAttribute(k);
+      }
+      return false;
+    },
+    ownKeys() {
+      const ns = el.getAttributeNames(), keys = [];
+      for (let i = 0; i < ns.length; i++) keys.push(String(i));
+      for (const n of ns) if (!keys.includes(n)) keys.push(n);
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, k) {
+      if (typeof k === 'string') {
+        if (/^\d+$/.test(k)) { const ns = el.getAttributeNames(), i = +k; if (i < ns.length) return { value: new Attr(el, ns[i]), enumerable: true, configurable: true, writable: false }; }
+        else if (el.hasAttribute(k)) return { value: new Attr(el, k), enumerable: false, configurable: true, writable: false };
+      }
+      return undefined;
+    }
+  });
+};
+const tokenSupports = (el, a, t) => {
+  const v = String(t).toLowerCase();
+  if (a === 'rel' && el.localName === 'link') return /^(alternate|canonical|dns-prefetch|icon|manifest|modulepreload|next|pingback|preconnect|prefetch|preload|prev|search|stylesheet)$/.test(v);
+  if (a === 'rel' && (el.localName === 'a' || el.localName === 'area')) return /^(noopener|noreferrer|opener|nofollow|external|tag|bookmark|help|license|next|prev|search)$/.test(v);
+  if (a === 'sandbox' && el.localName === 'iframe') return /^(allow-downloads|allow-forms|allow-modals|allow-orientation-lock|allow-pointer-lock|allow-popups|allow-popups-to-escape-sandbox|allow-presentation|allow-same-origin|allow-scripts|allow-top-navigation|allow-top-navigation-by-user-activation|allow-top-navigation-to-custom-protocols)$/.test(v);
+  throw new TypeError(`Failed to execute 'supports' on 'DOMTokenList': The '${a}' attribute has no supported tokens.`);
+};
+let iterInstalled = false;
+const iterHelp = proto => {
+  if (!iterInstalled) {
+    iterInstalled = true;
+    def(proto, {
+      *map(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) yield fn(v, i++); },
+      *filter(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) if (fn(v, i++)) yield v; },
+      *take(n) { n = Math.trunc(Number(n)); if (!(n >= 0)) throw new RangeError('limit must be non-negative'); let i = 0; for (const v of this) { if (i++ >= n) break; yield v; } },
+      *drop(n) { n = Math.trunc(Number(n)); if (!(n >= 0)) throw new RangeError('limit must be non-negative'); let i = 0; for (const v of this) if (i++ >= n) yield v; },
+      *flatMap(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) yield* fn(v, i++); },
+      find(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) if (fn(v, i++)) return v; return undefined; },
+      some(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) if (fn(v, i++)) return true; return false; },
+      every(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) if (!fn(v, i++)) return false; return true; },
+      forEach(fn) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let i = 0; for (const v of this) fn(v, i++); },
+      reduce(fn, init) { if (typeof fn !== 'function') throw new TypeError('fn is not a function'); let has = arguments.length >= 2, acc = init, i = 0; for (const v of this) { if (!has) { acc = v; has = true; i++; } else acc = fn(acc, v, i++); } if (!has) throw new TypeError('Reduce of empty iterator with no initial value'); return acc; },
+      toArray() { return [...this]; }
+    });
+  }
+  return proto;
+};
+const popoverInvokers = new Map();
+let openPopoverCount = 0;
+const hasPopovers = () => openPopoverCount > 0;
+const dialogShow = (el, modal) => {
+  if (modal) {
+    if (!el.isConnected) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not connected.", 'InvalidStateError');
+    if (el.hasAttribute('open')) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute, and therefore cannot be opened modally.", 'InvalidStateError');
+    if ($.topLayer(3, el[ID])) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is already open as a Popover, and therefore cannot be opened modally.", 'InvalidStateError');
+    el.setAttribute('open', '');
+    $.topLayer(0, el[ID], true);
+    const af = el.querySelector('[autofocus]');
+    focusTo(af || el);
+  } else {
+    if (el.hasAttribute('open')) return;
+    el.setAttribute('open', '');
+    $.topLayer(0, el[ID], false);
+  }
+};
+const dialogClose = (el, rv, hasArg) => {
+  if (!el.hasAttribute('open')) return;
+  if (hasArg && rv !== undefined) def(el, { _rv: String(rv) });
+  $.topLayer(0, el[ID], false);
+  el.removeAttribute('open');
+  fire(el, new Event('close'));
+};
+const dialogRequestClose = (el, rv, hasArg) => {
+  if (!el.hasAttribute('open')) return;
+  if (!fire(el, new Event('cancel', { cancelable: true }))) return;
+  dialogClose(el, rv, hasArg);
+};
+const popoverAncestor = (el, cand) => {
+  if (!cand || cand === el) return false;
+  if (cand.contains && cand.contains(el)) return true;
+  const inv = popoverInvokers.get(el[ID]);
+  return !!(inv && cand.contains && cand.contains(inv));
+};
+const hideAutoPopoversExcept = (docRootId, keepSet) => {
+  const openIds = $.topLayer(4, docRootId);
+  for (let i = openIds.length - 1; i >= 0; i--) {
+    const pid = openIds[i];
+    if (keepSet && keepSet.has(pid)) continue;
+    const p = wrap(pid);
+    if (p && p.popover === 'auto') popoverHide(p);
+  }
+};
+const popoverShow = (el, opts) => {
+  const mode = el.popover;
+  if (mode === null) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
+  if (!el.isConnected) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.", 'InvalidStateError');
+  if ($.topLayer(1, el[ID])) throw new DOMException("Failed to execute 'showPopover' on 'HTMLElement': Cannot show a modal dialog as a popover.", 'InvalidStateError');
+  if ($.topLayer(3, el[ID])) return;
+  const source = opts && opts.source instanceof Element ? opts.source : null;
+  if (!fire(el, new ToggleEvent('beforetoggle', { cancelable: true, oldState: 'closed', newState: 'open' }))) return;
+  if (!el.isConnected || el.popover === null || $.topLayer(3, el[ID])) return;
+  if (source) popoverInvokers.set(el[ID], source);
+  const docRoot = (el[ID] >>> 22) << 22;
+  if (mode === 'auto') {
+    const openIds = $.topLayer(4, docRoot), keep = new Set();
+    for (const pid of openIds) {
+      const p = wrap(pid);
+      if (p && p.popover === 'auto' && popoverAncestor(el, p)) keep.add(pid);
+    }
+    hideAutoPopoversExcept(docRoot, keep);
+  }
+  $.topLayer(2, el[ID], true);
+  openPopoverCount = $.topLayer(4, docRoot).length;
+  fire(el, new ToggleEvent('toggle', { oldState: 'closed', newState: 'open' }));
+};
+const popoverHide = el => {
+  const mode = el.popover;
+  if (mode === null && !$.topLayer(3, el[ID])) throw new DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
+  if (!$.topLayer(3, el[ID])) return;
+  const docRoot = (el[ID] >>> 22) << 22;
+  if (mode === 'auto') {
+    const openIds = $.topLayer(4, docRoot), idx = openIds.indexOf(el[ID]);
+    if (idx >= 0) {
+      for (let i = openIds.length - 1; i > idx; i--) {
+        const p = wrap(openIds[i]);
+        if (p && p.popover === 'auto') popoverHide(p);
+      }
+    }
+  }
+  fire(el, new ToggleEvent('beforetoggle', { cancelable: false, oldState: 'open', newState: 'closed' }));
+  $.topLayer(2, el[ID], false);
+  popoverInvokers.delete(el[ID]);
+  openPopoverCount = $.topLayer(4, docRoot).length;
+  fire(el, new ToggleEvent('toggle', { oldState: 'open', newState: 'closed' }));
+};
+const popoverToggle = (el, arg) => {
+  if (el.popover === null) throw new DOMException("Failed to execute 'togglePopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
+  let force, source;
+  if (arg && typeof arg === 'object') { force = arg.force; source = arg.source; } else force = arg;
+  const isOpen = $.topLayer(3, el[ID]);
+  const wantOpen = force === undefined ? !isOpen : !!force;
+  if (wantOpen && !isOpen) popoverShow(el, source ? { source } : undefined);
+  else if (!wantOpen && isOpen) popoverHide(el);
+  return $.topLayer(3, el[ID]);
+};
+const popoverInvoke = btn => {
+  const target = btn.popoverTargetElement;
+  if (!target || target.popover === null || !target.isConnected) return;
+  const action = btn.popoverTargetAction;
+  if (action === 'show') popoverShow(target, { source: btn });
+  else if (action === 'hide') popoverHide(target);
+  else popoverToggle(target, { source: btn });
+};
+const lightDismiss = clicked => {
+  if (!clicked || clicked[ID] === undefined) return;
+  const docRoot = (clicked[ID] >>> 22) << 22;
+  const openIds = $.topLayer(4, docRoot);
+  if (!openIds.length) { openPopoverCount = 0; return; }
+  const keep = new Set();
+  for (const pid of openIds) {
+    const p = wrap(pid);
+    if (!p || p.popover !== 'auto') continue;
+    const inv = popoverInvokers.get(pid);
+    if ((p.contains && p.contains(clicked)) || (inv && inv.contains && inv.contains(clicked))) {
+      keep.add(pid);
+      for (const ancId of openIds) {
+        const anc = wrap(ancId);
+        if (anc && anc.popover === 'auto' && popoverAncestor(p, anc)) keep.add(ancId);
+      }
+    }
+  }
+  hideAutoPopoversExcept(docRoot, keep);
+};
+
 return {
   DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, CSSStyleSheet, cssSupports,
   PerformanceEntry, PerformanceMark, PerformanceMeasure, perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures,
@@ -1245,9 +1675,11 @@ return {
   ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy,
   XMLHttpRequest, MutationObserver, mutated, sendForm,
   IntersectionObserver, ResizeObserver, PerformanceObserver, MediaQueryList, MediaQueryListEvent, matchMedia,
-  CloseEvent, WebSocket, EventSource, ext,
+  CloseEvent, ToggleEvent, Attr, WebSocket, EventSource, Worker, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
-  cdpMouse, cdpKey, cdpInsertText
+  cdpMouse, cdpKey, cdpInsertText,
+  dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
+  makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };
 })

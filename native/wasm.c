@@ -29,6 +29,7 @@
 #define WASM_VAL_I64       0x7Eu
 #define WASM_VAL_F32       0x7Du
 #define WASM_VAL_F64       0x7Cu
+#define WASM_VAL_V128      0x7Bu
 #define WASM_VAL_FUNCREF   0x70u
 #define WASM_VAL_EXTERNREF 0x6Fu
 #define WASM_VAL_UNKNOWN   0x00u
@@ -67,8 +68,14 @@
 #define MAX_FUNC_INSNS      262144u
 #define MAX_TOTAL_INSNS     2000000u
 
-/* Normalized 0xFC sub-opcodes live at 0x100 + subop */
+/* Normalized 0xFC sub-opcodes live at 0x100 + subop; 0xFD SIMD128 live at 0x200 + subop */
 #define OP_FC_BASE          0x100u
+#define OP_FD_BASE          0x200u
+
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+} wasm_val_t;
 
 static _Atomic int64_t g_live_objects = 0;
 
@@ -90,15 +97,17 @@ static uint64_t pack_funcref(uint32_t inst_tag, uint32_t func_idx) {
 
 static bool valid_valtype(uint8_t t) {
     return t == WASM_VAL_I32 || t == WASM_VAL_I64 || t == WASM_VAL_F32 ||
-           t == WASM_VAL_F64 || t == WASM_VAL_FUNCREF || t == WASM_VAL_EXTERNREF;
+           t == WASM_VAL_F64 || t == WASM_VAL_V128 || t == WASM_VAL_FUNCREF ||
+           t == WASM_VAL_EXTERNREF;
 }
 
 static bool valid_reftype(uint8_t t) {
     return t == WASM_VAL_FUNCREF || t == WASM_VAL_EXTERNREF;
 }
 
-static bool is_numtype(uint8_t t) {
-    return t == WASM_VAL_I32 || t == WASM_VAL_I64 || t == WASM_VAL_F32 || t == WASM_VAL_F64;
+static bool is_num_or_vec_type(uint8_t t) {
+    return t == WASM_VAL_I32 || t == WASM_VAL_I64 || t == WASM_VAL_F32 ||
+           t == WASM_VAL_F64 || t == WASM_VAL_V128;
 }
 
 /* ---- Binary Reader & UTF-8 / LEB128 Validators ---- */
@@ -136,6 +145,17 @@ static bool rd_u64_le(rd_t *r, uint64_t *out) {
     for (int i = 0; i < 8; i++) v |= ((uint64_t)r->p[i] << (i * 8));
     r->p += 8;
     *out = v;
+    return true;
+}
+
+static bool rd_v128_le(rd_t *r, wasm_val_t *out) {
+    if ((size_t)(r->end - r->p) < 16u) return rd_fail(r, "unexpected end reading v128");
+    uint64_t lo = 0, hi = 0;
+    for (int i = 0; i < 8; i++) lo |= ((uint64_t)r->p[i] << (i * 8));
+    for (int i = 0; i < 8; i++) hi |= ((uint64_t)r->p[i + 8] << (i * 8));
+    r->p += 16;
+    out->lo = lo;
+    out->hi = hi;
     return true;
 }
 
@@ -330,6 +350,7 @@ typedef struct {
     uint8_t   valtype;
     uint32_t  index;      /* global_idx or func_idx */
     uint64_t  val;
+    uint64_t  val_hi;
 } wasm_constexpr_t;
 
 typedef struct {
@@ -379,6 +400,8 @@ typedef struct {
     uint32_t    n_insns;
     uint32_t   *br_targets;
     uint32_t    n_br_targets;
+    wasm_val_t *v128_imms;
+    uint32_t    n_v128_imms;
 } wasm_func_t;
 
 typedef struct {
@@ -443,7 +466,7 @@ typedef struct {
     _Atomic int64_t refcount;
     uint8_t         valtype;
     uint8_t         is_mut;
-    uint64_t        val;
+    wasm_val_t      val;
 } wasm_global_t;
 
 typedef struct {
@@ -487,10 +510,10 @@ typedef struct {
 
 typedef struct {
     wasm_instance_t *inst;
-    uint64_t        *vals;
+    wasm_val_t      *vals;
     uint32_t         sp;
     uint32_t         val_cap;
-    uint64_t        *locals;
+    wasm_val_t      *locals;
     uint32_t         locals_sp;
     uint32_t         locals_cap;
     wasm_ctrl_t     *ctrls;
@@ -553,6 +576,7 @@ static void wasm_module_free(wasm_module_t *m) {
             free(m->funcs[i].local_types);
             free(m->funcs[i].insns);
             free(m->funcs[i].br_targets);
+            free(m->funcs[i].v128_imms);
         }
         free(m->funcs);
     }
@@ -639,6 +663,15 @@ static bool parse_constexpr(rd_t *r, const wasm_module_t *m, uint8_t expected_ty
         out->kind = 1;
         out->index = gidx;
         got = m->imp_globals[gidx].valtype;
+    } else if (op == 0xFDu) { /* v128.const in constant expression */
+        uint32_t sub = 0;
+        if (!rd_uleb32(r, &sub) || sub != 0x0Cu) return rd_fail(r, "constant expression required");
+        wasm_val_t v = { 0, 0 };
+        if (!rd_v128_le(r, &v)) return false;
+        out->kind = 0;
+        out->val = v.lo;
+        out->val_hi = v.hi;
+        got = WASM_VAL_V128;
     } else {
         return rd_fail(r, "constant expression required");
     }
@@ -682,6 +715,10 @@ typedef struct {
     uint32_t      *br_targets;
     uint32_t       n_br;
     uint32_t       cap_br;
+
+    wasm_val_t    *v128_imms;
+    uint32_t       n_v128;
+    uint32_t       cap_v128;
 } vctx_t;
 
 static void vctrl_sig(const vctx_t *v, const vctrl_t *c,
@@ -796,6 +833,21 @@ static bool v_push_br(vctx_t *v, uint32_t label) {
         v->cap_br = ncap;
     }
     v->br_targets[v->n_br++] = label;
+    return true;
+}
+
+static bool v_push_v128(vctx_t *v, wasm_val_t val, uint32_t *idx_out) {
+    if (v->n_v128 >= MAX_FUNC_INSNS) return rd_fail(v->r, "too many v128 immediates");
+    if (v->n_v128 >= v->cap_v128) {
+        uint32_t ncap = v->cap_v128 ? v->cap_v128 * 2u : 16u;
+        if (ncap > MAX_FUNC_INSNS) ncap = MAX_FUNC_INSNS;
+        wasm_val_t *nv = (wasm_val_t *)realloc(v->v128_imms, (size_t)ncap * sizeof(wasm_val_t));
+        if (nv == NULL) return rd_fail(v->r, "out of memory");
+        v->v128_imms = nv;
+        v->cap_v128 = ncap;
+    }
+    *idx_out = v->n_v128;
+    v->v128_imms[v->n_v128++] = val;
     return true;
 }
 
@@ -1068,9 +1120,9 @@ static bool validate_and_decode_func(wasm_module_t *mod, uint32_t def_idx, rd_t 
             if (!v_pop_expect(&v, WASM_VAL_I32) || !v_pop_any(&v, &t1) || !v_pop_any(&v, &t2)) {
                 ok = false; break;
             }
-            if ((t1 != WASM_VAL_UNKNOWN && !is_numtype(t1)) ||
-                (t2 != WASM_VAL_UNKNOWN && !is_numtype(t2))) {
-                ok = rd_fail(r, "untyped select requires numeric types");
+            if ((t1 != WASM_VAL_UNKNOWN && !is_num_or_vec_type(t1)) ||
+                (t2 != WASM_VAL_UNKNOWN && !is_num_or_vec_type(t2))) {
+                ok = rd_fail(r, "untyped select requires numeric or vector types");
                 break;
             }
             if (t1 != t2 && t1 != WASM_VAL_UNKNOWN && t2 != WASM_VAL_UNKNOWN) {
@@ -1442,6 +1494,181 @@ static bool validate_and_decode_func(wasm_module_t *mod, uint32_t def_idx, rd_t 
             }
             break;
         }
+        /* 0xFD prefix: WebAssembly Fixed-Width 128-bit SIMD */
+        case 0xFDu: {
+            uint32_t sub = 0;
+            if (!rd_uleb32(r, &sub)) { ok = false; break; }
+            if (sub > 0xFFu) { ok = rd_fail(r, "unsupported 0xFD SIMD opcode"); break; }
+            ins.op = (uint16_t)(OP_FD_BASE + sub);
+            switch (sub) {
+            case 0x00u: /* v128.load */
+            case 0x01u: case 0x02u: case 0x03u: case 0x04u: case 0x05u: case 0x06u:
+            case 0x07u: case 0x08u: case 0x09u: case 0x0Au:
+            case 0x5Cu: case 0x5Du: {
+                uint32_t max_al = 3u;
+                if (sub == 0x00u) max_al = 4u;
+                else if (sub == 0x07u) max_al = 0u;
+                else if (sub == 0x08u) max_al = 1u;
+                else if (sub == 0x09u || sub == 0x5Cu) max_al = 2u;
+                uint32_t off = 0;
+                if (!v_memarg(&v, max_al, &off) ||
+                    !v_pop_expect(&v, WASM_VAL_I32) || !v_push(&v, WASM_VAL_V128)) { ok = false; break; }
+                ins.imm1 = off;
+                ok = v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x0Bu: { /* v128.store */
+                uint32_t off = 0;
+                if (!v_memarg(&v, 4u, &off) ||
+                    !v_pop_expect(&v, WASM_VAL_V128) || !v_pop_expect(&v, WASM_VAL_I32)) { ok = false; break; }
+                ins.imm1 = off;
+                ok = v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x54u: case 0x55u: case 0x56u: case 0x57u: /* v128.load{8,16,32,64}_lane */
+            case 0x58u: case 0x59u: case 0x5Au: case 0x5Bu: { /* v128.store{8,16,32,64}_lane */
+                bool is_store = (sub >= 0x58u);
+                uint32_t kind = is_store ? (sub - 0x58u) : (sub - 0x54u);
+                static const uint32_t lane_limits[4] = { 16u, 8u, 4u, 2u };
+                uint32_t off = 0;
+                uint8_t lane = 0;
+                if (!v_memarg(&v, kind, &off) || !rd_u8(r, &lane)) { ok = false; break; }
+                if ((uint32_t)lane >= lane_limits[kind]) { ok = rd_fail(r, "invalid SIMD lane index"); break; }
+                if (!v_pop_expect(&v, WASM_VAL_V128) || !v_pop_expect(&v, WASM_VAL_I32)) { ok = false; break; }
+                if (!is_store && !v_push(&v, WASM_VAL_V128)) { ok = false; break; }
+                ins.imm1 = off;
+                ins.aux = (uint16_t)lane;
+                ok = v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x0Cu: { /* v128.const */
+                wasm_val_t cval = { 0, 0 };
+                uint32_t idx = 0;
+                if (!rd_v128_le(r, &cval) || !v_push_v128(&v, cval, &idx) || !v_push(&v, WASM_VAL_V128)) {
+                    ok = false; break;
+                }
+                ins.imm1 = idx;
+                ok = v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x0Du: { /* i8x16.shuffle */
+                if ((size_t)(r->end - r->p) < 16u) { ok = rd_fail(r, "unexpected end reading shuffle lanes"); break; }
+                for (int k = 0; k < 16; k++) {
+                    if (r->p[k] >= 32u) { ok = rd_fail(r, "invalid lane index in i8x16.shuffle"); break; }
+                }
+                if (!ok) break;
+                wasm_val_t lanes = { 0, 0 };
+                uint32_t idx = 0;
+                if (!rd_v128_le(r, &lanes) || !v_push_v128(&v, lanes, &idx) ||
+                    !v_pop_expect(&v, WASM_VAL_V128) || !v_pop_expect(&v, WASM_VAL_V128) ||
+                    !v_push(&v, WASM_VAL_V128)) { ok = false; break; }
+                ins.imm1 = idx;
+                ok = v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x0Fu: case 0x10u: case 0x11u:
+                ok = v_pop_expect(&v, WASM_VAL_I32) && v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x12u:
+                ok = v_pop_expect(&v, WASM_VAL_I64) && v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x13u:
+                ok = v_pop_expect(&v, WASM_VAL_F32) && v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x14u:
+                ok = v_pop_expect(&v, WASM_VAL_F64) && v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x15u: case 0x16u: case 0x18u: case 0x19u:
+            case 0x1Bu: case 0x1Du: case 0x1Fu: case 0x21u: { /* extract_lane */
+                uint8_t lane = 0;
+                if (!rd_u8(r, &lane)) { ok = false; break; }
+                uint32_t lim = (sub <= 0x16u) ? 16u : (sub <= 0x19u ? 8u : ((sub == 0x1Bu || sub == 0x1Fu) ? 4u : 2u));
+                if ((uint32_t)lane >= lim) { ok = rd_fail(r, "invalid lane index in extract_lane"); break; }
+                uint8_t res_t = (sub == 0x1Du) ? WASM_VAL_I64 : (sub == 0x1Fu ? WASM_VAL_F32 : (sub == 0x21u ? WASM_VAL_F64 : WASM_VAL_I32));
+                ins.aux = (uint16_t)lane;
+                ok = v_pop_expect(&v, WASM_VAL_V128) && v_push(&v, res_t) && v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x17u: case 0x1Au: case 0x1Cu: case 0x1Eu: case 0x20u: case 0x22u: { /* replace_lane */
+                uint8_t lane = 0;
+                if (!rd_u8(r, &lane)) { ok = false; break; }
+                uint32_t lim = (sub == 0x17u) ? 16u : (sub == 0x1Au ? 8u : ((sub == 0x1Cu || sub == 0x20u) ? 4u : 2u));
+                if ((uint32_t)lane >= lim) { ok = rd_fail(r, "invalid lane index in replace_lane"); break; }
+                uint8_t elem_t = (sub == 0x1Eu) ? WASM_VAL_I64 : (sub == 0x20u ? WASM_VAL_F32 : (sub == 0x22u ? WASM_VAL_F64 : WASM_VAL_I32));
+                ins.aux = (uint16_t)lane;
+                ok = v_pop_expect(&v, elem_t) && v_pop_expect(&v, WASM_VAL_V128) &&
+                     v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            }
+            case 0x52u: /* v128.bitselect */
+                ok = v_pop_expect(&v, WASM_VAL_V128) && v_pop_expect(&v, WASM_VAL_V128) &&
+                     v_pop_expect(&v, WASM_VAL_V128) && v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x53u: /* v128.any_true */
+            case 0x63u: case 0x64u: /* i8x16 all_true / bitmask */
+            case 0x83u: case 0x84u: /* i16x8 all_true / bitmask */
+            case 0xA3u: case 0xA4u: /* i32x4 all_true / bitmask */
+            case 0xC3u: case 0xC4u: /* i64x2 all_true / bitmask */
+                ok = v_pop_expect(&v, WASM_VAL_V128) && v_push(&v, WASM_VAL_I32) && v_emit(&v, ins, NULL);
+                break;
+            case 0x6Bu: case 0x6Cu: case 0x6Du:
+            case 0x8Bu: case 0x8Cu: case 0x8Du:
+            case 0xABu: case 0xACu: case 0xADu:
+            case 0xCBu: case 0xCCu: case 0xCDu: /* shifts: [v128, i32] -> [v128] */
+                ok = v_pop_expect(&v, WASM_VAL_I32) && v_pop_expect(&v, WASM_VAL_V128) &&
+                     v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x4Du: /* v128.not */
+            case 0x5Eu: case 0x5Fu:
+            case 0x60u: case 0x61u: case 0x62u:
+            case 0x67u: case 0x68u: case 0x69u: case 0x6Au:
+            case 0x74u: case 0x75u: case 0x7Au: case 0x94u:
+            case 0x7Cu: case 0x7Du: case 0x7Eu: case 0x7Fu:
+            case 0x80u: case 0x81u:
+            case 0x87u: case 0x88u: case 0x89u: case 0x8Au:
+            case 0xA0u: case 0xA1u:
+            case 0xA7u: case 0xA8u: case 0xA9u: case 0xAAu:
+            case 0xC0u: case 0xC1u:
+            case 0xC7u: case 0xC8u: case 0xC9u: case 0xCAu:
+            case 0xE0u: case 0xE1u: case 0xE3u:
+            case 0xECu: case 0xEDu: case 0xEFu:
+            case 0xF8u: case 0xF9u: case 0xFAu: case 0xFBu:
+            case 0xFCu: case 0xFDu: case 0xFEu: case 0xFFu: /* unary [v128] -> [v128] */
+                ok = v_pop_expect(&v, WASM_VAL_V128) && v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            case 0x0Eu: /* i8x16.swizzle */
+            case 0x23u: case 0x24u: case 0x25u: case 0x26u: case 0x27u:
+            case 0x28u: case 0x29u: case 0x2Au: case 0x2Bu: case 0x2Cu:
+            case 0x2Du: case 0x2Eu: case 0x2Fu: case 0x30u: case 0x31u:
+            case 0x32u: case 0x33u: case 0x34u: case 0x35u: case 0x36u:
+            case 0x37u: case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu:
+            case 0x3Cu: case 0x3Du: case 0x3Eu: case 0x3Fu: case 0x40u:
+            case 0x41u: case 0x42u: case 0x43u: case 0x44u: case 0x45u: case 0x46u:
+            case 0x47u: case 0x48u: case 0x49u: case 0x4Au: case 0x4Bu: case 0x4Cu:
+            case 0x4Eu: case 0x4Fu: case 0x50u: case 0x51u:
+            case 0x65u: case 0x66u:
+            case 0x6Eu: case 0x6Fu: case 0x70u: case 0x71u: case 0x72u: case 0x73u:
+            case 0x76u: case 0x77u: case 0x78u: case 0x79u: case 0x7Bu:
+            case 0x82u: case 0x85u: case 0x86u:
+            case 0x8Eu: case 0x8Fu: case 0x90u: case 0x91u: case 0x92u: case 0x93u:
+            case 0x95u: case 0x96u: case 0x97u: case 0x98u: case 0x99u:
+            case 0x9Bu: case 0x9Cu: case 0x9Du: case 0x9Eu: case 0x9Fu:
+            case 0xAEu: case 0xB1u: case 0xB5u: case 0xB6u: case 0xB7u: case 0xB8u: case 0xB9u: case 0xBAu:
+            case 0xBCu: case 0xBDu: case 0xBEu: case 0xBFu:
+            case 0xCEu: case 0xD1u: case 0xD5u:
+            case 0xD6u: case 0xD7u: case 0xD8u: case 0xD9u: case 0xDAu: case 0xDBu:
+            case 0xDCu: case 0xDDu: case 0xDEu: case 0xDFu:
+            case 0xE4u: case 0xE5u: case 0xE6u: case 0xE7u: case 0xE8u: case 0xE9u: case 0xEAu: case 0xEBu:
+            case 0xF0u: case 0xF1u: case 0xF2u: case 0xF3u: case 0xF4u: case 0xF5u: case 0xF6u: case 0xF7u:
+                ok = v_pop_expect(&v, WASM_VAL_V128) && v_pop_expect(&v, WASM_VAL_V128) &&
+                     v_push(&v, WASM_VAL_V128) && v_emit(&v, ins, NULL);
+                break;
+            default:
+                ok = rd_fail(r, "unsupported 0xFD SIMD opcode");
+                break;
+            }
+            break;
+        }
         default:
             ok = rd_fail(r, "unsupported or invalid WebAssembly opcode");
             break;
@@ -1454,12 +1681,15 @@ static bool validate_and_decode_func(wasm_module_t *mod, uint32_t def_idx, rd_t 
     if (!ok) {
         free(v.insns);
         free(v.br_targets);
+        free(v.v128_imms);
         return false;
     }
     fn->insns = v.insns;
     fn->n_insns = v.n_insns;
     fn->br_targets = v.br_targets;
     fn->n_br_targets = v.n_br;
+    fn->v128_imms = v.v128_imms;
+    fn->n_v128_imms = v.n_v128;
     mod->total_insns += v.n_insns;
     return true;
 }
@@ -2111,15 +2341,26 @@ int32_t mw_wasm_types_match(uint64_t mod_a_h, uint32_t func_a, uint64_t mod_b_h,
 
 /* ---- Refcounted Shared Globals ---- */
 
-uint64_t mw_wasm_global_new(uint8_t valtype, uint8_t is_mut, uint64_t init_bits) {
+static uint64_t wasm_global_new_val(uint8_t valtype, uint8_t is_mut, wasm_val_t init) {
     wasm_global_t *g = (wasm_global_t *)calloc(1, sizeof(wasm_global_t));
     if (g == NULL) return 0;
     atomic_init(&g->refcount, 1);
     atomic_fetch_add_explicit(&g_live_objects, 1, memory_order_relaxed);
     g->valtype = valtype;
     g->is_mut = is_mut ? 1u : 0u;
-    g->val = init_bits;
+    g->val = init;
     return (uint64_t)(uintptr_t)g;
+}
+
+uint64_t mw_wasm_global_new(uint8_t valtype, uint8_t is_mut, uint64_t init_bits) {
+    wasm_val_t iv = { init_bits, 0u };
+    return wasm_global_new_val(valtype, is_mut, iv);
+}
+
+uint64_t mw_wasm_global_clone(uint64_t gh) {
+    const wasm_global_t *g = (const wasm_global_t *)(uintptr_t)gh;
+    if (g == NULL) return 0;
+    return wasm_global_new_val(g->valtype, g->is_mut, g->val);
 }
 
 void mw_wasm_global_retain(uint64_t gh) {
@@ -2138,13 +2379,14 @@ void mw_wasm_global_release(uint64_t gh) {
 
 uint64_t mw_wasm_global_get(uint64_t gh) {
     wasm_global_t *g = (wasm_global_t *)(uintptr_t)gh;
-    return g ? g->val : 0;
+    return g ? g->val.lo : 0;
 }
 
 int32_t mw_wasm_global_set(uint64_t gh, uint64_t bits) {
     wasm_global_t *g = (wasm_global_t *)(uintptr_t)gh;
     if (g == NULL || g->is_mut == 0) return -1;
-    g->val = bits;
+    g->val.lo = bits;
+    g->val.hi = 0u;
     return 0;
 }
 
@@ -2239,14 +2481,19 @@ int32_t mw_wasm_table_set(uint64_t th, uint32_t idx, uint64_t ref) {
 
 /* ---- Instance Lifecycle ---- */
 
-static uint64_t eval_constexpr(const wasm_instance_t *inst, const wasm_constexpr_t *ce) {
+static wasm_val_t eval_constexpr_val(const wasm_instance_t *inst, const wasm_constexpr_t *ce) {
+    wasm_val_t z = { 0u, 0u };
     switch (ce->kind) {
-        case 0u: return ce->val;
+        case 0u: z.lo = ce->val; z.hi = ce->val_hi; return z;
         case 1u: return inst->globals[ce->index]->val;
-        case 2u: return 0;
-        case 3u: return pack_funcref(inst->tag, ce->index);
-        default: return 0;
+        case 2u: return z;
+        case 3u: z.lo = pack_funcref(inst->tag, ce->index); return z;
+        default: return z;
     }
+}
+
+static uint64_t eval_constexpr(const wasm_instance_t *inst, const wasm_constexpr_t *ce) {
+    return eval_constexpr_val(inst, ce).lo;
 }
 
 uint64_t mw_wasm_inst_new(uint64_t mod_h, uint32_t inst_tag,
@@ -2280,8 +2527,8 @@ uint64_t mw_wasm_inst_new(uint64_t mod_h, uint32_t inst_tag,
         }
         for (uint32_t i = 0; i < m->n_def_globals; i++) {
             const wasm_global_def_t *gd = &m->def_globals[i];
-            uint64_t iv = eval_constexpr(inst, &gd->init);
-            uint64_t gh = mw_wasm_global_new(gd->valtype, gd->is_mut, iv);
+            wasm_val_t iv = eval_constexpr_val(inst, &gd->init);
+            uint64_t gh = wasm_global_new_val(gd->valtype, gd->is_mut, iv);
             if (gh == 0) goto oom;
             inst->globals[m->n_global_imports + i] = (wasm_global_t *)(uintptr_t)gh;
         }
@@ -2375,8 +2622,7 @@ uint64_t mw_wasm_inst_clone(uint64_t src_h,
                 mw_wasm_global_retain(mapped);
                 dst->globals[i] = (wasm_global_t *)(uintptr_t)mapped;
             } else {
-                const wasm_global_t *g = src->globals[i];
-                uint64_t fresh = mw_wasm_global_new(g->valtype, g->is_mut, g->val);
+                uint64_t fresh = mw_wasm_global_clone(orig);
                 if (fresh == 0) goto oom;
                 dst->globals[i] = (wasm_global_t *)(uintptr_t)fresh;
             }
@@ -2592,7 +2838,7 @@ static bool exec_ensure_vals(wasm_exec_t *e, uint32_t need) {
     uint32_t ncap = e->val_cap ? e->val_cap * 2u : 256u;
     while (ncap < need) ncap *= 2u;
     if (ncap > MAX_VALUE_STACK) ncap = MAX_VALUE_STACK;
-    uint64_t *nv = (uint64_t *)realloc(e->vals, (size_t)ncap * sizeof(uint64_t));
+    wasm_val_t *nv = (wasm_val_t *)realloc(e->vals, (size_t)ncap * sizeof(wasm_val_t));
     if (nv == NULL) return false;
     e->vals = nv;
     e->val_cap = ncap;
@@ -2604,7 +2850,7 @@ static bool exec_ensure_locals(wasm_exec_t *e, uint32_t need) {
     if (need <= e->locals_cap) return true;
     uint32_t ncap = e->locals_cap ? e->locals_cap * 2u : 256u;
     while (ncap < need) ncap *= 2u;
-    uint64_t *nl = (uint64_t *)realloc(e->locals, (size_t)ncap * sizeof(uint64_t));
+    wasm_val_t *nl = (wasm_val_t *)realloc(e->locals, (size_t)ncap * sizeof(wasm_val_t));
     if (nl == NULL) return false;
     e->locals = nl;
     e->locals_cap = ncap;
@@ -2623,8 +2869,8 @@ static bool exec_ensure_ctrls(wasm_exec_t *e, uint32_t need) {
     return true;
 }
 
-static int32_t push_wasm_frame(wasm_exec_t *e, uint32_t def_idx, const uint64_t *args,
-                               uint8_t *err_out, size_t err_cap) {
+static int32_t push_wasm_frame_vals(wasm_exec_t *e, uint32_t def_idx, const wasm_val_t *args,
+                                    uint8_t *err_out, size_t err_cap) {
     if (e->base_depth + e->fp >= MAX_CALL_DEPTH) {
         set_err(err_out, err_cap, "Maximum call stack size exceeded");
         return WASM_STEP_STACK_OVERFLOW;
@@ -2638,9 +2884,9 @@ static int32_t push_wasm_frame(wasm_exec_t *e, uint32_t def_idx, const uint64_t 
         set_err(err_out, err_cap, "out of memory allocating locals");
         return WASM_STEP_TRAP;
     }
-    if (fn->n_params > 0) memcpy(e->locals + lbase, args, (size_t)fn->n_params * sizeof(uint64_t));
+    if (fn->n_params > 0) memcpy(e->locals + lbase, args, (size_t)fn->n_params * sizeof(wasm_val_t));
     if (fn->n_locals > fn->n_params) {
-        memset(e->locals + lbase + fn->n_params, 0, (size_t)(fn->n_locals - fn->n_params) * sizeof(uint64_t));
+        memset(e->locals + lbase + fn->n_params, 0, (size_t)(fn->n_locals - fn->n_params) * sizeof(wasm_val_t));
     }
     e->locals_sp = lbase + fn->n_locals;
 
@@ -2698,7 +2944,21 @@ uint64_t mw_wasm_exec_begin(uint64_t inst_h, uint32_t func_idx,
         set_err(err_out, err_cap, "out of memory");
         return 0;
     }
-    int32_t rc = push_wasm_frame(e, def_idx, args, err_out, err_cap);
+    wasm_val_t *vargs = NULL;
+    if (argc > 0) {
+        vargs = (wasm_val_t *)calloc(argc, sizeof(wasm_val_t));
+        if (vargs == NULL) {
+            mw_wasm_exec_free((uint64_t)(uintptr_t)e);
+            set_err(err_out, err_cap, "out of memory");
+            return 0;
+        }
+        for (size_t i = 0; i < argc; i++) {
+            vargs[i].lo = args[i];
+            vargs[i].hi = 0u;
+        }
+    }
+    int32_t rc = push_wasm_frame_vals(e, def_idx, vargs, err_out, err_cap);
+    free(vargs);
     if (rc != WASM_STEP_OK) {
         mw_wasm_exec_free((uint64_t)(uintptr_t)e);
         return 0;
@@ -2723,7 +2983,7 @@ static int32_t finish_or_branch(wasm_exec_t *e, uint32_t depth) {
     const wasm_ctrl_t c = e->ctrls[fr->ctrl_base + cidx];
     uint32_t arity = (c.kind == 2u) ? (uint32_t)c.param_arity : (uint32_t)c.result_arity;
     if (arity > 0 && c.stack_base != e->sp - arity) {
-        memmove(e->vals + c.stack_base, e->vals + (e->sp - arity), (size_t)arity * sizeof(uint64_t));
+        memmove(e->vals + c.stack_base, e->vals + (e->sp - arity), (size_t)arity * sizeof(wasm_val_t));
     }
     e->sp = c.stack_base + arity;
     if (c.kind == 2u) { /* loop */
@@ -2740,6 +3000,967 @@ static int32_t finish_or_branch(wasm_exec_t *e, uint32_t depth) {
     fr->ctrl_sp = cidx;
     fr->pc = c.end_pc + 1u;
     return 0;
+}
+
+/* ---- Pure ISO C11 Fixed-Width SIMD128 Execution Engine (0xFD prefix) ---- */
+
+static uint16_t rd16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+static uint32_t rd32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd64_le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (i * 8));
+    return v;
+}
+static void wr16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
+}
+static void wr32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static void wr64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+static void v128_to_u8(wasm_val_t v, uint8_t b[16]) {
+    wr64_le(b, v.lo);
+    wr64_le(b + 8, v.hi);
+}
+static wasm_val_t v128_from_u8(const uint8_t b[16]) {
+    wasm_val_t v;
+    v.lo = rd64_le(b);
+    v.hi = rd64_le(b + 8);
+    return v;
+}
+static void v128_to_u16(wasm_val_t v, uint16_t a[8]) {
+    uint8_t b[16];
+    v128_to_u8(v, b);
+    for (int i = 0; i < 8; i++) a[i] = rd16_le(b + i * 2);
+}
+static wasm_val_t v128_from_u16(const uint16_t a[8]) {
+    uint8_t b[16];
+    for (int i = 0; i < 8; i++) wr16_le(b + i * 2, a[i]);
+    return v128_from_u8(b);
+}
+static void v128_to_u32(wasm_val_t v, uint32_t a[4]) {
+    uint8_t b[16];
+    v128_to_u8(v, b);
+    for (int i = 0; i < 4; i++) a[i] = rd32_le(b + i * 4);
+}
+static wasm_val_t v128_from_u32(const uint32_t a[4]) {
+    uint8_t b[16];
+    for (int i = 0; i < 4; i++) wr32_le(b + i * 4, a[i]);
+    return v128_from_u8(b);
+}
+static uint8_t sat_i8(int32_t x) {
+    if (x < -128) return (uint8_t)(int8_t)-128;
+    if (x > 127) return (uint8_t)(int8_t)127;
+    return (uint8_t)(int8_t)x;
+}
+static uint8_t sat_u8(int32_t x) {
+    if (x < 0) return 0u;
+    if (x > 255) return 255u;
+    return (uint8_t)x;
+}
+static uint16_t sat_i16(int32_t x) {
+    if (x < -32768) return (uint16_t)(int16_t)-32768;
+    if (x > 32767) return (uint16_t)(int16_t)32767;
+    return (uint16_t)(int16_t)x;
+}
+static uint16_t sat_u16(int32_t x) {
+    if (x < 0) return 0u;
+    if (x > 65535) return 65535u;
+    return (uint16_t)x;
+}
+static uint8_t shr_s8(uint8_t u, uint32_t s) {
+    s &= 7u;
+    if ((u & 0x80u) != 0 && s > 0) return (uint8_t)(~((uint8_t)(~u) >> s));
+    return (uint8_t)(u >> s);
+}
+static uint16_t shr_s16(uint16_t u, uint32_t s) {
+    s &= 15u;
+    if ((u & 0x8000u) != 0 && s > 0) return (uint16_t)(~((uint16_t)(~u) >> s));
+    return (uint16_t)(u >> s);
+}
+static uint8_t popcnt8(uint8_t x) {
+    uint8_t n = 0;
+    while (x != 0) { x &= (uint8_t)(x - 1u); n++; }
+    return n;
+}
+static uint32_t sat_f32_to_i32_s(float x) {
+    if (isnan(x)) return 0u;
+    float t = truncf(x);
+    if (t <= -2147483648.0f) return (uint32_t)INT32_MIN;
+    if (t >= 2147483648.0f) return (uint32_t)INT32_MAX;
+    return (uint32_t)(int32_t)t;
+}
+static uint32_t sat_f32_to_i32_u(float x) {
+    if (isnan(x)) return 0u;
+    float t = truncf(x);
+    if (t <= 0.0f) return 0u;
+    if (t >= 4294967296.0f) return UINT32_MAX;
+    return (uint32_t)t;
+}
+static uint32_t sat_f64_to_i32_s(double x) {
+    if (isnan(x)) return 0u;
+    double t = trunc(x);
+    if (t <= -2147483648.0) return (uint32_t)INT32_MIN;
+    if (t >= 2147483648.0) return (uint32_t)INT32_MAX;
+    return (uint32_t)(int32_t)t;
+}
+static uint32_t sat_f64_to_i32_u(double x) {
+    if (isnan(x)) return 0u;
+    double t = trunc(x);
+    if (t <= 0.0) return 0u;
+    if (t >= 4294967296.0) return UINT32_MAX;
+    return (uint32_t)t;
+}
+
+static bool exec_simd_op(wasm_exec_t *e, const wasm_func_t *fn, const wasm_ins_t *ins,
+                         uint8_t *mem, size_t mem_len, const char **trap_out) {
+    uint32_t sub = (uint32_t)(ins->op - OP_FD_BASE);
+
+#define S_TRAP(msg) do { *trap_out = (msg); return false; } while (0)
+#define S_POP_V() (e->vals[--e->sp])
+#define S_POP_U32() ((uint32_t)e->vals[--e->sp].lo)
+#define S_POP_U64() (e->vals[--e->sp].lo)
+#define S_PUSH_V(val) do { wasm_val_t _sv = (val); if (e->sp >= e->val_cap && !exec_ensure_vals(e, e->sp + 1u)) S_TRAP("value stack overflow"); e->vals[e->sp++] = _sv; } while (0)
+#define S_PUSH_U64(val) do { wasm_val_t _sv = { (val), 0u }; if (e->sp >= e->val_cap && !exec_ensure_vals(e, e->sp + 1u)) S_TRAP("value stack overflow"); e->vals[e->sp++] = _sv; } while (0)
+
+    switch (sub) {
+    /* ---- Memory Loads & Stores ---- */
+    case 0x00u: { /* v128.load */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 16u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        S_PUSH_V(v128_from_u8(mem + ea));
+        return true;
+    }
+    case 0x01u: { /* v128.load8x8_s */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint16_t o[8];
+        for (int i = 0; i < 8; i++) o[i] = (uint16_t)(int16_t)(int8_t)mem[ea + (uint64_t)i];
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x02u: { /* v128.load8x8_u */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint16_t o[8];
+        for (int i = 0; i < 8; i++) o[i] = (uint16_t)mem[ea + (uint64_t)i];
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x03u: { /* v128.load16x4_s */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint32_t o[4];
+        for (int i = 0; i < 4; i++) o[i] = (uint32_t)(int32_t)(int16_t)rd16_le(mem + ea + (uint64_t)i * 2u);
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x04u: { /* v128.load16x4_u */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint32_t o[4];
+        for (int i = 0; i < 4; i++) o[i] = (uint32_t)rd16_le(mem + ea + (uint64_t)i * 2u);
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x05u: { /* v128.load32x2_s */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        wasm_val_t o;
+        o.lo = (uint64_t)(int64_t)(int32_t)rd32_le(mem + ea);
+        o.hi = (uint64_t)(int64_t)(int32_t)rd32_le(mem + ea + 4u);
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0x06u: { /* v128.load32x2_u */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        wasm_val_t o;
+        o.lo = (uint64_t)rd32_le(mem + ea);
+        o.hi = (uint64_t)rd32_le(mem + ea + 4u);
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0x07u: { /* v128.load8_splat */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 1u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint8_t b[16];
+        memset(b, mem[ea], 16u);
+        S_PUSH_V(v128_from_u8(b));
+        return true;
+    }
+    case 0x08u: { /* v128.load16_splat */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 2u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint16_t val = rd16_le(mem + ea);
+        uint16_t o[8];
+        for (int i = 0; i < 8; i++) o[i] = val;
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x09u: { /* v128.load32_splat */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 4u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint32_t val = rd32_le(mem + ea);
+        uint32_t o[4] = { val, val, val, val };
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x0Au: { /* v128.load64_splat */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint64_t val = rd64_le(mem + ea);
+        wasm_val_t o = { val, val };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0x0Bu: { /* v128.store */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 16u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        v128_to_u8(vec, mem + ea);
+        return true;
+    }
+    case 0x54u: { /* v128.load8_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 1u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint8_t b[16];
+        v128_to_u8(vec, b);
+        b[ins->aux] = mem[ea];
+        S_PUSH_V(v128_from_u8(b));
+        return true;
+    }
+    case 0x55u: { /* v128.load16_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 2u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint16_t a[8];
+        v128_to_u16(vec, a);
+        a[ins->aux] = rd16_le(mem + ea);
+        S_PUSH_V(v128_from_u16(a));
+        return true;
+    }
+    case 0x56u: { /* v128.load32_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 4u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint32_t a[4];
+        v128_to_u32(vec, a);
+        a[ins->aux] = rd32_le(mem + ea);
+        S_PUSH_V(v128_from_u32(a));
+        return true;
+    }
+    case 0x57u: { /* v128.load64_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint64_t val = rd64_le(mem + ea);
+        if (ins->aux == 0u) vec.lo = val; else vec.hi = val;
+        S_PUSH_V(vec);
+        return true;
+    }
+    case 0x58u: { /* v128.store8_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 1u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint8_t b[16];
+        v128_to_u8(vec, b);
+        mem[ea] = b[ins->aux];
+        return true;
+    }
+    case 0x59u: { /* v128.store16_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 2u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint16_t a[8];
+        v128_to_u16(vec, a);
+        wr16_le(mem + ea, a[ins->aux]);
+        return true;
+    }
+    case 0x5Au: { /* v128.store32_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 4u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        uint32_t a[4];
+        v128_to_u32(vec, a);
+        wr32_le(mem + ea, a[ins->aux]);
+        return true;
+    }
+    case 0x5Bu: { /* v128.store64_lane */
+        wasm_val_t vec = S_POP_V();
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        wr64_le(mem + ea, ins->aux == 0u ? vec.lo : vec.hi);
+        return true;
+    }
+    case 0x5Cu: { /* v128.load32_zero */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 4u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        wasm_val_t o = { (uint64_t)rd32_le(mem + ea), 0ULL };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0x5Du: { /* v128.load64_zero */
+        uint64_t ea = 0;
+        if (!mem_check(S_POP_U32(), ins->imm1, 8u, mem_len, &ea)) S_TRAP("memory access out of bounds");
+        wasm_val_t o = { rd64_le(mem + ea), 0ULL };
+        S_PUSH_V(o);
+        return true;
+    }
+
+    /* ---- Const, Shuffle, Swizzle, Splats ---- */
+    case 0x0Cu: /* v128.const */
+        S_PUSH_V(fn->v128_imms[ins->imm1]);
+        return true;
+    case 0x0Du: { /* i8x16.shuffle */
+        wasm_val_t v2 = S_POP_V();
+        wasm_val_t v1 = S_POP_V();
+        uint8_t src[32], lanes[16], out[16];
+        v128_to_u8(v1, src);
+        v128_to_u8(v2, src + 16);
+        v128_to_u8(fn->v128_imms[ins->imm1], lanes);
+        for (int i = 0; i < 16; i++) out[i] = src[lanes[i]];
+        S_PUSH_V(v128_from_u8(out));
+        return true;
+    }
+    case 0x0Eu: { /* i8x16.swizzle */
+        wasm_val_t s = S_POP_V();
+        wasm_val_t a = S_POP_V();
+        uint8_t ab[16], sb[16], out[16];
+        v128_to_u8(a, ab);
+        v128_to_u8(s, sb);
+        for (int i = 0; i < 16; i++) out[i] = sb[i] < 16u ? ab[sb[i]] : 0u;
+        S_PUSH_V(v128_from_u8(out));
+        return true;
+    }
+    case 0x0Fu: { /* i8x16.splat */
+        uint8_t b[16];
+        memset(b, (uint8_t)S_POP_U32(), 16u);
+        S_PUSH_V(v128_from_u8(b));
+        return true;
+    }
+    case 0x10u: { /* i16x8.splat */
+        uint16_t v = (uint16_t)S_POP_U32();
+        uint16_t o[8];
+        for (int i = 0; i < 8; i++) o[i] = v;
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x11u: /* i32x4.splat */
+    case 0x13u: { /* f32x4.splat */
+        uint32_t v = S_POP_U32();
+        uint32_t o[4] = { v, v, v, v };
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x12u: /* i64x2.splat */
+    case 0x14u: { /* f64x2.splat */
+        uint64_t v = S_POP_U64();
+        wasm_val_t o = { v, v };
+        S_PUSH_V(o);
+        return true;
+    }
+
+    /* ---- Extract & Replace Lanes ---- */
+    case 0x15u: { uint8_t b[16]; v128_to_u8(S_POP_V(), b); S_PUSH_U64((uint64_t)(uint32_t)(int32_t)(int8_t)b[ins->aux]); return true; }
+    case 0x16u: { uint8_t b[16]; v128_to_u8(S_POP_V(), b); S_PUSH_U64((uint64_t)b[ins->aux]); return true; }
+    case 0x17u: { uint8_t x = (uint8_t)S_POP_U32(); uint8_t b[16]; v128_to_u8(S_POP_V(), b); b[ins->aux] = x; S_PUSH_V(v128_from_u8(b)); return true; }
+    case 0x18u: { uint16_t a[8]; v128_to_u16(S_POP_V(), a); S_PUSH_U64((uint64_t)(uint32_t)(int32_t)(int16_t)a[ins->aux]); return true; }
+    case 0x19u: { uint16_t a[8]; v128_to_u16(S_POP_V(), a); S_PUSH_U64((uint64_t)a[ins->aux]); return true; }
+    case 0x1Au: { uint16_t x = (uint16_t)S_POP_U32(); uint16_t a[8]; v128_to_u16(S_POP_V(), a); a[ins->aux] = x; S_PUSH_V(v128_from_u16(a)); return true; }
+    case 0x1Bu:
+    case 0x1Fu: { uint32_t a[4]; v128_to_u32(S_POP_V(), a); S_PUSH_U64((uint64_t)a[ins->aux]); return true; }
+    case 0x1Cu:
+    case 0x20u: { uint32_t x = S_POP_U32(); uint32_t a[4]; v128_to_u32(S_POP_V(), a); a[ins->aux] = x; S_PUSH_V(v128_from_u32(a)); return true; }
+    case 0x1Du:
+    case 0x21u: { wasm_val_t v = S_POP_V(); S_PUSH_U64(ins->aux == 0u ? v.lo : v.hi); return true; }
+    case 0x1Eu:
+    case 0x22u: { uint64_t x = S_POP_U64(); wasm_val_t v = S_POP_V(); if (ins->aux == 0u) v.lo = x; else v.hi = x; S_PUSH_V(v); return true; }
+
+    /* ---- Comparisons: i8x16 (0x23..0x2C) ---- */
+    case 0x23u: case 0x24u: case 0x25u: case 0x26u: case 0x27u:
+    case 0x28u: case 0x29u: case 0x2Au: case 0x2Bu: case 0x2Cu: {
+        uint8_t b[16], a[16], o[16];
+        v128_to_u8(S_POP_V(), b);
+        v128_to_u8(S_POP_V(), a);
+        for (int i = 0; i < 16; i++) {
+            bool r = false;
+            switch (sub) {
+                case 0x23u: r = a[i] == b[i]; break;
+                case 0x24u: r = a[i] != b[i]; break;
+                case 0x25u: r = (int8_t)a[i] < (int8_t)b[i]; break;
+                case 0x26u: r = a[i] < b[i]; break;
+                case 0x27u: r = (int8_t)a[i] > (int8_t)b[i]; break;
+                case 0x28u: r = a[i] > b[i]; break;
+                case 0x29u: r = (int8_t)a[i] <= (int8_t)b[i]; break;
+                case 0x2Au: r = a[i] <= b[i]; break;
+                case 0x2Bu: r = (int8_t)a[i] >= (int8_t)b[i]; break;
+                case 0x2Cu: r = a[i] >= b[i]; break;
+                default: break;
+            }
+            o[i] = r ? 0xFFu : 0x00u;
+        }
+        S_PUSH_V(v128_from_u8(o));
+        return true;
+    }
+    /* ---- Comparisons: i16x8 (0x2D..0x36) ---- */
+    case 0x2Du: case 0x2Eu: case 0x2Fu: case 0x30u: case 0x31u:
+    case 0x32u: case 0x33u: case 0x34u: case 0x35u: case 0x36u: {
+        uint16_t b[8], a[8], o[8];
+        v128_to_u16(S_POP_V(), b);
+        v128_to_u16(S_POP_V(), a);
+        for (int i = 0; i < 8; i++) {
+            bool r = false;
+            switch (sub) {
+                case 0x2Du: r = a[i] == b[i]; break;
+                case 0x2Eu: r = a[i] != b[i]; break;
+                case 0x2Fu: r = (int16_t)a[i] < (int16_t)b[i]; break;
+                case 0x30u: r = a[i] < b[i]; break;
+                case 0x31u: r = (int16_t)a[i] > (int16_t)b[i]; break;
+                case 0x32u: r = a[i] > b[i]; break;
+                case 0x33u: r = (int16_t)a[i] <= (int16_t)b[i]; break;
+                case 0x34u: r = a[i] <= b[i]; break;
+                case 0x35u: r = (int16_t)a[i] >= (int16_t)b[i]; break;
+                case 0x36u: r = a[i] >= b[i]; break;
+                default: break;
+            }
+            o[i] = r ? 0xFFFFu : 0x0000u;
+        }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    /* ---- Comparisons: i32x4 (0x37..0x40) ---- */
+    case 0x37u: case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu:
+    case 0x3Cu: case 0x3Du: case 0x3Eu: case 0x3Fu: case 0x40u: {
+        uint32_t b[4], a[4], o[4];
+        v128_to_u32(S_POP_V(), b);
+        v128_to_u32(S_POP_V(), a);
+        for (int i = 0; i < 4; i++) {
+            bool r = false;
+            switch (sub) {
+                case 0x37u: r = a[i] == b[i]; break;
+                case 0x38u: r = a[i] != b[i]; break;
+                case 0x39u: r = (int32_t)a[i] < (int32_t)b[i]; break;
+                case 0x3Au: r = a[i] < b[i]; break;
+                case 0x3Bu: r = (int32_t)a[i] > (int32_t)b[i]; break;
+                case 0x3Cu: r = a[i] > b[i]; break;
+                case 0x3Du: r = (int32_t)a[i] <= (int32_t)b[i]; break;
+                case 0x3Eu: r = a[i] <= b[i]; break;
+                case 0x3Fu: r = (int32_t)a[i] >= (int32_t)b[i]; break;
+                case 0x40u: r = a[i] >= b[i]; break;
+                default: break;
+            }
+            o[i] = r ? 0xFFFFFFFFu : 0u;
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    /* ---- Comparisons: f32x4 (0x41..0x46) ---- */
+    case 0x41u: case 0x42u: case 0x43u: case 0x44u: case 0x45u: case 0x46u: {
+        uint32_t b[4], a[4], o[4];
+        v128_to_u32(S_POP_V(), b);
+        v128_to_u32(S_POP_V(), a);
+        for (int i = 0; i < 4; i++) {
+            float fa = bits_to_f32(a[i]), fb = bits_to_f32(b[i]);
+            bool r = false;
+            switch (sub) {
+                case 0x41u: r = fa == fb; break;
+                case 0x42u: r = fa != fb; break;
+                case 0x43u: r = fa < fb; break;
+                case 0x44u: r = fa > fb; break;
+                case 0x45u: r = fa <= fb; break;
+                case 0x46u: r = fa >= fb; break;
+                default: break;
+            }
+            o[i] = r ? 0xFFFFFFFFu : 0u;
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    /* ---- Comparisons: f64x2 (0x47..0x4C) ---- */
+    case 0x47u: case 0x48u: case 0x49u: case 0x4Au: case 0x4Bu: case 0x4Cu: {
+        wasm_val_t bv = S_POP_V(), av = S_POP_V();
+        double da[2] = { bits_to_f64(av.lo), bits_to_f64(av.hi) };
+        double db[2] = { bits_to_f64(bv.lo), bits_to_f64(bv.hi) };
+        uint64_t o[2];
+        for (int i = 0; i < 2; i++) {
+            bool r = false;
+            switch (sub) {
+                case 0x47u: r = da[i] == db[i]; break;
+                case 0x48u: r = da[i] != db[i]; break;
+                case 0x49u: r = da[i] < db[i]; break;
+                case 0x4Au: r = da[i] > db[i]; break;
+                case 0x4Bu: r = da[i] <= db[i]; break;
+                case 0x4Cu: r = da[i] >= db[i]; break;
+                default: break;
+            }
+            o[i] = r ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+        }
+        wasm_val_t out = { o[0], o[1] };
+        S_PUSH_V(out);
+        return true;
+    }
+
+    /* ---- Bitwise Ops & any_true (0x4D..0x53) ---- */
+    case 0x4Du: { wasm_val_t a = S_POP_V(); wasm_val_t o = { ~a.lo, ~a.hi }; S_PUSH_V(o); return true; }
+    case 0x4Eu: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo & b.lo, a.hi & b.hi }; S_PUSH_V(o); return true; }
+    case 0x4Fu: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo & ~b.lo, a.hi & ~b.hi }; S_PUSH_V(o); return true; }
+    case 0x50u: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo | b.lo, a.hi | b.hi }; S_PUSH_V(o); return true; }
+    case 0x51u: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo ^ b.lo, a.hi ^ b.hi }; S_PUSH_V(o); return true; }
+    case 0x52u: {
+        wasm_val_t c = S_POP_V(), v2 = S_POP_V(), v1 = S_POP_V();
+        wasm_val_t o = { (v1.lo & c.lo) | (v2.lo & ~c.lo), (v1.hi & c.hi) | (v2.hi & ~c.hi) };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0x53u: { wasm_val_t a = S_POP_V(); S_PUSH_U64((a.lo | a.hi) != 0ULL ? 1ULL : 0ULL); return true; }
+
+    /* ---- Float Demote / Promote (0x5E, 0x5F) ---- */
+    case 0x5Eu: { /* f32x4.demote_f64x2_zero */
+        wasm_val_t a = S_POP_V();
+        uint32_t o[4] = { f32_to_bits((float)bits_to_f64(a.lo)), f32_to_bits((float)bits_to_f64(a.hi)), 0u, 0u };
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x5Fu: { /* f64x2.promote_low_f32x4 */
+        uint32_t a[4];
+        v128_to_u32(S_POP_V(), a);
+        wasm_val_t o = { f64_to_bits((double)bits_to_f32(a[0])), f64_to_bits((double)bits_to_f32(a[1])) };
+        S_PUSH_V(o);
+        return true;
+    }
+
+    /* ---- i8x16 Unary / Test / Narrow / Shifts / Binary (0x60..0x7B) ---- */
+    case 0x60u: { uint8_t a[16], o[16]; v128_to_u8(S_POP_V(), a); for (int i = 0; i < 16; i++) o[i] = (a[i] & 0x80u) ? (uint8_t)(0u - a[i]) : a[i]; S_PUSH_V(v128_from_u8(o)); return true; }
+    case 0x61u: { uint8_t a[16], o[16]; v128_to_u8(S_POP_V(), a); for (int i = 0; i < 16; i++) o[i] = (uint8_t)(0u - a[i]); S_PUSH_V(v128_from_u8(o)); return true; }
+    case 0x62u: { uint8_t a[16], o[16]; v128_to_u8(S_POP_V(), a); for (int i = 0; i < 16; i++) o[i] = popcnt8(a[i]); S_PUSH_V(v128_from_u8(o)); return true; }
+    case 0x63u: { uint8_t a[16]; v128_to_u8(S_POP_V(), a); uint64_t r = 1u; for (int i = 0; i < 16; i++) if (a[i] == 0u) { r = 0u; break; } S_PUSH_U64(r); return true; }
+    case 0x64u: { uint8_t a[16]; v128_to_u8(S_POP_V(), a); uint32_t m = 0u; for (int i = 0; i < 16; i++) if ((a[i] & 0x80u) != 0) m |= (1u << i); S_PUSH_U64((uint64_t)m); return true; }
+    case 0x65u: { /* i8x16.narrow_i16x8_s */
+        uint16_t b[8], a[8];
+        v128_to_u16(S_POP_V(), b); v128_to_u16(S_POP_V(), a);
+        uint8_t o[16];
+        for (int i = 0; i < 8; i++) { o[i] = sat_i8((int32_t)(int16_t)a[i]); o[i + 8] = sat_i8((int32_t)(int16_t)b[i]); }
+        S_PUSH_V(v128_from_u8(o));
+        return true;
+    }
+    case 0x66u: { /* i8x16.narrow_i16x8_u */
+        uint16_t b[8], a[8];
+        v128_to_u16(S_POP_V(), b); v128_to_u16(S_POP_V(), a);
+        uint8_t o[16];
+        for (int i = 0; i < 8; i++) { o[i] = sat_u8((int32_t)(int16_t)a[i]); o[i + 8] = sat_u8((int32_t)(int16_t)b[i]); }
+        S_PUSH_V(v128_from_u8(o));
+        return true;
+    }
+    case 0x67u: case 0x68u: case 0x69u: case 0x6Au: { /* f32x4 ceil/floor/trunc/nearest */
+        uint32_t a[4], o[4];
+        v128_to_u32(S_POP_V(), a);
+        for (int i = 0; i < 4; i++) {
+            float f = bits_to_f32(a[i]);
+            float r = (sub == 0x67u) ? ceilf(f) : (sub == 0x68u ? floorf(f) : (sub == 0x69u ? truncf(f) : wasm_f32_nearest(f)));
+            o[i] = f32_to_bits(r);
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x6Bu: case 0x6Cu: case 0x6Du: { /* i8x16 shl/shr_s/shr_u */
+        uint32_t s = S_POP_U32() & 7u;
+        uint8_t a[16], o[16];
+        v128_to_u8(S_POP_V(), a);
+        for (int i = 0; i < 16; i++) {
+            o[i] = (sub == 0x6Bu) ? (uint8_t)(a[i] << s) : (sub == 0x6Cu ? shr_s8(a[i], s) : (uint8_t)(a[i] >> s));
+        }
+        S_PUSH_V(v128_from_u8(o));
+        return true;
+    }
+    case 0x6Eu: case 0x6Fu: case 0x70u: case 0x71u: case 0x72u: case 0x73u:
+    case 0x76u: case 0x77u: case 0x78u: case 0x79u: case 0x7Bu: {
+        uint8_t b[16], a[16], o[16];
+        v128_to_u8(S_POP_V(), b); v128_to_u8(S_POP_V(), a);
+        for (int i = 0; i < 16; i++) {
+            switch (sub) {
+                case 0x6Eu: o[i] = (uint8_t)(a[i] + b[i]); break;
+                case 0x6Fu: o[i] = sat_i8((int32_t)(int8_t)a[i] + (int32_t)(int8_t)b[i]); break;
+                case 0x70u: o[i] = sat_u8((int32_t)a[i] + (int32_t)b[i]); break;
+                case 0x71u: o[i] = (uint8_t)(a[i] - b[i]); break;
+                case 0x72u: o[i] = sat_i8((int32_t)(int8_t)a[i] - (int32_t)(int8_t)b[i]); break;
+                case 0x73u: o[i] = a[i] > b[i] ? (uint8_t)(a[i] - b[i]) : 0u; break;
+                case 0x76u: o[i] = (int8_t)a[i] < (int8_t)b[i] ? a[i] : b[i]; break;
+                case 0x77u: o[i] = a[i] < b[i] ? a[i] : b[i]; break;
+                case 0x78u: o[i] = (int8_t)a[i] > (int8_t)b[i] ? a[i] : b[i]; break;
+                case 0x79u: o[i] = a[i] > b[i] ? a[i] : b[i]; break;
+                case 0x7Bu: o[i] = (uint8_t)(((uint32_t)a[i] + (uint32_t)b[i] + 1u) >> 1); break;
+                default: o[i] = 0u; break;
+            }
+        }
+        S_PUSH_V(v128_from_u8(o));
+        return true;
+    }
+    case 0x74u: case 0x75u: case 0x7Au: case 0x94u: { /* f64x2 ceil/floor/trunc/nearest */
+        wasm_val_t a = S_POP_V();
+        double d0 = bits_to_f64(a.lo), d1 = bits_to_f64(a.hi);
+        double r0 = (sub == 0x74u) ? ceil(d0) : (sub == 0x75u ? floor(d0) : (sub == 0x7Au ? trunc(d0) : wasm_f64_nearest(d0)));
+        double r1 = (sub == 0x74u) ? ceil(d1) : (sub == 0x75u ? floor(d1) : (sub == 0x7Au ? trunc(d1) : wasm_f64_nearest(d1)));
+        wasm_val_t o = { f64_to_bits(r0), f64_to_bits(r1) };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0x7Cu: { /* i16x8.extadd_pairwise_i8x16_s */
+        uint8_t a[16]; v128_to_u8(S_POP_V(), a);
+        uint16_t o[8];
+        for (int i = 0; i < 8; i++) o[i] = (uint16_t)(int16_t)((int32_t)(int8_t)a[i * 2] + (int32_t)(int8_t)a[i * 2 + 1]);
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x7Du: { /* i16x8.extadd_pairwise_i8x16_u */
+        uint8_t a[16]; v128_to_u8(S_POP_V(), a);
+        uint16_t o[8];
+        for (int i = 0; i < 8; i++) o[i] = (uint16_t)((uint32_t)a[i * 2] + (uint32_t)a[i * 2 + 1]);
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x7Eu: { /* i32x4.extadd_pairwise_i16x8_s */
+        uint16_t a[8]; v128_to_u16(S_POP_V(), a);
+        uint32_t o[4];
+        for (int i = 0; i < 4; i++) o[i] = (uint32_t)((int32_t)(int16_t)a[i * 2] + (int32_t)(int16_t)a[i * 2 + 1]);
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0x7Fu: { /* i32x4.extadd_pairwise_i16x8_u */
+        uint16_t a[8]; v128_to_u16(S_POP_V(), a);
+        uint32_t o[4];
+        for (int i = 0; i < 4; i++) o[i] = (uint32_t)a[i * 2] + (uint32_t)a[i * 2 + 1];
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+
+    /* ---- i16x8 Ops (0x80..0x9F) ---- */
+    case 0x80u: { uint16_t a[8], o[8]; v128_to_u16(S_POP_V(), a); for (int i = 0; i < 8; i++) o[i] = (a[i] & 0x8000u) ? (uint16_t)(0u - a[i]) : a[i]; S_PUSH_V(v128_from_u16(o)); return true; }
+    case 0x81u: { uint16_t a[8], o[8]; v128_to_u16(S_POP_V(), a); for (int i = 0; i < 8; i++) o[i] = (uint16_t)(0u - a[i]); S_PUSH_V(v128_from_u16(o)); return true; }
+    case 0x82u: { /* i16x8.q15mulr_sat_s */
+        uint16_t b[8], a[8], o[8];
+        v128_to_u16(S_POP_V(), b); v128_to_u16(S_POP_V(), a);
+        for (int i = 0; i < 8; i++) {
+            int32_t prod = (int32_t)(int16_t)a[i] * (int32_t)(int16_t)b[i];
+            int32_t sum = prod + 0x4000;
+            int32_t sh = (int32_t)wasm_shr_s32((uint32_t)sum, 15u);
+            o[i] = sat_i16(sh);
+        }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x83u: { uint16_t a[8]; v128_to_u16(S_POP_V(), a); uint64_t r = 1u; for (int i = 0; i < 8; i++) if (a[i] == 0u) { r = 0u; break; } S_PUSH_U64(r); return true; }
+    case 0x84u: { uint16_t a[8]; v128_to_u16(S_POP_V(), a); uint32_t m = 0u; for (int i = 0; i < 8; i++) if ((a[i] & 0x8000u) != 0) m |= (1u << i); S_PUSH_U64((uint64_t)m); return true; }
+    case 0x85u: { /* i16x8.narrow_i32x4_s */
+        uint32_t b[4], a[4]; v128_to_u32(S_POP_V(), b); v128_to_u32(S_POP_V(), a);
+        uint16_t o[8];
+        for (int i = 0; i < 4; i++) { o[i] = sat_i16((int32_t)a[i]); o[i + 4] = sat_i16((int32_t)b[i]); }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x86u: { /* i16x8.narrow_i32x4_u */
+        uint32_t b[4], a[4]; v128_to_u32(S_POP_V(), b); v128_to_u32(S_POP_V(), a);
+        uint16_t o[8];
+        for (int i = 0; i < 4; i++) { o[i] = sat_u16((int32_t)a[i]); o[i + 4] = sat_u16((int32_t)b[i]); }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x87u: case 0x88u: case 0x89u: case 0x8Au: { /* i16x8.extend_{low,high}_i8x16_{s,u} */
+        uint8_t a[16]; v128_to_u8(S_POP_V(), a);
+        uint16_t o[8];
+        int base = (sub == 0x88u || sub == 0x8Au) ? 8 : 0;
+        bool is_s = (sub == 0x87u || sub == 0x88u);
+        for (int i = 0; i < 8; i++) o[i] = is_s ? (uint16_t)(int16_t)(int8_t)a[base + i] : (uint16_t)a[base + i];
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x8Bu: case 0x8Cu: case 0x8Du: { /* i16x8 shl/shr_s/shr_u */
+        uint32_t s = S_POP_U32() & 15u;
+        uint16_t a[8], o[8]; v128_to_u16(S_POP_V(), a);
+        for (int i = 0; i < 8; i++) {
+            o[i] = (sub == 0x8Bu) ? (uint16_t)(a[i] << s) : (sub == 0x8Cu ? shr_s16(a[i], s) : (uint16_t)(a[i] >> s));
+        }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x8Eu: case 0x8Fu: case 0x90u: case 0x91u: case 0x92u: case 0x93u:
+    case 0x95u: case 0x96u: case 0x97u: case 0x98u: case 0x99u: case 0x9Bu: {
+        uint16_t b[8], a[8], o[8];
+        v128_to_u16(S_POP_V(), b); v128_to_u16(S_POP_V(), a);
+        for (int i = 0; i < 8; i++) {
+            switch (sub) {
+                case 0x8Eu: o[i] = (uint16_t)(a[i] + b[i]); break;
+                case 0x8Fu: o[i] = sat_i16((int32_t)(int16_t)a[i] + (int32_t)(int16_t)b[i]); break;
+                case 0x90u: o[i] = sat_u16((int32_t)a[i] + (int32_t)b[i]); break;
+                case 0x91u: o[i] = (uint16_t)(a[i] - b[i]); break;
+                case 0x92u: o[i] = sat_i16((int32_t)(int16_t)a[i] - (int32_t)(int16_t)b[i]); break;
+                case 0x93u: o[i] = a[i] > b[i] ? (uint16_t)(a[i] - b[i]) : 0u; break;
+                case 0x95u: o[i] = (uint16_t)((uint32_t)a[i] * (uint32_t)b[i]); break;
+                case 0x96u: o[i] = (int16_t)a[i] < (int16_t)b[i] ? a[i] : b[i]; break;
+                case 0x97u: o[i] = a[i] < b[i] ? a[i] : b[i]; break;
+                case 0x98u: o[i] = (int16_t)a[i] > (int16_t)b[i] ? a[i] : b[i]; break;
+                case 0x99u: o[i] = a[i] > b[i] ? a[i] : b[i]; break;
+                case 0x9Bu: o[i] = (uint16_t)(((uint32_t)a[i] + (uint32_t)b[i] + 1u) >> 1); break;
+                default: o[i] = 0u; break;
+            }
+        }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+    case 0x9Cu: case 0x9Du: case 0x9Eu: case 0x9Fu: { /* i16x8.extmul_{low,high}_i8x16_{s,u} */
+        uint8_t b[16], a[16]; v128_to_u8(S_POP_V(), b); v128_to_u8(S_POP_V(), a);
+        uint16_t o[8];
+        int base = (sub == 0x9Du || sub == 0x9Fu) ? 8 : 0;
+        bool is_s = (sub == 0x9Cu || sub == 0x9Du);
+        for (int i = 0; i < 8; i++) {
+            o[i] = is_s ? (uint16_t)(int16_t)((int32_t)(int8_t)a[base + i] * (int32_t)(int8_t)b[base + i])
+                        : (uint16_t)((uint32_t)a[base + i] * (uint32_t)b[base + i]);
+        }
+        S_PUSH_V(v128_from_u16(o));
+        return true;
+    }
+
+    /* ---- i32x4 Ops (0xA0..0xBF) ---- */
+    case 0xA0u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = (a[i] & 0x80000000u) ? (0u - a[i]) : a[i]; S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xA1u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = 0u - a[i]; S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xA3u: { uint32_t a[4]; v128_to_u32(S_POP_V(), a); uint64_t r = (a[0] && a[1] && a[2] && a[3]) ? 1u : 0u; S_PUSH_U64(r); return true; }
+    case 0xA4u: { uint32_t a[4]; v128_to_u32(S_POP_V(), a); uint32_t m = 0u; for (int i = 0; i < 4; i++) if ((a[i] & 0x80000000u) != 0) m |= (1u << i); S_PUSH_U64((uint64_t)m); return true; }
+    case 0xA7u: case 0xA8u: case 0xA9u: case 0xAAu: { /* i32x4.extend_{low,high}_i16x8_{s,u} */
+        uint16_t a[8]; v128_to_u16(S_POP_V(), a);
+        uint32_t o[4];
+        int base = (sub == 0xA8u || sub == 0xAAu) ? 4 : 0;
+        bool is_s = (sub == 0xA7u || sub == 0xA8u);
+        for (int i = 0; i < 4; i++) o[i] = is_s ? (uint32_t)(int32_t)(int16_t)a[base + i] : (uint32_t)a[base + i];
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0xABu: case 0xACu: case 0xADu: { /* i32x4 shl/shr_s/shr_u */
+        uint32_t s = S_POP_U32() & 31u;
+        uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a);
+        for (int i = 0; i < 4; i++) {
+            o[i] = (sub == 0xABu) ? (a[i] << s) : (sub == 0xACu ? wasm_shr_s32(a[i], s) : (a[i] >> s));
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0xAEu: case 0xB1u: case 0xB5u: case 0xB6u: case 0xB7u: case 0xB8u: case 0xB9u: {
+        uint32_t b[4], a[4], o[4];
+        v128_to_u32(S_POP_V(), b); v128_to_u32(S_POP_V(), a);
+        for (int i = 0; i < 4; i++) {
+            switch (sub) {
+                case 0xAEu: o[i] = a[i] + b[i]; break;
+                case 0xB1u: o[i] = a[i] - b[i]; break;
+                case 0xB5u: o[i] = a[i] * b[i]; break;
+                case 0xB6u: o[i] = (int32_t)a[i] < (int32_t)b[i] ? a[i] : b[i]; break;
+                case 0xB7u: o[i] = a[i] < b[i] ? a[i] : b[i]; break;
+                case 0xB8u: o[i] = (int32_t)a[i] > (int32_t)b[i] ? a[i] : b[i]; break;
+                case 0xB9u: o[i] = a[i] > b[i] ? a[i] : b[i]; break;
+                default: o[i] = 0u; break;
+            }
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0xBAu: { /* i32x4.dot_i16x8_s */
+        uint16_t b[8], a[8]; v128_to_u16(S_POP_V(), b); v128_to_u16(S_POP_V(), a);
+        uint32_t o[4];
+        for (int i = 0; i < 4; i++) {
+            int32_t p0 = (int32_t)(int16_t)a[i * 2] * (int32_t)(int16_t)b[i * 2];
+            int32_t p1 = (int32_t)(int16_t)a[i * 2 + 1] * (int32_t)(int16_t)b[i * 2 + 1];
+            o[i] = (uint32_t)p0 + (uint32_t)p1;
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0xBCu: case 0xBDu: case 0xBEu: case 0xBFu: { /* i32x4.extmul_{low,high}_i16x8_{s,u} */
+        uint16_t b[8], a[8]; v128_to_u16(S_POP_V(), b); v128_to_u16(S_POP_V(), a);
+        uint32_t o[4];
+        int base = (sub == 0xBDu || sub == 0xBFu) ? 4 : 0;
+        bool is_s = (sub == 0xBCu || sub == 0xBDu);
+        for (int i = 0; i < 4; i++) {
+            o[i] = is_s ? (uint32_t)((int32_t)(int16_t)a[base + i] * (int32_t)(int16_t)b[base + i])
+                        : ((uint32_t)a[base + i] * (uint32_t)b[base + i]);
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+
+    /* ---- i64x2 Ops (0xC0..0xDF) ---- */
+    case 0xC0u: {
+        wasm_val_t a = S_POP_V();
+        wasm_val_t o = {
+            (a.lo & (1ULL << 63)) ? (0ULL - a.lo) : a.lo,
+            (a.hi & (1ULL << 63)) ? (0ULL - a.hi) : a.hi
+        };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0xC1u: { wasm_val_t a = S_POP_V(); wasm_val_t o = { 0ULL - a.lo, 0ULL - a.hi }; S_PUSH_V(o); return true; }
+    case 0xC3u: { wasm_val_t a = S_POP_V(); S_PUSH_U64((a.lo != 0ULL && a.hi != 0ULL) ? 1ULL : 0ULL); return true; }
+    case 0xC4u: { wasm_val_t a = S_POP_V(); uint64_t m = ((a.lo >> 63) & 1ULL) | (((a.hi >> 63) & 1ULL) << 1); S_PUSH_U64(m); return true; }
+    case 0xC7u: case 0xC8u: case 0xC9u: case 0xCAu: { /* i64x2.extend_{low,high}_i32x4_{s,u} */
+        uint32_t a[4]; v128_to_u32(S_POP_V(), a);
+        int base = (sub == 0xC8u || sub == 0xCAu) ? 2 : 0;
+        bool is_s = (sub == 0xC7u || sub == 0xC8u);
+        wasm_val_t o = {
+            is_s ? (uint64_t)(int64_t)(int32_t)a[base]     : (uint64_t)a[base],
+            is_s ? (uint64_t)(int64_t)(int32_t)a[base + 1] : (uint64_t)a[base + 1]
+        };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0xCBu: case 0xCCu: case 0xCDu: { /* i64x2 shl/shr_s/shr_u */
+        uint32_t s = S_POP_U32() & 63u;
+        wasm_val_t a = S_POP_V();
+        wasm_val_t o = {
+            (sub == 0xCBu) ? (a.lo << s) : (sub == 0xCCu ? wasm_shr_s64(a.lo, s) : (a.lo >> s)),
+            (sub == 0xCBu) ? (a.hi << s) : (sub == 0xCCu ? wasm_shr_s64(a.hi, s) : (a.hi >> s))
+        };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0xCEu: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo + b.lo, a.hi + b.hi }; S_PUSH_V(o); return true; }
+    case 0xD1u: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo - b.lo, a.hi - b.hi }; S_PUSH_V(o); return true; }
+    case 0xD5u: { wasm_val_t b = S_POP_V(), a = S_POP_V(); wasm_val_t o = { a.lo * b.lo, a.hi * b.hi }; S_PUSH_V(o); return true; }
+    case 0xD6u: case 0xD7u: case 0xD8u: case 0xD9u: case 0xDAu: case 0xDBu: { /* i64x2 comparisons */
+        wasm_val_t bv = S_POP_V(), av = S_POP_V();
+        uint64_t a[2] = { av.lo, av.hi }, b[2] = { bv.lo, bv.hi }, o[2];
+        for (int i = 0; i < 2; i++) {
+            bool r = false;
+            switch (sub) {
+                case 0xD6u: r = a[i] == b[i]; break;
+                case 0xD7u: r = a[i] != b[i]; break;
+                case 0xD8u: r = (int64_t)a[i] < (int64_t)b[i]; break;
+                case 0xD9u: r = (int64_t)a[i] > (int64_t)b[i]; break;
+                case 0xDAu: r = (int64_t)a[i] <= (int64_t)b[i]; break;
+                case 0xDBu: r = (int64_t)a[i] >= (int64_t)b[i]; break;
+                default: break;
+            }
+            o[i] = r ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+        }
+        wasm_val_t out = { o[0], o[1] };
+        S_PUSH_V(out);
+        return true;
+    }
+    case 0xDCu: case 0xDDu: case 0xDEu: case 0xDFu: { /* i64x2.extmul_{low,high}_i32x4_{s,u} */
+        uint32_t b[4], a[4]; v128_to_u32(S_POP_V(), b); v128_to_u32(S_POP_V(), a);
+        int base = (sub == 0xDDu || sub == 0xDFu) ? 2 : 0;
+        bool is_s = (sub == 0xDCu || sub == 0xDDu);
+        wasm_val_t o = {
+            is_s ? (uint64_t)((int64_t)(int32_t)a[base]     * (int64_t)(int32_t)b[base])     : ((uint64_t)a[base]     * (uint64_t)b[base]),
+            is_s ? (uint64_t)((int64_t)(int32_t)a[base + 1] * (int64_t)(int32_t)b[base + 1]) : ((uint64_t)a[base + 1] * (uint64_t)b[base + 1])
+        };
+        S_PUSH_V(o);
+        return true;
+    }
+
+    /* ---- f32x4 Ops (0xE0..0xEB) ---- */
+    case 0xE0u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = a[i] & 0x7FFFFFFFu; S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xE1u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = a[i] ^ 0x80000000u; S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xE3u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = f32_to_bits(sqrtf(bits_to_f32(a[i]))); S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xE4u: case 0xE5u: case 0xE6u: case 0xE7u: case 0xE8u: case 0xE9u: case 0xEAu: case 0xEBu: {
+        uint32_t b[4], a[4], o[4];
+        v128_to_u32(S_POP_V(), b); v128_to_u32(S_POP_V(), a);
+        for (int i = 0; i < 4; i++) {
+            float fa = bits_to_f32(a[i]), fb = bits_to_f32(b[i]);
+            float r = 0.0f;
+            switch (sub) {
+                case 0xE4u: r = fa + fb; break;
+                case 0xE5u: r = fa - fb; break;
+                case 0xE6u: r = fa * fb; break;
+                case 0xE7u: r = fa / fb; break;
+                case 0xE8u: r = wasm_f32_min(fa, fb); break;
+                case 0xE9u: r = wasm_f32_max(fa, fb); break;
+                case 0xEAu: r = (fb < fa) ? fb : fa; break;
+                case 0xEBu: r = (fa < fb) ? fb : fa; break;
+                default: break;
+            }
+            o[i] = f32_to_bits(r);
+        }
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+
+    /* ---- f64x2 Ops (0xEC..0xF7) ---- */
+    case 0xECu: { wasm_val_t a = S_POP_V(); wasm_val_t o = { a.lo & 0x7FFFFFFFFFFFFFFFULL, a.hi & 0x7FFFFFFFFFFFFFFFULL }; S_PUSH_V(o); return true; }
+    case 0xEDu: { wasm_val_t a = S_POP_V(); wasm_val_t o = { a.lo ^ 0x8000000000000000ULL, a.hi ^ 0x8000000000000000ULL }; S_PUSH_V(o); return true; }
+    case 0xEFu: { wasm_val_t a = S_POP_V(); wasm_val_t o = { f64_to_bits(sqrt(bits_to_f64(a.lo))), f64_to_bits(sqrt(bits_to_f64(a.hi))) }; S_PUSH_V(o); return true; }
+    case 0xF0u: case 0xF1u: case 0xF2u: case 0xF3u: case 0xF4u: case 0xF5u: case 0xF6u: case 0xF7u: {
+        wasm_val_t bv = S_POP_V(), av = S_POP_V();
+        double da[2] = { bits_to_f64(av.lo), bits_to_f64(av.hi) };
+        double db[2] = { bits_to_f64(bv.lo), bits_to_f64(bv.hi) };
+        uint64_t o[2];
+        for (int i = 0; i < 2; i++) {
+            double r = 0.0;
+            switch (sub) {
+                case 0xF0u: r = da[i] + db[i]; break;
+                case 0xF1u: r = da[i] - db[i]; break;
+                case 0xF2u: r = da[i] * db[i]; break;
+                case 0xF3u: r = da[i] / db[i]; break;
+                case 0xF4u: r = wasm_f64_min(da[i], db[i]); break;
+                case 0xF5u: r = wasm_f64_max(da[i], db[i]); break;
+                case 0xF6u: r = (db[i] < da[i]) ? db[i] : da[i]; break;
+                case 0xF7u: r = (da[i] < db[i]) ? db[i] : da[i]; break;
+                default: break;
+            }
+            o[i] = f64_to_bits(r);
+        }
+        wasm_val_t out = { o[0], o[1] };
+        S_PUSH_V(out);
+        return true;
+    }
+
+    /* ---- SIMD Conversions (0xF8..0xFF) ---- */
+    case 0xF8u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = sat_f32_to_i32_s(bits_to_f32(a[i])); S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xF9u: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = sat_f32_to_i32_u(bits_to_f32(a[i])); S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xFAu: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = f32_to_bits((float)(int32_t)a[i]); S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xFBu: { uint32_t a[4], o[4]; v128_to_u32(S_POP_V(), a); for (int i = 0; i < 4; i++) o[i] = f32_to_bits((float)a[i]); S_PUSH_V(v128_from_u32(o)); return true; }
+    case 0xFCu: {
+        wasm_val_t a = S_POP_V();
+        uint32_t o[4] = { sat_f64_to_i32_s(bits_to_f64(a.lo)), sat_f64_to_i32_s(bits_to_f64(a.hi)), 0u, 0u };
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0xFDu: {
+        wasm_val_t a = S_POP_V();
+        uint32_t o[4] = { sat_f64_to_i32_u(bits_to_f64(a.lo)), sat_f64_to_i32_u(bits_to_f64(a.hi)), 0u, 0u };
+        S_PUSH_V(v128_from_u32(o));
+        return true;
+    }
+    case 0xFEu: {
+        uint32_t a[4]; v128_to_u32(S_POP_V(), a);
+        wasm_val_t o = { f64_to_bits((double)(int32_t)a[0]), f64_to_bits((double)(int32_t)a[1]) };
+        S_PUSH_V(o);
+        return true;
+    }
+    case 0xFFu: {
+        uint32_t a[4]; v128_to_u32(S_POP_V(), a);
+        wasm_val_t o = { f64_to_bits((double)a[0]), f64_to_bits((double)a[1]) };
+        S_PUSH_V(o);
+        return true;
+    }
+    default:
+        S_TRAP("unsupported SIMD opcode");
+    }
+
+#undef S_TRAP
+#undef S_POP_V
+#undef S_POP_U32
+#undef S_POP_U64
+#undef S_PUSH_V
+#undef S_PUSH_U64
 }
 
 int32_t mw_wasm_exec_step(uint64_t exec_h,
@@ -2771,7 +3992,10 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                 fuel_io[0] = fuel;
                 return WASM_STEP_TRAP;
             }
-            memcpy(e->vals + e->sp, resume_vals, resume_count * sizeof(uint64_t));
+            for (size_t i = 0; i < resume_count; i++) {
+                e->vals[e->sp + i].lo = resume_vals[i];
+                e->vals[e->sp + i].hi = 0u;
+            }
             e->sp += (uint32_t)resume_count;
         }
         e->paused_state = 0u;
@@ -2782,7 +4006,9 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
             fuel_io[0] = fuel;
             return WASM_STEP_TRAP;
         }
-        e->vals[e->sp++] = (uint64_t)(uint32_t)resume_vals[0];
+        e->vals[e->sp].lo = (uint64_t)(uint32_t)resume_vals[0];
+        e->vals[e->sp].hi = 0u;
+        e->sp++;
         e->paused_state = 0u;
     } else if (e->paused_state == 4u) {
         set_err(err_out, err_cap, "execution context already finished");
@@ -2792,8 +4018,10 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
     const wasm_module_t *m = e->inst->mod;
 
 #define TRAP(msg) do { set_err(err_out, err_cap, (msg)); e->paused_state = 4u; fuel_io[0] = fuel; return WASM_STEP_TRAP; } while (0)
-#define PUSH(v) do { uint64_t _pv = (v); if (e->sp >= e->val_cap && !exec_ensure_vals(e, e->sp + 1u)) TRAP("value stack overflow"); e->vals[e->sp++] = _pv; } while (0)
-#define POP() (e->vals[--e->sp])
+#define PUSH(v) do { wasm_val_t _pv = { (v), 0u }; if (e->sp >= e->val_cap && !exec_ensure_vals(e, e->sp + 1u)) TRAP("value stack overflow"); e->vals[e->sp++] = _pv; } while (0)
+#define PUSH_V(v) do { wasm_val_t _pv = (v); if (e->sp >= e->val_cap && !exec_ensure_vals(e, e->sp + 1u)) TRAP("value stack overflow"); e->vals[e->sp++] = _pv; } while (0)
+#define POP() (e->vals[--e->sp].lo)
+#define POP_V() (e->vals[--e->sp])
 
     while (e->fp > 0) {
         if ((fuel & 1023u) == 0u && mw_lane_cancelled() != 0) {
@@ -2813,6 +4041,14 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
         wasm_frame_t *fr = &e->frames[e->fp - 1u];
         const wasm_func_t *fn = &m->funcs[fr->func_def_idx];
         const wasm_ins_t ins = fn->insns[fr->pc++];
+
+        if (ins.op >= OP_FD_BASE) {
+            const char *trap_msg = NULL;
+            if (!exec_simd_op(e, fn, &ins, mem, mem_len, &trap_msg)) {
+                TRAP(trap_msg ? trap_msg : "WebAssembly SIMD trap");
+            }
+            continue;
+        }
 
         switch (ins.op) {
         case 0x00u: /* unreachable */
@@ -2874,7 +4110,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                 /* Return from function */
                 uint32_t nr = c.result_arity;
                 if (nr > 0 && c.stack_base != e->sp - nr) {
-                    memmove(e->vals + c.stack_base, e->vals + (e->sp - nr), (size_t)nr * sizeof(uint64_t));
+                    memmove(e->vals + c.stack_base, e->vals + (e->sp - nr), (size_t)nr * sizeof(wasm_val_t));
                 }
                 e->sp = c.stack_base + nr;
                 e->locals_sp = fr->locals_base;
@@ -2917,7 +4153,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                 if (out_info == NULL || info_cap < 2u || (np > 0 && (out_vals == NULL || out_cap < np))) {
                     TRAP("import call buffer too small");
                 }
-                if (np > 0) memcpy(out_vals, e->vals + (e->sp - np), (size_t)np * sizeof(uint64_t));
+                for (uint32_t i = 0; i < np; i++) out_vals[i] = e->vals[e->sp - np + i].lo;
                 e->sp -= np;
                 out_info[0] = fidx;
                 out_info[1] = np;
@@ -2927,7 +4163,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                 return WASM_STEP_CALL_IMPORT;
             }
             e->sp -= np;
-            int32_t rc = push_wasm_frame(e, fidx - m->n_func_imports, e->vals + e->sp, err_out, err_cap);
+            int32_t rc = push_wasm_frame_vals(e, fidx - m->n_func_imports, e->vals + e->sp, err_out, err_cap);
             if (rc != WASM_STEP_OK) {
                 e->paused_state = 4u;
                 fuel_io[0] = fuel;
@@ -2957,7 +4193,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                     if (out_info == NULL || info_cap < 2u || (np > 0 && (out_vals == NULL || out_cap < np))) {
                         TRAP("import call buffer too small");
                     }
-                    if (np > 0) memcpy(out_vals, e->vals + (e->sp - np), (size_t)np * sizeof(uint64_t));
+                    for (uint32_t i = 0; i < np; i++) out_vals[i] = e->vals[e->sp - np + i].lo;
                     e->sp -= np;
                     out_info[0] = target_fidx;
                     out_info[1] = np;
@@ -2967,7 +4203,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                     return WASM_STEP_CALL_IMPORT;
                 }
                 e->sp -= np;
-                int32_t rc = push_wasm_frame(e, target_fidx - m->n_func_imports, e->vals + e->sp, err_out, err_cap);
+                int32_t rc = push_wasm_frame_vals(e, target_fidx - m->n_func_imports, e->vals + e->sp, err_out, err_cap);
                 if (rc != WASM_STEP_OK) {
                     e->paused_state = 4u;
                     fuel_io[0] = fuel;
@@ -2978,7 +4214,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
                 if (out_info == NULL || info_cap < 6u || (np > 0 && (out_vals == NULL || out_cap < np))) {
                     TRAP("table call buffer too small");
                 }
-                if (np > 0) memcpy(out_vals, e->vals + (e->sp - np), (size_t)np * sizeof(uint64_t));
+                for (uint32_t i = 0; i < np; i++) out_vals[i] = e->vals[e->sp - np + i].lo;
                 e->sp -= np;
                 out_info[0] = tbl_idx;
                 out_info[1] = elem_idx;
@@ -2998,25 +4234,25 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
             break;
         case 0x1Bu: { /* select */
             uint32_t c = (uint32_t)POP();
-            uint64_t v2 = POP();
-            uint64_t v1 = POP();
-            PUSH(c != 0 ? v1 : v2);
+            wasm_val_t v2 = POP_V();
+            wasm_val_t v1 = POP_V();
+            PUSH_V(c != 0 ? v1 : v2);
             break;
         }
         case 0x20u: /* local.get */
-            PUSH(e->locals[fr->locals_base + ins.imm1]);
+            PUSH_V(e->locals[fr->locals_base + ins.imm1]);
             break;
         case 0x21u: /* local.set */
-            e->locals[fr->locals_base + ins.imm1] = POP();
+            e->locals[fr->locals_base + ins.imm1] = POP_V();
             break;
         case 0x22u: /* local.tee */
             e->locals[fr->locals_base + ins.imm1] = e->vals[e->sp - 1u];
             break;
         case 0x23u: /* global.get */
-            PUSH(e->inst->globals[ins.imm1]->val);
+            PUSH_V(e->inst->globals[ins.imm1]->val);
             break;
         case 0x24u: /* global.set */
-            e->inst->globals[ins.imm1]->val = POP();
+            e->inst->globals[ins.imm1]->val = POP_V();
             break;
         case 0x25u: { /* table.get */
             uint32_t idx = (uint32_t)POP();
@@ -3615,14 +4851,16 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
 
 #undef TRAP
 #undef PUSH
+#undef PUSH_V
 #undef POP
+#undef POP_V
 
     e->paused_state = 4u;
     fuel_io[0] = fuel;
     uint32_t nr = e->root_n_results;
     if (out_info != NULL && info_cap >= 1u) out_info[0] = nr;
     if (nr > 0 && out_vals != NULL && out_cap >= nr) {
-        memcpy(out_vals, e->vals, (size_t)nr * sizeof(uint64_t));
+        for (uint32_t i = 0; i < nr; i++) out_vals[i] = e->vals[i].lo;
     }
     return WASM_STEP_OK;
 }

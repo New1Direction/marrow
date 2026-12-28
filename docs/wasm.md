@@ -59,6 +59,7 @@ at startup via `WebAssembly.validate(...)` and fall back cleanly to scalar Wasm 
 | Bulk memory (`0xFC 8..11`) | Supported | `memory.init`, `data.drop`, `memory.copy` (`memmove` overlap-safe), `memory.fill` |
 | Multi-value | Supported | Multi-value block/loop/if signatures and multi-value function returns (returned to JS as an Array) |
 | Reference types & table bulk ops | Supported | `ref.null`, `ref.is_null`, `ref.func`, `table.get`/`set`, `table.init`, `elem.drop`, `table.copy`, `table.grow`, `table.size`, `table.fill`, passive/declarative element segments |
+| Fixed-width 128-bit SIMD (`v128`, `0xFD`) | Supported | Full Wasm 2.0 Fixed-Width SIMD128 (all 236 `0xFD` opcodes): `v128` type (`0x7B`) in params/results/locals/globals/stack/select, `v128.const`, `v128.load`/`store` (plus `8x8`/`16x4`/`32x2` extend, splat, zero, and lane loads/stores with 64-bit overflow-safe bounds checks), `i8x16.shuffle`/`swizzle`, splats, extract/replace lanes, bitwise ops (`not`/`and`/`andnot`/`or`/`xor`/`bitselect`/`any_true`), `i8x16`/`i16x8`/`i32x4`/`i64x2` arithmetic/saturating/comparisons/shifts/min/max/abs/neg/narrow/extend/extmul/extadd_pairwise/dot/q15mulr, `f32x4`/`f64x2` arithmetic/comparisons/sqrt/min/max/pmin/pmax/ceil/floor/trunc/nearest/trunc_sat/convert/promote/demote; JS boundary enforces spec `TypeError` for `v128` exports/imports/globals |
 
 ### Remaining Compatibility Gaps
 
@@ -66,10 +67,7 @@ The following post-MVP proposals and capabilities are intentionally out of scope
 lightweight Tier-2 interpreter and are cleanly rejected at validation/compile time (`CompileError`
 or `TypeError`, never a crash or UB):
 
-1. **Fixed-width 128-bit SIMD (`v128`, `0xFD` prefix) & Relaxed SIMD**: Not supported.
-   - *Impact*: Media codecs (FFmpeg/AV1/WebP SIMD builds) and ML inference (ONNX/Transformers.js
-     SIMD builds). Libraries that feature-detect with `WebAssembly.validate()` fall back to scalar
-     Wasm or JS; heavy media/ML workloads can route to Marrow's opt-in Tier 3.
+1. **Relaxed SIMD (`0xFD 0x100..`)**: Fixed-width 128-bit SIMD128 is fully supported, while Relaxed SIMD is not yet supported (`CompileError`).
 2. **WasmGC (`struct`/`array`/`i31`, `0xFB`) & Typed Function References**: Not supported.
    - *Impact*: Dart/Flutter WasmGC and Kotlin/Wasm applications.
 3. **Threads & Atomics (`SharedArrayBuffer`, `0xFE`, `shared: true` Memory)**: Not supported.
