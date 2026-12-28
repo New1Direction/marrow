@@ -373,7 +373,7 @@ function createFixtureSite() {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end('<!doctype html><html><head><title>Inert</title></head><body><h1>Inert Frame</h1><iframe sandbox="" srcdoc="<script type=\'module\'>x</script><template><iframe src=\'/x\'></iframe></template><p>Static</p>"></iframe></body></html>');
     }
-    // Nested iframe wall: parent -> child -> grandchild!
+    // Nested iframe wall: depth 5 (> Tier-2's native depth-4 cap): outer -> L1 -> L2 -> L3 -> L4 -> L5 leaf!
     if (p === '/nested-grandchild') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(`<!doctype html><html><body>
@@ -388,17 +388,38 @@ function createFixtureSite() {
         </script>
       </body></html>`);
     }
+    if (p === '/nested-l4') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><html><body><h4>L4 Frame</h4><iframe id="l5-frame" title="L5" src="/nested-grandchild"></iframe></body></html>');
+    }
+    if (p === '/nested-l3') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><html><body><h3>L3 Frame</h3><iframe id="l4-frame" title="L4" src="/nested-l4"></iframe></body></html>');
+    }
+    if (p === '/nested-l2') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><html><body><h2>L2 Frame</h2><iframe id="l3-frame" title="L3" src="/nested-l3"></iframe></body></html>');
+    }
     if (p === '/nested-child') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end('<!doctype html><html><body><h2>Middle Frame</h2><iframe id="gc-frame" title="Grandchild" src="/nested-grandchild"></iframe></body></html>');
+      return res.end('<!doctype html><html><body><h2>Middle Frame</h2><iframe id="l2-frame" title="L2" src="/nested-l2"></iframe></body></html>');
     }
     if (p === '/nested-iframe') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end('<!doctype html><html><head><title>Nested Iframes</title></head><body><h1>Outer Shell</h1><iframe id="mid-frame" title="Middle" src="/nested-child"></iframe></body></html>');
     }
-    // Module iframe wall: child iframe executing real <script type="module"> import!
+    // Depth-2 nested iframe (handled natively by Tier 2 with 0 Chromium!)
+    if (p === '/nested-t2-child') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><html><body><h2>T2 Mid</h2><iframe title="T2 Leaf" src="/nested-grandchild"></iframe></body></html>');
+    }
+    if (p === '/nested-t2') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><html><head><title>Native Nested</title></head><body><h1>Native Nested</h1><iframe title="T2 Mid" src="/nested-t2-child"></iframe></body></html>');
+    }
+    // Module iframe wall: opaque-sandbox child iframe executing real <script type="module"> import!
     if (p === '/mod-lib.js') {
-      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
       return res.end('export function greet(name) { return "ESM_IFRAME_OK:" + name; }');
     }
     if (p === '/mod-child') {
@@ -408,16 +429,46 @@ function createFixtureSite() {
         <button id="mod-btn" type="button">Module Action</button>
         <script type="module">
           import { greet } from '/mod-lib.js';
-          document.getElementById('mod-out').textContent = greet('hello-from-module');
+          const msg = greet('hello-from-module');
+          document.getElementById('mod-out').textContent = msg;
+          window.parent.postMessage({ type: 'mod_status', text: msg }, '*');
+          window.addEventListener('message', ev => {
+            if (ev.data && ev.data.type === 'mod_click') {
+              const next = greet('clicked-in-module');
+              document.getElementById('mod-out').textContent = next;
+              window.parent.postMessage({ type: 'mod_status', text: next }, '*');
+            }
+          });
           document.getElementById('mod-btn').addEventListener('click', () => {
-            document.getElementById('mod-out').textContent = greet('clicked-in-module');
+            const next = greet('clicked-in-module');
+            document.getElementById('mod-out').textContent = next;
+            window.parent.postMessage({ type: 'mod_status', text: next }, '*');
           });
         </script>
       </body></html>`);
     }
     if (p === '/module-iframe') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end('<!doctype html><html><head><title>Module Iframe</title></head><body><h1>Host For Module Frame</h1><iframe id="mod-fr" title="Mod Frame" src="/mod-child"></iframe></body></html>');
+      return res.end(`<!doctype html><html><head><title>Module Iframe</title></head><body>
+        <h1>Host For Module Frame</h1>
+        <p id="host-mod-out">waiting-module</p>
+        <button id="host-mod-btn" type="button">Module Action</button>
+        <iframe id="mod-fr" title="Mod Frame" sandbox="allow-scripts" src="/mod-child"></iframe>
+        <script>
+          window.addEventListener('message', ev => {
+            if (ev.data && ev.data.type === 'mod_status') {
+              document.getElementById('host-mod-out').textContent = ev.data.text;
+            }
+          });
+          document.getElementById('host-mod-btn').addEventListener('click', () => {
+            document.getElementById('mod-fr').contentWindow.postMessage({ type: 'mod_click' }, '*');
+          });
+        </script>
+      </body></html>`);
+    }
+    if (p === '/module-iframe-same') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end('<!doctype html><html><head><title>Native Module Iframe</title></head><body><h1>Same-Origin Module Frame</h1><iframe id="mod-fr" title="Same Mod Frame" src="/mod-child"></iframe></body></html>');
     }
     res.writeHead(404);
     res.end('not found');
@@ -834,14 +885,18 @@ function makeCli(sock) {
     check('demoting p1/p2/p3 leaves 0 Chromium processes', countChildProcs(d.proc.pid, 'chrome'), 0);
 
     // --- 4: Nested-Iframe & Module-Iframe Auto-Escalation End-to-End ---
-    // Normal single-level classic iframe & top-level ESM MUST stay Tier 2 with 0 Chromium!
+    // Normal single-level classic iframe, top-level ESM, depth-2 nested iframe, and same-origin module iframe MUST stay Tier 2 with 0 Chromium!
     const rClassic = (await cli(['open', 'p4', `${site}/classic-iframe`])).json;
     const rTopEsm = (await cli(['open', 'p4', `${site}/top-module-classic-iframe`])).json;
-    check('real-chrome auto-escalate: classic iframe & top-level ESM stay Tier 2 with 0 Chromium processes', [
+    const rNestedT2 = await cli(['open', 'p4', `${site}/nested-t2`]);
+    const rModSame = await cli(['open', 'p4', `${site}/module-iframe-same`]);
+    check('real-chrome auto-escalate: classic, top ESM, depth-2 nested & same-origin module iframes stay Tier 2 with 0 Chromium', [
       rClassic.tier, rClassic.escalated === undefined,
       rTopEsm.tier, rTopEsm.escalated === undefined,
+      rNestedT2.json && rNestedT2.json.tier, rNestedT2.json && rNestedT2.json.escalated === undefined, rNestedT2.out.includes('Grandchild Frame'),
+      rModSame.json && rModSame.json.tier, rModSame.json && rModSame.json.escalated === undefined, rModSame.out.includes('ESM_IFRAME_OK:hello-from-module'),
       countChildProcs(d.proc.pid, 'chrome'),
-    ], [2, true, 2, true, 0]);
+    ], [2, true, 2, true, 2, true, true, 2, true, true, 0]);
 
     // Nested iframe -> auto-escalates with escalation_reason: "nested_iframe" & interacts with grandchild!
     const rNested = await cli(['open', 'p4', `${site}/nested-iframe`]);
@@ -882,8 +937,9 @@ function makeCli(sock) {
       countChildProcs(d.proc.pid, 'chrome') >= 1,
     ], [0, 3, true, 'module_iframe', true, true]);
 
-    // Click button wired by the child ES module!
-    const modAct = await cli(['act', 'p4', 'click', 'role=button[name="Module Action"]']);
+    // Click button wired to the child ES module!
+    await cli(['act', 'p4', 'click', 'role=button[name="Module Action"]', '--no-snapshot']);
+    const modAct = await cli(['wait', 'p4', '--text', 'ESM_IFRAME_OK:clicked-in-module', '--timeout-ms', '3000', '--snapshot']);
     check('real-chrome child ES module event listener executes in Tier 3', [
       modAct.code, modAct.out.includes('ESM_IFRAME_OK:clicked-in-module'),
     ], [0, true]);

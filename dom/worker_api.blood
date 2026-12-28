@@ -1,0 +1,1187 @@
+/// Cooperative Per-Lane Web Workers (`new Worker(url | blobUrl, { type, name })`).
+///
+/// Runs inside the owning profile's worker lane with isolated `marrow.js.Vm` realms (zero extra
+/// OS threads, zero idle RAM when unused). Strictly enforces per-tab worker cap (`MAX_WORKERS`),
+/// per-worker heap & instruction fuel caps, same-origin policy, proxy/SSRF/Guardian session
+/// policies, offline replay, and speculative `NetPolicy` firewalls. Torn down deterministically
+/// on `terminate()`, `self.close()`, navigation, eviction, checkpoint restore, and tab close.
+namespace marrow.dom
+
+pub const MAX_WORKERS: u64 = 8
+const MAX_WORKER_HEAP: u64 = 16_777_216
+const MAX_WORKER_FUEL: u64 = 100_000_000
+
+/// WorkerFlight kinds.
+const WF_SCRIPT: u8 = 0
+const WF_MOD: u8 = 1
+const WF_FETCH: u8 = 2
+const WF_PREFLIGHT: u8 = 3
+
+/// Network & policy context stored only on active worker VMs (0-len Vec on normal pages)
+/// so synchronous `importScripts(...)` enforces exact Tab proxy/SSRF/Guardian/NetPolicy rules.
+pub struct WorkerNetCtx {
+    pub who: marrow.net.Identity
+    pub net_policy: NetPolicy
+    pub policy: Option<TabPolicy>
+    pub dry_run: bool
+    pub extra_headers: Vec<(str, str)>
+    pub load_ms: i64
+    pub blobs: Vec<(str, str)>
+    pub base_origin: str
+}
+
+/// Queued Web Worker command between parent JS, worker VM, and `Tab`.
+pub enum WorkerCmd {
+    Spawn { id: u32, url: str, is_module: bool, name: str, inline_src: str, has_inline: bool, blobs: Vec<(str, str)> }
+    ToWorker { id: u32, payload_json: str }
+    Terminate { id: u32 }
+    ToParent { id: u32, payload_json: str }
+    CloseSelf { id: u32 }
+    Error { id: u32, message: str }
+}
+
+/// Live cooperative Web Worker slot owned by a `Tab`.
+pub struct WorkerSlot {
+    pub id: u32
+    pub url: str
+    pub origin: str
+    pub name: str
+    pub is_module: bool
+    pub loaded: bool
+    pub terminated: bool
+    pub halted: bool
+    pub root_mod_id: u32
+    pub vm: Option<marrow.js.Vm>
+    pub hooks: marrow.js.Val
+    pub pending_inbox: Vec<str>
+    pub blocked_fetches: Vec<(u64, str)>
+    pub blobs: Vec<(str, str)>
+}
+
+/// An in-flight HTTP request belonging to a Web Worker, multiplexed on `Tab.client`.
+pub struct WorkerFlight {
+    pub net_id: u64
+    pub worker_id: u32
+    pub kind: u8
+    pub call: Call
+    pub req: marrow.net.Request
+    pub hops: u32
+    pub mod_id: u32
+    pub crossed: bool
+}
+
+/// True when `net_id` belongs to an active Web Worker fetch on `t`.
+pub fn Tab.is_worker_flight(t: Tab, net_id: u64) -> bool {
+    if t.worker_flights.is_empty() { return false }
+    for f in t.worker_flights { if f.net_id == net_id { return true } }
+    false
+}
+
+priv fn Tab.worker_index(t: Tab, wid: u32) -> Option<u64> {
+    t.workers.find_index({ w => w.id == wid })
+}
+
+priv fn Tab.cancel_worker_flights(mut t: Tab, wid: u32) needs { marrow.net.Sys } {
+    if t.worker_flights.is_empty() { return }
+    let kept: Vec<WorkerFlight> = []
+    for f in move std.mem.take(mut t.worker_flights) {
+        if f.worker_id == wid {
+            t.client.cancel(f.net_id)
+        } else {
+            kept.push(move f)
+        }
+    }
+    t.worker_flights = kept
+}
+
+/// Deterministic cleanup: cancels all worker flights, releases Wasm handles, drops all worker VMs.
+pub fn Tab.close_workers(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    for f in t.worker_flights { t.client.cancel(f.net_id) }
+    t.worker_flights.clear()
+    for w in mut t.workers {
+        if std.mem.replace(mut w.vm, .None) is .Some(wvm) {
+            let mvm: marrow.js.Vm = wvm
+            mvm.close_wasm()
+        }
+    }
+    t.workers.clear()
+    t.vm.page.worker_cmds.clear()
+}
+
+priv fn Tab.worker_heap_cap(t: Tab) -> u64 {
+    let half: u64 = t.limits.heap / 2
+    std.num.max(std.num.min(half, MAX_WORKER_HEAP), 2_097_152)
+}
+
+priv fn Tab.worker_fuel_cap(t: Tab) -> u64 {
+    std.num.min(t.limits.fuel, MAX_WORKER_FUEL)
+}
+
+priv fn Tab.build_worker_net_ctx(t: Tab, move blobs: Vec<(str, str)>, base_origin: str) -> WorkerNetCtx {
+    let pol: Option<TabPolicy> = if !t.guard.is_empty() {
+        match t.guard[0].policy {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+    } else { .None }
+    let dry: bool = t.is_dry_run()
+    let hdrs: Vec<(str, str)> = []
+    for h in t.extra_headers { hdrs.push((h.0.clone(), h.1.clone())) }
+    WorkerNetCtx {
+        who: marrow.net.Identity {
+            proxy: t.who.proxy.clone(),
+            accept_language: t.who.accept_language.clone(),
+            user_agent: t.who.user_agent.clone(),
+        },
+        net_policy: t.net_policy,
+        policy: pol,
+        dry_run: dry,
+        extra_headers: hdrs,
+        load_ms: t.limits.load_ms,
+        blobs,
+        base_origin: base_origin.clone(),
+    }
+}
+
+priv fn worker_microtasks(mut wvm: marrow.js.Vm, hooks: marrow.js.Val, fuel: u64, mut halted: bool, wid: u32, mut parent_log: Vec<str>, mut errs: Vec<str>) needs { marrow.js.Host } {
+    wvm.drain() catch { e => {
+        if e.fatal {
+            halted = true
+            let msg: str = "Worker scripts stopped: ${wvm.fatal}"
+            parent_log.push(msg.clone())
+            errs.push(msg)
+        } else {
+            let msg: str = wvm.error_text(wvm.exc)
+            parent_log.push("Uncaught (worker #$wid) $msg")
+            errs.push(msg)
+        }
+        return
+    } }
+    let lost: Vec<marrow.js.Val> = std.mem.take(mut wvm.unhandled)
+    for p in lost {
+        let (_st, why) = wvm.promise_state(p)
+        wvm.roots.push(p)
+        wvm.fuel = fuel
+        if (try wvm.get_str(hooks, "rejected")).ok() is .Some(f) {
+            let _ = try wvm.call(f, hooks, [p, why])
+        }
+        let _ = try wvm.roots.pop()
+    }
+}
+
+priv fn worker_hook_call(mut wvm: marrow.js.Vm, hooks: marrow.js.Val, fuel: u64, mut halted: bool, wid: u32, mut parent_log: Vec<str>, mut errs: Vec<str>, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
+    if halted { return marrow.js.UNDEF }
+    wvm.fuel = fuel
+    let f: marrow.js.Val = wvm.get_str(hooks, name) catch { _ => return marrow.js.UNDEF }
+    let r: marrow.js.Val = wvm.call(f, hooks, args) catch { e => {
+        if e.fatal {
+            halted = true
+            let msg: str = "Worker scripts stopped: ${wvm.fatal}"
+            parent_log.push(msg.clone())
+            errs.push(msg)
+        } else {
+            let msg: str = wvm.error_text(wvm.exc)
+            parent_log.push("Uncaught (worker #$wid) $msg")
+            errs.push(msg)
+        }
+        return marrow.js.UNDEF
+    } }
+    wvm.roots.push(r)
+    worker_microtasks(mut wvm, hooks, fuel, mut halted, wid, mut parent_log, mut errs)
+    let _ = try wvm.roots.pop()
+    r
+}
+
+priv fn Tab.dispatch_worker_error(mut t: Tab, wid: u32, message: str) needs { marrow.js.Host } {
+    if !t.awake || t.halted { return }
+    let _ = t.hook("ext", [marrow.js.Val.int(10), marrow.js.Val.int(wid.to_i64()), t.vm.h.str(message)])
+}
+
+priv fn Tab.dispatch_worker_msg(mut t: Tab, wid: u32, payload_json: str) needs { marrow.js.Host } {
+    if !t.awake || t.halted { return }
+    let _ = t.hook("ext", [marrow.js.Val.int(9), marrow.js.Val.int(wid.to_i64()), t.vm.h.str(payload_json)])
+}
+
+priv fn Tab.terminate_worker(mut t: Tab, wid: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    t.cancel_worker_flights(wid)
+    let .Some(idx) = t.worker_index(wid) else { return }
+    t.workers[idx].terminated = true
+    t.workers[idx].pending_inbox.clear()
+    t.workers[idx].blocked_fetches.clear()
+    if std.mem.replace(mut t.workers[idx].vm, .None) is .Some(wvm) {
+        let mvm: marrow.js.Vm = wvm
+        mvm.close_wasm()
+    }
+}
+
+priv fn Tab.boot_worker_vm(mut t: Tab, wid: u32) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return false }
+    if t.workers[idx].vm.is_some() { return true }
+    let wurl: str = t.workers[idx].url.clone()
+    let worig: str = t.workers[idx].origin.clone()
+    let wname: str = t.workers[idx].name.clone()
+    let is_mod: bool = t.workers[idx].is_module
+    let blobs: Vec<(str, str)> = t.workers[idx].blobs.clone()
+    let heap_cap: u64 = t.worker_heap_cap()
+    let fuel_cap: u64 = t.worker_fuel_cap()
+
+    let fresh_vm: marrow.js.Vm = marrow.js.Vm.shell(heap_cap, fuel_cap)
+    let hooks: marrow.js.Val = marrow.js.UNDEF
+    if marrow.js.Host.boot_snap(heap_cap, fuel_cap) is .Some((snap_vm, snap_hooks)) {
+        fresh_vm = snap_vm
+        hooks = snap_hooks
+    } else {
+        fresh_vm = marrow.js.Vm.new(heap_cap, fuel_cap)
+        let dollar: marrow.js.Val = bridge(mut fresh_vm)
+        fresh_vm.roots.push(dollar)
+        let .Some(code) = marrow.js.Host.boot(mut fresh_vm) else { return false }
+        let start: marrow.js.Val = fresh_vm.closure(code, marrow.js.NONE)
+        let make: marrow.js.Val = fresh_vm.call(start, marrow.js.UNDEF, []) catch { _ => return false }
+        let global: marrow.js.Val = marrow.js.Val.obj_id(fresh_vm.r.global)
+        hooks = fresh_vm.call(make, marrow.js.UNDEF, [dollar, global]) catch { _ => return false }
+        fresh_vm.pinned.push(hooks)
+        fresh_vm.roots.clear()
+    }
+
+    let page: Page = Page.blank()
+    page.worker_id = wid
+    page.url = wurl.clone()
+    page.languages = t.vm.page.languages.clone()
+    page.timezone = t.vm.page.timezone.clone()
+    page.user_agent = t.vm.page.user_agent.clone()
+    page.viewport = t.vm.page.viewport
+    page.started = marrow.net.Sys.det_now_ms()
+    page.jar = clone_jar(t.vm.page.jar)
+    page.worker_net.push(t.build_worker_net_ctx(move blobs, worig.clone()))
+    fresh_vm.page = page
+    fresh_vm.tz_offset = tz_offset_of(t.timezone)
+    if !t.limits.wasm_enabled { fresh_vm.disable_wasm() }
+
+    let halted: bool = false
+    let errs: Vec<str> = []
+    let _ = worker_hook_call(mut fresh_vm, hooks, fuel_cap, mut halted, wid, mut t.vm.log, mut errs, "ext", [
+        marrow.js.Val.int(8),
+        marrow.js.Val.int(wid.to_i64()),
+        fresh_vm.h.str(wname),
+        marrow.js.Val.of_bool(is_mod),
+        fresh_vm.h.str(worig),
+    ])
+    if t.worker_index(wid) is .Some(i2) {
+        t.workers[i2].vm = .Some(fresh_vm)
+        t.workers[i2].hooks = hooks
+        t.workers[i2].halted = halted
+    }
+    for err in errs { t.dispatch_worker_error(wid, err) }
+    !halted
+}
+
+priv fn Tab.spawn_worker(mut t: Tab, id: u32, url: str, is_module: bool, name: str, inline_src: str, has_inline: bool, blobs: Vec<(str, str)>) needs { marrow.js.Host, marrow.net.Sys } {
+    // Enforce active worker cap per tab.
+    let active: u64 = 0
+    for w in t.workers { if !w.terminated { active += 1 } }
+    if active >= MAX_WORKERS {
+        t.vm.log.push("Worker limit exceeded (max $MAX_WORKERS per tab)")
+        t.dispatch_worker_error(id, "Worker limit exceeded (max $MAX_WORKERS per tab)")
+        return
+    }
+    let parent_orig: str = t.vm.page.origin()
+    // Enforce same-origin (or same-origin blob:) on worker URL.
+    if has_inline && url.starts_with("blob:") {
+        let rest: str = url[5..].clone()
+        if !rest.starts_with(parent_orig) {
+            t.dispatch_worker_error(id, "SecurityError: cross-origin blob Worker blocked")
+            return
+        }
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        if origin_of(url) != parent_orig || parent_orig == "null" {
+            t.dispatch_worker_error(id, "SecurityError: cross-origin Worker '$url' blocked")
+            return
+        }
+    } else {
+        t.dispatch_worker_error(id, "SecurityError: unsupported Worker URL scheme")
+        return
+    }
+
+    t.workers.push(WorkerSlot {
+        id, url: url.clone(), origin: parent_orig.clone(), name: name.clone(), is_module,
+        loaded: false, terminated: false, halted: false, root_mod_id: marrow.js.NONE,
+        vm: .None, hooks: marrow.js.UNDEF, pending_inbox: [], blocked_fetches: [], blobs: blobs.clone(),
+    })
+
+    if has_inline {
+        if !t.boot_worker_vm(id) {
+            t.terminate_worker(id)
+            return
+        }
+        if is_module {
+            t.start_worker_inline_module(id, url, inline_src)
+        } else {
+            t.run_worker_classic_source(id, url, inline_src)
+        }
+        return
+    }
+
+    // Fetch HTTP(S) worker script via Tab.client (enforcing NetPolicy, Guardian, SSRF, proxy, replay).
+    if t.check_guard_subreq("GET", url, false) is .Some(msg) {
+        t.dispatch_worker_error(id, msg)
+        t.terminate_worker(id)
+        return
+    }
+    if is_module {
+        if !t.boot_worker_vm(id) {
+            t.terminate_worker(id)
+            return
+        }
+        let mod_id: u32 = t.worker_fetch_module_url(id, url)
+        if t.worker_index(id) is .Some(idx) {
+            t.workers[idx].root_mod_id = mod_id
+        }
+        t.try_finish_worker_module(id)
+        return
+    }
+    let req: marrow.net.Request = marrow.net.Request {
+        method: "GET", url: url.clone(),
+        headers: [("Accept", "*/*")], body: [],
+    }
+    t.apply_extra_headers(mut req)
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, .Same, true)
+    let net_id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            t.dispatch_worker_error(id, "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}")
+        } else {
+            t.vm.page.effects.record_net("GET", url, 0, true)
+            t.dispatch_worker_error(id, "Failed to load worker script: $e")
+        }
+        t.terminate_worker(id)
+        return
+    } }
+    let dummy: Call = Call { id: 0, method: "GET", url: url.clone(), headers: [], body: [], credentials: true, mode: 0, preflight: "" }
+    t.worker_flights.push(WorkerFlight {
+        net_id, worker_id: id, kind: WF_SCRIPT, call: dummy, req, hops: 0, mod_id: marrow.js.NONE, crossed: false,
+    })
+}
+
+priv fn Tab.run_worker_classic_source(mut t: Tab, wid: u32, url: str, source: str) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].terminated || t.workers[idx].halted { return }
+    let hooks: marrow.js.Val = t.workers[idx].hooks
+    let halted: bool = t.workers[idx].halted
+    let fuel: u64 = t.worker_fuel_cap()
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    let errs: Vec<str> = []
+    if opt_vm is .Some(m) {
+        let wvm: marrow.js.Vm = m
+        wvm.fuel = fuel
+        let _ = wvm.run_script(source, url) catch { e => {
+            if e.fatal {
+                halted = true
+                let msg: str = "Worker scripts stopped: ${wvm.fatal}"
+                t.vm.log.push(msg.clone())
+                errs.push(msg)
+            } else {
+                let msg: str = wvm.error_text(wvm.exc)
+                t.vm.log.push("Uncaught (worker #$wid) $msg")
+                errs.push(msg)
+            }
+            marrow.js.UNDEF
+        } }
+        if !halted { worker_microtasks(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs) }
+        for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+        if t.worker_index(wid) is .Some(i2) {
+            t.workers[i2].vm = .Some(wvm)
+            t.workers[i2].halted = halted
+            t.workers[i2].loaded = true
+        }
+    }
+    for err in errs { t.dispatch_worker_error(wid, err) }
+    if halted { t.terminate_worker(wid); return }
+    t.flush_worker_inbox(wid)
+}
+
+priv fn Tab.start_worker_inline_module(mut t: Tab, wid: u32, url: str, source: str) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].terminated || t.workers[idx].halted { return }
+    let base: str = if url.starts_with("blob:") { t.base_url() } else { url.clone() }
+    let mod_id: u32 = marrow.js.NONE
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    if opt_vm is .Some(m) {
+        let wvm: marrow.js.Vm = m
+        mod_id = wvm.alloc_inline_module(base, source)
+        if t.worker_index(wid) is .Some(i2) {
+            t.workers[i2].vm = .Some(wvm)
+            t.workers[i2].root_mod_id = mod_id
+        }
+    }
+    if mod_id != marrow.js.NONE {
+        t.worker_fetch_module_deps(wid, mod_id)
+        t.try_finish_worker_module(wid)
+    }
+}
+
+priv fn Tab.worker_fetch_module_url(mut t: Tab, wid: u32, url: str) -> u32 needs { marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return marrow.js.NONE }
+    let worig: str = t.workers[idx].origin.clone()
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    let .Some(m) = opt_vm else { return marrow.js.NONE }
+    let wvm: marrow.js.Vm = m
+    if wvm.mod_by_url.lookup(url) is .Some(existing) {
+        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+        return existing
+    }
+    let over: bool = wvm.modules.len() >= marrow.js.MAX_MODULES
+    let mod_id: u32 = wvm.alloc_fetching_module(url.clone())
+    if over {
+        wvm.fail_module_load(mod_id, marrow.js.E_RANGE, "Module graph limit exceeded")
+        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+        return mod_id
+    }
+    if url.starts_with("data:") {
+        if marrow.js.decode_data_module(url) is .Some(src) {
+            wvm.finish_module_source(mod_id, url, src)
+            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+            t.worker_fetch_module_deps(wid, mod_id)
+        } else {
+            wvm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to load data: module URL")
+            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+        }
+        return mod_id
+    }
+    if url.starts_with("blob:") {
+        let found: Option<str> = .None
+        for pair in t.workers[idx].blobs {
+            if pair.0 == url { found = .Some(pair.1.clone()); break }
+        }
+        if found is .Some(src) {
+            wvm.finish_module_source(mod_id, url, src)
+            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+            t.worker_fetch_module_deps(wid, mod_id)
+        } else {
+            wvm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to load blob: module URL")
+            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+        }
+        return mod_id
+    }
+    if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+    if t.check_guard_subreq("GET", url, false) is .Some(msg) {
+        if t.worker_index(wid) is .Some(i3) {
+            if std.mem.replace(mut t.workers[i3].vm, .None) is .Some(m2) {
+                let w2: marrow.js.Vm = m2
+                w2.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                t.workers[i3].vm = .Some(w2)
+            }
+        }
+        return mod_id
+    }
+    let same: bool = origin_of(url) == worig
+    let req: marrow.net.Request = marrow.net.Request { method: "GET", url: url.clone(), headers: [], body: [] }
+    if !same && worig != "null" { req.headers.push(("Origin", worig.clone())) }
+    t.apply_extra_headers(mut req)
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, if same { .Same } else { .CrossResource }, same)
+    let net_id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+        let msg: str = if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}"
+        } else {
+            t.vm.page.effects.record_net("GET", url, 0, true)
+            "Failed to fetch worker module: $e"
+        }
+        if t.worker_index(wid) is .Some(i3) {
+            if std.mem.replace(mut t.workers[i3].vm, .None) is .Some(m2) {
+                let w2: marrow.js.Vm = m2
+                w2.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                t.workers[i3].vm = .Some(w2)
+            }
+        }
+        return mod_id
+    } }
+    let call: Call = Call { id: 0, method: "GET", url: url.clone(), headers: [], body: [], credentials: same, mode: if same { 0 } else { 1 }, preflight: "" }
+    t.worker_flights.push(WorkerFlight {
+        net_id, worker_id: wid, kind: WF_MOD, call, req, hops: 0, mod_id, crossed: !same,
+    })
+    mod_id
+}
+
+priv fn Tab.worker_fetch_module_deps(mut t: Tab, wid: u32, mod_id: u32) needs { marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    let base: str = ""
+    let reqs: Vec<str> = []
+    let imap: marrow.js.ImportMap = marrow.js.ImportMap.empty()
+    if std.mem.replace(mut t.workers[idx].vm, .None) is .Some(m) {
+        let wvm: marrow.js.Vm = m
+        if mod_id.to_u64() < wvm.modules.len() && wvm.modules[mod_id.to_u64()].state == marrow.js.MOD_PARSED {
+            base = wvm.modules[mod_id.to_u64()].url.clone()
+            reqs = wvm.modules[mod_id.to_u64()].requests.clone()
+            imap = wvm.import_map.clone()
+        }
+        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+    }
+    if reqs.is_empty() { return }
+    for i in 0..reqs.len() {
+        match marrow.js.resolve_module_specifier(reqs[i], base, imap) {
+            .Ok(dep_url) => {
+                let dep_id: u32 = t.worker_fetch_module_url(wid, dep_url)
+                if t.worker_index(wid) is .Some(i3) {
+                    if std.mem.replace(mut t.workers[i3].vm, .None) is .Some(m2) {
+                        let w2: marrow.js.Vm = m2
+                        if mod_id.to_u64() < w2.modules.len() && i < w2.modules[mod_id.to_u64()].deps.len() {
+                            w2.modules[mod_id.to_u64()].deps[i] = dep_id
+                        }
+                        t.workers[i3].vm = .Some(w2)
+                    }
+                }
+            },
+            .Err(msg) => {
+                if t.worker_index(wid) is .Some(i3) {
+                    if std.mem.replace(mut t.workers[i3].vm, .None) is .Some(m2) {
+                        let w2: marrow.js.Vm = m2
+                        w2.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                        t.workers[i3].vm = .Some(w2)
+                    }
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn Tab.try_finish_worker_module(mut t: Tab, wid: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].loaded || t.workers[idx].terminated || t.workers[idx].halted { return }
+    let root_id: u32 = t.workers[idx].root_mod_id
+    if root_id == marrow.js.NONE { return }
+    let hooks: marrow.js.Val = t.workers[idx].hooks
+    let halted: bool = t.workers[idx].halted
+    let fuel: u64 = t.worker_fuel_cap()
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    let .Some(m) = opt_vm else { return }
+    let wvm: marrow.js.Vm = m
+    let ready: u8 = wvm.module_graph_ready(root_id)
+    if ready == 0 {
+        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+        return
+    }
+    let errs: Vec<str> = []
+    if ready == 2 {
+        let (_k, msg) = wvm.module_graph_error(root_id)
+        t.vm.log.push("Uncaught (worker #$wid) $msg")
+        errs.push(msg)
+        if t.worker_index(wid) is .Some(i2) {
+            t.workers[i2].vm = .Some(wvm)
+            t.workers[i2].loaded = true
+        }
+        for err in errs { t.dispatch_worker_error(wid, err) }
+        t.terminate_worker(wid)
+        return
+    }
+    wvm.fuel = fuel
+    try {
+        wvm.link_module(root_id)?
+        let res: marrow.js.Val = wvm.evaluate_module(root_id)?
+        wvm.roots.push(res)
+        worker_microtasks(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs)
+        let _ = try wvm.roots.pop()
+    } catch {
+        e => {
+            if e.fatal {
+                halted = true
+                let msg: str = "Worker scripts stopped: ${wvm.fatal}"
+                t.vm.log.push(msg.clone())
+                errs.push(msg)
+            } else {
+                let msg: str = wvm.error_text(wvm.exc)
+                t.vm.log.push("Uncaught (worker #$wid) $msg")
+                errs.push(msg)
+            }
+        }
+    }
+    for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+    if t.worker_index(wid) is .Some(i2) {
+        t.workers[i2].vm = .Some(wvm)
+        t.workers[i2].halted = halted
+        t.workers[i2].loaded = true
+    }
+    for err in errs { t.dispatch_worker_error(wid, err) }
+    if halted { t.terminate_worker(wid); return }
+    t.flush_worker_inbox(wid)
+}
+
+priv fn Tab.deliver_to_worker(mut t: Tab, wid: u32, payload_json: str) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].terminated || t.workers[idx].halted { return }
+    if !t.workers[idx].loaded {
+        t.workers[idx].pending_inbox.push(payload_json.clone())
+        return
+    }
+    let hooks: marrow.js.Val = t.workers[idx].hooks
+    let halted: bool = t.workers[idx].halted
+    let fuel: u64 = t.worker_fuel_cap()
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    let errs: Vec<str> = []
+    if opt_vm is .Some(m) {
+        let wvm: marrow.js.Vm = m
+        let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "ext", [
+            marrow.js.Val.int(11),
+            wvm.h.str(payload_json),
+        ])
+        for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+        if t.worker_index(wid) is .Some(i2) {
+            t.workers[i2].vm = .Some(wvm)
+            t.workers[i2].halted = halted
+        }
+    }
+    for err in errs { t.dispatch_worker_error(wid, err) }
+    if halted { t.terminate_worker(wid) }
+}
+
+priv fn Tab.flush_worker_inbox(mut t: Tab, wid: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    let msgs: Vec<str> = std.mem.take(mut t.workers[idx].pending_inbox)
+    for msg in msgs {
+        let .Some(i2) = t.worker_index(wid) else { return }
+        if t.workers[i2].terminated || t.workers[i2].halted { return }
+        t.deliver_to_worker(wid, msg)
+    }
+}
+
+priv fn Tab.launch_worker_fetch(mut t: Tab, wid: u32, call: Call) needs { marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].terminated { return }
+    if t.check_guard_subreq(call.method, call.url, false) is .Some(msg) {
+        t.workers[idx].blocked_fetches.push((call.id, msg))
+        return
+    }
+    let own: str = t.workers[idx].origin.clone()
+    let wurl: str = t.workers[idx].url.clone()
+    let cross: bool = origin_of(call.url) != own || own == "null"
+    let mixed: bool = wurl.starts_with("https:") && !call.url.starts_with("https:")
+    if mixed || (cross && call.mode == 3) {
+        t.workers[idx].blocked_fetches.push((call.id, "network error"))
+        return
+    }
+    let req: marrow.net.Request = marrow.net.Request { method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: call.body.clone() }
+    let kind: u8 = if call.preflight.is_empty() { WF_FETCH } else { WF_PREFLIGHT }
+    if kind == WF_PREFLIGHT {
+        req = marrow.net.Request { method: "OPTIONS", url: call.url.clone(), headers: [("Access-Control-Request-Method", call.method.clone())], body: [] }
+        if call.preflight != "*" { req.headers.push(("Access-Control-Request-Headers", call.preflight.clone())) }
+    }
+    t.dispatch_worker_fetch(wid, call, req, kind, 0, cross)
+}
+
+priv fn Tab.dispatch_worker_fetch(mut t: Tab, wid: u32, call: Call, move req: marrow.net.Request, kind: u8, hops: u32, crossed: bool) needs { marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    let own: str = t.workers[idx].origin.clone()
+    let wurl: str = t.workers[idx].url.clone()
+    let kept: Vec<(str, str)> = []
+    for h in req.headers { if h.0 != "Origin" && h.0 != "Referer" { kept.push((h.0.clone(), h.1.clone())) } }
+    req.headers = kept
+    if (crossed && call.mode == 1) || (req.method != "GET" && req.method != "HEAD") { req.headers.push(("Origin", own.clone())) }
+    if !wurl.starts_with("blob:") && !wurl.starts_with("about:") {
+        let secure_down: bool = wurl.starts_with("https:") && !req.url.starts_with("https:")
+        if !secure_down { req.headers.push(("Referer", if crossed { "$own/" } else { wurl[0..(wurl.find("#") ?? wurl.len())].clone() })) }
+    }
+    let site: marrow.vault.Site = if site_between(t.vm.page.url, req.url) { .Same } else { .CrossResource }
+    t.apply_extra_headers(mut req)
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, call.credentials && kind == WF_FETCH)
+    let net_id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            t.workers[idx].blocked_fetches.push((call.id, "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}"))
+            return
+        }
+        t.workers[idx].blocked_fetches.push((call.id, "network error"))
+        return
+    } }
+    t.worker_flights.push(WorkerFlight { net_id, worker_id: wid, kind, call: call.clone(), req, hops, mod_id: marrow.js.NONE, crossed })
+}
+
+priv fn Tab.deliver_worker_fetch_err(mut t: Tab, wid: u32, call_id: u64, msg: str) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].terminated || t.workers[idx].halted { return }
+    let hooks: marrow.js.Val = t.workers[idx].hooks
+    let halted: bool = t.workers[idx].halted
+    let fuel: u64 = t.worker_fuel_cap()
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    let errs: Vec<str> = []
+    if opt_vm is .Some(m) {
+        let wvm: marrow.js.Vm = m
+        let why: marrow.js.Val = wvm.h.str(msg)
+        let u: marrow.js.Val = marrow.js.UNDEF
+        let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "onFetch", [marrow.js.Val.size(call_id), u, u, u, u, u, why, u])
+        for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+        if t.worker_index(wid) is .Some(i2) {
+            t.workers[i2].vm = .Some(wvm)
+            t.workers[i2].halted = halted
+        }
+    }
+    for err in errs { t.dispatch_worker_error(wid, err) }
+    if halted { t.terminate_worker(wid) }
+}
+
+priv fn Tab.deliver_worker_fetch_ok(mut t: Tab, wid: u32, wf: WorkerFlight, r: marrow.net.Response) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.worker_index(wid) else { return }
+    if t.workers[idx].terminated || t.workers[idx].halted { return }
+    let hooks: marrow.js.Val = t.workers[idx].hooks
+    let halted: bool = t.workers[idx].halted
+    let fuel: u64 = t.worker_fuel_cap()
+    let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
+    let errs: Vec<str> = []
+    if opt_vm is .Some(m) {
+        let wvm: marrow.js.Vm = m
+        let text: str = std.text.from_utf8_lossy(r.body)
+        let exposed: str = marrow.net.header(r.headers, "access-control-expose-headers") ?? ""
+        let flat: Vec<marrow.js.Val> = []
+        for h in r.headers {
+            let safe: bool = match h.0 { "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true, _ => false }
+            if h.0 == "set-cookie" || (wf.crossed && !safe && !listed(exposed, h.0) && !(exposed == "*" && !wf.call.credentials)) { continue }
+            flat.push(wvm.h.str(h.0))
+            flat.push(wvm.h.str(h.1))
+        }
+        let list: marrow.js.Val = wvm.new_array(flat)
+        let opaque: bool = wf.crossed && wf.call.mode == 2
+        let resp_ct: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "")
+        let want_raw: bool = !opaque && (resp_ct.contains("wasm") || resp_ct.contains("octet-stream") || !std.bytes.is_valid_utf8(r.body))
+        let raw: marrow.js.Val = if want_raw {
+            make_ab(mut wvm, r.body.clone(), wvm.r.object) catch { _ => marrow.js.UNDEF }
+        } else { marrow.js.UNDEF }
+        let body_str: marrow.js.Val = if want_raw && resp_ct.contains("wasm") { wvm.h.str("") } else { wvm.h.str(text) }
+        let args: Vec<marrow.js.Val> = [marrow.js.Val.size(wf.call.id), marrow.js.Val.int(r.status.to_i64()), wvm.h.str(reason(r.status)), wvm.h.str(r.url), list, body_str, marrow.js.UNDEF, marrow.js.Val.of_bool(opaque), raw]
+        let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "onFetch", args)
+        for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+        if t.worker_index(wid) is .Some(i2) {
+            t.workers[i2].vm = .Some(wvm)
+            t.workers[i2].halted = halted
+        }
+    }
+    for err in errs { t.dispatch_worker_error(wid, err) }
+    if halted { t.terminate_worker(wid) }
+}
+
+/// Completes all ready Web Worker HTTP flights (classic scripts, module graphs, and `fetch`).
+pub fn Tab.land_worker_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.worker_flights.is_empty() { return }
+    for id in t.client.ready() {
+        let .Some(fi) = t.worker_flights.find_index({ f => f.net_id == id }) else { continue }
+        let wf: WorkerFlight = t.worker_flights.remove(fi) catch { _ => continue }
+        let r: marrow.net.Response = t.client.take(id) catch { e => {
+            t.vm.page.effects.record_net(wf.req.method, wf.req.url, 0, true)
+            t.vm.log.push("Worker request to ${scrub_origin_path(wf.req.url)} failed: $e")
+            if wf.kind == WF_SCRIPT {
+                t.dispatch_worker_error(wf.worker_id, "Failed to load worker script: $e")
+                t.terminate_worker(wf.worker_id)
+            } else if wf.kind == WF_MOD {
+                if t.worker_index(wf.worker_id) is .Some(idx) {
+                    if std.mem.replace(mut t.workers[idx].vm, .None) is .Some(m) {
+                        let wvm: marrow.js.Vm = m
+                        wvm.fail_module_load(wf.mod_id, marrow.js.E_TYPE, "Failed to fetch worker module: $e")
+                        t.workers[idx].vm = .Some(wvm)
+                    }
+                }
+                t.try_finish_worker_module(wf.worker_id)
+            } else {
+                t.deliver_worker_fetch_err(wf.worker_id, wf.call.id, "network error")
+            }
+            continue
+        } }
+        let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+        if wf.kind == WF_SCRIPT {
+            t.vm.page.effects.record_net(wf.req.method, wf.req.url, r.status, false)
+            t.absorb_cookies(r, now_s)
+            if marrow.net.redirect(r, wf.req) is .Some(next) {
+                if wf.hops >= 20 || origin_of(next.url) != t.vm.page.origin() || t.check_guard_subreq(next.method, next.url, false).is_some() {
+                    t.dispatch_worker_error(wf.worker_id, "Blocked worker script redirect")
+                    t.terminate_worker(wf.worker_id)
+                    continue
+                }
+                let nreq: marrow.net.Request = next.clone()
+                t.apply_extra_headers(mut nreq)
+                marrow.net.dress_for(mut nreq, t.who, t.vm.page.jar, now_s, .Same, true)
+                match try t.send_client_req(nreq.clone(), t.limits.load_ms) {
+                    .Ok(nid) => t.worker_flights.push(WorkerFlight { net_id: nid, worker_id: wf.worker_id, kind: WF_SCRIPT, call: wf.call, req: nreq, hops: wf.hops + 1, mod_id: marrow.js.NONE, crossed: false }),
+                    .Err(_) => { t.dispatch_worker_error(wf.worker_id, "Failed to load worker script"); t.terminate_worker(wf.worker_id) },
+                }
+                continue
+            }
+            marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+            if r.status < 200 || r.status >= 300 {
+                t.dispatch_worker_error(wf.worker_id, "Failed to load worker script: HTTP ${r.status}")
+                t.terminate_worker(wf.worker_id)
+                continue
+            }
+            let ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+            let src: str = decode_text(r.body, marrow.vault.ascii_lower(ct))
+            if t.worker_index(wf.worker_id) is .Some(idx) {
+                t.workers[idx].url = r.url.clone()
+            }
+            if !t.boot_worker_vm(wf.worker_id) {
+                t.terminate_worker(wf.worker_id)
+                continue
+            }
+            t.run_worker_classic_source(wf.worker_id, r.url.clone(), src)
+            continue
+        }
+        if wf.kind == WF_MOD {
+            let .Some(idx) = t.worker_index(wf.worker_id) else { continue }
+            let worig: str = t.workers[idx].origin.clone()
+            t.vm.page.effects.record_net(wf.req.method, wf.req.url, r.status, false)
+            if wf.call.credentials { t.absorb_cookies(r, now_s) }
+            let readable: bool = !wf.crossed || allowed(r, worig, wf.call.credentials)
+            marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+            let ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+            if !readable || r.status < 200 || r.status >= 300 || !marrow.js.is_js_mime(ct) {
+                if std.mem.replace(mut t.workers[idx].vm, .None) is .Some(m) {
+                    let wvm: marrow.js.Vm = m
+                    wvm.fail_module_load(wf.mod_id, marrow.js.E_TYPE, "Failed to load worker module: ${wf.req.url}")
+                    t.workers[idx].vm = .Some(wvm)
+                }
+            } else {
+                let src: str = decode_text(r.body, marrow.vault.ascii_lower(ct))
+                if std.mem.replace(mut t.workers[idx].vm, .None) is .Some(m) {
+                    let wvm: marrow.js.Vm = m
+                    wvm.finish_module_source(wf.mod_id, r.url.clone(), src)
+                    t.workers[idx].vm = .Some(wvm)
+                }
+                t.worker_fetch_module_deps(wf.worker_id, wf.mod_id)
+            }
+            t.try_finish_worker_module(wf.worker_id)
+            continue
+        }
+        // Worker fetch / preflight.
+        let .Some(idx) = t.worker_index(wf.worker_id) else { continue }
+        let worig: str = t.workers[idx].origin.clone()
+        if wf.kind == WF_PREFLIGHT {
+            let methods: str = marrow.net.header(r.headers, "access-control-allow-methods") ?? ""
+            let names: str = marrow.net.header(r.headers, "access-control-allow-headers") ?? ""
+            let ok: bool = r.status >= 200 && r.status < 300 && allowed(r, worig, wf.call.credentials)
+            if !(wf.call.method == "GET" || wf.call.method == "HEAD" || wf.call.method == "POST") && !listed(methods, wf.call.method) && !(methods.contains("*") && !wf.call.credentials) { ok = false }
+            if wf.call.preflight != "*" { for h in wf.call.preflight.split(",") { if !listed(names, h) && !(names.contains("*") && !wf.call.credentials) { ok = false } } }
+            if !ok {
+                t.vm.page.effects.record_net(wf.call.method, wf.call.url, 0, true)
+                t.deliver_worker_fetch_err(wf.worker_id, wf.call.id, "network error")
+                continue
+            }
+            let req2: marrow.net.Request = marrow.net.Request { method: wf.call.method.clone(), url: wf.call.url.clone(), headers: wf.call.headers.clone(), body: wf.call.body.clone() }
+            t.dispatch_worker_fetch(wf.worker_id, wf.call, req2, WF_FETCH, 0, true)
+            continue
+        }
+        if wf.call.credentials { t.absorb_cookies(r, now_s) }
+        let readable: bool = wf.call.mode == 2 || !wf.crossed || allowed(r, worig, wf.call.credentials)
+        if marrow.net.redirect(r, wf.req) is .Some(next) {
+            if t.check_guard_subreq(next.method, next.url, false) is .Some(msg) {
+                t.deliver_worker_fetch_err(wf.worker_id, wf.call.id, msg)
+                continue
+            }
+            let away: bool = wf.crossed || origin_of(next.url) != worig
+            if wf.hops >= 20 || !readable || (away && wf.call.mode == 3) {
+                t.deliver_worker_fetch_err(wf.worker_id, wf.call.id, "network error")
+                continue
+            }
+            let call2: Call = wf.call.clone()
+            if away && call2.mode == 0 { call2.mode = 1 }
+            t.dispatch_worker_fetch(wf.worker_id, call2, next.clone(), WF_FETCH, wf.hops + 1, away)
+            continue
+        }
+        marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+        if !readable {
+            t.vm.page.effects.record_net(wf.req.method, wf.req.url, 0, true)
+            t.deliver_worker_fetch_err(wf.worker_id, wf.call.id, "network error")
+            continue
+        }
+        t.vm.page.effects.record_net(wf.req.method, wf.req.url, r.status, false)
+        t.deliver_worker_fetch_ok(wf.worker_id, wf, r)
+    }
+}
+
+/// Cooperatively pumps parent worker commands, worker timers, worker fetches, worker dynamic
+/// imports, and worker->parent messages on the owning lane. Returns `true` if any work ran.
+pub fn Tab.pump_workers(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    if t.workers.is_empty() && t.vm.page.worker_cmds.is_empty() && t.worker_flights.is_empty() { return false }
+    let worked: bool = false
+
+    // 1. Drain parent worker_cmds (Spawn, ToWorker, Terminate).
+    if !t.vm.page.worker_cmds.is_empty() {
+        worked = true
+        for cmd in move std.mem.take(mut t.vm.page.worker_cmds) {
+            match cmd {
+                .Spawn { id, url, is_module, name, inline_src, has_inline, blobs } => {
+                    t.spawn_worker(id, url, is_module, name, inline_src, has_inline, blobs)
+                },
+                .ToWorker { id, payload_json } => {
+                    t.deliver_to_worker(id, payload_json)
+                },
+                .Terminate { id } => {
+                    t.terminate_worker(id)
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // 2. Pump each active worker VM cooperatively.
+    let wids: Vec<u32> = []
+    for w in t.workers { if !w.terminated && w.vm.is_some() { wids.push(w.id) } }
+    let now: i64 = marrow.net.Sys.det_now_ms()
+    for wid in wids {
+        let .Some(idx) = t.worker_index(wid) else { continue }
+        if t.workers[idx].terminated || t.workers[idx].halted { continue }
+        if !t.workers[idx].loaded && t.workers[idx].is_module {
+            t.try_finish_worker_module(wid)
+        }
+        let .Some(idx2) = t.worker_index(wid) else { continue }
+        if t.workers[idx2].terminated || t.workers[idx2].halted { continue }
+        let hooks: marrow.js.Val = t.workers[idx2].hooks
+        let halted: bool = t.workers[idx2].halted
+        let fuel: u64 = t.worker_fuel_cap()
+        let blocked: Vec<(u64, str)> = std.mem.take(mut t.workers[idx2].blocked_fetches)
+        let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx2].vm, .None)
+        let w_cmds: Vec<WorkerCmd> = []
+        let w_calls: Vec<Call> = []
+        let w_aborted: Vec<u64> = []
+        let w_dyn_urls: Vec<(u64, str)> = []
+        let errs: Vec<str> = []
+
+        if opt_vm is .Some(m) {
+            let wvm: marrow.js.Vm = m
+            for bf in blocked {
+                worked = true
+                let why: marrow.js.Val = wvm.h.str(bf.1)
+                let u: marrow.js.Val = marrow.js.UNDEF
+                let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "onFetch", [marrow.js.Val.size(bf.0), u, u, u, u, u, why, u])
+            }
+            // Launch/settle dynamic import() inside module workers.
+            for di in 0..wvm.pending_imports.len() {
+                if !wvm.pending_imports[di].started {
+                    wvm.pending_imports[di].started = true
+                    worked = true
+                    if wvm.pending_imports[di].mod_id == marrow.js.NONE {
+                        w_dyn_urls.push((di, wvm.pending_imports[di].url.clone()))
+                    }
+                }
+            }
+            if !wvm.pending_imports.is_empty() && w_dyn_urls.is_empty() {
+                let keep: Vec<marrow.js.DynImport> = []
+                let done: Vec<marrow.js.DynImport> = []
+                for imp in move std.mem.take(mut wvm.pending_imports) {
+                    if imp.mod_id == marrow.js.NONE || wvm.module_graph_ready(imp.mod_id) == 0 { keep.push(move imp) } else { done.push(move imp) }
+                }
+                wvm.pending_imports = keep
+                if !done.is_empty() {
+                    worked = true
+                    let kr: u64 = wvm.roots.len()
+                    for d_i in 0..done.len() { wvm.roots.push(done[d_i].promise) }
+                    for imp in move done {
+                        if halted { break }
+                        wvm.fuel = fuel
+                        wvm.settle_dynamic_import(imp.promise, imp.mod_id) catch { e => {
+                            if e.fatal { halted = true; errs.push("Worker scripts stopped: ${wvm.fatal}") }
+                            else { errs.push(wvm.error_text(wvm.exc)) }
+                        } }
+                        if !halted { worker_microtasks(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs) }
+                    }
+                    wvm.roots.truncate(kr)
+                }
+            }
+            // Fire earliest due timer inside worker VM.
+            if !halted {
+                let best: Option<u64> = .None
+                for ti in 0..wvm.page.timers.len() {
+                    if wvm.page.timers[ti].1 > now { continue }
+                    if best is .Some(b) { if wvm.page.timers[ti].1 >= wvm.page.timers[b].1 { continue } }
+                    best = .Some(ti)
+                }
+                if best is .Some(bi) {
+                    if (try wvm.page.timers.remove(bi)).ok() is .Some(tm) {
+                        worked = true
+                        let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "onTimer", [marrow.js.Val.size(tm.0)])
+                    }
+                }
+            }
+            if !wvm.page.worker_cmds.is_empty() {
+                worked = true
+                w_cmds = std.mem.take(mut wvm.page.worker_cmds)
+            }
+            if !wvm.page.calls.is_empty() {
+                worked = true
+                w_calls = std.mem.take(mut wvm.page.calls)
+            }
+            if !wvm.page.aborted.is_empty() {
+                worked = true
+                w_aborted = std.mem.take(mut wvm.page.aborted)
+            }
+            for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+            if t.worker_index(wid) is .Some(i3) {
+                t.workers[i3].vm = .Some(wvm)
+                t.workers[i3].halted = halted
+            }
+        }
+        // Resolve newly started worker dynamic import() URLs.
+        for pair in w_dyn_urls {
+            let mid: u32 = t.worker_fetch_module_url(wid, pair.1)
+            if t.worker_index(wid) is .Some(i4) {
+                if std.mem.replace(mut t.workers[i4].vm, .None) is .Some(m2) {
+                    let w2: marrow.js.Vm = m2
+                    if pair.0 < w2.pending_imports.len() { w2.pending_imports[pair.0].mod_id = mid }
+                    t.workers[i4].vm = .Some(w2)
+                }
+            }
+        }
+        for err in errs { t.dispatch_worker_error(wid, err) }
+        let want_close: bool = halted
+        for cmd in move w_cmds {
+            match cmd {
+                .ToParent { id, payload_json } => t.dispatch_worker_msg(id, payload_json),
+                .Error { id, message } => t.dispatch_worker_error(id, message),
+                .CloseSelf { .. } => { want_close = true },
+                _ => {},
+            }
+        }
+        if want_close {
+            t.terminate_worker(wid)
+            continue
+        }
+        for c in w_calls { t.launch_worker_fetch(wid, c) }
+        for aid in w_aborted {
+            if aid & FAILED != 0 {
+                t.deliver_worker_fetch_err(wid, aid & (FAILED - 1), "network error")
+            } else if t.worker_flights.find_index({ f => f.worker_id == wid && f.call.id == aid && (f.kind == WF_FETCH || f.kind == WF_PREFLIGHT) }) is .Some(fi) {
+                let wf: WorkerFlight = t.worker_flights.remove(fi) catch { _ => continue }
+                t.client.cancel(wf.net_id)
+            }
+        }
+    }
+
+    // Prune terminated slots cleanly.
+    if t.workers.len() > 0 {
+        let kept: Vec<WorkerSlot> = []
+        for w in move std.mem.take(mut t.workers) {
+            if !w.terminated { kept.push(move w) }
+        }
+        t.workers = kept
+    }
+    worked
+}
+
+/// Returns `(busy, next_timer_ms)` across all active Web Workers for cooperative settle/wait loops.
+pub fn Tab.worker_work_status(t: Tab, now: i64) -> (bool, i64) {
+    if t.workers.is_empty() && t.worker_flights.is_empty() && t.vm.page.worker_cmds.is_empty() {
+        return (false, std.i64.MAX)
+    }
+    let busy: bool = !t.worker_flights.is_empty() || !t.vm.page.worker_cmds.is_empty()
+    let next: i64 = std.i64.MAX
+    for w in t.workers {
+        if w.terminated || w.halted { continue }
+        if !w.loaded || !w.pending_inbox.is_empty() || !w.blocked_fetches.is_empty() { busy = true }
+        if w.vm is .Some(wvm) {
+            if !wvm.page.worker_cmds.is_empty() || !wvm.page.calls.is_empty() || !wvm.pending_imports.is_empty() {
+                busy = true
+            }
+            for tm in wvm.page.timers { next = std.num.min(next, tm.1 - now) }
+        }
+    }
+    (busy, next)
+}
+
+/// Synchronous `importScripts(url)` loader for classic workers, strictly enforcing proxy, SSRF,
+/// Guardian session policies, offline replay, and speculative `NetPolicy`.
+pub fn worker_import_script(mut vm: marrow.js.Vm, raw_url: str) -> str needs { marrow.net.Sys } fails { marrow.js.Throw } {
+    if vm.page.worker_net.is_empty() {
+        fail vm.type_error("importScripts is only available in a classic Web Worker")
+    }
+    let base: str = if vm.page.url.starts_with("blob:") {
+        "${vm.page.worker_net[0].base_origin}/"
+    } else {
+        vm.page.url.clone()
+    }
+    let resolved: str = if raw_url.starts_with("blob:") || raw_url.starts_with("data:") {
+        raw_url.clone()
+    } else if (try std.url.resolve(base, raw_url)).ok() is .Some(u) {
+        u.text.clone()
+    } else {
+        fail vm.type_error("Failed to execute 'importScripts': Invalid URL '$raw_url'")
+    }
+    if resolved.starts_with("data:") {
+        let .Some(src) = marrow.js.decode_data_module(resolved) else {
+            fail vm.type_error("Failed to execute 'importScripts': invalid data: URL")
+        }
+        return src
+    }
+    if resolved.starts_with("blob:") {
+        for pair in vm.page.worker_net[0].blobs {
+            if pair.0 == resolved { return pair.1.clone() }
+        }
+        fail vm.type_error("Failed to execute 'importScripts': unknown blob URL")
+    }
+    if !resolved.starts_with("http://") && !resolved.starts_with("https://") {
+        fail vm.type_error("Failed to execute 'importScripts': unsupported scheme")
+    }
+    // Mixed content check for HTTPS workers.
+    if vm.page.worker_net[0].base_origin.starts_with("https://") && resolved.starts_with("http://") {
+        let allow_local: bool = if (try std.url.parse(resolved)).ok() is .Some(u) { is_loopback_host(u.host) } else { false }
+        if !allow_local { fail vm.type_error("Mixed Content: blocked insecure importScripts '$resolved'") }
+    }
+    let ctx: WorkerNetCtx = vm.page.worker_net[0].clone()
+    let cur_url: str = resolved.clone()
+    let cl: marrow.net.Client = marrow.net.Client.new()
+    defer cl.close()
+    let timeout_ms: i64 = std.num.clamp(ctx.load_ms, 1000, 10_000)
+    let until: i64 = marrow.net.Sys.now_ms() + timeout_ms
+
+    for _hop in 0..10u32 {
+        if !ctx.net_policy.allows("GET") {
+            let pol: str = ctx.net_policy.as_str()
+            fail vm.type_error("SpeculativeBlocked: $pol policy blocked GET $cur_url")
+        }
+        if ctx.dry_run {
+            fail vm.type_error("DryRunBlocked: dry-run blocked importScripts GET $cur_url")
+        }
+        let block_priv: bool = false
+        let allow_doms: Vec<str> = []
+        if ctx.policy is .Some(pol) {
+            if pol.check_http_block("GET", cur_url, 0) is .Some((rule, _detail)) {
+                fail vm.type_error("PolicyBlocked: $rule blocked GET $cur_url")
+            }
+            block_priv = pol.block_private_ips
+            if block_priv { allow_doms = pol.allow_domains.clone() }
+        }
+        let req: marrow.net.Request = marrow.net.Request { method: "GET", url: cur_url.clone(), headers: [("Accept", "*/*")], body: [] }
+        for h in ctx.extra_headers {
+            let low: str = marrow.vault.ascii_lower(h.0)
+            if low != "cookie" && low != "user-agent" { req.headers.push((h.0.clone(), h.1.clone())) }
+        }
+        let same: bool = site_between(ctx.base_origin, cur_url)
+        let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+        marrow.net.dress_for(mut req, ctx.who, vm.page.jar, now_s, if same { .Same } else { .CrossResource }, same)
+        let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
+        let req_id: u64 = if block_priv {
+            cl.send_checked(req.clone(), ctx.who.proxy, left, true, allow_doms) catch { e => {
+                fail vm.type_error("Failed to execute 'importScripts': $e")
+            } }
+        } else {
+            cl.send(req.clone(), ctx.who.proxy, left) catch { e => {
+                fail vm.type_error("Failed to execute 'importScripts': $e")
+            } }
+        }
+        while !cl.ready().contains(req_id) && marrow.net.Sys.now_ms() < until {
+            cl.pump(100, -1)
+        }
+        if !cl.ready().contains(req_id) {
+            fail vm.type_error("Failed to execute 'importScripts': request timed out")
+        }
+        let r: marrow.net.Response = cl.take(req_id) catch { e => {
+            fail vm.type_error("Failed to execute 'importScripts': $e")
+        } }
+        if marrow.net.redirect(r, req) is .Some(next) {
+            cur_url = next.url.clone()
+            continue
+        }
+        marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+        if r.status < 200 || r.status >= 300 {
+            fail vm.type_error("Failed to execute 'importScripts': HTTP ${r.status} for $cur_url")
+        }
+        let ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+        return decode_text(r.body, marrow.vault.ascii_lower(ct))
+    }
+    fail vm.type_error("Failed to execute 'importScripts': too many redirects")
+}
