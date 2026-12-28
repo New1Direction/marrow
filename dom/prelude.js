@@ -494,7 +494,15 @@ const HTMLMetaElement = tag('HTMLMetaElement', class extends HTMLElement {}, 'me
 const HTMLIFrameElement = tag('HTMLIFrameElement', class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } }, 'iframe'); reflect(HTMLIFrameElement, ['name', 'allow', 'srcdoc', 'width', 'height', 'loading']); urls(HTMLIFrameElement, ['src']);
 const HTMLMediaElement = class HTMLMediaElement extends HTMLElement { play() { return Promise.reject(new DOMException('media is not supported', 'NotSupportedError')); } pause() {} load() {} canPlayType() { return ''; } get paused() { return true; } get currentTime() { return 0; } get duration() { return NaN; } }; reflect(HTMLMediaElement, ['preload'], ['autoplay', 'controls', 'loop', 'muted']); urls(HTMLMediaElement, ['src']);
 tag('HTMLVideoElement', class extends HTMLMediaElement {}, 'video'); tag('HTMLAudioElement', class extends HTMLMediaElement {}, 'audio'); reflect(tag('HTMLSourceElement', class extends HTMLElement {}, 'source'), ['type', 'media', 'srcset', 'sizes']);
-tag('HTMLCanvasElement', class extends HTMLElement { getContext() { return null; } toDataURL() { return 'data:,'; } }, 'canvas');
+const HTMLCanvasElement = tag('HTMLCanvasElement', class extends HTMLElement {
+  getContext(t) { $.canvasSignal(this[ID], 1, String(t || '')); return null; }
+  toDataURL() { return 'data:,'; }
+  addEventListener(type, fn, o) {
+    if (/^(click|dblclick|contextmenu|mouse|pointer|touch|wheel|key)/.test(String(type))) $.canvasSignal(this[ID], 2, String(type));
+    return super.addEventListener(type, fn, o);
+  }
+}, 'canvas');
+reflect(HTMLCanvasElement, [], [], [['width', 300], ['height', 150]]);
 const HTMLDialogElement = tag('HTMLDialogElement', class extends HTMLElement { show() { this.open = true; } showModal() { this.open = true; } close(v) { if (!this.open) return; this.open = false; if (v !== undefined) this.returnValue = String(v); fire(this, new Event('close')); } }, 'dialog'); reflect(HTMLDialogElement, [], ['open']); reflect(tag('HTMLDetailsElement', class extends HTMLElement {}, 'details'), [], ['open']);
 const HTMLTableElement = tag('HTMLTableElement', class extends HTMLElement { get rows() { return this.querySelectorAll('tr'); } get tBodies() { return this.querySelectorAll('tbody'); } get tHead() { return this.querySelector('thead'); } get tFoot() { return this.querySelector('tfoot'); } insertRow(i = -1) { const r = document.createElement('tr'), b = this.tBodies[0] || this.appendChild(document.createElement('tbody')); insert(b, r, i < 0 ? null : b.children[i] || null); return r; } }, 'table'); void HTMLTableElement;
 tag('HTMLTableSectionElement', class extends HTMLElement { get rows() { return this.children; } }, 'tbody', 'thead', 'tfoot'); tag('HTMLTableRowElement', class extends HTMLElement { get cells() { return this.children; } get rowIndex() { const t = this.closest('table'); return t ? t.rows.indexOf(this) : -1; } insertCell(i = -1) { const c = document.createElement('td'); insert(this, c, i < 0 ? null : this.children[i] || null); return c; } }, 'tr'); reflect(tag('HTMLTableCellElement', class extends HTMLElement { get cellIndex() { return this.parentElement ? this.parentElement.children.indexOf(this) : -1; } }, 'td', 'th'), ['scope', 'headers'], [], [['colSpan', 1], ['rowSpan', 1]]);

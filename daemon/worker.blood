@@ -495,6 +495,11 @@ priv struct ActiveJob {
     cdp_by_val: bool = false
     cdp_group: str = ""
     cdp_silent: bool = false
+    auto_escalate: bool = false
+    demoted: bool = false
+    pre_flushed_dirty: bool = false
+    pre_suggest_reason: str = ""
+    open_url: str = ""
 }
 
 /// Thread-local state for one mounted profile inside its owning lane.
@@ -1365,19 +1370,55 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
         let res: Result<str, Failure> = spec_fetch_sync(mut s.tab, job.params)
         lane.slots.insert(pid, s)
-        return lane.complete_job_ex(job, res, .Some(eff_base), true, false, hub, cfg)
+        return lane.complete_job_ex(job, res, .Some(eff_base), true, false, false, hub, cfg)
     }
 
-    // Screenshot requires a profile currently mounted on Tier 3.
+    // Screenshot requires a profile on Tier 3 (or auto-escalates when enabled and Tier 3 is configured).
     if job.method == "screenshot" {
+        let out_path: str = text_param(p, "out")
+        let full_page: bool = bool_param(p, "full_page", false)
+        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+        let want_eff: bool = job.want_effects
         if !lane.heavy.is_empty() && lane.heavy.remove(pid) is .Some(hfound) {
             let hs: HeavySession = hfound
-            let out_path: str = text_param(p, "out")
-            let full_page: bool = bool_param(p, "full_page", false)
             let res: Result<str, Failure> = try hs.screenshot(out_path, full_page)
             if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
             lane.slots.insert(pid, s)
-            return lane.complete_job(job, res, hub, cfg)
+            return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, false, false, hub, cfg)
+        }
+        let auto_esc: bool = cfg.auto_escalate || bool_param(p, "auto_escalate", false) || bool_param(p, "require_visual", false)
+        if auto_esc {
+            let target_url: str = if s.tab.vm.page.url != "about:blank" {
+                s.tab.vm.page.url.clone()
+            } else if !last_url.is_empty() {
+                last_url.clone()
+            } else if !s.tab.saved_url.is_empty() {
+                s.tab.saved_url.clone()
+            } else {
+                "about:blank"
+            }
+            if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+                let pol: str = s.tab.net_policy.as_str()
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(speculative_blocked_failure(pol, "TIER3", target_url)), hub, cfg)
+            }
+            if tier3_configured(cfg) {
+                let from_tier: u8 = if s.tab.awake { 2 } else { 1 }
+                let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+                s.last_wal_seq = next_seq
+                let esc_res: Result<str, Failure> = lane.run_heavy_screenshot(pid, mut s.tab, cfg, target_url, out_path, full_page, true)
+                let final_res: Result<str, Failure> = match esc_res {
+                    .Ok(raw) => {
+                        s.tab.vm.page.effects.record_escalation(from_tier, 3, REASON_VISUAL_REQUIRED)
+                        hub.escalations.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        .Ok(format_escalated_json(raw, REASON_VISUAL_REQUIRED, false))
+                    },
+                    .Err(e) => .Err(e),
+                }
+                lane.slots.insert(pid, s)
+                return lane.complete_job_ex(job, final_res, .Some(eff_base), want_eff, false, flushed, hub, cfg)
+            }
+            hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         }
         lane.slots.insert(pid, s)
         return lane.complete_job(job, .Err(screenshot_tier3_required(pid)), hub, cfg)
@@ -1391,28 +1432,80 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             return lane.complete_job(job, .Err(Failure { code: -32602, message: "url is required" }), hub, cfg)
         }
         let tier: str = text_param(p, "tier")
+        let req_auto_esc: bool = bool_param(p, "auto_escalate", false) || tier == "auto-escalate"
+        let require_visual: bool = bool_param(p, "require_visual", false)
         let want_snap: bool = bool_param(p, "snapshot", true)
         let want_interactive: bool = bool_param(p, "interactive", false)
         let want_diff: bool = bool_param(p, "diff", false)
         let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+        let full_url: str = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") { url.clone() } else { "https://$url" }
+        let is_spec_restricted: bool = s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live
+        let explicit_tier2: bool = tier == "2" && !req_auto_esc && !require_visual
+        let domain_hit: bool = !explicit_tier2 && matches_escalate_domains(cfg.escalate_domains, full_url)
+        let auto_esc_on: bool = !explicit_tier2 && (cfg.auto_escalate || req_auto_esc || require_visual || domain_hit)
+
         if tier == "3" {
-            if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+            if is_spec_restricted {
                 let pol: str = s.tab.net_policy.as_str()
                 lane.slots.insert(pid, s)
                 return lane.complete_job(job, .Err(speculative_blocked_failure(pol, "TIER3", url)), hub, cfg)
             }
             if tier3_configured(cfg) {
-                let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, url, want_snap, want_interactive, want_diff)
+                let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+                s.last_wal_seq = next_seq
+                let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, url, want_snap, want_interactive, want_diff, false)
                 lane.slots.insert(pid, s)
-                return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, want_snap && want_diff, hub, cfg)
+                return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, want_snap && want_diff, flushed, hub, cfg)
             }
             let res: Result<str, Failure> = try heavy(mut s.tab, url)
             lane.slots.insert(pid, s)
-            return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, false, hub, cfg)
+            return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, false, false, hub, cfg)
         }
-        // Switching back to Tier 1/2 tears down any prior Tier-3 browser process for this profile.
-        lane.close_heavy(pid)
+
+        // Pre-navigation explicit escalation triggers (`visual_required` or `domain_rule`).
+        let pre_suggest_reason: str = ""
+        if require_visual || domain_hit {
+            let reason: str = if require_visual { REASON_VISUAL_REQUIRED } else { REASON_DOMAIN_RULE }
+            if is_spec_restricted {
+                let pol: str = s.tab.net_policy.as_str()
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(speculative_blocked_failure(pol, "TIER3", full_url)), hub, cfg)
+            }
+            if tier3_configured(cfg) {
+                let from_tier: u8 = if !lane.heavy.is_empty() && lane.heavy.contains(pid) { 3 } else if s.tab.awake { 2 } else { 1 }
+                let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+                s.last_wal_seq = next_seq
+                let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, full_url, want_snap, want_interactive, want_diff, true)
+                let final_res: Result<str, Failure> = match res {
+                    .Ok(raw) => {
+                        s.tab.vm.page.effects.record_escalation(from_tier, 3, reason)
+                        hub.escalations.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        .Ok(format_escalated_json(raw, reason, false))
+                    },
+                    .Err(e) => .Err(e),
+                }
+                lane.slots.insert(pid, s)
+                return lane.complete_job_ex(job, final_res, .Some(eff_base), want_eff, want_snap && want_diff, flushed, hub, cfg)
+            }
+            pre_suggest_reason = reason
+        }
+
+        // Handle active Tier-3 session on subsequent navigation: auto-demote to Tier 2 (or stay on Tier 3 if --no-auto-demote).
+        let demoted: bool = false
+        let pre_flushed: bool = false
+        if !lane.heavy.is_empty() && lane.heavy.contains(pid) {
+            if !explicit_tier2 && !cfg.auto_demote && tier3_configured(cfg) {
+                let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, full_url, want_snap, want_interactive, want_diff, true)
+                lane.slots.insert(pid, s)
+                return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, want_snap && want_diff, false, hub, cfg)
+            }
+            let (next_seq, flushed) = lane.demote_heavy(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+            s.last_wal_seq = next_seq
+            pre_flushed = flushed
+            demoted = true
+        }
+
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
         lane.slots.insert(pid, s)
         match start_res {
@@ -1423,6 +1516,8 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                     want_snap, want_interactive, want_diff,
                     eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
                     eff_base, want_effects: want_eff,
+                    auto_escalate: auto_esc_on, demoted, pre_flushed_dirty: pre_flushed,
+                    pre_suggest_reason, open_url: full_url,
                 }
                 if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
             },
@@ -1459,10 +1554,58 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     lane.start_post_resume(move job, hub, cfg)
 }
 
-priv fn Lane.run_heavy_open(mut lane: Lane, pid: u64, mut tab: marrow.dom.Tab, cfg: Config, url: str, want_snap: bool, interactive: bool, diff: bool) -> Result<str, Failure> needs { HeavySys, marrow.net.Sys } {
+/// Flushes any dirty Tier-2 cookies/storage/URL into the AES-256-GCM WAL without sending a reply.
+/// Respects speculative persistence firewall and offline replay mode. Returns `(new_last_seq, did_flush)`.
+priv fn Lane.flush_dirty_to_vault(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, last_seq: u64) -> (u64, bool) needs { marrow.net.Sys, marrow.vault.Sys } {
+    if t.speculative || is_spec_id(id) { return (last_seq, false) }
+    if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+        let nc: u64 = t.vm.page.jar.cookies.len()
+        let nl: u64 = t.vm.page.local.len()
+        let lu: str = if t.vm.page.url != "about:blank" { t.vm.page.url.clone() } else { t.saved_url.clone() }
+        hub.replay_profiles.with_mutex { mut m => m.insert(id, (nc, nl, lu)) }
+        return (last_seq, false)
+    }
+    if !t.is_dirty() { return (last_seq, false) }
+    let prof: marrow.vault.Profile = t.to_profile()
+    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+    let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+    match sealed_res {
+        .Ok(sealed) => {
+            t.mark_clean()
+            let w: WalWrite = WalWrite {
+                id, accept_language: t.who.accept_language.clone(), timezone: t.timezone.clone(),
+                viewport_w: t.vm.page.viewport.0, viewport_h: t.vm.page.viewport.1, now: now_s, sealed,
+            }
+            let seq: u64 = hub.enqueue_wal_ex(cfg, .Some(w), 0, move "", false)
+            (seq, true)
+        },
+        .Err(_) => {
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            (last_seq, false)
+        },
+    }
+}
+
+/// Syncs cookies & storage back from an active Tier-3 session into the encrypted vault,
+/// cleanly tears down the Tier-3 browser process/session, and records the demotion.
+priv fn Lane.demote_heavy(mut lane: Lane, pid: u64, mut tab: marrow.dom.Tab, hub: Hub, cfg: Config, last_seq: u64) -> (u64, bool) needs { HeavySys, marrow.net.Sys, marrow.vault.Sys } {
+    let .Some(existing) = lane.heavy.remove(pid) else { return (last_seq, false) }
+    let hs: HeavySession = existing
+    if !hs.broken {
+        let _ = try hs.pull_vault_state(mut tab)
+    }
+    hs.close()
+    let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut tab, hub, cfg, last_seq)
+    tab.vm.page.effects.record_demotion(3, 2)
+    hub.demotions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    (next_seq, flushed)
+}
+
+priv fn Lane.run_heavy_open(mut lane: Lane, pid: u64, mut tab: marrow.dom.Tab, cfg: Config, url: str, want_snap: bool, interactive: bool, diff: bool, auto_escalated: bool) -> Result<str, Failure> needs { HeavySys, marrow.net.Sys } {
     if !lane.heavy.is_empty() && lane.heavy.remove(pid) is .Some(existing) {
         let hs: HeavySession = existing
         if !hs.broken {
+            if auto_escalated { hs.auto_escalated = true }
             let res: Result<str, Failure> = try hs.open(mut tab, url, want_snap, interactive, diff)
             if !hs.broken {
                 lane.heavy.insert(pid, hs)
@@ -1476,9 +1619,29 @@ priv fn Lane.run_heavy_open(mut lane: Lane, pid: u64, mut tab: marrow.dom.Tab, c
         .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
+    hs.auto_escalated = auto_escalated
     let res: Result<str, Failure> = try hs.open(mut tab, url, want_snap, interactive, diff)
     if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
     res
+}
+
+priv fn Lane.run_heavy_screenshot(mut lane: Lane, pid: u64, mut tab: marrow.dom.Tab, cfg: Config, target_url: str, out_path: str, full_page: bool, auto_escalated: bool) -> Result<str, Failure> needs { HeavySys, marrow.net.Sys } {
+    let fresh_res: Result<HeavySession, Failure> = try HeavySession.start(cfg, tab)
+    let hs: HeavySession = match fresh_res {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    hs.auto_escalated = auto_escalated
+    if !target_url.is_empty() && target_url != "about:blank" {
+        let nav_res: Result<str, Failure> = try hs.open(mut tab, target_url, false, false, false)
+        if nav_res is .Err(e) {
+            hs.close()
+            return .Err(e)
+        }
+    }
+    let shot_res: Result<str, Failure> = try hs.screenshot(out_path, full_page)
+    if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
+    shot_res
 }
 
 priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
@@ -1525,7 +1688,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         }
         if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
         lane.slots.insert(pid, s)
-        return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, has_changed, hub, cfg)
+        return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, has_changed, false, hub, cfg)
     }
     match job.method {
         "snapshot" => {
@@ -1712,6 +1875,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         want_snap, want_interactive, want_diff,
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
                         eff_base, want_effects: want_eff,
+                        auto_escalate: cfg.auto_escalate || bool_param(p, "auto_escalate", false),
                     }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
@@ -1824,7 +1988,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         }
         out.push("}")
         lane.slots.insert(pid, s)
-        lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, hub, cfg)
+        lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
         return .None
     }
     if aj.kind == 6 && s.tab.vm.is_promise(aj.eval_val) && s.tab.vm.promise_state(aj.eval_val).0 != 0 {
@@ -1889,21 +2053,95 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         lane.start_post_resume(move aj.job, hub, cfg)
         return .None
     }
+    let pre_flushed: bool = aj.pre_flushed_dirty
     let res: Result<str, Failure> = match aj.kind {
         0 => {
             if aj.tier == "2" { s.tab.wake() }
-            .Ok(summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff))
+            let wall_opt: Option<WallDetection> = if !aj.pre_suggest_reason.is_empty() {
+                .Some(WallDetection { reason: aj.pre_suggest_reason.clone(), detail: "pre-navigation rule" })
+            } else if aj.auto_escalate {
+                detect_tier2_wall(mut s.tab, cfg.escalate_domains)
+            } else if aj.tier != "2" && !cfg.escalate_domains.is_empty() && matches_escalate_domains(cfg.escalate_domains, s.tab.vm.page.url) {
+                .Some(WallDetection { reason: REASON_DOMAIN_RULE, detail: "redirected into escalate_domains rule" })
+            } else {
+                .None
+            }
+            match wall_opt {
+                .Some(wall) => {
+                    let target_url: str = if s.tab.vm.page.url != "about:blank" { s.tab.vm.page.url.clone() } else { aj.open_url.clone() }
+                    if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+                        .Err(speculative_blocked_failure(s.tab.net_policy.as_str(), "TIER3", target_url))
+                    } else if tier3_configured(cfg) {
+                        let from_tier: u8 = if s.tab.awake { 2 } else { 1 }
+                        let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+                        s.last_wal_seq = next_seq
+                        if flushed { pre_flushed = true }
+                        let hres: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, target_url, aj.want_snap, aj.want_interactive, aj.want_diff, true)
+                        match hres {
+                            .Ok(raw) => {
+                                s.tab.vm.page.effects.record_escalation(from_tier, 3, wall.reason)
+                                hub.escalations.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                                .Ok(format_escalated_json(raw, wall.reason, false))
+                            },
+                            .Err(e) => .Err(e),
+                        }
+                    } else {
+                        let base: str = summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff)
+                        let out: str = format_suggested_json(if aj.demoted { format_demoted_json(base) } else { base }, wall.reason)
+                        s.tab.vm.page.effects.record_escalation_suggestion(wall.reason)
+                        hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        .Ok(out)
+                    }
+                },
+                .None => {
+                    let base: str = summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff)
+                    .Ok(if aj.demoted { format_demoted_json(base) } else { base })
+                },
+            }
         },
         1 => {
-            if !aj.run.navigated {
-                if s.tab.first_new_script_error(aj.before_gen, aj.before_log) is .Some(err) {
-                    let f: Failure = act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), .Script(err), aj.before_log)
-                    lane.slots.insert(pid, s)
-                    lane.complete_job(aj.job, .Err(f), hub, cfg)
-                    return .None
-                }
+            let wall_opt: Option<WallDetection> = if aj.run.navigated && aj.auto_escalate {
+                detect_tier2_wall(mut s.tab, cfg.escalate_domains)
+            } else if aj.run.navigated && !cfg.escalate_domains.is_empty() && matches_escalate_domains(cfg.escalate_domains, s.tab.vm.page.url) {
+                .Some(WallDetection { reason: REASON_DOMAIN_RULE, detail: "navigated into escalate_domains rule" })
+            } else {
+                .None
             }
-            .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
+            if wall_opt is .Some(wall) {
+                let target_url: str = s.tab.vm.page.url.clone()
+                if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+                    .Err(speculative_blocked_failure(s.tab.net_policy.as_str(), "TIER3", target_url))
+                } else if tier3_configured(cfg) {
+                    let from_tier: u8 = if s.tab.awake { 2 } else { 1 }
+                    let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+                    s.last_wal_seq = next_seq
+                    if flushed { pre_flushed = true }
+                    let hres: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, target_url, aj.want_snap, aj.want_interactive, aj.want_diff, true)
+                    match hres {
+                        .Ok(raw) => {
+                            s.tab.vm.page.effects.record_escalation(from_tier, 3, wall.reason)
+                            hub.escalations.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                            .Ok(format_escalated_json(raw, wall.reason, false))
+                        },
+                        .Err(e) => .Err(e),
+                    }
+                } else {
+                    let base: str = if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) }
+                    s.tab.vm.page.effects.record_escalation_suggestion(wall.reason)
+                    hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    .Ok(format_suggested_json(base, wall.reason))
+                }
+            } else {
+                if !aj.run.navigated {
+                    if s.tab.first_new_script_error(aj.before_gen, aj.before_log) is .Some(err) {
+                        let f: Failure = act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), .Script(err), aj.before_log)
+                        lane.slots.insert(pid, s)
+                        lane.complete_job(aj.job, .Err(f), hub, cfg)
+                        return .None
+                    }
+                }
+                .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
+            }
         },
         2 => {
             let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
@@ -1920,13 +2158,13 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     }
     let has_changed: bool = aj.want_snap && aj.want_diff && (aj.kind == 0 || aj.kind == 1)
     lane.slots.insert(pid, s)
-    lane.complete_job_ex(aj.job, res, .Some(aj.eff_base), aj.want_effects, has_changed, hub, cfg)
+    lane.complete_job_ex(aj.job, res, .Some(aj.eff_base), aj.want_effects, has_changed, pre_flushed, hub, cfg)
     .None
 }
 
 /// Completes a job without attaching an effects ledger.
 priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
-    lane.complete_job_ex(job, r, .None, false, false, hub, cfg)
+    lane.complete_job_ex(job, r, .None, false, false, false, hub, cfg)
 }
 
 /// Completes a job: rests GC, builds optional exact State Effects ledger with truthful WAL persistence,
@@ -1934,7 +2172,7 @@ priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub
 /// and starts the next waiting job on this profile (or evicts if marked `evict_when_idle`).
 priv fn Lane.complete_job_ex(
     mut lane: Lane, job: Job, r: Result<str, Failure>, eff_base: Option<marrow.dom.EffectBaseline>,
-    attach_effects: bool, has_changed: bool, hub: Hub, cfg: Config,
+    attach_effects: bool, has_changed: bool, pre_flushed_dirty: bool, hub: Hub, cfg: Config,
 ) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
     hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
@@ -2023,9 +2261,9 @@ priv fn Lane.complete_job_ex(
                     },
                 }
             } else {
-                // Clean job! Zero crypto, zero SQLite.
+                // Clean job (or already pre-flushed to WAL before Tier-3 handoff/demotion).
                 let final_res: str = if eff_opt is .Some(eff) {
-                    format_result_with_effects(base_json, eff, false, false, s.last_wal_seq, !has_changed)
+                    format_result_with_effects(base_json, eff, pre_flushed_dirty, pre_flushed_dirty, s.last_wal_seq, !has_changed)
                 } else {
                     base_json.clone()
                 }
