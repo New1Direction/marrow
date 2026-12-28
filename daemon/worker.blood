@@ -76,14 +76,82 @@ pub fn error_text(id: str, e: Failure, cdp: bool) -> str {
 
 priv fn tab_failure(e: marrow.dom.TabError) -> Failure {
     match e {
-        .Net(n) => Failure { code: -32010, message: "network: ${net_text(n)}" },
+        .Net(n) => {
+            if n is .PolicyBlocked(rule, pm, pu) {
+                return policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
+            Failure { code: -32010, message: "network: ${net_text(n)}" }
+        },
         .StaleRef(r) => Failure { code: -32011, message: "no element for $r on the current page; take a new snapshot" },
         .SelectorUnmatched(s) => Failure { code: -32011, message: "no element matched selector '$s' on the current page" },
         .NotInteractable(m) => Failure { code: -32012, message: m.clone() },
         .Script(m) => Failure { code: -32013, message: "script: $m" },
         .BadAction(m) => Failure { code: -32602, message: m.clone() },
         .SpeculativeBlocked(pol, m, url) => speculative_blocked_failure(pol, m, url),
+        .PolicyBlocked(rule, m, url, detail) => policy_blocked_failure(rule, m, url, detail),
+        .ApprovalRequired(rule, m, url) => approval_required_failure("", rule, format_http_target_json(m, url), "$m $url"),
     }
+}
+
+priv fn policy_or_tab_failure(hub: Hub, pid: u64, e: marrow.dom.TabError) -> Failure needs { marrow.net.Sys, marrow.vault.Sys } {
+    match e {
+        .PolicyBlocked(rule, m, url, detail) => policy_blocked_failure(rule, m, url, detail),
+        .ApprovalRequired(rule, m, url) => {
+            let sig: str = marrow.dom.http_approval_sig(rule, m, url)
+            let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, marrow.net.Sys.now_ms()) }
+            let su: str = marrow.dom.scrub_origin_path(url)
+            approval_required_failure(tok, rule, format_http_target_json(m, su), "$m $su")
+        },
+        .Net(.PolicyBlocked(rule, m, url)) => policy_blocked_failure(rule, m, url, "private/internal IP address blocked by SSRF policy"),
+        _ => tab_failure(e),
+    }
+}
+
+priv fn check_policy_violation(hub: Hub, pid: u64, tab: marrow.dom.Tab) -> Option<Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
+    let .Some(v) = tab.guard_violation() else { return .None }
+    if v.is_approval {
+        let sig: str = marrow.dom.http_approval_sig(v.rule, v.method, v.url)
+        let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, v.rule, sig, marrow.net.Sys.now_ms()) }
+        return .Some(approval_required_failure(tok, v.rule, format_http_target_json(v.method, v.url), "${v.method} ${v.url}"))
+    }
+    .Some(policy_blocked_failure(v.rule, v.method, v.url, v.detail))
+}
+
+priv fn next_boundary_nonce() -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
+    if marrow.net.Sys.det_mode() != 0 { return marrow.net.Sys.det_random_u64() }
+    let rb: Vec<u8> = Vec.filled(8, 0)
+    let _ = marrow.vault.Sys.random(mut rb)
+    let v: u64 = 0
+    for b in rb { v = (v << 8) | b.to_u64() }
+    if v == 0 { 1 } else { v }
+}
+
+priv fn snap_opts_for(want_interactive: bool, want_diff: bool, tier: u8, challenge: bool, want_sanitize: bool, want_boundaries: bool) -> marrow.dom.SnapOpts needs { marrow.net.Sys, marrow.vault.Sys } {
+    let nonce: u64 = if want_boundaries { next_boundary_nonce() } else { 0 }
+    marrow.dom.SnapOpts {
+        interactive: want_interactive,
+        diff: want_diff,
+        tier,
+        challenge,
+        sanitize: want_sanitize,
+        untrusted_boundaries: want_boundaries,
+        boundary_nonce: nonce,
+    }
+}
+
+priv fn arm_tab_policy(hub: Hub, pid: u64, mut tab: marrow.dom.Tab, p: std.json.Value, dry_run: bool) needs { marrow.net.Sys } {
+    if !dry_run && hub.policy_active.with({ a => a.load(.Acquire) }) == 0 {
+        tab.clear_policy()
+        return
+    }
+    let appr_tok: str = text_param(p, "approval_token")
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    let pol_opt: Option<marrow.dom.TabPolicy> = hub.policy.with_mutex { mut st => {
+        let .Some(sp) = st.effective_for(pid) else { return .None }
+        let (ar, asig) = if !appr_tok.is_empty() { st.peek_approval(appr_tok, pid, now_ms) ?? ("", "") } else { ("", "") }
+        .Some(sp.to_tab_policy(ar, asig))
+    } }
+    tab.arm_policy(pol_opt, dry_run)
 }
 
 priv fn is_secret_delim(b: u8) -> bool {
@@ -253,6 +321,8 @@ priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.T
             Failure { code: -32013, message: "script: $clean_m", data }
         },
         .SpeculativeBlocked(pol, m, req_url) => speculative_blocked_failure(pol, m, req_url),
+        .PolicyBlocked(rule, m, req_url, detail) => policy_blocked_failure(rule, m, req_url, detail),
+        .ApprovalRequired(rule, m, req_url) => approval_required_failure("", rule, format_http_target_json(m, req_url), "$m $req_url"),
         .BadAction(m) => {
             let reason: str = if m.contains("valid selector") { "invalid_selector" } else { "bad_action" }
             let data: str = "{\"reason\":\"$reason\",\"stale_ref\":false,\"url\":"
@@ -261,6 +331,9 @@ priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.T
             Failure { code: -32602, message: m.clone(), data }
         },
         .Net(n) => {
+            if n is .PolicyBlocked(rule, pm, pu) {
+                return policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
             let data: str = "{\"reason\":\"network_error\",\"stale_ref\":false,\"url\":"
             marrow.dom.json_str(mut data, url)
             data.push(",\"hint\":\"check network connectivity, URL, or proxy\"}")
@@ -284,6 +357,7 @@ pub fn net_text(e: marrow.net.NetError) -> str {
         .BadUrl => "invalid URL", .BadProxy => "invalid proxy URI (use http://, socks5:// or socks5h://)", .NoAddress(h) => "cannot resolve $h",
         .Connect(m) => m.clone(), .ProxyRefused(m) => m.clone(), .Tls(m) => "TLS: $m", .Protocol(m) => m.clone(),
         .TooLarge => "response is too large", .Timeout => "timed out", .TooManyRedirects => "too many redirects",
+        .PolicyBlocked(rule, _, _) => "blocked by policy ($rule)",
     }
 }
 
@@ -472,7 +546,8 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
 // ---- Per-Lane Sharded Worker ----
 
 /// What phase an in-flight async job on a tab is in.
-/// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run, 4 = wait, 5 = cdp_nav, 6 = cdp_eval, 7 = cdp_input.
+/// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run, 4 = wait, 5 = cdp_nav, 6 = cdp_eval, 7 = cdp_input,
+/// 8 = dry-run act preview, 9 = dry-run eval preview.
 priv struct ActiveJob {
     job: Job
     kind: u8
@@ -482,6 +557,8 @@ priv struct ActiveJob {
     want_snap: bool
     want_interactive: bool
     want_diff: bool
+    want_sanitize: bool = false
+    want_boundaries: bool = false
     eval_keep: u64
     eval_val: marrow.js.Val
     before_ver: u64
@@ -495,6 +572,8 @@ priv struct ActiveJob {
     cdp_by_val: bool = false
     cdp_group: str = ""
     cdp_silent: bool = false
+    dry_before_snap: str = ""
+    dry_action_hits: Vec<marrow.dom.DryApprovalHit> = []
 }
 
 /// Thread-local state for one mounted profile inside its owning lane.
@@ -516,6 +595,8 @@ priv struct Lane {
     pending_spec_jobs: Map<u64, std.VecDeque<Job>>
     /// Optional per-profile Tier-3 CDP sessions; remains empty (0 overhead) for Tier 1 & 2.
     heavy: Map<u64, HeavySession>
+    /// Ephemeral isolated dry-run preview clones (immediately destroyed on completion/cancel; 0 idle overhead).
+    dry_tabs: Map<u64, marrow.dom.Tab>
     active: Vec<ActiveJob>
     local_tick: u64
     last_rss_ms: i64
@@ -556,7 +637,7 @@ priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js
 
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0, local_epoch: 0 }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0, local_epoch: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
         lane.sync_epoch(hub, cfg)
@@ -627,7 +708,14 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                 if cancel_matches(cancels, lane.active[ci].job.conn, lane.active[ci].job.id) {
                     let aj: ActiveJob = lane.active.remove(ci) catch { _ => break }
                     let pid: u64 = aj.job.profile
-                    if lane.slots.remove(pid) is .Some(found) {
+                    if aj.kind == 8 || aj.kind == 9 {
+                        if lane.dry_tabs.remove(pid) is .Some(dt) {
+                            let clone: marrow.dom.Tab = dt
+                            clone.cancel_run(mut aj.run)
+                            if aj.kind == 9 { clone.drop_eval_pins(aj.eval_keep) }
+                            clone.close()
+                        }
+                    } else if lane.slots.remove(pid) is .Some(found) {
                         let s: LaneSlot = found
                         if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) } else { s.tab.cancel_run(mut aj.run) }
                         if aj.kind == 2 || aj.kind == 6 { s.tab.drop_eval_pins(aj.eval_keep) }
@@ -692,17 +780,25 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         // Poll wake_fd + every active tab's HTTP, WebSocket & EventSource sockets together!
         let fds: Vec<i32> = [wake_fd]
         let events: Vec<u8> = [1]
-        let slices: Vec<(u64, u64, Vec<u64>)> = []
+        let slices: Vec<(u64, u64, Vec<u64>, bool)> = []
         let stream_slices: Vec<(u64, u64, Vec<u64>)> = []
         let wait: i64 = if lane.active.is_empty() { 60_000 } else { 250 }
         let poll_now: i64 = marrow.net.Sys.now_ms()
         for k in 0..lane.active.len() {
             let pid: u64 = lane.active[k].job.profile
+            let is_dry: bool = lane.active[k].kind == 8 || lane.active[k].kind == 9
             let from: u64 = fds.len()
             let who: Vec<u64> = []
             let s_from: u64 = 0
             let s_who: Vec<u64> = []
-            if lane.slots.get_view(pid) is .Some(slot) {
+            if is_dry {
+                if lane.dry_tabs.get_view(pid) is .Some(dt) {
+                    wait = dt.client.collect_poll(mut fds, mut events, mut who, poll_now, wait)
+                    for tm in dt.vm.page.timers {
+                        wait = std.num.min(wait, std.num.max(tm.1 - poll_now, 0))
+                    }
+                }
+            } else if lane.slots.get_view(pid) is .Some(slot) {
                 wait = slot.tab.client.collect_poll(mut fds, mut events, mut who, poll_now, wait)
                 s_from = fds.len()
                 wait = slot.tab.collect_stream_poll(mut fds, mut events, mut s_who, poll_now, wait)
@@ -714,8 +810,8 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
             if lane.active[k].kind == 4 {
                 wait = std.num.min(wait, std.num.max(lane.active[k].wait_run.until - poll_now, 0))
             }
-            if who.len() > 0 { slices.push((pid, from, who)) }
-            if s_who.len() > 0 || (lane.slots.get_view(pid) is .Some(sl0) && sl0.tab.has_open_streams()) {
+            if who.len() > 0 { slices.push((pid, from, who, is_dry)) }
+            if !is_dry && (s_who.len() > 0 || (lane.slots.get_view(pid) is .Some(sl0) && sl0.tab.has_open_streams())) {
                 stream_slices.push((pid, s_from, s_who))
             }
         }
@@ -723,7 +819,13 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         if events[0] != 0 { marrow.net.Sys.event_clear(wake_fd) }
         let after: i64 = marrow.net.Sys.now_ms()
         for sl in slices {
-            if lane.slots.remove(sl.0) is .Some(found) {
+            if sl.3 {
+                if lane.dry_tabs.remove(sl.0) is .Some(dt) {
+                    let clone: marrow.dom.Tab = dt
+                    clone.client.apply_poll(events, sl.1, sl.2, after)
+                    lane.dry_tabs.insert(sl.0, clone)
+                }
+            } else if lane.slots.remove(sl.0) is .Some(found) {
                 let s: LaneSlot = found
                 s.tab.client.apply_poll(events, sl.1, sl.2, after)
                 lane.slots.insert(sl.0, s)
@@ -738,6 +840,13 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         }
     }
     // Clean shutdown: flush any remaining dirty mounted tabs and close all tabs & Tier-3 processes.
+    let dkeys: Vec<u64> = lane.dry_tabs.keys_view().to_vec()
+    for dk in dkeys {
+        if lane.dry_tabs.remove(dk) is .Some(dt) {
+            let clone: marrow.dom.Tab = dt
+            clone.close()
+        }
+    }
     let keys: Vec<u64> = lane.slots.keys_view().to_vec()
     for k in keys {
         let _ = lane.evict_profile(k, hub, cfg, true)
@@ -910,8 +1019,8 @@ priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool need
 }
 
 /// Runs a direct HTTP fetch inside a speculative tab's owning lane using its in-memory jar & identity,
-/// strictly enforcing `tab.net_policy` on every hop and NEVER touching SQLite.
-priv fn spec_fetch_sync(mut t: marrow.dom.Tab, p: std.json.Value) -> Result<str, Failure> needs { marrow.net.Sys } {
+/// strictly enforcing `tab.net_policy` and session policy on every hop and NEVER touching SQLite.
+priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.Value) -> Result<str, Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
     let url: str = text_param(p, "url")
     if url.is_empty() { return .Err(Failure { code: -32602, message: "url is required" }) }
     let raw_m: str = text_param(p, "method")
@@ -933,10 +1042,12 @@ priv fn spec_fetch_sync(mut t: marrow.dom.Tab, p: std.json.Value) -> Result<str,
     }
     let timeout_ms: i64 = if p.get_view("timeout_ms") is .Some(v) { std.num.clamp(v.as_u64() ?? 30_000, 1, 300_000).to_i64() } else { 30_000 }
     let want_body: bool = bool_param(p, "body_text", true)
+    let appr_tok: str = text_param(p, "approval_token")
     let req: marrow.net.Request = marrow.net.Request { method, url, headers, body: std.bytes.of_str(body) }
     let c: marrow.net.Client = marrow.net.Client.new()
     defer c.close()
     let until: i64 = marrow.net.Sys.now_ms() + timeout_ms
+    let req_count: u64 = 0
     for _hop in 0..20u32 {
         if !t.net_policy.allows(req.method) {
             let pol: str = t.net_policy.as_str()
@@ -944,10 +1055,39 @@ priv fn spec_fetch_sync(mut t: marrow.dom.Tab, p: std.json.Value) -> Result<str,
             t.vm.log.push("SpeculativeBlocked: $pol policy blocked ${req.method} ${req.url}")
             return .Err(speculative_blocked_failure(pol, req.method, req.url))
         }
+        let block_priv: bool = false
+        let allow_priv: Vec<str> = []
+        if hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
+            let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
+            if eff_pol is .Some(sp) {
+                let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
+                if tp.check_http_block(req.method, req.url, req_count) is .Some((rule, detail)) {
+                    return .Err(policy_blocked_failure(rule, req.method, req.url, detail))
+                }
+                if tp.match_http_approval(req.method, req.url) is .Some(rule) {
+                    let now_ms: i64 = marrow.net.Sys.now_ms()
+                    let sig: str = marrow.dom.http_approval_sig(rule, req.method, req.url)
+                    let ok_a: bool = hub.policy.with_mutex { mut st => st.consume_approval(appr_tok, pid, rule, sig, now_ms) }
+                    if !ok_a {
+                        let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
+                        let su: str = marrow.dom.scrub_origin_path(req.url)
+                        return .Err(approval_required_failure(tok, rule, format_http_target_json(req.method, su), "${req.method} $su"))
+                    }
+                }
+                block_priv = sp.block_private_ips
+                if block_priv { allow_priv = sp.allow_domains.clone() }
+            }
+        }
+        req_count += 1
         let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
         marrow.net.dress(mut req, t.who, t.vm.page.jar, now_s)
         let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
-        let rid: u64 = c.send(req.clone(), t.who.proxy, left) catch { e => return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }) }
+        let rid: u64 = c.send_checked(req.clone(), t.who.proxy, left, block_priv, allow_priv) catch { e => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                return .Err(policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy"))
+            }
+            return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" })
+        } }
         while !c.ready().contains(rid) { c.pump(500, -1) }
         let r: marrow.net.Response = c.take(rid) catch { e => {
             t.vm.page.effects.record_net(req.method, req.url, 0, true)
@@ -1378,7 +1518,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     // Direct Tier-1 fetch inside a speculative profile's lane (in-memory jar + firewall, zero SQLite).
     if job.method == "spec_fetch" {
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
-        let res: Result<str, Failure> = spec_fetch_sync(mut s.tab, job.params)
+        let res: Result<str, Failure> = spec_fetch_sync(hub, pid, mut s.tab, job.params)
         lane.slots.insert(pid, s)
         return lane.complete_job_ex(job, res, .Some(eff_base), true, false, hub, cfg)
     }
@@ -1409,6 +1549,8 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let want_snap: bool = bool_param(p, "snapshot", true)
         let want_interactive: bool = bool_param(p, "interactive", false)
         let want_diff: bool = bool_param(p, "diff", false)
+        let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
+        let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
         let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
         if tier == "3" {
@@ -1416,6 +1558,30 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                 let pol: str = s.tab.net_policy.as_str()
                 lane.slots.insert(pid, s)
                 return lane.complete_job(job, .Err(speculative_blocked_failure(pol, "TIER3", url)), hub, cfg)
+            }
+            // Enforce declarative session policy BEFORE handing off to Tier 3.
+            if hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
+                let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
+                if eff_pol is .Some(sp) {
+                    let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
+                    let full_u: str = if url.contains("://") { url.clone() } else { "https://$url" }
+                    if tp.check_http_block("GET", full_u, 0) is .Some((rule, detail)) {
+                        lane.slots.insert(pid, s)
+                        return lane.complete_job(job, .Err(policy_blocked_failure(rule, "GET", full_u, detail)), hub, cfg)
+                    }
+                    if tp.match_http_approval("GET", full_u) is .Some(rule) {
+                        let now_ms: i64 = marrow.net.Sys.now_ms()
+                        let sig: str = marrow.dom.http_approval_sig(rule, "GET", full_u)
+                        let appr_tok: str = text_param(p, "approval_token")
+                        let ok_a: bool = hub.policy.with_mutex { mut st => st.consume_approval(appr_tok, pid, rule, sig, now_ms) }
+                        if !ok_a {
+                            let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
+                            let su: str = marrow.dom.scrub_origin_path(full_u)
+                            lane.slots.insert(pid, s)
+                            return lane.complete_job(job, .Err(approval_required_failure(tok, rule, format_http_target_json("GET", su), "GET $su")), hub, cfg)
+                        }
+                    }
+                }
             }
             if tier3_configured(cfg) {
                 let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, url, want_snap, want_interactive, want_diff)
@@ -1428,14 +1594,16 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         }
         // Switching back to Tier 1/2 tears down any prior Tier-3 browser process for this profile.
         lane.close_heavy(pid)
+        arm_tab_policy(hub, pid, mut s.tab, job.params, false)
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
         lane.slots.insert(pid, s)
         match start_res {
-            .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+            .Err(e) => lane.complete_job(job, .Err(policy_or_tab_failure(hub, pid, e)), hub, cfg),
             .Ok(run) => {
                 let aj: ActiveJob = ActiveJob {
                     job, kind: 0, run, wait_run: marrow.dom.WaitRun.empty(), tier,
                     want_snap, want_interactive, want_diff,
+                    want_sanitize: want_san, want_boundaries: want_bounds,
                     eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
                     eff_base, want_effects: want_eff,
                 }
@@ -1504,6 +1672,11 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     // Tier-3 unified dispatch when this profile is currently mounted on Tier 3.
     if !lane.heavy.is_empty() && job.method != "cdp" && job.method != "cdp_init_nav" && lane.heavy.remove(pid) is .Some(hfound) {
         let hs: HeavySession = hfound
+        if job.method == "preview" || (job.method == "act" && bool_param(p, "dry_run", false)) {
+            lane.heavy.insert(pid, hs)
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(Failure { code: -32015, message: "dry-run preview is not supported on a live Tier-3 browser session; reopen on Tier 1/2" }), hub, cfg)
+        }
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
         let act_no_snap: bool = job.method == "act" && text_param(p, "action") != "eval" && !bool_param(p, "snapshot", true)
         let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || job.method == "wait" || act_no_snap
@@ -1547,7 +1720,10 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             s.tab.drain_live_streams()
             let want_interactive: bool = bool_param(p, "interactive", false)
             let want_diff: bool = bool_param(p, "diff", false)
-            let out: str = s.tab.snapshot_opts(marrow.dom.SnapOpts { interactive: want_interactive, diff: want_diff, tier: 0, challenge: false })
+            let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
+            let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
+            let sopts: marrow.dom.SnapOpts = snap_opts_for(want_interactive, want_diff, 0, false, want_san, want_bounds)
+            let out: str = s.tab.snapshot_opts(sopts)
             lane.slots.insert(pid, s)
             lane.complete_job(job, .Ok(out), hub, cfg)
         },
@@ -1563,15 +1739,19 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_snap: bool = bool_param(p, "snapshot", false)
             let want_interactive: bool = bool_param(p, "interactive", false)
             let want_diff: bool = bool_param(p, "diff", false)
+            let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
+            let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
+            arm_tab_policy(hub, pid, mut s.tab, job.params, false)
             let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             let start_res: Result<marrow.dom.WaitRun, marrow.dom.TabError> = try s.tab.start_wait(spec)
             lane.slots.insert(pid, s)
             match start_res {
-                .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                .Err(e) => lane.complete_job(job, .Err(policy_or_tab_failure(hub, pid, e)), hub, cfg),
                 .Ok(wait_run) => {
                     let aj: ActiveJob = ActiveJob {
                         job, kind: 4, run: marrow.dom.AsyncRun.done(), wait_run, tier: "",
                         want_snap, want_interactive, want_diff,
+                        want_sanitize: want_san, want_boundaries: want_bounds,
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
                         eff_base, want_effects: true,
                     }
@@ -1617,6 +1797,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         },
         "cdp" => {
             let cdp_method: str = text_param(p, "method")
+            arm_tab_policy(hub, pid, mut s.tab, job.params, false)
             let exec_res: Result<CdpExec, Failure> = try cdp_start(mut s.tab, job.params, job.conn, job.cdp_session)
             if cdp_method == "Runtime.enable" && exec_res.is_ok() {
                 // Deliver executionContextCreated directly to the enabling session before replying `{}`.
@@ -1635,6 +1816,11 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 hub.cdp.with_mutex { mut st => st.target_viewports.insert(pid, vp) }
             }
             drain_cdp_events(pid, mut s.tab, hub, cfg)
+            if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+                lane.slots.insert(pid, s)
+                lane.complete_job(job, .Err(pf), hub, cfg)
+                return
+            }
             match exec_res {
                 .Err(e) => {
                     lane.slots.insert(pid, s)
@@ -1680,10 +1866,44 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 },
             }
         },
+        "preview" => {
+            lane.start_dry_run_preview(move job, move s, hub, cfg)
+        },
         "act" => {
+            if bool_param(p, "dry_run", false) {
+                return lane.start_dry_run_preview(move job, move s, hub, cfg)
+            }
             let action: str = text_param(p, "action")
             let on: str = text_param(p, "ref")
+            let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
+            let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
             let before_log: u64 = s.tab.vm.log.len()
+            // Check action-level `require_approval` rules BEFORE mutating DOM or running scripts.
+            if action != "eval" && hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
+                let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
+                if eff_pol is .Some(sp) {
+                    if !sp.require_approval.is_empty() {
+                        let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
+                        if (try s.tab.target_action_info(on)).ok() is .Some((role, label)) {
+                            if tp.match_action_approval(action, role, label) is .Some(rule) {
+                                let now_ms: i64 = marrow.net.Sys.now_ms()
+                                let sig: str = marrow.dom.action_approval_sig(rule, action, on, role, label, s.tab.vm.page.url)
+                                let appr_tok: str = text_param(p, "approval_token")
+                                let ok_a: bool = hub.policy.with_mutex { mut st => st.consume_approval(appr_tok, pid, rule, sig, now_ms) }
+                                if !ok_a {
+                                    let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
+                                    let su: str = marrow.dom.scrub_origin_path(s.tab.vm.page.url)
+                                    let tj: str = format_action_target_json(action, on, role, label, su)
+                                    let sum: str = "$action $role '$label' on $su"
+                                    lane.slots.insert(pid, s)
+                                    return lane.complete_job(job, .Err(approval_required_failure(tok, rule, tj, sum)), hub, cfg)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            arm_tab_policy(hub, pid, mut s.tab, job.params, false)
             let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             if action == "eval" {
                 let want_eff: bool = job.want_effects || !job.idem_key.is_empty()
@@ -1699,6 +1919,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         let aj: ActiveJob = ActiveJob {
                             job, kind: 2, run: triple.0, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                             want_snap: false, want_interactive: false, want_diff: false,
+                            want_sanitize: want_san, want_boundaries: want_bounds,
                             eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_gen: 0, before_url: "", before_log,
                             eff_base, want_effects: want_eff,
                         }
@@ -1726,6 +1947,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     let aj: ActiveJob = ActiveJob {
                         job, kind: 1, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                         want_snap, want_interactive, want_diff,
+                        want_sanitize: want_san, want_boundaries: want_bounds,
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
                         eff_base, want_effects: want_eff,
                     }
@@ -1735,6 +1957,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         },
         "eval" => {
             let before_log: u64 = s.tab.vm.log.len()
+            arm_tab_policy(hub, pid, mut s.tab, job.params, false)
             let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             let want_eff: bool = job.want_effects || !job.idem_key.is_empty()
             let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(text_param(p, "expression"))
@@ -1801,10 +2024,222 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     }
 }
 
+/// Executes a speculative dry-run preview in an ephemeral isolated `readonly` live clone.
+/// Leaves the live tab, cookies, storage, DOM, and SQLite vault 100% untouched and guarantees
+/// 0 mutating network requests reach any server.
+priv fn Lane.start_dry_run_preview(mut lane: Lane, move job: Job, move s0: LaneSlot, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let s: LaneSlot = s0
+    let pid: u64 = job.profile
+    let p: view std.json.Value = job.params
+    let action: str = text_param(p, "action")
+    let on: str = text_param(p, "ref")
+    if action.is_empty() || on.is_empty() {
+        lane.slots.insert(pid, s)
+        return lane.complete_job(job, .Err(Failure { code: -32602, message: "preview / --dry-run requires action and ref" }), hub, cfg)
+    }
+    let want_snap: bool = bool_param(p, "snapshot", false)
+    let want_interactive: bool = bool_param(p, "interactive", false)
+    let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
+    let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
+
+    // Fork an ephemeral live readonly clone; live `s.tab` is untouched from here on!
+    let clone: marrow.dom.Tab = s.tab.fork_live(SPEC_BASE, true, marrow.dom.NetPolicy.ReadOnly)
+    lane.slots.insert(pid, s)
+
+    // Record any action-level `require_approval` policy hits (without blocking the preview!).
+    let action_hits: Vec<marrow.dom.DryApprovalHit> = []
+    if action != "eval" && hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
+        let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
+        if eff_pol is .Some(sp) {
+            if !sp.require_approval.is_empty() {
+                let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
+                if (try clone.target_action_info(on)).ok() is .Some((role, label)) {
+                    if tp.match_action_approval(action, role, label) is .Some(rule) {
+                        let su: str = marrow.dom.scrub_origin_path(clone.vm.page.url)
+                        action_hits.push(marrow.dom.DryApprovalHit {
+                            rule, kind: "action", summary: "$action $role '$label' on $su",
+                            action: action.clone(), role, label, method: "", url: su,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Arm dry-run interception + session policy on the ephemeral clone.
+    arm_tab_policy(hub, pid, mut clone, job.params, true)
+    let before_snap: str = clone.snapshot_opts(snap_opts_for(want_interactive, false, 0, false, want_san, false))
+    let before_ver: u64 = clone.vm.page.dom.version
+    let before_gen: u64 = clone.page_gen
+    let before_url: str = clone.vm.page.url.clone()
+    let before_log: u64 = clone.vm.log.len()
+    let eff_base: marrow.dom.EffectBaseline = clone.begin_effects()
+
+    if action == "eval" {
+        let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try clone.start_eval(on)
+        match start_res {
+            .Err(e) => {
+                let f: Failure = act_failure(clone, "eval", "", e, before_log)
+                clone.close()
+                return lane.complete_job(job, .Err(f), hub, cfg)
+            },
+            .Ok(triple) => {
+                lane.dry_tabs.insert(pid, clone)
+                let aj: ActiveJob = ActiveJob {
+                    job, kind: 9, run: triple.0, wait_run: marrow.dom.WaitRun.empty(), tier: "",
+                    want_snap, want_interactive, want_diff: false,
+                    want_sanitize: want_san, want_boundaries: want_bounds,
+                    eval_keep: triple.1, eval_val: triple.2, before_ver, before_gen, before_url, before_log,
+                    eff_base, want_effects: true, dry_before_snap: before_snap, dry_action_hits: action_hits,
+                }
+                if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                return
+            },
+        }
+    }
+
+    let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try clone.start_act(action, on, text_param(p, "value"))
+    match start_res {
+        .Err(e) => {
+            let f: Failure = act_failure(clone, action, on, e, before_log)
+            clone.close()
+            lane.complete_job(job, .Err(f), hub, cfg)
+        },
+        .Ok(run) => {
+            lane.dry_tabs.insert(pid, clone)
+            let aj: ActiveJob = ActiveJob {
+                job, kind: 8, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
+                want_snap, want_interactive, want_diff: false,
+                want_sanitize: want_san, want_boundaries: want_bounds,
+                eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
+                eff_base, want_effects: true, dry_before_snap: before_snap, dry_action_hits: action_hits,
+            }
+            if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+        },
+    }
+}
+
+priv fn format_dry_run_preview(
+    mut clone: marrow.dom.Tab, aj: ActiveJob, eval_val_json: Option<str>,
+) -> str needs { marrow.net.Sys, marrow.vault.Sys } {
+    let p: view std.json.Value = aj.job.params
+    let action: str = text_param(p, "action")
+    let target_ref: str = text_param(p, "ref")
+    let eff: marrow.dom.EffectDelta = clone.finish_effects(aj.eff_base)
+    let dry_target: str = if !clone.guard.is_empty() { clone.guard[0].dry_run_target_url.clone() } else { "" }
+    let target_url: str = if !dry_target.is_empty() {
+        eff.nav_changed = true
+        eff.to_url = dry_target.clone()
+        dry_target
+    } else {
+        marrow.dom.scrub_nav_url(clone.vm.page.url)
+    }
+    eff.set_persistence(false, false, 0)
+
+    let sopts: marrow.dom.SnapOpts = snap_opts_for(aj.want_interactive, false, 0, false, aj.want_sanitize, aj.want_boundaries)
+    let after_snap: str = clone.snapshot_opts(sopts)
+    let same_doc: bool = clone.page_gen == aj.before_gen
+    let (added, removed, changed) = marrow.dom.compute_snap_delta(aj.dry_before_snap, after_snap, same_doc, aj.want_interactive)
+    let dom_delta_json: str = marrow.dom.format_delta_obj(added, removed, changed)
+
+    // Combine action-level and HTTP-level `require_approval` hits.
+    let all_appr: Vec<marrow.dom.DryApprovalHit> = []
+    for h in aj.dry_action_hits { all_appr.push(h.clone()) }
+    if !clone.guard.is_empty() {
+        for h in clone.guard[0].dry_run_approvals { all_appr.push(h.clone()) }
+    }
+    let would_appr: bool = !all_appr.is_empty()
+
+    let out: str = "{\"dry_run\":true,\"ok\":true,\"action\":${quoted(action)},\"ref\":${quoted(target_ref)},\"target_url\":${quoted(target_url)},\"would_require_approval\":${if would_appr { "true" } else { "false" }},\"approval_rules\":["
+    for i in 0..all_appr.len() {
+        if i > 0 { out.push(",") }
+        let h: view marrow.dom.DryApprovalHit = all_appr[i]
+        out.push("{\"rule\":${quoted(h.rule)},\"kind\":${quoted(h.kind)},\"summary\":${quoted(sanitize_diag(h.summary))}")
+        if h.kind == "http" {
+            out.push(",\"method\":${quoted(h.method)},\"url\":${quoted(h.url)}")
+        } else {
+            out.push(",\"action\":${quoted(h.action)},\"role\":${quoted(h.role)},\"label\":${quoted(sanitize_diag(h.label))}")
+        }
+        out.push("}")
+    }
+    out.push("],\"intercepted_requests\":[")
+    if !clone.guard.is_empty() {
+        for i in 0..clone.guard[0].dry_run_intercepted.len() {
+            if i > 0 { out.push(",") }
+            let r: view marrow.dom.InterceptedReq = clone.guard[0].dry_run_intercepted[i]
+            out.push("{\"method\":${quoted(r.method)},\"url\":${quoted(r.url)},\"blocked\":true,\"reason\":${quoted(r.reason)}")
+            if !r.rule.is_empty() { out.push(",\"rule\":${quoted(r.rule)}") }
+            out.push(",\"would_require_approval\":${if r.would_require_approval { "true" } else { "false" }}")
+            if !r.approval_rule.is_empty() { out.push(",\"approval_rule\":${quoted(r.approval_rule)}") }
+            out.push("}")
+        }
+    }
+    out.push("],\"dom_delta\":$dom_delta_json,\"effects\":${eff.to_json()}")
+    if eval_val_json is .Some(ev) {
+        out.push(",\"value\":$ev")
+    }
+    if aj.want_snap {
+        out.push(",\"snapshot\":$after_snap")
+    }
+    out.push("}")
+    out
+}
+
 /// Steps an in-flight `ActiveJob`. Returns `.Some(aj)` if still waiting on I/O or timer, or `.None` if finished.
 priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let aj: ActiveJob = aj0
     let pid: u64 = aj.job.profile
+    // Ephemeral speculative dry-run preview execution (`kind == 8` act, `kind == 9` eval).
+    if aj.kind == 8 || aj.kind == 9 {
+        let .Some(dt) = lane.dry_tabs.remove(pid) else {
+            lane.complete_job(aj.job, .Err(Failure { code: -32603, message: "dry-run clone vanished" }), hub, cfg)
+            return .None
+        }
+        let clone: marrow.dom.Tab = dt
+        let step_res: Result<Option<i64>, marrow.dom.TabError> = try clone.step_run(mut aj.run)
+        match step_res {
+            .Ok(.Some(_wait)) => {
+                lane.dry_tabs.insert(pid, clone)
+                return .Some(aj)
+            },
+            .Err(e) => {
+                if aj.kind == 9 { clone.drop_eval_pins(aj.eval_keep) }
+                let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                    cancelled_failure()
+                } else {
+                    act_failure(clone, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
+                }
+                clone.close()
+                marrow.net.Sys.trim()
+                lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
+                return .None
+            },
+            .Ok(.None) => {},
+        }
+        let eval_out: Option<str> = .None
+        if aj.kind == 9 {
+            let ev_res: Result<str, marrow.dom.TabError> = try clone.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
+            match ev_res {
+                .Ok(v) => eval_out = .Some(v),
+                .Err(e) => {
+                    let clean: str = "$e"
+                    if !clean.contains("DryRunBlocked:") {
+                        let f: Failure = act_failure(clone, "eval", "", e, aj.before_log)
+                        clone.close()
+                        marrow.net.Sys.trim()
+                        lane.complete_job(aj.job, .Err(f), hub, cfg)
+                        return .None
+                    }
+                    eval_out = .Some("null")
+                },
+            }
+        }
+        let preview_json: str = format_dry_run_preview(mut clone, aj, eval_out)
+        clone.close()
+        marrow.net.Sys.trim()
+        lane.complete_job(aj.job, .Ok(preview_json), hub, cfg)
+        return .None
+    }
     let .Some(found) = lane.slots.remove(pid) else { return .None }
     let s: LaneSlot = found
     if aj.kind == 4 {
@@ -1816,10 +2251,15 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             },
             .Err(e) => {
                 lane.slots.insert(pid, s)
-                lane.complete_job(aj.job, .Err(tab_failure(e)), hub, cfg)
+                lane.complete_job(aj.job, .Err(policy_or_tab_failure(hub, pid, e)), hub, cfg)
                 return .None
             },
             .Ok(.None) => {},
+        }
+        if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(pf), hub, cfg)
+            return .None
         }
         let elapsed: i64 = std.num.max(marrow.net.Sys.det_now_ms() - aj.wait_run.began, 0)
         let out: str = "{\"ok\":${if aj.wait_run.ok { "true" } else { "false" }},\"matched\":"
@@ -1836,7 +2276,8 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         }
         if aj.want_snap || aj.want_interactive || aj.want_diff {
             out.push(",\"snapshot\":")
-            out.push(s.tab.snapshot_opts(marrow.dom.SnapOpts { interactive: aj.want_interactive, diff: aj.want_diff, tier: 0, challenge: false }))
+            let sopts: marrow.dom.SnapOpts = snap_opts_for(aj.want_interactive, aj.want_diff, 0, false, aj.want_sanitize, aj.want_boundaries)
+            out.push(s.tab.snapshot_opts(sopts))
         }
         out.push("}")
         lane.slots.insert(pid, s)
@@ -1869,6 +2310,10 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             if aj.kind == 5 {
                 hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"main\"}")
                 lane.slots.insert(pid, s)
+                if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
+                    lane.complete_job(aj.job, .Err(policy_or_tab_failure(hub, pid, e)), hub, cfg)
+                    return .None
+                }
                 if !aj.cdp_empty {
                     let body: str = "{\"frameId\":\"main\",\"loaderId\":${quoted(aj.cdp_loader_id)},\"errorText\":${quoted("$e")}}"
                     lane.complete_job(aj.job, .Ok(body), hub, cfg)
@@ -1879,6 +2324,10 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             }
             let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
                 cancelled_failure()
+            } else if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
+                policy_or_tab_failure(hub, pid, e)
+            } else if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+                pf
             } else if aj.kind == 1 {
                 act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
             } else if aj.kind == 2 {
@@ -1898,17 +2347,24 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         let cur_url: str = s.tab.vm.page.url.clone()
         lane.slots.insert(pid, s)
         let target: str = text_param(aj.job.params, "ref")
-        if aj.job.method == "act" && target.starts_with("@e") {
+        if (aj.job.method == "act" || aj.job.method == "preview") && target.starts_with("@e") {
             lane.complete_job(aj.job, .Err(reloaded_ref_failure(cur_url, target)), hub, cfg)
             return .None
         }
         lane.start_post_resume(move aj.job, hub, cfg)
         return .None
     }
+    // Surface any in-page policy block or approval gate hit during open/act/eval/cdp.
+    if (aj.kind == 0 || aj.kind == 1 || aj.kind == 2 || aj.kind == 5) && check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+        if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
+        lane.slots.insert(pid, s)
+        lane.complete_job(aj.job, .Err(pf), hub, cfg)
+        return .None
+    }
     let res: Result<str, Failure> = match aj.kind {
         0 => {
             if aj.tier == "2" { s.tab.wake() }
-            .Ok(summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff))
+            .Ok(summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries))
         },
         1 => {
             if !aj.run.navigated {
@@ -1919,7 +2375,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                     return .None
                 }
             }
-            .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
+            .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
         },
         2 => {
             let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
@@ -1978,6 +2434,11 @@ priv fn Lane.complete_job_ex(
         return
     }
     let s: LaneSlot = found
+    if s.tab.guard_approval_consumed() {
+        let tok: str = text_param(job.params, "approval_token")
+        if !tok.is_empty() { hub.policy.with_mutex { mut st => st.drop_approval(tok) } }
+    }
+    s.tab.clear_policy()
     s.tab.rest()
     let replay_noflush: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
     if replay_noflush && !s.tab.speculative && !is_spec_id(pid) {
@@ -2142,14 +2603,14 @@ priv fn compact_act_base(t: marrow.dom.Tab, before_gen: u64, before_url: str, be
     out
 }
 
-priv fn summary_opts(mut t: marrow.dom.Tab, full: bool, interactive: bool, diff: bool) -> str needs { marrow.net.Sys } {
+priv fn summary_opts(mut t: marrow.dom.Tab, full: bool, interactive: bool, diff: bool, sanitize: bool, untrusted_boundaries: bool) -> str needs { marrow.net.Sys, marrow.vault.Sys } {
     let blocked: bool = false
     if t.status == 403 || t.status == 429 || t.status == 503 {
         let body: str = t.vm.page.dom.text_of(0)
         blocked = challenge(t.status, [], if body.len() < 20_000 { t.vm.page.dom.html(0, false) } else { "" })
     }
     let tier: u8 = if t.awake { 2 } else { 1 }
-    if full { return t.snapshot_opts(marrow.dom.SnapOpts { interactive, diff, tier, challenge: blocked }) }
+    if full { return t.snapshot_opts(snap_opts_for(interactive, diff, tier, blocked, sanitize, untrusted_boundaries)) }
     let out: str = "{\"url\":"
     marrow.dom.json_str(mut out, t.vm.page.url)
     out.push(",\"status\":${t.status},\"tier\":$tier${if blocked { ",\"challenge\":true" } else { "" }}}")

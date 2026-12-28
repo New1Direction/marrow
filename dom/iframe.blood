@@ -391,16 +391,9 @@ priv fn Tab.sync_iframe(mut t: Tab, owner_node: u32, defer_inline: bool) needs {
     t.start_frame_nav(fid, resolved, "GET", "", "")
 }
 
-/// Launches an async HTTP navigation for iframe `frame_id` through `t.client` (enforcing `NetPolicy`).
+/// Launches an async HTTP navigation for iframe `frame_id` through `t.client` (enforcing `NetPolicy` & session policy).
 pub fn Tab.start_frame_nav(mut t: Tab, frame_id: u32, url: str, method: str, body: str, content_type: str) needs { marrow.net.Sys } {
-    if !t.net_policy.allows(method) {
-        let pol: str = t.net_policy.as_str()
-        let m: str = std.text.ascii_upper_str(method)
-        t.blocked_requests += 1
-        t.vm.log.push("SpeculativeBlocked: $pol policy blocked $m $url")
-        t.vm.page.effects.record_net(m, url, 0, true)
-        return
-    }
+    if t.check_guard_subreq(method, url, false).is_some() { return }
     t.cancel_frame_flights(frame_id)
     let req: marrow.net.Request = marrow.net.Request {
         method: std.text.ascii_upper_str(method),
@@ -426,7 +419,11 @@ pub fn Tab.start_frame_nav(mut t: Tab, frame_id: u32, url: str, method: str, bod
     t.apply_extra_headers(mut req)
     let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, site, true)
-    let net_id: u64 = t.client.send(req.clone(), t.who.proxy, t.limits.load_ms) catch { e => {
+    let net_id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            return
+        }
         t.vm.page.effects.record_net(req.method, req.url, 0, true)
         t.vm.log.push("Iframe request to ${scrub_origin_path(req.url)} failed: $e")
         return
@@ -636,22 +633,22 @@ priv fn frame_base_url(d: Dom, frame_url: str, fallback: str) -> str {
 }
 
 pub fn Tab.request_frame_script(mut t: Tab, frame_id: u32, script_node: u32, base: str, src: str, kind: u8, frame_orig: str) -> bool needs { marrow.net.Sys } {
-    if !t.net_policy.allows("GET") {
-        t.blocked_requests += 1
-        t.vm.log.push("SpeculativeBlocked: ${t.net_policy.as_str()} policy blocked GET $src")
-        t.vm.page.effects.record_net("GET", src, 0, true)
-        return false
-    }
     let .Some(u) = (try std.url.resolve(base, src)).ok() else { return false }
     let resolved: str = u.text.clone()
     if !resolved.starts_with("http://") && !resolved.starts_with("https://") { return false }
+    if t.check_guard_subreq("GET", resolved, false).is_some() { return false }
     let req: marrow.net.Request = marrow.net.Request { method: "GET", url: resolved.clone(), headers: [], body: [] }
     let same: bool = site_between(base, resolved)
     let site: marrow.vault.Site = if same { .Same } else { .CrossResource }
     t.apply_extra_headers(mut req)
     let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, site, true)
-    let net_id: u64 = t.client.send(req.clone(), t.who.proxy, t.limits.load_ms) catch { _ => return false }
+    let net_id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+        }
+        return false
+    } }
     let call: Call = Call { id: 0, method: "GET", url: resolved.clone(), headers: [], body: [], credentials: true, mode: 2, preflight: "" }
     t.frame_flights.push(FrameFlight {
         net_id, frame_id, kind, call, req, hops: 0, script_node, crossed: origin_of(resolved) != frame_orig,
@@ -958,11 +955,7 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
             t.vm.page.effects.record_net(ff.req.method, ff.req.url, r.status, false)
             t.absorb_cookies(r, now_s)
             if marrow.net.redirect(r, ff.req) is .Some(next) {
-                if ff.hops >= 20 || !t.net_policy.allows(next.method) {
-                    if !t.net_policy.allows(next.method) {
-                        t.blocked_requests += 1
-                        t.vm.log.push("SpeculativeBlocked: ${t.net_policy.as_str()} policy blocked ${next.method} ${next.url}")
-                    }
+                if ff.hops >= 20 || t.check_guard_subreq(next.method, next.url, false).is_some() {
                     continue
                 }
                 let nreq: marrow.net.Request = next.clone()
@@ -970,11 +963,18 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
                 let site: marrow.vault.Site = if same_site { .Same } else if nreq.method == "GET" { .CrossNavigation } else { .CrossResource }
                 t.apply_extra_headers(mut nreq)
                 marrow.net.dress_for(mut nreq, t.who, t.vm.page.jar, now_s, site, true)
-                if (try t.client.send(nreq.clone(), t.who.proxy, t.limits.load_ms)).ok() is .Some(nid) {
-                    t.frame_flights.push(FrameFlight {
-                        net_id: nid, frame_id: ff.frame_id, kind: FF_DOC, call: ff.call,
-                        req: nreq, hops: ff.hops + 1, script_node: NIL, crossed: origin_of(next.url) != t.vm.page.origin(),
-                    })
+                let send_res: Result<u64, marrow.net.NetError> = try t.send_client_req(nreq.clone(), t.limits.load_ms)
+                match send_res {
+                    .Ok(nid) => {
+                        t.frame_flights.push(FrameFlight {
+                            net_id: nid, frame_id: ff.frame_id, kind: FF_DOC, call: ff.call,
+                            req: nreq, hops: ff.hops + 1, script_node: NIL, crossed: origin_of(next.url) != t.vm.page.origin(),
+                        })
+                    },
+                    .Err(.PolicyBlocked(rule, pm, pu)) => {
+                        t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+                    },
+                    .Err(_) => {},
                 }
                 continue
             }
@@ -1032,10 +1032,7 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
         if ff.call.credentials && !frame_opaque { t.absorb_cookies(r, now_s) }
         let readable: bool = ff.call.mode == 2 || !ff.crossed || allowed(r, frame_orig, ff.call.credentials)
         if marrow.net.redirect(r, ff.req) is .Some(next) {
-            if !t.net_policy.allows(next.method) {
-                t.blocked_requests += 1
-                let msg: str = "SpeculativeBlocked: ${t.net_policy.as_str()} policy blocked ${next.method} ${next.url}"
-                t.vm.log.push(msg.clone())
+            if t.check_guard_subreq(next.method, next.url, false) is .Some(msg) {
                 t.deliver_child_fetch_err(ff.frame_id, ff.call.id, msg)
                 continue
             }
@@ -1133,12 +1130,7 @@ priv fn Tab.run_dynamic_cross_script(mut t: Tab, frame_id: u32, sid: u32) needs 
 
 priv fn Tab.launch_child_fetch(mut t: Tab, frame_id: u32, call: Call) needs { marrow.net.Sys } {
     let .Some(idx) = t.frame_index(frame_id) else { return }
-    if !t.net_policy.allows(call.method) {
-        let pol: str = t.net_policy.as_str()
-        let m: str = std.text.ascii_upper_str(call.method)
-        let msg: str = "SpeculativeBlocked: $pol policy blocked $m ${call.url}"
-        t.blocked_requests += 1
-        t.vm.log.push(msg.clone())
+    if t.check_guard_subreq(call.method, call.url, false) is .Some(msg) {
         t.frames[idx].child_blocked_fetches.push((call.id, msg))
         return
     }
@@ -1175,7 +1167,12 @@ priv fn Tab.dispatch_child_fetch(mut t: Tab, frame_id: u32, call: Call, move req
     let site: marrow.vault.Site = if !opaque && site_between(furl, req.url) { .Same } else { .CrossResource }
     t.apply_extra_headers(mut req)
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, call.credentials && !opaque && kind == FF_CROSS_FETCH)
-    let net_id: u64 = t.client.send(req.clone(), t.who.proxy, t.limits.load_ms) catch { _ => {
+    let net_id: u64 = t.send_client_req(req.clone(), t.limits.load_ms) catch { e => {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            t.frames[idx].child_blocked_fetches.push((call.id, "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}"))
+            return
+        }
         t.frames[idx].child_blocked_fetches.push((call.id, "network error"))
         return
     } }
