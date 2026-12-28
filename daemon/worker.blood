@@ -380,6 +380,8 @@ priv struct Lane {
     id: u64
     reader: marrow.vault.Vault
     slots: Map<u64, LaneSlot>
+    /// Optional per-profile Tier-3 CDP sessions; remains empty (0 overhead) for Tier 1 & 2.
+    heavy: Map<u64, HeavySession>
     active: Vec<ActiveJob>
     local_tick: u64
     last_rss_ms: i64
@@ -387,18 +389,18 @@ priv struct Lane {
 }
 
 /// Runs one worker lane until shutdown.
-pub fn work_lane(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+pub fn work_lane(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     w.prelude.with { unit => host_lane(w.lane, w.hub, w.cfg, unit) }
     w.release()
 }
 
-priv fn host_lane(id: u64, hub: Hub, cfg: Config, boot: marrow.dom.BootSnap) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn host_lane(id: u64, hub: Hub, cfg: Config, boot: marrow.dom.BootSnap) needs { marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     provide { marrow.dom.PageHost(boot) } { serve_lane(id, hub, cfg) }
 }
 
-priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0 }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), heavy: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
         let (new_jobs, evicts, evict_any, cookies, stopping) = hub.lanes[id].with_mutex { mut box => {
@@ -493,12 +495,22 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
             }
         }
     }
-    // Clean shutdown: flush any remaining dirty mounted tabs and close all tabs.
+    // Clean shutdown: flush any remaining dirty mounted tabs and close all tabs & Tier-3 processes.
     let keys: Vec<u64> = lane.slots.keys_view().to_vec()
     for k in keys {
         let _ = lane.evict_profile(k, hub, cfg, true)
     }
+    let hkeys: Vec<u64> = lane.heavy.keys_view().to_vec()
+    for hk in hkeys { lane.close_heavy(hk) }
     marrow.vault.Vault.close(move lane.reader)
+}
+
+priv fn Lane.close_heavy(mut lane: Lane, id: u64) needs { HeavySys } {
+    if lane.heavy.is_empty() { return }
+    if lane.heavy.remove(id) is .Some(found) {
+        let hs: HeavySession = found
+        hs.close()
+    }
 }
 
 priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, conn: u64, move reply: str, last_seq: u64) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
@@ -533,7 +545,7 @@ priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub:
 
 /// Evicts a specific profile from this lane if idle (or marks it `evict_when_idle` if busy).
 /// When `force` is true (shutdown), closes unconditionally.
-priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force: bool) -> bool needs { marrow.net.Sys, marrow.vault.Sys } {
+priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force: bool) -> bool needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
     let .Some(found) = lane.slots.remove(id) else { return false }
     let s: LaneSlot = found
     if s.busy && !force {
@@ -543,6 +555,7 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
     }
     let t0: u64 = std.perf.now_ns()
     let _ = lane.flush_if_dirty(id, mut s.tab, hub, cfg, 0, move "", s.last_wal_seq)
+    lane.close_heavy(id)
     s.tab.close()
     let dt: u64 = std.perf.now_ns() - t0
     if !force {
@@ -556,7 +569,7 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
 }
 
 /// Evicts the least recently used idle profile in this lane.
-priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool needs { marrow.net.Sys, marrow.vault.Sys } {
+priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
     let oldest: Option<(u64, u64)> = .None
     for k in lane.slots.keys_view() {
         let .Some(x) = lane.slots.get_view(k) else { continue }
@@ -569,7 +582,7 @@ priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool need
 }
 
 /// Starts or queues a job for its profile in this lane.
-priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
     lane.local_tick += 1
     let ltick: u64 = lane.local_tick
@@ -655,15 +668,16 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
 }
 
 /// Begins executing `job` on its mounted (and marked busy) slot in this lane.
-priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
     let p: view std.json.Value = job.params
 
-    // Evict is instant.
+    // Evict is instant (and waits for any Tier-3 subprocess teardown before replying).
     if job.method == "evict" {
         let t0: u64 = std.perf.now_ns()
+        lane.close_heavy(pid)
         let reply: str = reply_ok(job, "{\"evicted\":true}")
         let _ = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move reply, s.last_wal_seq)
         s.tab.close()
@@ -681,6 +695,21 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         return
     }
 
+    // Screenshot requires a profile currently mounted on Tier 3.
+    if job.method == "screenshot" {
+        if !lane.heavy.is_empty() && lane.heavy.remove(pid) is .Some(hfound) {
+            let hs: HeavySession = hfound
+            let out_path: str = text_param(p, "out")
+            let full_page: bool = bool_param(p, "full_page", false)
+            let res: Result<str, Failure> = try hs.screenshot(out_path, full_page)
+            if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, res, hub, cfg)
+        }
+        lane.slots.insert(pid, s)
+        return lane.complete_job(job, .Err(screenshot_tier3_required(pid)), hub, cfg)
+    }
+
     // Open
     if job.method == "open" {
         let url: str = text_param(p, "url")
@@ -689,14 +718,21 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             return lane.complete_job(job, .Err(Failure { code: -32602, message: "url is required" }), hub, cfg)
         }
         let tier: str = text_param(p, "tier")
+        let want_snap: bool = bool_param(p, "snapshot", true)
+        let want_interactive: bool = bool_param(p, "interactive", false)
+        let want_diff: bool = bool_param(p, "diff", false)
         if tier == "3" {
+            if tier3_configured(cfg) {
+                let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, url, want_snap, want_interactive, want_diff)
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, res, hub, cfg)
+            }
             let res: Result<str, Failure> = try heavy(mut s.tab, url)
             lane.slots.insert(pid, s)
             return lane.complete_job(job, res, hub, cfg)
         }
-        let want_snap: bool = bool_param(p, "snapshot", true)
-        let want_interactive: bool = bool_param(p, "interactive", false)
-        let want_diff: bool = bool_param(p, "diff", false)
+        // Switching back to Tier 1/2 tears down any prior Tier-3 browser process for this profile.
+        lane.close_heavy(pid)
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
         lane.slots.insert(pid, s)
         match start_res {
@@ -711,6 +747,12 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             },
         }
         return
+    }
+
+    // If mounted on Tier 3, skip Tier-2 last_url reload and dispatch directly to the Tier-3 session.
+    if !lane.heavy.is_empty() && lane.heavy.contains(pid) {
+        lane.slots.insert(pid, s)
+        return lane.start_post_resume(move job, hub, cfg)
     }
 
     // Resume an evicted profile at its `last_url` before running the actual method.
@@ -735,11 +777,70 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     lane.start_post_resume(move job, hub, cfg)
 }
 
-priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn Lane.run_heavy_open(mut lane: Lane, pid: u64, mut tab: marrow.dom.Tab, cfg: Config, url: str, want_snap: bool, interactive: bool, diff: bool) -> Result<str, Failure> needs { HeavySys, marrow.net.Sys } {
+    if !lane.heavy.is_empty() && lane.heavy.remove(pid) is .Some(existing) {
+        let hs: HeavySession = existing
+        if !hs.broken {
+            let res: Result<str, Failure> = try hs.open(mut tab, url, want_snap, interactive, diff)
+            if !hs.broken {
+                lane.heavy.insert(pid, hs)
+                return res
+            }
+        }
+        hs.close()
+    }
+    let fresh_res: Result<HeavySession, Failure> = try HeavySession.start(cfg, tab)
+    let hs: HeavySession = match fresh_res {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let res: Result<str, Failure> = try hs.open(mut tab, url, want_snap, interactive, diff)
+    if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
+    res
+}
+
+priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
     let p: view std.json.Value = job.params
+    // Tier-3 unified dispatch when this profile is currently mounted on Tier 3.
+    if !lane.heavy.is_empty() && job.method != "cdp" && lane.heavy.remove(pid) is .Some(hfound) {
+        let hs: HeavySession = hfound
+        let res: Result<str, Failure> = match job.method {
+            "snapshot" => try hs.snapshot(bool_param(p, "interactive", false), bool_param(p, "diff", false), 0),
+            "act" => try hs.act(
+                mut s.tab,
+                text_param(p, "action"),
+                text_param(p, "ref"),
+                text_param(p, "value"),
+                bool_param(p, "snapshot", true),
+                bool_param(p, "interactive", false),
+                bool_param(p, "diff", false),
+            ),
+            "eval" => try hs.eval(mut s.tab, text_param(p, "expression")),
+            "console" => .Ok(hs.console_json()),
+            "html" => try hs.html(),
+            "wait" => {
+                let timeout_ms: i64 = if p.get_view("timeout_ms") is .Some(v) { (v.as_u64() ?? 5_000).to_i64() } else { 5_000 }
+                try hs.wait(
+                    mut s.tab,
+                    text_param(p, "selector"),
+                    text_param(p, "text"),
+                    text_param(p, "url"),
+                    bool_param(p, "idle", false),
+                    timeout_ms,
+                    bool_param(p, "snapshot", false),
+                    bool_param(p, "interactive", false),
+                    bool_param(p, "diff", false),
+                )
+            },
+            _ => .Err(Failure { code: -32601, message: "unknown method: ${job.method}" }),
+        }
+        if hs.broken { hs.close() } else { lane.heavy.insert(pid, hs) }
+        lane.slots.insert(pid, s)
+        return lane.complete_job(job, res, hub, cfg)
+    }
     match job.method {
         "snapshot" => {
             let want_interactive: bool = bool_param(p, "interactive", false)
@@ -872,7 +973,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
 }
 
 /// Steps an in-flight `ActiveJob`. Returns `.Some(aj)` if still waiting on I/O or timer, or `.None` if finished.
-priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let aj: ActiveJob = aj0
     let pid: u64 = aj.job.profile
     let .Some(found) = lane.slots.remove(pid) else { return .None }
@@ -976,7 +1077,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
 
 /// Completes a job: rests GC, flushes ONLY if dirty, sends reply (directly if clean, via WAL if dirty),
 /// and starts the next waiting job on this profile (or evicts if marked `evict_when_idle`).
-priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
     let reply: str = match r {
         .Ok(text) => reply_ok(job, text),
@@ -1009,6 +1110,7 @@ priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub
     if (s.evict_when_idle || lane.evict_deficit > 0) && s.waiting.is_empty() {
         if !s.evict_when_idle && lane.evict_deficit > 0 { lane.evict_deficit -= 1 }
         let t0: u64 = std.perf.now_ns()
+        lane.close_heavy(pid)
         s.tab.close()
         let dt: u64 = std.perf.now_ns() - t0
         hub.meta.with_mutex { mut m => {

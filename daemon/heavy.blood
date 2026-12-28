@@ -1,7 +1,8 @@
-/// Tier 3: an optional external browser for pages Marrow cannot render.
+/// Tier 3: optional native Heavy Browser Adapter over Chromium/Chrome DevTools Protocol (CDP).
 ///
-/// An adapter renders a page and returns what it saw. It is not a way past bot checks: it returns
-/// no cookies, and nothing here writes any back to the vault. Marrow bundles no browser.
+/// Strictly opt-in via `--tier3-bin PATH` / `MARROW_TIER3_BIN` (process supervisor with ephemeral
+/// `0700` temp user-data-dir and SIGTERM->SIGKILL cleanup) or `--tier3-cdp WS_URL` /
+/// `MARROW_TIER3_CDP` (direct CDP WebSocket). Tier 1 & Tier 2 pay zero memory or CPU when unused.
 namespace marrow.daemon
 
 pub struct HeavyRequest {
@@ -34,4 +35,1521 @@ pub fn challenge(status: u32, headers: Vec<(str, str)>, body: str) -> bool {
     if marrow.net.header(headers, "cf-mitigated") == .Some("challenge") { return true }
     if status != 403 && status != 429 && status != 503 { return false }
     body.contains("challenges.cloudflare.com") || body.contains("cf-chl-") || body.contains("captcha-delivery.com") || body.contains("geo.captcha")
+}
+
+/// Typed bindings to `native/heavy.c`: process supervisor, native RFC 6455 CDP WebSocket client,
+/// atomic `0600` file writes, and CLI cwd resolution.
+pub shareable extern service HeavySys {
+    fn write_file_private(path: [u8], data: [u8]) -> i32 = "mw_write_file_private"
+    fn getcwd(mut out: [u8]) -> u64 = "mw_getcwd"
+    fn spawn(bin: [u8], proxy_server: [u8], lang: [u8], viewport_w: u32, viewport_h: u32, timeout_ms: i32, mut err: [u8]) -> u64 = "mw_heavy_spawn"
+    fn connect(ws_url: [u8], timeout_ms: i32, mut err: [u8]) -> u64 = "mw_heavy_connect"
+    fn ws_url(h: u64, mut out: [u8]) -> u64 = "mw_heavy_ws_url"
+    fn temp_dir(h: u64, mut out: [u8]) -> u64 = "mw_heavy_temp_dir"
+    fn pid(h: u64) -> i64 = "mw_heavy_pid"
+    fn send(h: u64, data: [u8], timeout_ms: i32) -> i32 = "mw_heavy_send"
+    fn recv(h: u64, timeout_ms: i32) -> i64 = "mw_heavy_recv"
+    fn msg_copy(h: u64, mut out: [u8]) -> u64 = "mw_heavy_msg_copy"
+    fn last_error(h: u64, mut out: [u8]) -> u64 = "mw_heavy_last_error"
+    fn close(h: u64) = "mw_heavy_close"
+}
+
+pub fn cwd_path() -> str needs { HeavySys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n: u64 = HeavySys.getcwd(mut buf)
+    if n == 0 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+priv fn cstr_from_buf(buf: Vec<u8>) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    if n == 0 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace). Returns `.None` on invalid input.
+pub fn base64_decode(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity((b.len() / 4) * 3 + 3)
+    let vals: Vec<u8> = Vec.filled(4, 0)
+    let count: u64 = 0
+    let pad: u64 = 0
+    let done: bool = false
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t' { continue }
+        if done { return .None }
+        if ch == '=' {
+            if count < 2 { return .None }
+            pad += 1
+            vals[count] = 0
+            count += 1
+            if count == 4 {
+                out.push(((vals[0].to_u32() << 2) | (vals[1].to_u32() >> 4)).to_u8())
+                if pad == 1 {
+                    out.push((((vals[1].to_u32() & 15) << 4) | (vals[2].to_u32() >> 2)).to_u8())
+                } else if pad != 2 {
+                    return .None
+                }
+                count = 0
+                pad = 0
+                done = true
+            }
+            continue
+        }
+        if pad > 0 { return .None }
+        let v: i32 = if ch >= 'A' && ch <= 'Z' { (ch - 'A').to_i32() }
+            else if ch >= 'a' && ch <= 'z' { (ch - 'a' + 26).to_i32() }
+            else if ch >= '0' && ch <= '9' { (ch - '0' + 52).to_i32() }
+            else if ch == '+' { 62 }
+            else if ch == '/' { 63 }
+            else { -1 }
+        if v < 0 { return .None }
+        vals[count] = v.to_u8()
+        count += 1
+        if count == 4 {
+            let triple: u32 = (vals[0].to_u32() << 18) | (vals[1].to_u32() << 12) | (vals[2].to_u32() << 6) | vals[3].to_u32()
+            out.push(((triple >> 16) & 255).to_u8())
+            out.push(((triple >> 8) & 255).to_u8())
+            out.push((triple & 255).to_u8())
+            count = 0
+        }
+    }
+    if count != 0 { return .None }
+    .Some(out)
+}
+
+/// Interactive element mapping kept per Tier-3 page for `@eN` resolution.
+pub struct HeavyRef {
+    pub ref_id: str
+    pub backend_node_id: i64
+    pub role: str
+    pub name: str
+    pub is_password: bool
+}
+
+/// A live per-profile Tier-3 Chromium CDP session owned by one worker lane.
+pub struct HeavySession {
+    pub handle: u64
+    pub owned_proc: bool
+    pub browser_context_id: str
+    pub target_id: str
+    pub session_id: str
+    pub next_id: u64
+    pub url: str
+    pub title: str
+    pub status: u32
+    pub page_gen: u64
+    priv proxy_user: str
+    priv proxy_pass: str
+    priv has_proxy_auth: bool
+    pub refs: Map<str, HeavyRef>
+    pub backend_to_ref: Map<i64, str>
+    pub next_ref_num: u32
+    pub console_log: Vec<str>
+    pub last_snap_json: str
+    pub last_snap_url: str
+    pub last_snap_title: str
+    pub last_snap_status: u32
+    pub last_snap_gen: u64
+    pub last_snap_interactive: bool
+    pub broken: bool
+}
+
+pub fn tier3_configured(cfg: Config) -> bool {
+    !cfg.tier3_bin.is_empty() || !cfg.tier3_cdp.is_empty()
+}
+
+priv fn json_q(s: str) -> str {
+    let out: str = ""
+    marrow.dom.json_str(mut out, s)
+    out
+}
+
+priv fn origin_of_url(url: str) -> str {
+    if (try std.url.parse(url)).ok() is .Some(u) { marrow.js.url_origin(u) } else { "null" }
+}
+
+priv fn primary_lang(header: str) -> str {
+    for part in header.split(",") {
+        let cut: u64 = part.find(";") ?? part.len()
+        let l: str = part[0..cut].trim().clone()
+        if !l.is_empty() && l != "*" { return l }
+    }
+    "en-US"
+}
+
+/// Launches a Tier-3 browser process (via `--tier3-bin`) or attaches to `--tier3-cdp`,
+/// setting up an isolated page session and proxy authentication handler without ever putting
+/// credentials on the command line or in logs.
+pub fn HeavySession.start(cfg: Config, t: marrow.dom.Tab) -> HeavySession needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(t.proxy_uri) catch { e => fail Failure { code: -32010, message: "network: ${net_text(e)}" } }
+    let proxy_server: str = ""
+    let proxy_user: str = ""
+    let proxy_pass: str = ""
+    let has_proxy_auth: bool = false
+    if proxy is .Some(px) {
+        let scheme: str = if px.kind is .Http { "http" } else { "socks5" }
+        let host: str = if px.host.contains(":") { "[${px.host}]" } else { px.host.clone() }
+        proxy_server = "$scheme://$host:${px.port}"
+        proxy_user = px.user.clone()
+        proxy_pass = px.pass.clone()
+        has_proxy_auth = !proxy_user.is_empty() || !proxy_pass.is_empty()
+    }
+    let err_buf: Vec<u8> = Vec.filled(256, 0)
+    let owned_proc: bool = false
+    let handle: u64 = 0
+    if !cfg.tier3_bin.is_empty() {
+        owned_proc = true
+        let lang: str = primary_lang(t.who.accept_language)
+        handle = HeavySys.spawn(
+            std.bytes.of_str(cfg.tier3_bin),
+            std.bytes.of_str(proxy_server),
+            std.bytes.of_str(lang),
+            t.vm.page.viewport.0,
+            t.vm.page.viewport.1,
+            15_000,
+            mut err_buf,
+        )
+    } else if !cfg.tier3_cdp.is_empty() {
+        handle = HeavySys.connect(std.bytes.of_str(cfg.tier3_cdp), 15_000, mut err_buf)
+    } else {
+        fail Failure { code: -32020, message: "no Tier 3 browser adapter is configured" }
+    }
+    if handle == 0 {
+        let msg: str = cstr_from_buf(err_buf)
+        if msg.is_empty() { msg = "failed to start Tier 3 browser session" }
+        fail Failure { code: -32020, message: sanitize_diag(msg) }
+    }
+
+    let ws_buf: Vec<u8> = Vec.filled(1024, 0)
+    let ws_n: u64 = HeavySys.ws_url(handle, mut ws_buf)
+    let ws_url: str = if ws_n > 0 { std.text.from_utf8_lossy(ws_buf.view_of()[0..ws_n]) } else { "" }
+
+    let sess: HeavySession = HeavySession {
+        handle, owned_proc, browser_context_id: "", target_id: "", session_id: "",
+        next_id: 1, url: "about:blank", title: "", status: 200, page_gen: 0,
+        proxy_user, proxy_pass, has_proxy_auth,
+        refs: Map.new(), backend_to_ref: Map.new(), next_ref_num: 1,
+        console_log: [], last_snap_json: "", last_snap_url: "", last_snap_title: "",
+        last_snap_status: 0, last_snap_gen: 0, last_snap_interactive: false, broken: false,
+    }
+
+    let setup_res: Result<(), Failure> = try sess.bootstrap(ws_url, proxy_server, t.vm.page.viewport.0, t.vm.page.viewport.1)
+    match setup_res {
+        .Ok(()) => sess,
+        .Err(e) => {
+            sess.close()
+            fail e
+        },
+    }
+}
+
+priv fn HeavySession.bootstrap(mut sess: HeavySession, ws_url: str, proxy_server: str, vw: u32, vh: u32) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if ws_url.contains("/devtools/browser/") {
+        if !sess.owned_proc {
+            let bc_params: str = if !proxy_server.is_empty() { "{\"proxyServer\":${json_q(proxy_server)}}" } else { "{}" }
+            if sess.cdp_call_opt("Target.createBrowserContext", bc_params, false, 10_000)? is .Ok(bc) {
+                sess.browser_context_id = text_param(bc, "browserContextId")
+            }
+        }
+        let ct_params: str = if !sess.browser_context_id.is_empty() {
+            "{\"url\":\"about:blank\",\"browserContextId\":${json_q(sess.browser_context_id)}}"
+        } else {
+            "{\"url\":\"about:blank\"}"
+        }
+        if sess.cdp_call_opt("Target.createTarget", ct_params, false, 10_000)? is .Ok(ct) {
+            let tid: str = text_param(ct, "targetId")
+            if !tid.is_empty() {
+                sess.target_id = tid.clone()
+                if sess.cdp_call_opt("Target.attachToTarget", "{\"targetId\":${json_q(tid)},\"flatten\":true}", false, 10_000)? is .Ok(at) {
+                    sess.session_id = text_param(at, "sessionId")
+                }
+            }
+        }
+    }
+    let _ = sess.cdp_call_opt("Page.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("Network.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("Runtime.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("DOM.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("Accessibility.enable", "{}", true, 10_000)?
+    let _ = sess.cdp_call_opt("Emulation.setDeviceMetricsOverride", "{\"width\":$vw,\"height\":$vh,\"deviceScaleFactor\":1,\"mobile\":false}", true, 5_000)?
+    if sess.has_proxy_auth {
+        let _ = sess.cdp_call_opt("Fetch.enable", "{\"handleAuthRequests\":true}", true, 5_000)?
+    }
+}
+
+/// Cleanly closes the CDP session, terminates any owned Tier-3 subprocess (SIGTERM->SIGKILL + waitpid),
+/// and removes its ephemeral 0700 temp directory.
+pub fn HeavySession.close(mut sess: HeavySession) needs { HeavySys } {
+    if sess.handle == 0 { return }
+    if !sess.owned_proc && !sess.broken {
+        if !sess.target_id.is_empty() {
+            let _ = try sess.send_cmd("Target.closeTarget", "{\"targetId\":${json_q(sess.target_id)}}", false, 500)
+        }
+        if !sess.browser_context_id.is_empty() {
+            let _ = try sess.send_cmd("Target.disposeBrowserContext", "{\"browserContextId\":${json_q(sess.browser_context_id)}}", false, 500)
+        }
+    }
+    HeavySys.close(sess.handle)
+    sess.handle = 0
+}
+
+priv fn HeavySession.last_transport_err(sess: HeavySession, fallback: str) -> str needs { HeavySys } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n: u64 = HeavySys.last_error(sess.handle, mut buf)
+    if n == 0 { return fallback.clone() }
+    sanitize_diag(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+priv fn HeavySession.send_cmd(mut sess: HeavySession, method: str, params_json: str, use_session: bool, timeout_ms: i32) -> u64 needs { HeavySys } fails { Failure } {
+    let id: u64 = sess.next_id
+    sess.next_id += 1
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + method.len() + params_json.len())
+    msg.push_str("{\"id\":")
+    msg.push_u64(id)
+    msg.push_str(",\"method\":")
+    msg.push_str(json_q(method))
+    msg.push_str(",\"params\":")
+    msg.push_str(if params_json.is_empty() { "{}" } else { params_json })
+    if use_session && !sess.session_id.is_empty() {
+        msg.push_str(",\"sessionId\":")
+        msg.push_str(json_q(sess.session_id))
+    }
+    msg.push_byte('}')
+    let rc: i32 = HeavySys.send(sess.handle, msg.view_of(), timeout_ms)
+    if rc != 0 {
+        sess.broken = true
+        fail Failure { code: -32020, message: sess.last_transport_err("Tier 3 browser connection lost") }
+    }
+    id
+}
+
+priv fn HeavySession.recv_msg(mut sess: HeavySession, timeout_ms: i32) -> Option<std.json.Value> needs { HeavySys } fails { Failure } {
+    let r: i64 = HeavySys.recv(sess.handle, timeout_ms)
+    if r == -1 { return .None }
+    if r < 0 {
+        sess.broken = true
+        fail Failure { code: -32020, message: sess.last_transport_err("Tier 3 browser disconnected") }
+    }
+    let len: u64 = r.to_u64()
+    if len == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0)
+    let got: u64 = HeavySys.msg_copy(sess.handle, mut buf)
+    let v: std.json.Value = std.json.decode_value_bytes(buf.view_of()[0..got], 256) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn HeavySession.push_console(mut sess: HeavySession, line: str) {
+    if sess.console_log.len() >= 200 {
+        let _ = try sess.console_log.remove(0)
+    }
+    sess.console_log.push(sanitize_diag(line))
+}
+
+priv fn HeavySession.handle_event(mut sess: HeavySession, msg: std.json.Value, mut load_fired: bool) needs { HeavySys } {
+    let ev_sid: str = text_param(msg, "sessionId")
+    if !sess.session_id.is_empty() && !ev_sid.is_empty() && ev_sid != sess.session_id { return }
+    let method: str = text_param(msg, "method")
+    let params: std.json.Value = child(msg, "params")
+    match method {
+        "Fetch.authRequired" => {
+            let rid: str = text_param(params, "requestId")
+            if !rid.is_empty() {
+                let auth_json: str = if sess.has_proxy_auth {
+                    "{\"requestId\":${json_q(rid)},\"authChallengeResponse\":{\"response\":\"ProvideCredentials\",\"username\":${json_q(sess.proxy_user)},\"password\":${json_q(sess.proxy_pass)}}}"
+                } else {
+                    "{\"requestId\":${json_q(rid)},\"authChallengeResponse\":{\"response\":\"CancelAuth\"}}"
+                }
+                let _ = try sess.send_cmd("Fetch.continueWithAuth", auth_json, true, 5_000)
+            }
+        },
+        "Fetch.requestPaused" => {
+            let rid: str = text_param(params, "requestId")
+            if !rid.is_empty() {
+                let _ = try sess.send_cmd("Fetch.continueRequest", "{\"requestId\":${json_q(rid)}}", true, 5_000)
+            }
+        },
+        "Network.responseReceived" => {
+            let rtype: str = text_param(params, "type")
+            if rtype.is_empty() || rtype == "Document" {
+                if params.get_view("response") is .Some(resp) {
+                    if resp.get_view("status") is .Some(sv) {
+                        if sv.as_u64() is .Some(st) {
+                            if st >= 100 && st <= 599 { sess.status = st.to_u32() }
+                        }
+                    }
+                }
+            }
+        },
+        "Page.loadEventFired" => { load_fired = true },
+        "Page.frameNavigated" => {
+            if params.get_view("frame") is .Some(fr) {
+                let parent_id: str = text_param(fr, "parentId")
+                if parent_id.is_empty() {
+                    let u: str = text_param(fr, "url")
+                    if !u.is_empty() { sess.url = u }
+                }
+            }
+        },
+        "Runtime.consoleAPICalled" => {
+            let line: str = ""
+            if params.get_view("args") is .Some(args) {
+                let i: u64 = 0
+                while args.at_view(i) is .Some(a) {
+                    if i > 0 { line.push(" ") }
+                    if a.get_view("value") is .Some(v) {
+                        if v.as_str() is .Some(sv) { line.push(sv) } else { line.push(v.encode()) }
+                    } else {
+                        let d: str = text_param(a, "description")
+                        if !d.is_empty() { line.push(d) }
+                    }
+                    i += 1
+                }
+            }
+            if !line.is_empty() { sess.push_console(line) }
+        },
+        "Runtime.exceptionThrown" => {
+            if params.get_view("exceptionDetails") is .Some(ed) {
+                let txt: str = text_param(ed, "text")
+                if ed.get_view("exception") is .Some(ex) {
+                    let desc: str = text_param(ex, "description")
+                    if !desc.is_empty() { txt = desc }
+                }
+                if !txt.is_empty() { sess.push_console("Uncaught $txt") }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn HeavySession.cdp_call_track(mut sess: HeavySession, method: str, params_json: str, use_session: bool, timeout_ms: i32, mut load_fired: bool) -> Result<std.json.Value, (i64, str)> needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let want_id: u64 = sess.send_cmd(method, params_json, use_session, timeout_ms)?
+    let deadline: i64 = marrow.net.Sys.now_ms() + timeout_ms.to_i64()
+    loop {
+        let left: i64 = deadline - marrow.net.Sys.now_ms()
+        if left <= 0 { fail Failure { code: -32020, message: "Tier 3 CDP call '$method' timed out" } }
+        let wait_ms: i32 = if left > 30_000 { 30_000 } else { left.to_i32() }
+        let .Some(msg) = sess.recv_msg(wait_ms)? else {
+            fail Failure { code: -32020, message: "Tier 3 CDP call '$method' timed out" }
+        }
+        if msg.get_view("id") is .Some(idv) {
+            if idv.as_u64() == .Some(want_id) {
+                if msg.get_view("error") is .Some(ev) {
+                    let ecode: i64 = if ev.get_view("code") is .Some(cv) { cv.as_i64() ?? -32020 } else { -32020 }
+                    let emsg: str = sanitize_diag(text_param(ev, "message"))
+                    return .Err((ecode, emsg))
+                }
+                return .Ok(child(msg, "result"))
+            }
+            continue
+        }
+        sess.handle_event(msg, mut load_fired)
+    }
+}
+
+priv fn HeavySession.cdp_call_opt(mut sess: HeavySession, method: str, params_json: str, use_session: bool, timeout_ms: i32) -> Result<std.json.Value, (i64, str)> needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let dummy: bool = false
+    sess.cdp_call_track(method, params_json, use_session, timeout_ms, mut dummy)?
+}
+
+priv fn HeavySession.cdp_must(mut sess: HeavySession, method: str, params_json: str, timeout_ms: i32) -> std.json.Value needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    match sess.cdp_call_opt(method, params_json, true, timeout_ms)? {
+        .Ok(v) => v,
+        .Err(pair) => fail Failure { code: -32020, message: "Tier 3 CDP '$method' failed: ${pair.1}" },
+    }
+}
+
+// ---- Bidirectional Encrypted Vault State Sync ----
+
+/// Pushes decrypted profile cookies (`Network.setCookies`) and target-origin `localStorage` /
+/// `sessionStorage` (`Page.addScriptToEvaluateOnNewDocument`) into Tier 3 prior to navigation.
+/// Returns the init-script identifier (if registered) so it is removed once navigation completes.
+priv fn HeavySession.push_vault_state(mut sess: HeavySession, t: marrow.dom.Tab, target_url: str) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+    let c_json: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    c_json.push_str("{\"cookies\":[")
+    let c_count: u64 = 0
+    for c in t.vm.page.jar.cookies {
+        if c.expires is .Some(at) { if at <= now_s { continue } }
+        if c_count > 0 { c_json.push_byte(',') }
+        c_count += 1
+        let scheme: str = if c.secure { "https" } else { "http" }
+        let c_url: str = "$scheme://${c.domain}${c.path}"
+        let dom: str = if c.host_only || marrow.vault.is_ip(c.domain) { c.domain.clone() } else { ".${c.domain}" }
+        c_json.push_str("{\"name\":")
+        c_json.push_str(json_q(c.name))
+        c_json.push_str(",\"value\":")
+        c_json.push_str(json_q(c.value))
+        c_json.push_str(",\"url\":")
+        c_json.push_str(json_q(c_url))
+        c_json.push_str(",\"domain\":")
+        c_json.push_str(json_q(dom))
+        c_json.push_str(",\"path\":")
+        c_json.push_str(json_q(c.path))
+        c_json.push_str(if c.secure { ",\"secure\":true" } else { ",\"secure\":false" })
+        c_json.push_str(if c.http_only { ",\"httpOnly\":true" } else { ",\"httpOnly\":false" })
+        match c.same_site {
+            .Lax => c_json.push_str(",\"sameSite\":\"Lax\""),
+            .Strict => c_json.push_str(",\"sameSite\":\"Strict\""),
+            .Off => c_json.push_str(",\"sameSite\":\"None\""),
+            .Unset => {},
+        }
+        if c.expires is .Some(at) {
+            c_json.push_str(",\"expires\":")
+            c_json.push_i64(at)
+        }
+        c_json.push_byte('}')
+    }
+    c_json.push_str("]}")
+    if c_count > 0 {
+        let _ = sess.cdp_call_opt("Network.setCookies", std.bytes.Bytes.into_str_lossy(move c_json), true, 10_000)?
+    }
+
+    let origin: str = origin_of_url(target_url)
+    if origin.is_empty() || origin == "null" { return "" }
+    let ls_items: Vec<(str, str)> = []
+    for it in t.vm.page.local {
+        if it.origin == origin { ls_items.push((it.key.clone(), it.value.clone())) }
+    }
+    let ss_items: Vec<(str, str)> = []
+    for it in t.vm.page.session {
+        if it.origin == origin { ss_items.push((it.key.clone(), it.value.clone())) }
+    }
+    if ls_items.is_empty() && ss_items.is_empty() { return "" }
+
+    let js: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    js.push_str("(function(){try{if(location.origin===")
+    js.push_str(json_q(origin))
+    js.push_str("){")
+    for pair in ls_items {
+        js.push_str("localStorage.setItem(")
+        js.push_str(json_q(pair.0))
+        js.push_byte(',')
+        js.push_str(json_q(pair.1))
+        js.push_str(");")
+    }
+    for pair in ss_items {
+        js.push_str("sessionStorage.setItem(")
+        js.push_str(json_q(pair.0))
+        js.push_byte(',')
+        js.push_str(json_q(pair.1))
+        js.push_str(");")
+    }
+    js.push_str("}}catch(e){}})();")
+    let js_src: str = std.bytes.Bytes.into_str_lossy(move js)
+    if sess.cdp_call_opt("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${json_q(js_src)}}", true, 5_000)? is .Ok(res) {
+        return text_param(res, "identifier")
+    }
+    ""
+}
+
+priv fn cookie_exists_same(jar: marrow.vault.Jar, c: marrow.vault.Cookie) -> bool {
+    for old in jar.cookies {
+        if old.name == c.name && old.domain == c.domain && old.path == c.path {
+            return old.value == c.value && old.secure == c.secure && old.http_only == c.http_only && old.host_only == c.host_only
+        }
+    }
+    false
+}
+
+/// Pulls updated cookies (`Network.getCookies`) and `localStorage` back from Tier 3 into `Tab`,
+/// marking the profile dirty whenever state changed so Marrow's AES-256-GCM WAL writer persists it.
+pub fn HeavySession.pull_vault_state(mut sess: HeavySession, mut t: marrow.dom.Tab) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+    if sess.cdp_call_opt("Network.getCookies", "{}", true, 10_000)? is .Ok(res) {
+        if res.get_view("cookies") is .Some(arr) {
+            let i: u64 = 0
+            while arr.at_view(i) is .Some(cv) {
+                i += 1
+                let name: str = text_param(cv, "name")
+                let value: str = text_param(cv, "value")
+                let raw_dom: str = text_param(cv, "domain")
+                if name.is_empty() || raw_dom.is_empty() { continue }
+                let has_dot: bool = raw_dom.starts_with(".")
+                let clean_dom: str = marrow.vault.ascii_lower(if has_dot { raw_dom[1..].clone() } else { raw_dom.clone() })
+                if clean_dom.is_empty() { continue }
+                let path: str = text_param(cv, "path")
+                if path.is_empty() { path = "/" }
+                let is_session: bool = if cv.get_view("session") is .Some(sv) { sv.as_bool() ?? false } else { false }
+                let exp_opt: Option<i64> = .None
+                if !is_session {
+                    if cv.get_view("expires") is .Some(ev) {
+                        let e_i64: i64 = ev.as_i64() ?? (if ev.as_f64() is .Some(f) { f.to_i64() } else { -1 })
+                        if e_i64 > 0 { exp_opt = .Some(e_i64) }
+                    }
+                }
+                let ss_str: str = marrow.vault.ascii_lower(text_param(cv, "sameSite"))
+                let same_site: marrow.vault.SameSite = if ss_str == "lax" { .Lax } else if ss_str == "strict" { .Strict } else if ss_str == "none" { .Off } else { .Unset }
+                let secure: bool = if cv.get_view("secure") is .Some(v) { v.as_bool() ?? false } else { false }
+                let http_only: bool = if cv.get_view("httpOnly") is .Some(v) { v.as_bool() ?? false } else { false }
+                let host_only: bool = !has_dot || marrow.vault.is_ip(clean_dom)
+                let ck: marrow.vault.Cookie = marrow.vault.Cookie {
+                    name, value, domain: clean_dom, path, expires: exp_opt,
+                    host_only, secure, http_only, same_site, created: now_s,
+                }
+                if !cookie_exists_same(t.vm.page.jar, ck) {
+                    t.vm.page.jar.store(move ck, now_s)
+                    t.vm.page.dirty = true
+                }
+            }
+        }
+    }
+
+    let ls_expr: str = r##"(function(){try{var o=location.origin;if(!o||o==="null")return "";var a=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);a.push([k,localStorage.getItem(k)]);}return JSON.stringify({origin:o,items:a});}catch(e){return "";}})()"##
+    if sess.cdp_call_opt("Runtime.evaluate", "{\"expression\":${json_q(ls_expr)},\"returnByValue\":true}", true, 5_000)? is .Ok(ev) {
+        if ev.get_view("result") is .Some(rv) {
+            let payload: str = text_param(rv, "value")
+            if !payload.is_empty() {
+                if (try std.json.decode_value_bytes(std.bytes.of_str(payload), 128)).ok() is .Some(parsed) {
+                    let origin: str = text_param(parsed, "origin")
+                    if !origin.is_empty() && origin != "null" {
+                        let pulled: Vec<marrow.vault.StorageItem> = []
+                        if parsed.get_view("items") is .Some(items) {
+                            let i: u64 = 0
+                            while items.at_view(i) is .Some(pair) {
+                                i += 1
+                                let k: str = if pair.at_view(0) is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                                let v: str = if pair.at_view(1) is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                                pulled.push(marrow.vault.StorageItem { origin: origin.clone(), key: k, value: v })
+                            }
+                        }
+                        let old_origin: Vec<marrow.vault.StorageItem> = []
+                        let keep: Vec<marrow.vault.StorageItem> = []
+                        for it in t.vm.page.local {
+                            if it.origin == origin { old_origin.push(it.clone()) } else { keep.push(it.clone()) }
+                        }
+                        let ls_changed: bool = old_origin.len() != pulled.len()
+                        if !ls_changed {
+                            for idx in 0..pulled.len() {
+                                let found_same: bool = false
+                                for o in old_origin {
+                                    if o.key == pulled[idx].key && o.value == pulled[idx].value {
+                                        found_same = true
+                                        break
+                                    }
+                                }
+                                if !found_same {
+                                    ls_changed = true
+                                    break
+                                }
+                            }
+                        }
+                        if ls_changed {
+                            for it in pulled { keep.push(it.clone()) }
+                            t.vm.page.local = keep
+                            t.vm.page.dirty = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !sess.url.is_empty() && sess.url != "about:blank" {
+        if t.vm.page.url != sess.url {
+            t.vm.page.url = sess.url.clone()
+            t.vm.page.dirty = true
+        }
+    }
+    t.status = sess.status
+}
+
+priv fn HeavySession.refresh_meta(mut sess: HeavySession) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let expr: str = r##"JSON.stringify({url:location.href,title:document.title||"",ready:document.readyState||""})"##
+    if sess.cdp_call_opt("Runtime.evaluate", "{\"expression\":${json_q(expr)},\"returnByValue\":true}", true, 5_000)? is .Ok(ev) {
+        if ev.get_view("result") is .Some(rv) {
+            let s: str = text_param(rv, "value")
+            if !s.is_empty() {
+                if (try std.json.decode_value_bytes(std.bytes.of_str(s), 64)).ok() is .Some(obj) {
+                    let u: str = text_param(obj, "url")
+                    if !u.is_empty() { sess.url = u }
+                    sess.title = text_param(obj, "title")
+                }
+            }
+        }
+    }
+}
+
+priv fn HeavySession.wait_for_load(mut sess: HeavySession, already_loaded: bool, timeout_ms: i32) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if already_loaded { return }
+    let load_fired: bool = false
+    let deadline: i64 = marrow.net.Sys.now_ms() + timeout_ms.to_i64()
+    // Pump any immediate events (up to 40 ms) before checking document.readyState.
+    let first_end: i64 = std.num.min(deadline, marrow.net.Sys.now_ms() + 40)
+    while !load_fired && marrow.net.Sys.now_ms() < first_end {
+        let left: i32 = std.num.max(first_end - marrow.net.Sys.now_ms(), 1).to_i32()
+        let .Some(msg) = sess.recv_msg(left)? else { break }
+        if msg.get_view("id").is_none() { sess.handle_event(msg, mut load_fired) }
+    }
+    if load_fired { return }
+    // Check document.readyState; if complete, no need to wait further.
+    while !load_fired && marrow.net.Sys.now_ms() < deadline {
+        if sess.cdp_call_track("Runtime.evaluate", "{\"expression\":\"document.readyState\",\"returnByValue\":true}", true, 2_000, mut load_fired)? is .Ok(ev) {
+            if ev.get_view("result") is .Some(rv) {
+                if text_param(rv, "value") == "complete" { return }
+            }
+        }
+        if load_fired { return }
+        let step: i32 = std.num.min(deadline - marrow.net.Sys.now_ms(), 100).to_i32()
+        if step <= 0 { break }
+        if sess.recv_msg(step)? is .Some(msg) {
+            if msg.get_view("id").is_none() { sess.handle_event(msg, mut load_fired) }
+        }
+    }
+}
+
+priv fn allowed_tier3_url(url: str) -> bool {
+    let low: str = marrow.vault.ascii_lower(url)
+    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("about:") || low.starts_with("data:")
+}
+
+/// Navigates Tier 3 to `url` with full bidirectional vault sync and builds Marrow's snapshot JSON.
+pub fn HeavySession.open(mut sess: HeavySession, mut t: marrow.dom.Tab, url: str, want_snap: bool, interactive: bool, diff: bool) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let full: str = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") { url.clone() } else { "https://$url" }
+    if !allowed_tier3_url(full) {
+        fail Failure { code: -32602, message: "unsupported URL scheme for Tier 3 (use http:// or https://)" }
+    }
+    let init_id: str = sess.push_vault_state(t, full)?
+    sess.status = 200
+    sess.refs = Map.new()
+    sess.backend_to_ref = Map.new()
+    sess.next_ref_num = 1
+    sess.page_gen += 1
+    let load_fired: bool = false
+    let nav_res: Result<std.json.Value, (i64, str)> = sess.cdp_call_track("Page.navigate", "{\"url\":${json_q(full)}}", true, 30_000, mut load_fired)?
+    if nav_res is .Err(pair) {
+        if !init_id.is_empty() { let _ = try sess.cdp_call_opt("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_q(init_id)}}", true, 2_000) }
+        fail Failure { code: -32010, message: "network: ${pair.1}" }
+    }
+    if nav_res is .Ok(nv) {
+        let err_text: str = text_param(nv, "errorText")
+        if !err_text.is_empty() {
+            if !init_id.is_empty() { let _ = try sess.cdp_call_opt("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_q(init_id)}}", true, 2_000) }
+            fail Failure { code: -32010, message: "network: ${sanitize_diag(err_text)}" }
+        }
+    }
+    sess.wait_for_load(load_fired, 15_000)?
+    if !init_id.is_empty() {
+        let _ = try sess.cdp_call_opt("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_q(init_id)}}", true, 2_000)
+    }
+    sess.url = full
+    sess.refresh_meta()?
+    sess.pull_vault_state(mut t)?
+    if want_snap { return sess.snapshot(interactive, diff, 3)? }
+    let out: str = "{\"url\":${json_q(sess.url)},\"status\":${sess.status},\"tier\":3}"
+    out
+}
+
+// ---- AXTree -> Marrow @eN Accessibility Snapshot + Password Masking ----
+
+priv struct AxNode {
+    node_id: str
+    ignored: bool
+    role: str
+    raw_role: str
+    name: str
+    value: str
+    backend_node_id: i64
+    child_ids: Vec<str>
+    level: str
+    checked: bool
+    disabled: bool
+    required: bool
+    expanded: Option<bool>
+    href: str
+    is_password: bool
+}
+
+priv fn normalize_ax_role(raw: str) -> str {
+    let low: str = marrow.vault.ascii_lower(raw)
+    match low {
+        "rootwebarea" | "webarea" => "root",
+        "statictext" => "text",
+        "inlinetextbox" => "inline_text",
+        "heading" => "heading",
+        "link" => "link",
+        "button" | "popupbutton" | "disclosuretriangle" | "togglebutton" => "button",
+        "textbox" | "textfield" | "textarea" | "password" | "passwordfield" => "textbox",
+        "searchbox" => "searchbox",
+        "checkbox" => "checkbox",
+        "radio" | "radiobutton" => "radio",
+        "switch" => "switch",
+        "combobox" | "comboboxgrouping" | "comboboxmenubutton" | "menulistpopup" => "combobox",
+        "listbox" => "listbox",
+        "slider" => "slider",
+        "spinbutton" => "spinbutton",
+        "tab" => "tab",
+        "menuitem" | "menuitemcheckbox" | "menuitemradio" | "treeitem" => low,
+        "image" | "img" => "img",
+        "form" | "navigation" | "main" | "complementary" | "dialog" | "banner" | "contentinfo"
+        | "list" | "listitem" | "table" | "row" | "group" | "menu" | "tablist" | "alert"
+        | "status" | "alertdialog" | "region" | "search" => low,
+        _ => "",
+    }
+}
+
+priv fn ax_is_control(role: str) -> bool {
+    match role {
+        "link" | "button" | "checkbox" | "radio" | "slider" | "spinbutton" | "searchbox" | "file"
+        | "textbox" | "listbox" | "combobox" | "menuitem" | "menuitemcheckbox" | "menuitemradio"
+        | "tab" | "switch" | "treeitem" => true,
+        _ => false,
+    }
+}
+
+priv fn ax_is_landmark(role: str) -> bool {
+    match role {
+        "form" | "navigation" | "main" | "complementary" | "dialog" | "banner" | "contentinfo"
+        | "list" | "listitem" | "table" | "row" | "group" | "menu" | "tablist" | "alert"
+        | "status" | "alertdialog" | "region" | "search" => true,
+        _ => false,
+    }
+}
+
+priv fn ax_str_val(v: std.json.Value) -> str {
+    if v.get_view("value") is .Some(inner) {
+        if inner.as_str() is .Some(s) { return s.clone() }
+        if inner.as_i64() is .Some(n) { return "$n" }
+        if inner.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    }
+    ""
+}
+
+priv fn valid_heading_level(s: str) -> str {
+    let t: str = s.trim().clone()
+    if t.len() == 1 {
+        let b: u8 = t.byte(0)
+        if b >= '1' && b <= '6' { return t }
+    }
+    "2"
+}
+
+priv fn parse_ax_node(v: std.json.Value) -> AxNode {
+    let node_id: str = text_param(v, "nodeId")
+    let ignored: bool = if v.get_view("ignored") is .Some(iv) { iv.as_bool() ?? false } else { false }
+    let raw_role: str = if v.get_view("role") is .Some(rv) { ax_str_val(rv.to_owned()) } else { "" }
+    let role: str = normalize_ax_role(raw_role)
+    let name: str = if v.get_view("name") is .Some(nv) { ax_str_val(nv.to_owned()) } else { "" }
+    let value: str = if v.get_view("value") is .Some(vv) { ax_str_val(vv.to_owned()) } else { "" }
+    let backend_node_id: i64 = if v.get_view("backendDOMNodeId") is .Some(bv) { bv.as_i64() ?? 0 } else { 0 }
+    let child_ids: Vec<str> = []
+    if v.get_view("childIds") is .Some(ch) {
+        let i: u64 = 0
+        while ch.at_view(i) is .Some(cid) {
+            if cid.as_str() is .Some(s) { child_ids.push(s.clone()) }
+            i += 1
+        }
+    }
+    let level: str = "2"
+    let checked: bool = false
+    let disabled: bool = false
+    let required: bool = false
+    let expanded: Option<bool> = .None
+    let href: str = ""
+    let is_password: bool = marrow.vault.ascii_lower(raw_role).contains("password")
+    if v.get_view("properties") is .Some(props) {
+        let i: u64 = 0
+        while props.at_view(i) is .Some(pv) {
+            i += 1
+            let pname: str = text_param(pv, "name")
+            let pval: str = if pv.get_view("value") is .Some(vv) { ax_str_val(vv.to_owned()) } else { "" }
+            let plow: str = marrow.vault.ascii_lower(pval)
+            match pname {
+                "level" => level = valid_heading_level(pval),
+                "checked" => if plow == "true" { checked = true },
+                "disabled" => if plow == "true" { disabled = true },
+                "required" => if plow == "true" { required = true },
+                "expanded" => if plow == "true" { expanded = .Some(true) } else if plow == "false" { expanded = .Some(false) },
+                "url" => href = pval,
+                "inputType" => if plow == "password" { is_password = true },
+                "protected" | "isPassword" => if plow == "true" { is_password = true },
+                _ => {},
+            }
+        }
+    }
+    AxNode { node_id, ignored, role, raw_role, name, value, backend_node_id, child_ids, level, checked, disabled, required, expanded, href, is_password }
+}
+
+/// Checks via `DOM.describeNode` whether a textbox node is `<input type="password">`.
+priv fn HeavySession.check_dom_password(mut sess: HeavySession, backend_node_id: i64) -> bool needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if backend_node_id <= 0 { return false }
+    if sess.cdp_call_opt("DOM.describeNode", "{\"backendNodeId\":$backend_node_id}", true, 3_000)? is .Ok(res) {
+        if res.get_view("node") is .Some(node) {
+            if node.get_view("attributes") is .Some(attrs) {
+                let i: u64 = 0
+                while attrs.at_view(i) is .Some(k) {
+                    let v_opt: Option<view std.json.Value> = attrs.at_view(i + 1)
+                    i += 2
+                    let ks: str = k.as_str() ?? ""
+                    let vs: str = if v_opt is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                    if std.text.eq_ignore_ascii_case(ks, "type") && std.text.eq_ignore_ascii_case(vs, "password") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn HeavySession.alloc_ref(mut sess: HeavySession, node: AxNode, is_pw: bool) -> str {
+    if node.backend_node_id > 0 {
+        if sess.backend_to_ref.lookup(node.backend_node_id) is .Some(existing) {
+            sess.refs.insert(existing.clone(), HeavyRef { ref_id: existing.clone(), backend_node_id: node.backend_node_id, role: node.role.clone(), name: node.name.clone(), is_password: is_pw })
+            return existing
+        }
+    }
+    let ref_id: str = "@e${sess.next_ref_num}"
+    sess.next_ref_num += 1
+    if node.backend_node_id > 0 { sess.backend_to_ref.insert(node.backend_node_id, ref_id.clone()) }
+    sess.refs.insert(ref_id.clone(), HeavyRef { ref_id: ref_id.clone(), backend_node_id: node.backend_node_id, role: node.role.clone(), name: node.name.clone(), is_password: is_pw })
+    ref_id
+}
+
+priv fn HeavySession.write_ax_control(mut sess: HeavySession, node: AxNode, mut out: std.bytes.Bytes) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let is_pw: bool = node.is_password
+    if !is_pw && node.role == "textbox" && !node.value.is_empty() && node.backend_node_id > 0 {
+        is_pw = sess.check_dom_password(node.backend_node_id)?
+    }
+    let ref_id: str = sess.alloc_ref(node, is_pw)
+    out.push_str("{\"ref\":")
+    out.push_str(json_q(ref_id))
+    out.push_str(",\"role\":")
+    out.push_str(json_q(node.role))
+    out.push_str(",\"name\":")
+    out.push_str(json_q(node.name))
+    match node.role {
+        "checkbox" | "radio" | "switch" => { if node.checked { out.push_str(",\"checked\":true") } },
+        "textbox" | "searchbox" | "spinbutton" | "slider" | "combobox" | "listbox" => {
+            if !node.value.is_empty() {
+                out.push_str(",\"value\":")
+                if is_pw { out.push_str("\"•••\"") } else { out.push_str(json_q(node.value)) }
+            }
+        },
+        "link" => {
+            if !node.href.is_empty() {
+                out.push_str(",\"href\":")
+                out.push_str(json_q(node.href))
+            }
+        },
+        _ => {},
+    }
+    if node.disabled { out.push_str(",\"disabled\":true") }
+    if node.required { out.push_str(",\"required\":true") }
+    if node.expanded is .Some(ex) { out.push_str(if ex { ",\"expanded\":true" } else { ",\"expanded\":false" }) }
+    out.push_byte('}')
+}
+
+priv fn HeavySession.walk_ax_interactive(mut sess: HeavySession, nodes: Vec<AxNode>, by_id: Map<str, u64>, cur_id: str, mut has_item: bool, mut out: std.bytes.Bytes, depth: u32) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if depth > 200 || out.len() > 2_000_000 { return }
+    let .Some(idx) = by_id.lookup(cur_id) else { return }
+    let n: view AxNode = nodes[idx]
+    if !n.ignored && ax_is_control(n.role) {
+        if has_item { out.push_byte(',') }
+        has_item = true
+        sess.write_ax_control(nodes[idx].clone(), mut out)?
+        return
+    }
+    let kids: Vec<str> = nodes[idx].child_ids.clone()
+    for cid in kids {
+        sess.walk_ax_interactive(nodes, by_id, cid, mut has_item, mut out, depth + 1)?
+    }
+}
+
+priv fn HeavySession.walk_ax_full(mut sess: HeavySession, nodes: Vec<AxNode>, by_id: Map<str, u64>, cur_id: str, mut has_item: bool, mut out: std.bytes.Bytes, depth: u32) needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if depth > 200 || out.len() > 2_000_000 { return }
+    let .Some(idx) = by_id.lookup(cur_id) else { return }
+    let n: AxNode = nodes[idx].clone()
+    if n.ignored {
+        for cid in n.child_ids {
+            sess.walk_ax_full(nodes, by_id, cid, mut has_item, mut out, depth + 1)?
+        }
+        return
+    }
+    if n.role == "root" {
+        for cid in n.child_ids {
+            sess.walk_ax_full(nodes, by_id, cid, mut has_item, mut out, depth + 1)?
+        }
+        return
+    }
+    if n.role == "inline_text" { return }
+    if n.role == "text" {
+        let txt: str = n.name.trim().clone()
+        if !txt.is_empty() {
+            if has_item { out.push_byte(',') }
+            has_item = true
+            out.push_str("{\"text\":")
+            out.push_str(json_q(txt))
+            out.push_byte('}')
+        }
+        return
+    }
+    if ax_is_control(n.role) {
+        if has_item { out.push_byte(',') }
+        has_item = true
+        sess.write_ax_control(n, mut out)?
+        return
+    }
+    if n.role == "heading" {
+        if has_item { out.push_byte(',') }
+        has_item = true
+        out.push_str("{\"role\":\"heading\",\"level\":")
+        out.push_str(valid_heading_level(n.level))
+        out.push_str(",\"name\":")
+        out.push_str(json_q(n.name))
+        out.push_byte('}')
+        // Emit any interactive links inside the heading.
+        for cid in n.child_ids {
+            if by_id.lookup(cid) is .Some(cidx) {
+                if !nodes[cidx].ignored && ax_is_control(nodes[cidx].role) {
+                    if has_item { out.push_byte(',') }
+                    has_item = true
+                    sess.write_ax_control(nodes[cidx].clone(), mut out)?
+                }
+            }
+        }
+        return
+    }
+    if n.role == "img" {
+        if !n.name.is_empty() {
+            if has_item { out.push_byte(',') }
+            has_item = true
+            out.push_str("{\"role\":\"img\",\"name\":")
+            out.push_str(json_q(n.name))
+            out.push_byte('}')
+        }
+        return
+    }
+    if ax_is_landmark(n.role) {
+        let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+        let inner_has: bool = false
+        for cid in n.child_ids {
+            sess.walk_ax_full(nodes, by_id, cid, mut inner_has, mut inner, depth + 1)?
+        }
+        if !inner_has { return }
+        if has_item { out.push_byte(',') }
+        has_item = true
+        out.push_str("{\"role\":")
+        out.push_str(json_q(n.role))
+        if n.role != "listitem" && !n.name.is_empty() {
+            out.push_str(",\"name\":")
+            out.push_str(json_q(n.name))
+        }
+        out.push_str(",\"children\":[")
+        out.push_bytes(inner.view_of())
+        out.push_str("]}")
+        return
+    }
+    for cid in n.child_ids {
+        sess.walk_ax_full(nodes, by_id, cid, mut has_item, mut out, depth + 1)?
+    }
+}
+
+priv fn HeavySession.render_snapshot(mut sess: HeavySession, interactive: bool, tier: u8) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    sess.refresh_meta()?
+    let nodes: Vec<AxNode> = []
+    let by_id: Map<str, u64> = Map.new()
+    if sess.cdp_call_opt("Accessibility.getFullAXTree", "{}", true, 15_000)? is .Ok(ax_res) {
+        if ax_res.get_view("nodes") is .Some(arr) {
+            let i: u64 = 0
+            while arr.at_view(i) is .Some(nv) {
+                let node: AxNode = parse_ax_node(nv.to_owned())
+                if sess.title.is_empty() && node.role == "root" && !node.name.is_empty() {
+                    sess.title = node.name.clone()
+                }
+                let idx: u64 = nodes.len()
+                by_id.insert(node.node_id.clone(), idx)
+                nodes.push(node)
+                i += 1
+            }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"url\":")
+    out.push_str(json_q(sess.url))
+    out.push_str(",\"title\":")
+    out.push_str(json_q(sess.title))
+    out.push_str(",\"status\":")
+    out.push_u64(sess.status.to_u64())
+    if interactive { out.push_str(",\"interactive\":true") }
+    out.push_str(",\"nodes\":[")
+    if !nodes.is_empty() {
+        let root_id: str = nodes[0].node_id.clone()
+        let has_item: bool = false
+        if interactive {
+            sess.walk_ax_interactive(nodes, by_id, root_id, mut has_item, mut out, 0)?
+        } else {
+            sess.walk_ax_full(nodes, by_id, root_id, mut has_item, mut out, 0)?
+        }
+    }
+    out.push_byte(']')
+    if tier != 0 {
+        out.push_str(",\"tier\":")
+        out.push_u64(tier.to_u64())
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn extract_leaves(v: std.json.Value, interactive_only: bool, mut controls: Vec<(str, str)>, mut statics: Vec<str>) {
+    match v {
+        .Str(_) => { if !interactive_only { statics.push(v.encode()) } },
+        .Object { .. } => {
+            if v.get_view("ref") is .Some(r) {
+                if r.as_str() is .Some(ref_id) {
+                    controls.push((ref_id.clone(), v.encode()))
+                    return
+                }
+            }
+            if v.get_view("children") is .Some(ch) {
+                let i: u64 = 0
+                while ch.at_view(i) is .Some(child) {
+                    extract_leaves(child.to_owned(), interactive_only, mut controls, mut statics)
+                    i += 1
+                }
+                return
+            }
+            if !interactive_only { statics.push(v.encode()) }
+        },
+        _ => {
+            let i: u64 = 0
+            while v.at_view(i) is .Some(item) {
+                extract_leaves(item.to_owned(), interactive_only, mut controls, mut statics)
+                i += 1
+            }
+        },
+    }
+}
+
+priv fn parse_leaves(snap_json: str, interactive_only: bool) -> (Vec<(str, str)>, Vec<str>) {
+    let controls: Vec<(str, str)> = []
+    let statics: Vec<str> = []
+    if snap_json.is_empty() { return (controls, statics) }
+    if (try std.json.decode_value_bytes(std.bytes.of_str(snap_json), 512)).ok() is .Some(root) {
+        if root.get_view("nodes") is .Some(nodes) {
+            extract_leaves(nodes.to_owned(), interactive_only, mut controls, mut statics)
+        }
+    }
+    (controls, statics)
+}
+
+priv fn diff_bag(prev: Vec<str>, cur: Vec<str>, mut added: Vec<str>, mut removed: Vec<str>) {
+    let prev_rem: Map<str, u64> = Map.new()
+    for s in prev { prev_rem.insert(s.clone(), (prev_rem.lookup(s) ?? 0) + 1) }
+    let cur_rem: Map<str, u64> = Map.new()
+    for s in cur { cur_rem.insert(s.clone(), (cur_rem.lookup(s) ?? 0) + 1) }
+    for s in cur {
+        let c: u64 = prev_rem.lookup(s) ?? 0
+        if c > 0 { prev_rem.insert(s.clone(), c - 1) } else { added.push(s.clone()) }
+    }
+    for s in prev {
+        let c: u64 = cur_rem.lookup(s) ?? 0
+        if c > 0 { cur_rem.insert(s.clone(), c - 1) } else { removed.push(s.clone()) }
+    }
+}
+
+priv fn push_json_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Builds a full, interactive-only (`-i`), or delta (`--diff`) snapshot in Marrow's exact format.
+pub fn HeavySession.snapshot(mut sess: HeavySession, interactive: bool, diff: bool, tier: u8) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if !diff {
+        let out: str = sess.render_snapshot(interactive, tier)?
+        sess.last_snap_url = sess.url.clone()
+        sess.last_snap_title = sess.title.clone()
+        sess.last_snap_status = sess.status
+        sess.last_snap_gen = sess.page_gen
+        sess.last_snap_interactive = interactive
+        sess.last_snap_json = if out.len() <= 524_288 { out.clone() } else { "" }
+        return out
+    }
+    let cur_json: str = sess.render_snapshot(interactive, 0)?
+    let has_prev: bool = !sess.last_snap_json.is_empty()
+    let same_doc: bool = has_prev && sess.page_gen == sess.last_snap_gen
+    let (cur_ctrls, cur_statics) = parse_leaves(cur_json, interactive)
+    let (prev_ctrls, prev_statics) = parse_leaves(sess.last_snap_json, interactive)
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+    if same_doc {
+        let prev_map: Map<str, str> = Map.new()
+        for pair in prev_ctrls { prev_map.insert(pair.0.clone(), pair.1.clone()) }
+        let seen: Set<str> = Set.new()
+        for pair in cur_ctrls {
+            if prev_map.lookup(pair.0) is .Some(old_enc) {
+                let _ = seen.insert(pair.0.clone())
+                if old_enc != pair.1 { changed.push(pair.1.clone()) }
+            } else {
+                added.push(pair.1.clone())
+            }
+        }
+        for pair in prev_ctrls {
+            if !seen.contains(pair.0) { removed.push(pair.1.clone()) }
+        }
+    } else {
+        let prev_raw: Vec<str> = []
+        for pair in prev_ctrls { prev_raw.push(pair.1.clone()) }
+        let cur_raw: Vec<str> = []
+        for pair in cur_ctrls { cur_raw.push(pair.1.clone()) }
+        diff_bag(prev_raw, cur_raw, mut added, mut removed)
+    }
+    if !interactive { diff_bag(prev_statics, cur_statics, mut added, mut removed) }
+    let did_change: bool = !has_prev || sess.url != sess.last_snap_url || sess.title != sess.last_snap_title || sess.status != sess.last_snap_status || !added.is_empty() || !removed.is_empty() || !changed.is_empty()
+
+    sess.last_snap_url = sess.url.clone()
+    sess.last_snap_title = sess.title.clone()
+    sess.last_snap_status = sess.status
+    sess.last_snap_gen = sess.page_gen
+    sess.last_snap_interactive = interactive
+    sess.last_snap_json = if cur_json.len() <= 524_288 { cur_json.clone() } else { "" }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"url\":")
+    out.push_str(json_q(sess.url))
+    out.push_str(",\"title\":")
+    out.push_str(json_q(sess.title))
+    out.push_str(",\"status\":")
+    out.push_u64(sess.status.to_u64())
+    out.push_str(",\"diff\":true")
+    if interactive { out.push_str(",\"interactive\":true") }
+    out.push_str(if did_change { ",\"changed\":true,\"delta\":{\"added\":" } else { ",\"changed\":false,\"delta\":{\"added\":" })
+    push_json_list(mut out, added)
+    out.push_str(",\"removed\":")
+    push_json_list(mut out, removed)
+    out.push_str(",\"changed\":")
+    push_json_list(mut out, changed)
+    out.push_byte('}')
+    if tier != 0 {
+        out.push_str(",\"tier\":")
+        out.push_u64(tier.to_u64())
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---- Actions & Eval on Tier 3 ----
+
+priv fn HeavySession.resolve_target(mut sess: HeavySession, target: str) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if target.starts_with("@e") {
+        let .Some(hr) = sess.refs.lookup(target) else {
+            let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"detached\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"take a new snapshot to refresh @eN refs\"}"
+            fail Failure { code: -32011, message: "no element for $target on the current page; take a new snapshot", data }
+        }
+        if hr.backend_node_id <= 0 {
+            let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"detached\":true,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"take a new snapshot to refresh @eN refs\"}"
+            fail Failure { code: -32011, message: "$target was removed from the DOM; take a new snapshot", data }
+        }
+        match sess.cdp_call_opt("DOM.resolveNode", "{\"backendNodeId\":${hr.backend_node_id}}", true, 10_000)? {
+            .Ok(res) => {
+                if res.get_view("object") is .Some(obj) {
+                    let oid: str = text_param(obj, "objectId")
+                    if !oid.is_empty() { return oid }
+                }
+                let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"detached\":true,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"take a new snapshot to refresh @eN refs\"}"
+                fail Failure { code: -32011, message: "$target was removed from the DOM; take a new snapshot", data }
+            },
+            .Err(_) => {
+                let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"detached\":true,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"take a new snapshot to refresh @eN refs\"}"
+                fail Failure { code: -32011, message: "$target was removed from the DOM; take a new snapshot", data }
+            },
+        }
+    }
+    let expr: str = "document.querySelector(${json_q(target)})"
+    let ev: std.json.Value = sess.cdp_must("Runtime.evaluate", "{\"expression\":${json_q(expr)},\"returnByValue\":false}", 10_000)?
+    if ev.get_view("exceptionDetails") is .Some(_) {
+        let data: str = "{\"reason\":\"invalid_selector\",\"stale_ref\":false,\"url\":${json_q(sess.url)},\"hint\":\"pass a valid @eN ref or CSS selector\"}"
+        fail Failure { code: -32602, message: "not a valid selector: $target", data }
+    }
+    if ev.get_view("result") is .Some(rv) {
+        let oid: str = text_param(rv, "objectId")
+        if !oid.is_empty() { return oid }
+    }
+    let data: str = "{\"reason\":\"selector_unmatched\",\"stale_ref\":false,\"selector\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"use wait --selector or take a new snapshot\"}"
+    fail Failure { code: -32011, message: "no element matched selector '$target' on the current page", data }
+}
+
+priv fn HeavySession.eval_raw(mut sess: HeavySession, mut t: marrow.dom.Tab, expression: str) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let ev: std.json.Value = sess.cdp_must("Runtime.evaluate", "{\"expression\":${json_q(expression)},\"returnByValue\":true,\"awaitPromise\":true}", 30_000)?
+    if ev.get_view("exceptionDetails") is .Some(ed) {
+        let txt: str = text_param(ed, "text")
+        if ed.get_view("exception") is .Some(ex) {
+            let desc: str = text_param(ex, "description")
+            if !desc.is_empty() { txt = desc }
+        }
+        let clean: str = sanitize_diag(if txt.is_empty() { "script error" } else { txt })
+        let data: str = "{\"reason\":\"script_error\",\"stale_ref\":false,\"url\":${json_q(sess.url)},\"recent_errors\":[${json_q(clean)}],\"hint\":\"inspect recent_errors or console output before retrying\"}"
+        fail Failure { code: -32013, message: "script: $clean", data }
+    }
+    sess.refresh_meta()?
+    sess.pull_vault_state(mut t)?
+    if ev.get_view("result") is .Some(rv) {
+        let rtype: str = text_param(rv, "type")
+        if rtype == "undefined" { return "{\"value\":null}" }
+        if rv.get_view("value") is .Some(val) {
+            return "{\"value\":${val.encode()}}"
+        }
+        let unser: str = text_param(rv, "unserializableValue")
+        if !unser.is_empty() { return "{\"value\":${json_q(unser)}}" }
+    }
+    "{\"value\":null}"
+}
+
+pub fn HeavySession.eval(mut sess: HeavySession, mut t: marrow.dom.Tab, expression: str) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    sess.eval_raw(mut t, expression)?
+}
+
+priv fn act_err_failure(sess: HeavySession, target: str, code_tag: str, val: str) -> Failure {
+    match code_tag {
+        "hidden" => Failure { code: -32012, message: "$target is hidden", data: "{\"reason\":\"element_hidden\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"element is hidden; wait until visible or take a new snapshot\"}" },
+        "disabled" => Failure { code: -32012, message: "$target is disabled", data: "{\"reason\":\"element_disabled\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"element is disabled; satisfy prerequisites or wait until enabled\"}" },
+        "not_editable" => Failure { code: -32012, message: "$target does not accept text", data: "{\"reason\":\"not_editable\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"target is not an input, textarea, or contenteditable element\"}" },
+        "readonly" => Failure { code: -32012, message: "$target is read-only", data: "{\"reason\":\"element_readonly\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"element is read-only\"}" },
+        "no_option" => Failure { code: -32012, message: "$target has no option '$val'", data: "{\"reason\":\"option_not_found\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"check available options in snapshot before selecting\"}" },
+        "no_form" => Failure { code: -32012, message: "$target is not part of a form", data: "{\"reason\":\"not_in_form\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"submit requires a form element or a control inside a form\"}" },
+        _ => Failure { code: -32012, message: "$target is not interactable", data: "{\"reason\":\"not_interactable\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"hint\":\"take a new snapshot to inspect element state\"}" },
+    }
+}
+
+pub fn HeavySession.act(mut sess: HeavySession, mut t: marrow.dom.Tab, action: str, target: str, value: str, want_snap: bool, interactive: bool, diff: bool) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    if action == "eval" { return sess.eval_raw(mut t, target)? }
+    if action != "click" && action != "type" && action != "select" && action != "submit" {
+        let data: str = "{\"reason\":\"bad_action\",\"stale_ref\":false,\"url\":${json_q(sess.url)},\"hint\":\"action must be click, type, select, submit, or eval\"}"
+        fail Failure { code: -32602, message: "unknown action: $action", data }
+    }
+    let before_url: str = sess.url.clone()
+    let before_log: u64 = sess.console_log.len()
+    let object_id: str = sess.resolve_target(target)?
+
+    let fn_decl: str = match action {
+        "click" => r##"function(){var s=getComputedStyle(this);if(this.hidden||s.display==='none'||s.visibility==='hidden')return {err:'hidden'};if(this.disabled||this.getAttribute('aria-disabled')==='true')return {err:'disabled'};if(this.scrollIntoView)this.scrollIntoView({block:'center',inline:'center'});if(this.focus)this.focus();this.click();return {ok:true};}"##,
+        "type" => r##"function(v){var s=getComputedStyle(this);if(this.hidden||s.display==='none'||s.visibility==='hidden')return {err:'hidden'};if(this.disabled||this.getAttribute('aria-disabled')==='true')return {err:'disabled'};if(this.readOnly)return {err:'readonly'};var tag=this.tagName;if(tag==='INPUT'||tag==='TEXTAREA'){if(this.focus)this.focus();var proto=tag==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;var d=Object.getOwnPropertyDescriptor(proto,'value');if(d&&d.set)d.set.call(this,v);else this.value=v;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return {ok:true};}if(this.isContentEditable){if(this.focus)this.focus();this.textContent=v;this.dispatchEvent(new Event('input',{bubbles:true}));return {ok:true};}return {err:'not_editable'};}"##,
+        "select" => r##"function(v){var s=getComputedStyle(this);if(this.hidden||s.display==='none'||s.visibility==='hidden')return {err:'hidden'};if(this.disabled||this.getAttribute('aria-disabled')==='true')return {err:'disabled'};if(this.tagName!=='SELECT')return {err:'not_interactable'};var opts=Array.from(this.options||[]);var hit=opts.find(function(o){return o.value===v||(o.textContent||'').trim()===v;});if(!hit)return {err:'no_option'};this.value=hit.value;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return {ok:true};}"##,
+        "submit" => r##"function(){var f=this.tagName==='FORM'?this:this.form;if(!f)return {err:'no_form'};if(f.requestSubmit)f.requestSubmit();else f.submit();return {ok:true};}"##,
+        _ => "",
+    }
+    let call_params: str = if action == "type" || action == "select" {
+        "{\"objectId\":${json_q(object_id)},\"functionDeclaration\":${json_q(fn_decl)},\"arguments\":[{\"value\":${json_q(value)}}],\"returnByValue\":true}"
+    } else {
+        "{\"objectId\":${json_q(object_id)},\"functionDeclaration\":${json_q(fn_decl)},\"returnByValue\":true}"
+    }
+    let load_fired: bool = false
+    let call_res: Result<std.json.Value, (i64, str)> = sess.cdp_call_track("Runtime.callFunctionOn", call_params, true, 30_000, mut load_fired)?
+    let _ = try sess.cdp_call_opt("Runtime.releaseObject", "{\"objectId\":${json_q(object_id)}}", true, 2_000)
+
+    match call_res {
+        .Err(pair) => fail Failure { code: -32020, message: "Tier 3 action '$action' failed: ${pair.1}" },
+        .Ok(res) => {
+            if res.get_view("exceptionDetails") is .Some(ed) {
+                let txt: str = sanitize_diag(text_param(ed, "text"))
+                let data: str = "{\"reason\":\"script_error\",\"stale_ref\":false,\"ref\":${json_q(target)},\"url\":${json_q(sess.url)},\"recent_errors\":[${json_q(txt)}],\"hint\":\"inspect recent_errors or console output before retrying\"}"
+                fail Failure { code: -32013, message: "script: $txt", data }
+            }
+            if res.get_view("result") is .Some(rv) {
+                if rv.get_view("value") is .Some(v) {
+                    let err_tag: str = text_param(v, "err")
+                    if !err_tag.is_empty() { fail act_err_failure(sess, target, err_tag, value) }
+                }
+            }
+        },
+    }
+
+    // Drain brief settle events (in case click/submit triggered a navigation).
+    let settle_end: i64 = marrow.net.Sys.now_ms() + 25
+    while !load_fired && marrow.net.Sys.now_ms() < settle_end {
+        let left: i32 = std.num.max(settle_end - marrow.net.Sys.now_ms(), 1).to_i32()
+        let .Some(msg) = sess.recv_msg(left)? else { break }
+        if msg.get_view("id").is_none() { sess.handle_event(msg, mut load_fired) }
+    }
+    sess.refresh_meta()?
+    let url_changed: bool = sess.url != before_url
+    if url_changed {
+        sess.page_gen += 1
+        sess.refs = Map.new()
+        sess.backend_to_ref = Map.new()
+        sess.next_ref_num = 1
+    }
+    sess.pull_vault_state(mut t)?
+    if want_snap { return sess.snapshot(interactive, diff, 3)? }
+    let out: str = "{\"ok\":true,\"url\":${json_q(sess.url)},\"changed\":true,\"events\":["
+    let first: bool = true
+    if url_changed {
+        out.push("\"navigated\"")
+        first = false
+    }
+    if sess.console_log.len() > before_log {
+        for i in before_log..sess.console_log.len() {
+            if !first { out.push(",") }
+            first = false
+            out.push(json_q(sess.console_log[i]))
+        }
+    }
+    out.push("]}")
+    out
+}
+
+/// Captures a PNG via CDP `Page.captureScreenshot`. When `out_path` is provided, atomically
+/// writes the PNG with `mode 0600` (`O_NOFOLLOW`) and returns metadata; otherwise returns base64.
+pub fn HeavySession.screenshot(mut sess: HeavySession, out_path: str, full_page: bool) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let params: str = if full_page {
+        "{\"format\":\"png\",\"captureBeyondViewport\":true}"
+    } else {
+        "{\"format\":\"png\"}"
+    }
+    let res: std.json.Value = sess.cdp_must("Page.captureScreenshot", params, 30_000)?
+    let b64: str = text_param(res, "data")
+    let .Some(png) = base64_decode(b64) else {
+        fail Failure { code: -32020, message: "Tier 3 browser returned invalid base64 screenshot data" }
+    }
+    if png.is_empty() {
+        fail Failure { code: -32020, message: "Tier 3 browser returned an empty screenshot" }
+    }
+    if !out_path.is_empty() {
+        let rc: i32 = HeavySys.write_file_private(std.bytes.of_str(out_path), png.view_of())
+        if rc != 0 {
+            fail Failure { code: -32020, message: "cannot write screenshot to $out_path (errno ${-rc})" }
+        }
+        return "{\"ok\":true,\"path\":${json_q(out_path)},\"bytes\":${png.len()},\"format\":\"png\",\"full_page\":${if full_page { "true" } else { "false" }},\"tier\":3}"
+    }
+    "{\"ok\":true,\"format\":\"png\",\"data\":${json_q(b64)},\"bytes\":${png.len()},\"full_page\":${if full_page { "true" } else { "false" }},\"tier\":3}"
+}
+
+pub fn HeavySession.html(mut sess: HeavySession) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let ev: std.json.Value = sess.cdp_must("Runtime.evaluate", "{\"expression\":\"document.documentElement?document.documentElement.outerHTML:''\",\"returnByValue\":true}", 15_000)?
+    let doc: str = if ev.get_view("result") is .Some(rv) { text_param(rv, "value") } else { "" }
+    "{\"html\":${json_q(doc)}}"
+}
+
+pub fn HeavySession.console_json(sess: HeavySession) -> str {
+    let out: str = "{\"lines\":["
+    for i in 0..sess.console_log.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_q(sess.console_log[i]))
+    }
+    out.push("]}")
+    out
+}
+
+pub fn HeavySession.wait(mut sess: HeavySession, mut t: marrow.dom.Tab, selector: str, text: str, url_sub: str, idle: bool, timeout_ms: i64, want_snap: bool, interactive: bool, diff: bool) -> str needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let began: i64 = marrow.net.Sys.now_ms()
+    let capped: i64 = std.num.clamp(timeout_ms, 0, 120_000)
+    let deadline: i64 = began + capped
+    let matched: Vec<str> = []
+    let ok: bool = false
+    loop {
+        matched.clear()
+        let all_ok: bool = true
+        sess.refresh_meta()?
+        if !selector.is_empty() {
+            let expr: str = "(function(s){var e=document.querySelector(s);if(!e)return false;var c=getComputedStyle(e);return !e.hidden&&c.display!=='none'&&c.visibility!=='hidden';})(${json_q(selector)})"
+            let ev: std.json.Value = sess.cdp_must("Runtime.evaluate", "{\"expression\":${json_q(expr)},\"returnByValue\":true}", 5_000)?
+            let hit: bool = if ev.get_view("result") is .Some(rv) { if rv.get_view("value") is .Some(v) { v.as_bool() ?? false } else { false } } else { false }
+            if hit { matched.push("selector") } else { all_ok = false }
+        }
+        if !text.is_empty() {
+            let expr: str = "((document.body&&document.body.innerText)||'').indexOf(${json_q(text)})!==-1"
+            let ev: std.json.Value = sess.cdp_must("Runtime.evaluate", "{\"expression\":${json_q(expr)},\"returnByValue\":true}", 5_000)?
+            let hit: bool = if ev.get_view("result") is .Some(rv) { if rv.get_view("value") is .Some(v) { v.as_bool() ?? false } else { false } } else { false }
+            if hit { matched.push("text") } else { all_ok = false }
+        }
+        if !url_sub.is_empty() {
+            if sess.url.contains(url_sub) { matched.push("url") } else { all_ok = false }
+        }
+        if idle {
+            let ev: std.json.Value = sess.cdp_must("Runtime.evaluate", "{\"expression\":\"document.readyState==='complete'\",\"returnByValue\":true}", 5_000)?
+            let hit: bool = if ev.get_view("result") is .Some(rv) { if rv.get_view("value") is .Some(v) { v.as_bool() ?? false } else { false } } else { false }
+            if hit { matched.push("idle") } else { all_ok = false }
+        }
+        if all_ok {
+            ok = true
+            break
+        }
+        let left: i64 = deadline - marrow.net.Sys.now_ms()
+        if left <= 0 { break }
+        let step: i32 = std.num.min(left, 50).to_i32()
+        let dummy: bool = false
+        if sess.recv_msg(step)? is .Some(msg) {
+            if msg.get_view("id").is_none() { sess.handle_event(msg, mut dummy) }
+        }
+    }
+    sess.pull_vault_state(mut t)?
+    let elapsed: i64 = std.num.max(marrow.net.Sys.now_ms() - began, 0)
+    let out: str = "{\"ok\":${if ok { "true" } else { "false" }},\"matched\":"
+    if ok {
+        out.push(json_q(std.text.join(matched, ",")))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"elapsed_ms\":$elapsed,\"url\":${json_q(sess.url)}")
+    if !ok { out.push(",\"reason\":\"timeout\"") }
+    if want_snap || interactive || diff {
+        out.push(",\"snapshot\":")
+        out.push(sess.snapshot(interactive, diff, 0)?)
+    }
+    out.push("}")
+    out
+}
+
+/// Structured error returned when `screenshot` is invoked on a Tier 1/2 profile.
+pub fn screenshot_tier3_required(profile_id: u64) -> Failure {
+    let data: str = "{\"reason\":\"tier3_required\",\"tier\":2,\"hint\":\"reopen the profile with --tier 3 (and start marrowd with --tier3-bin PATH or --tier3-cdp WS_URL) before taking a screenshot\"}"
+    Failure {
+        code: -32021,
+        message: "screenshot requires Tier 3 visual rendering; reopen with: marrow open p$profile_id <url> --tier 3",
+        data,
+    }
+}
+
+test "base64_decode round-trips RFC 4648 payloads and rejects corrupt input" {
+    assert base64_decode("") == .Some([])
+    assert base64_decode("Zg==") == .Some(std.bytes.of_str("f"))
+    assert base64_decode("Zm8=") == .Some(std.bytes.of_str("fo"))
+    assert base64_decode("Zm9v") == .Some(std.bytes.of_str("foo"))
+    assert base64_decode("Zm9vYmFy") == .Some(std.bytes.of_str("foobar"))
+    assert base64_decode("iVBORw0KGgo=") is .Some(png_hdr) && png_hdr.len() == 8 && png_hdr[0] == 137 && png_hdr[1] == 80
+    assert base64_decode("!!!invalid!!!").is_none()
+    assert base64_decode("Zg=").is_none()
+}
+
+test "write_file_private creates mode 0600 file and refuses invalid paths" {
+    provide { std.sys.Host, HeavySys, marrow.vault.Sys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-shot-")?
+        defer dir.close()?
+        let path: str = "${dir.path()}/shot.png"
+        let payload: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        assert HeavySys.write_file_private(std.bytes.of_str(path), payload.view_of()) == 0
+        assert marrow.vault.Sys.file_mode(std.bytes.of_str(path)) == 0o600
+        let read_back: Vec<u8> = std.sys.Fs.read(path)?
+        assert read_back == payload
+        assert HeavySys.write_file_private(std.bytes.of_str(""), payload.view_of()) < 0
+    }
+}
+
+test "valid_heading_level sanitizes unexpected AX heading level values" {
+    assert valid_heading_level("1") == "1"
+    assert valid_heading_level(" 6 ") == "6"
+    assert valid_heading_level("0") == "2"
+    assert valid_heading_level("7") == "2"
+    assert valid_heading_level("") == "2"
+    assert valid_heading_level("bad\"inject") == "2"
+    assert valid_heading_level("12") == "2"
+}
+
+test "mw_heavy_spawn refuses proxy URIs containing credentials or missing binary" {
+    provide { HeavySys } {
+        let err: Vec<u8> = Vec.filled(256, 0)
+        assert HeavySys.spawn(std.bytes.of_str("/nonexistent/tier3-browser-bin"), std.bytes.of_str(""), std.bytes.of_str("en-US"), 1280, 800, 1000, mut err) == 0
+        assert cstr_from_buf(err).contains("not found")
+        let err2: Vec<u8> = Vec.filled(256, 0)
+        assert HeavySys.spawn(std.bytes.of_str("/bin/true"), std.bytes.of_str("http://user:secret@127.0.0.1:8080"), std.bytes.of_str("en-US"), 1280, 800, 1000, mut err2) == 0
+        assert cstr_from_buf(err2).contains("invalid proxy")
+        assert !cstr_from_buf(err2).contains("secret")
+    }
 }
