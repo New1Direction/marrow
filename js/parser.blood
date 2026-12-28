@@ -35,6 +35,10 @@ pub struct Parser {
     priv in_static: bool
     /// Inside formal parameters, where `yield` and `await` expressions are errors.
     priv in_params: bool
+    /// Parsing an ES module (strict by default, `import.meta` and top-level `await` allowed).
+    priv in_module: bool
+    /// Saw top-level `await` or `for await` in this module.
+    priv has_top_await: bool
     /// The last directive prologue contained `"use strict"` itself.
     priv directive: bool
     /// Where the last `yield` or `await` expression, and the last `await` identifier, started.
@@ -121,34 +125,283 @@ priv fn assign_op(p: u32) -> u8 {
     }
 }
 
-pub fn parse(src: str) -> Ast fails { SyntaxError } {
+pub fn parse(src: str) -> Ast fails { SyntaxError } { parse_goal(src, false)? }
+
+pub fn parse_module(src: str) -> Ast fails { SyntaxError } { parse_goal(src, true)? }
+
+priv fn parse_goal(src: str, is_module: bool) -> Ast fails { SyntaxError } {
     let lx: Lexer = Lexer.new(src)
     let first: Token = lx.next()?
     let cap_n: u64 = src.len() / 6 + 32
     let p: Parser = Parser {
         lx, tok: first, prev_end: 0, has_peek: false, peek_tok: first, peek_end_pos: 0,
-        ast: Ast { nodes: Vec.with_capacity(cap_n), extra: Vec.with_capacity(cap_n / 2 + 16), nums: [], strs: [], funcs: Vec.with_capacity(src.len() / 128 + 8), root: 0 },
-        depth: 0, strict: false, in_async: false, in_gen: false, in_func: false, allow_in: true,
+        ast: Ast {
+            nodes: Vec.with_capacity(cap_n), extra: Vec.with_capacity(cap_n / 2 + 16), nums: [], strs: [],
+            funcs: Vec.with_capacity(src.len() / 128 + 8), root: 0,
+            is_module, has_top_await: false, requests: [], imports: [], exports: [],
+        },
+        depth: 0, strict: is_module, in_async: is_module, in_gen: false, in_func: false, allow_in: true,
         cover: 0, loops: 0, breakables: 0, labels: [], in_class: false, super_prop: false, super_call: false,
-        no_arguments: false, in_static: false, in_params: false, directive: false, spread_comma: false, last_suspend: 0, last_await_name: 0,
+        no_arguments: false, in_static: false, in_params: false, in_module: is_module, has_top_await: false,
+        directive: false, spread_comma: false, last_suspend: 0, last_await_name: 0,
         buf: Vec.with_capacity(64),
     }
     let _ = p.node(.None, 0, 0, 0, 0)
     p.ast.funcs.push(Func {
-        name: 0, params_at: 0, params_n: 0, body: 0, kind: .Normal, is_async: false, is_gen: false,
-        expr_body: false, strict: false, simple_params: true, start: 0, end: src.len().to_u32(),
+        name: 0, params_at: 0, params_n: 0, body: 0, kind: if is_module { .Module } else { .Normal },
+        is_async: false, is_gen: false,
+        expr_body: false, strict: is_module, simple_params: true, start: 0, end: src.len().to_u32(),
     })
-    p.strict = p.directives()?
-    p.ast.funcs[0].strict = p.strict
+    if !is_module {
+        p.strict = p.directives()?
+        p.ast.funcs[0].strict = p.strict
+    }
     let mark: u64 = p.buf.len()
     while p.tok.kind != Tk.Eof {
-        let s: u32 = p.statement(true)?
+        let s: u32 = if is_module { p.module_item()? } else { p.statement(true)? }
         p.buf.push(s)
     }
     p.ast.funcs[0].body = p.list_buf(.Block, mark)
+    p.ast.has_top_await = p.has_top_await
+    p.ast.funcs[0].is_async = p.has_top_await
     let Parser { lx: done, ast, .. } = move p
     ast.strs = done.strs
     ast
+}
+
+priv fn Parser.add_request(mut p: Parser, spec: u32) {
+    if !p.ast.requests.contains(spec) { p.ast.requests.push(spec) }
+}
+
+priv fn Parser.module_export_name(mut p: Parser) -> (u32, bool) fails { SyntaxError } {
+    if p.tok.kind == Tk.Str {
+        if p.tok.escaped { return p.error<(u32, bool)>("Octal escape sequences are not allowed in strict mode")? }
+        let w: u32 = p.tok.text
+        p.advance()?
+        return (w, true)
+    }
+    if p.tok.kind == Tk.Ident {
+        let w: u32 = p.tok.text
+        p.advance()?
+        return (w, false)
+    }
+    p.unexpected<(u32, bool)>()?
+}
+
+priv fn Parser.module_specifier(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.tok.kind != Tk.Str { return p.unexpected<u32>()? }
+    if p.tok.escaped { return p.error<u32>("Octal escape sequences are not allowed in strict mode")? }
+    let spec: u32 = p.tok.text
+    p.advance()?
+    // Optional ES2025 import attributes: `with { key: "val", ... }` (or legacy `assert { ... }`).
+    if p.is_word(W_WITH) && !p.tok.nl {
+        p.advance()?
+        p.expect('{')?
+        while !p.is('}') {
+            if p.tok.kind != Tk.Ident && p.tok.kind != Tk.Str { return p.unexpected<u32>()? }
+            p.advance()?
+            p.expect(':')?
+            if p.tok.kind != Tk.Str { return p.unexpected<u32>()? }
+            p.advance()?
+            if !p.eat(',')? { break }
+        }
+        p.expect('}')?
+    }
+    spec
+}
+
+priv fn Parser.module_item(mut p: Parser) -> u32 fails { SyntaxError } {
+    let pos: u32 = p.tok.start
+    if p.is_word(W_IMPORT) {
+        let next: Token = p.peek()?
+        if next.kind == Tk.Punct && (next.punct == '(' || next.punct == '.') { return p.expression_statement()? }
+        return p.import_decl(pos)?
+    }
+    if p.is_word(W_EXPORT) { return p.export_decl(pos)? }
+    p.statement(true)?
+}
+
+priv fn Parser.import_decl(mut p: Parser, pos: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    // Side-effect import: `import "spec";`
+    if p.tok.kind == Tk.Str {
+        let spec: u32 = p.module_specifier()?
+        p.semicolon()?
+        p.add_request(spec)
+        p.ast.imports.push(ImportEntry { spec, remote: 0, local: 0, kind: .SideEffect, pos })
+        return p.node(.Empty, 0, 0, 0, pos)
+    }
+    let pending: Vec<ImportEntry> = []
+    let want_more: bool = true
+    if p.tok.kind == Tk.Ident {
+        let local: u32 = p.binding_name()?
+        pending.push(ImportEntry { spec: 0, remote: W_DEFAULT, local, kind: .Named, pos })
+        want_more = p.eat(',')?
+    }
+    if want_more {
+        if p.eat('*')? {
+            p.expect_word(W_AS)?
+            let local: u32 = p.binding_name()?
+            pending.push(ImportEntry { spec: 0, remote: 0, local, kind: .Namespace, pos })
+        } else if p.eat('{')? {
+            while !p.is('}') {
+                let at: u32 = p.tok.start
+                let is_str: bool = p.tok.kind == Tk.Str
+                let is_id: bool = p.tok.kind == Tk.Ident
+                let first: u32 = p.tok.text
+                let escaped_kw: bool = p.tok.escaped
+                if !is_str && !is_id { return p.unexpected<u32>()? }
+                if is_str && escaped_kw { return p.error<u32>("Octal escape sequences are not allowed in strict mode")? }
+                p.advance()?
+                let remote: u32 = first
+                let local: u32 = first
+                if p.eat_word(W_AS)? {
+                    local = p.binding_name()?
+                } else {
+                    if is_str || !p.bindable(first) || first == W_EVAL || first == W_ARGUMENTS {
+                        return p.error<u32>("Invalid import binding name")?
+                    }
+                }
+                pending.push(ImportEntry { spec: 0, remote, local, kind: .Named, pos: at })
+                if !p.eat(',')? { break }
+            }
+            p.expect('}')?
+        } else {
+            return p.unexpected<u32>()?
+        }
+    }
+    p.expect_word(W_FROM)?
+    let spec: u32 = p.module_specifier()?
+    p.semicolon()?
+    p.add_request(spec)
+    for e in pending {
+        p.ast.imports.push(ImportEntry { spec, remote: e.remote, local: e.local, kind: e.kind, pos: e.pos })
+    }
+    p.node(.Empty, 0, 0, 0, pos)
+}
+
+priv fn Parser.export_decl(mut p: Parser, pos: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    // `export * from "spec"` or `export * as name from "spec"`
+    if p.eat('*')? {
+        if p.eat_word(W_AS)? {
+            let (exported, _) = p.module_export_name()?
+            p.expect_word(W_FROM)?
+            let spec: u32 = p.module_specifier()?
+            p.semicolon()?
+            p.add_request(spec)
+            p.ast.exports.push(ExportEntry { exported, target: 0, spec, kind: .StarAs, pos })
+        } else {
+            p.expect_word(W_FROM)?
+            let spec: u32 = p.module_specifier()?
+            p.semicolon()?
+            p.add_request(spec)
+            p.ast.exports.push(ExportEntry { exported: 0, target: 0, spec, kind: .Star, pos })
+        }
+        return p.node(.Empty, 0, 0, 0, pos)
+    }
+    // `export { ... } [from "spec"]`
+    if p.eat('{')? {
+        let items: Vec<(u32, u32, bool, u32)> = []
+        while !p.is('}') {
+            let at: u32 = p.tok.start
+            let (left, left_is_str) = p.module_export_name()?
+            let local_ok: bool = !left_is_str && p.bindable(left)
+            let right: u32 = left
+            if p.eat_word(W_AS)? {
+                let (exported, _) = p.module_export_name()?
+                right = exported
+            }
+            items.push((left, right, local_ok, at))
+            if !p.eat(',')? { break }
+        }
+        p.expect('}')?
+        if p.eat_word(W_FROM)? {
+            let spec: u32 = p.module_specifier()?
+            p.semicolon()?
+            p.add_request(spec)
+            for it in items {
+                p.ast.exports.push(ExportEntry { exported: it.1, target: it.0, spec, kind: .Indirect, pos: it.3 })
+            }
+        } else {
+            p.semicolon()?
+            for it in items {
+                if !it.2 { return p.error<u32>("Invalid local export name")? }
+                p.ast.exports.push(ExportEntry { exported: it.1, target: it.0, spec: 0, kind: .Local, pos: it.3 })
+            }
+        }
+        return p.node(.Empty, 0, 0, 0, pos)
+    }
+    // `export default ...`
+    if p.eat_word(W_DEFAULT)? {
+        if p.is_word(W_FUNCTION) {
+            return p.export_default_func(false, pos)?
+        }
+        if p.is_word(W_ASYNC) {
+            let next: Token = p.peek()?
+            if next.kind == Tk.Ident && next.text == W_FUNCTION && !next.nl && !next.escaped {
+                p.advance()?
+                return p.export_default_func(true, pos)?
+            }
+        }
+        if p.is_word(W_CLASS) {
+            let c: u32 = p.class(false)?
+            let cn: Node = p.ast.at(c)
+            let own: u32 = p.ast.extra[(cn.a + cn.b).to_u64()]
+            let local: u32 = if own != 0 { own } else { W_DEFAULT_STAR }
+            p.ast.exports.push(ExportEntry { exported: W_DEFAULT, target: local, spec: 0, kind: .Local, pos })
+            return p.node(.ClassDecl, c, if own == 0 { W_DEFAULT_STAR } else { 0 }, 0, pos)
+        }
+        let expr: u32 = p.assignment()?
+        p.semicolon()?
+        p.ast.exports.push(ExportEntry { exported: W_DEFAULT, target: W_DEFAULT_STAR, spec: 0, kind: .Local, pos })
+        return p.node(.ExportDefault, expr, 0, 0, pos)
+    }
+    // `export var/let/const/function/async function/class ...`
+    if p.is_word(W_VAR) || p.is_word(W_LET) || p.is_word(W_CONST) {
+        let kind: u8 = if p.is_word(W_VAR) { VAR_VAR } else if p.is_word(W_CONST) { VAR_CONST } else { VAR_LET }
+        let n: u32 = p.var_decl(kind)?
+        p.semicolon()?
+        let names: Vec<u32> = []
+        bound_names(p.ast, n, mut names)
+        for w in names { p.ast.exports.push(ExportEntry { exported: w, target: w, spec: 0, kind: .Local, pos }) }
+        return n
+    }
+    if p.is_word(W_FUNCTION) {
+        let n: u32 = p.function_decl(false)?
+        let name: u32 = p.ast.at(n).a
+        p.ast.exports.push(ExportEntry { exported: name, target: name, spec: 0, kind: .Local, pos })
+        return n
+    }
+    if p.is_word(W_ASYNC) {
+        let next: Token = p.peek()?
+        if next.kind == Tk.Ident && next.text == W_FUNCTION && !next.nl && !next.escaped {
+            p.advance()?
+            let n: u32 = p.function_decl(true)?
+            let name: u32 = p.ast.at(n).a
+            p.ast.exports.push(ExportEntry { exported: name, target: name, spec: 0, kind: .Local, pos })
+            return n
+        }
+    }
+    if p.is_word(W_CLASS) {
+        let c: u32 = p.class(true)?
+        let cn: Node = p.ast.at(c)
+        let name: u32 = p.ast.extra[(cn.a + cn.b).to_u64()]
+        p.ast.exports.push(ExportEntry { exported: name, target: name, spec: 0, kind: .Local, pos })
+        return p.node(.ClassDecl, c, 0, 0, pos)
+    }
+    p.unexpected<u32>()?
+}
+
+priv fn Parser.export_default_func(mut p: Parser, is_async: bool, pos: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let is_gen: bool = p.eat('*')?
+    let has_name: bool = !p.is('(')
+    let local: u32 = if has_name { p.binding_name()? } else { W_DEFAULT_STAR }
+    let fname: u32 = if has_name { local } else { 0 }
+    let f: u32 = p.function_rest(fname, .Normal, is_async, is_gen, pos)?
+    p.ast.exports.push(ExportEntry { exported: W_DEFAULT, target: local, spec: 0, kind: .Local, pos })
+    p.node(.FuncDecl, local, f, 0, pos)
 }
 
 priv fn Parser.error<T>(p: Parser, message: str) -> T fails { SyntaxError } {
@@ -484,10 +737,10 @@ priv fn Parser.statement_inner(mut p: Parser, decl: bool) -> u32 fails { SyntaxE
             if p.tag(body) == Tag.FuncDecl { return p.unexpected<u32>()? }
             p.node(.With, target, body, 0, pos)
         },
-        W_IMPORT_WORD | W_EXPORT_WORD => {
+        W_IMPORT | W_EXPORT => {
             let next: Token = p.peek()?
-            if p.tok.text == W_IMPORT_WORD && next.kind == Tk.Punct && (next.punct == '(' || next.punct == '.') { return p.expression_statement()? }
-            p.error<u32>("Static import and export are not supported")?
+            if p.tok.text == W_IMPORT && next.kind == Tk.Punct && (next.punct == '(' || next.punct == '.') { return p.expression_statement()? }
+            p.error<u32>("'import' and 'export' may only appear at the top level of a module")?
         },
         _ => {
             if p.bindable(p.tok.text) {
@@ -508,9 +761,6 @@ priv fn Parser.statement_inner(mut p: Parser, decl: bool) -> u32 fails { SyntaxE
         },
     }
 }
-
-const W_IMPORT_WORD: u32 = 18
-const W_EXPORT_WORD: u32 = 12
 
 priv fn Parser.expression_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     let pos: u32 = p.tok.start
@@ -560,6 +810,7 @@ priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     let pos: u32 = p.tok.start
     p.advance()?
     let is_await: bool = p.in_async && p.eat_word(W_AWAIT)?
+    if is_await && p.in_module && !p.in_func { p.has_top_await = true }
     p.expect('(')?
     let init: u32 = 0
     let saved_in: bool = p.allow_in
@@ -1256,6 +1507,7 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
         op = match p.tok.text { W_TYPEOF => OP_TYPEOF, W_VOID => OP_VOID, W_DELETE => OP_DELETE, _ => 0 }
         if p.in_async && p.tok.text == W_AWAIT {
             if p.in_params { return p.error<u32>("Illegal await-expression in formal parameters of async function")? }
+            if p.in_module && !p.in_func { p.has_top_await = true }
             p.last_suspend = pos + 1
             p.advance()?
             p.enter()?
@@ -1321,6 +1573,9 @@ priv fn Parser.new_expression(mut p: Parser) -> u32 fails { SyntaxError } {
     p.enter()?
     let callee: u32 = if p.is_word(W_NEW) { p.new_expression()? } else { p.primary()? }
     p.depth -= 1
+    if p.tag(callee) == Tag.Import && p.ast.nodes[callee.to_u64()].flag & PAREN == 0 {
+        return p.error<u32>("Cannot use new with import()")?
+    }
     loop {
         if p.is('.') || p.is('[') { callee = p.access(callee, pos)? } else { break }
     }
@@ -1578,10 +1833,11 @@ priv fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             return p.function_expr(true, pos)?
         }
     }
-    if w == W_IMPORT_WORD {
+    if w == W_IMPORT {
         p.advance()?
         if p.eat('.')? {
-            if p.tok.kind != Tk.Ident || std.text.from_utf8_lossy(p.lx.strs[p.tok.text.to_u64()]) != "meta" { return p.unexpected<u32>()? }
+            if !p.is_word(W_META) { return p.unexpected<u32>()? }
+            if !p.in_module { return p.error<u32>("Cannot use 'import.meta' outside a module")? }
             p.advance()?
             return p.node(.ImportMeta, 0, 0, 0, pos)
         }

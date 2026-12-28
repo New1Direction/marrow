@@ -30,8 +30,12 @@ priv struct Flight {
     /// 0 the request itself, 1 its CORS preflight.
     stage: u8
     hops: u32
-    /// The script element this loads, or `NIL` for `fetch`.
+    /// The script element this loads, or `NIL` for `fetch` or ES module graph fetches.
     script: u32
+    /// The ES module record id this loads, or `marrow.js.NONE`.
+    mod_id: u32
+    /// Whether transitive dependencies inherit `credentials: include`.
+    mod_creds: bool
     /// Some hop left the page's origin.
     crossed: bool
 }
@@ -50,6 +54,8 @@ pub struct Tab {
     pub awake: bool
     priv hooks: marrow.js.Val
     priv flights: Vec<Flight>
+    /// Dynamically-inserted `<script type="module">` waiting for their module graph to finish fetching.
+    priv pending_mod_scripts: Vec<(u32, u32)>
     priv refs: Map<u32, u32>
     priv by_ref: Vec<u32>
     pub limits: Limits
@@ -74,6 +80,7 @@ pub struct AsyncRun {
     priv now_scripts: Vec<u32>
     priv later_scripts: Vec<u32>
     priv bodies: Map<u32, str>
+    priv mod_scripts: Map<u32, u32>
     priv script_until: i64
     priv began: i64
     priv quiet_since: i64
@@ -84,7 +91,7 @@ pub fn AsyncRun.done() -> AsyncRun {
         stage: 0, nav_hops: 0, navigated: false,
         doc_req: marrow.net.Request { method: "GET", url: "", headers: [], body: [] },
         doc_from: "", doc_nav_url: "", doc_until: 0, doc_same: true, doc_hop: 0, doc_id: 0,
-        now_scripts: [], later_scripts: [], bodies: Map.new(), script_until: 0, began: 0, quiet_since: 0,
+        now_scripts: [], later_scripts: [], bodies: Map.new(), mod_scripts: Map.new(), script_until: 0, began: 0, quiet_since: 0,
     }
 }
 
@@ -95,7 +102,7 @@ pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { mar
         who: marrow.net.Identity { proxy, accept_language: profile.accept_language.clone() }, proxy_uri: profile.proxy_uri.clone(),
         profile_id: profile.id, timezone: profile.timezone.clone(), saved_url: profile.last_url.clone(),
         awake: false, hooks: marrow.js.UNDEF,
-        flights: [], refs: Map.new(), by_ref: [], limits, status: 0, halted: false,
+        flights: [], pending_mod_scripts: [], refs: Map.new(), by_ref: [], limits, status: 0, halted: false,
     }
     t.vm.page.jar = profile.jar.clone()
     t.vm.page.local = profile.local_storage.clone()
@@ -282,6 +289,7 @@ priv fn decode_text(b: Vec<u8>, kind: str) -> str {
 pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str) needs { marrow.js.Host, marrow.net.Sys } {
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    t.pending_mod_scripts.clear()
     t.refs = Map.new()
     t.by_ref.clear()
     t.status = status
@@ -400,19 +408,14 @@ priv fn is_script_type(kind: str) -> bool {
     k.is_empty() || k == "text/javascript" || k == "application/javascript" || k == "application/x-javascript" || k == "text/ecmascript" || k == "application/ecmascript"
 }
 
-/// Fetches external scripts together, then runs everything in document order, deferred ones last.
+/// Fetches external scripts and module dependency graphs in parallel, then runs everything in
+/// document order, deferred and module scripts last.
 priv fn Tab.run_scripts(mut t: Tab, list: Vec<u32>) needs { marrow.js.Host, marrow.net.Sys } {
     let now: Vec<u32> = []
     let later: Vec<u32> = []
     let bodies: Map<u32, str> = Map.new()
-    for id in list {
-        let kind: str = t.vm.page.dom.attr(id, "type") ?? ""
-        let module: bool = kind == "module"
-        if !module && !is_script_type(kind) { continue }
-        let src: str = t.vm.page.dom.attr(id, "src") ?? ""
-        if !src.is_empty() { t.request_script(id, src) }
-        if module || (!src.is_empty() && (t.vm.page.dom.has_attr(id, "defer") || t.vm.page.dom.has_attr(id, "async"))) { later.push(id) } else { now.push(id) }
-    }
+    let mod_scripts: Map<u32, u32> = Map.new()
+    t.prepare_scripts(list, mut now, mut later, mut mod_scripts)
     let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
     while t.script_flights() > 0 && marrow.net.Sys.now_ms() < until {
         t.client.pump(250, -1)
@@ -420,16 +423,183 @@ priv fn Tab.run_scripts(mut t: Tab, list: Vec<u32>) needs { marrow.js.Host, marr
     }
     now.append_copy(later)
     for id in now {
-        t.run_script(id, bodies)
+        if mod_scripts.lookup(id) is .Some(mod_id) {
+            t.run_module_script(id, mod_id)
+        } else {
+            t.run_script(id, bodies)
+        }
         if t.vm.page.nav.is_some() { return }
     }
     let s: marrow.js.Val = t.vm.h.str("interactive")
     let _ = t.hook("ready", [s])
 }
 
+priv fn Tab.prepare_scripts(mut t: Tab, list: Vec<u32>, mut now: Vec<u32>, mut later: Vec<u32>, mut mod_scripts: Map<u32, u32>) needs { marrow.net.Sys } {
+    // Pass 1: parse inline import maps before resolving any module scripts.
+    for id in list {
+        let kind: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "type") ?? "").trim().clone()
+        if kind != "importmap" { continue }
+        if !(t.vm.page.dom.attr(id, "src") ?? "").is_empty() { continue }
+        let text: str = t.vm.page.dom.text_of(id)
+        if t.vm.import_map.parse_and_merge(text, t.base_url()) is .Err(msg) { t.vm.log.push(msg) }
+    }
+    // Pass 2: schedule classic scripts (honouring `nomodule`) and ES module graphs in parallel.
+    for id in list {
+        let kind: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "type") ?? "").trim().clone()
+        if kind == "importmap" { continue }
+        if kind == "module" {
+            let mod_id: u32 = t.start_module_element(id)
+            mod_scripts.insert(id, mod_id)
+            later.push(id)
+            continue
+        }
+        if !is_script_type(kind) || t.vm.page.dom.has_attr(id, "nomodule") { continue }
+        let src: str = t.vm.page.dom.attr(id, "src") ?? ""
+        if !src.is_empty() { t.request_script(id, src) }
+        if !src.is_empty() && (t.vm.page.dom.has_attr(id, "defer") || t.vm.page.dom.has_attr(id, "async")) { later.push(id) } else { now.push(id) }
+    }
+}
+
+priv fn Tab.start_module_element(mut t: Tab, id: u32) -> u32 needs { marrow.net.Sys } {
+    let co: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "crossorigin") ?? "").trim().clone()
+    let use_creds: bool = co == "use-credentials"
+    let src: str = t.vm.page.dom.attr(id, "src") ?? ""
+    if !src.is_empty() {
+        let base: str = t.base_url()
+        if (try std.url.resolve(base, src)).ok() is .Some(u) {
+            return t.fetch_module_url(u.text, use_creds)
+        }
+        let mod_id: u32 = t.vm.alloc_inline_module(base, "")
+        t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Invalid module URL: $src")
+        return mod_id
+    }
+    let source: str = t.vm.page.dom.text_of(id)
+    let mod_id: u32 = t.vm.alloc_inline_module(t.base_url(), source)
+    t.fetch_module_deps(mod_id, use_creds)
+    mod_id
+}
+
+/// Fetches a module URL (or hits the document's module map cache) using CORS mode.
+priv fn Tab.fetch_module_url(mut t: Tab, url: str, use_creds: bool) -> u32 needs { marrow.net.Sys } {
+    if t.vm.mod_by_url.lookup(url) is .Some(existing) { return existing }
+    let over: bool = t.vm.modules.len() >= marrow.js.MAX_MODULES
+    let mod_id: u32 = t.vm.alloc_fetching_module(url.clone())
+    if over {
+        t.vm.fail_module_load(mod_id, marrow.js.E_RANGE, "Module graph limit exceeded")
+        return mod_id
+    }
+    if url.starts_with("data:") {
+        if marrow.js.decode_data_module(url) is .Some(src) {
+            t.vm.finish_module_source(mod_id, url, src)
+            t.fetch_module_deps(mod_id, use_creds)
+        } else {
+            t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to load data: module URL")
+        }
+        return mod_id
+    }
+    let same: bool = origin_of(url) == t.vm.page.origin()
+    let creds: bool = same || use_creds
+    t.launch_ex(Call { id: 0, method: "GET", url: url.clone(), headers: [], body: [], credentials: creds, mode: if same { 0 } else { 1 }, preflight: "" }, NIL, mod_id, use_creds)
+    mod_id
+}
+
+/// Fans out all static dependencies of a newly parsed module concurrently over `t.client`.
+priv fn Tab.fetch_module_deps(mut t: Tab, mod_id: u32, use_creds: bool) needs { marrow.net.Sys } {
+    if t.vm.modules[mod_id.to_u64()].state != marrow.js.MOD_PARSED { return }
+    let base: str = t.vm.modules[mod_id.to_u64()].url.clone()
+    let reqs: Vec<str> = t.vm.modules[mod_id.to_u64()].requests.clone()
+    for i in 0..reqs.len() {
+        match marrow.js.resolve_module_specifier(reqs[i], base, t.vm.import_map) {
+            .Ok(dep_url) => {
+                let dep_id: u32 = t.fetch_module_url(dep_url, use_creds)
+                t.vm.modules[mod_id.to_u64()].deps[i] = dep_id
+            },
+            .Err(msg) => {
+                t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                return
+            },
+        }
+    }
+}
+
+priv fn Tab.run_module_script(mut t: Tab, id: u32, mod_id: u32) needs { marrow.js.Host } {
+    if t.halted { return }
+    let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
+    let ready: u8 = t.vm.module_graph_ready(mod_id)
+    if ready != 1 {
+        let (_k, msg) = if ready == 2 { t.vm.module_graph_error(mod_id) } else { (marrow.js.E_TYPE, "Module fetch timed out") }
+        t.vm.log.push("Uncaught $msg")
+        if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE]) }
+        return
+    }
+    t.vm.fuel = t.limits.fuel
+    let ok: bool = true
+    try {
+        t.vm.link_module(mod_id)?
+        let res: marrow.js.Val = t.vm.evaluate_module(mod_id)?
+        t.vm.roots.push(res)
+        t.microtasks()
+        let _ = try t.vm.roots.pop()
+    } catch {
+        e => {
+            t.failed(e)
+            ok = false
+        }
+    }
+    if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.Val.of_bool(ok)]) }
+}
+
+/// Launches pending dynamic `import()` fetches and settles any ready dynamic imports or inserted modules.
+priv fn Tab.pump_modules(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() { return }
+    for i in 0..t.vm.pending_imports.len() {
+        if t.vm.pending_imports[i].started { continue }
+        t.vm.pending_imports[i].started = true
+        let cur_id: u32 = t.vm.pending_imports[i].mod_id
+        if cur_id == marrow.js.NONE {
+            let url: str = t.vm.pending_imports[i].url.clone()
+            let mod_id: u32 = t.fetch_module_url(url, false)
+            t.vm.pending_imports[i].mod_id = mod_id
+        } else {
+            t.fetch_module_deps(cur_id, false)
+        }
+    }
+    if !t.vm.pending_imports.is_empty() {
+        let keep: Vec<marrow.js.DynImport> = []
+        let done: Vec<marrow.js.DynImport> = []
+        for imp in move std.mem.take(mut t.vm.pending_imports) {
+            if t.vm.module_graph_ready(imp.mod_id) == 0 { keep.push(move imp) } else { done.push(move imp) }
+        }
+        t.vm.pending_imports = keep
+        for imp in move done {
+            if t.halted { break }
+            t.vm.fuel = t.limits.fuel
+            t.vm.settle_dynamic_import(imp.promise, imp.mod_id) catch { e => t.failed(e) }
+            t.microtasks()
+        }
+    }
+    if !t.pending_mod_scripts.is_empty() {
+        let keep_s: Vec<(u32, u32)> = []
+        let done_s: Vec<(u32, u32)> = []
+        for pair in std.mem.take(mut t.pending_mod_scripts) {
+            if t.vm.module_graph_ready(pair.1) == 0 { keep_s.push(pair) } else { done_s.push(pair) }
+        }
+        t.pending_mod_scripts = keep_s
+        for pair in done_s {
+            t.run_module_script(pair.0, pair.1)
+            if t.vm.page.nav.is_some() || t.halted { break }
+        }
+    }
+}
+
+priv fn Tab.has_unstarted_imports(t: Tab) -> bool {
+    for imp in t.vm.pending_imports { if !imp.started { return true } }
+    false
+}
+
 priv fn Tab.script_flights(t: Tab) -> u64 {
     let n: u64 = 0
-    for f in t.flights { if f.script != NIL { n += 1 } }
+    for f in t.flights { if f.script != NIL || f.mod_id != marrow.js.NONE { n += 1 } }
     n
 }
 
@@ -445,11 +615,6 @@ priv fn Tab.run_script(mut t: Tab, id: u32, bodies: Map<u32, str>) needs { marro
         source = b
         if (try std.url.resolve(url, t.vm.page.dom.attr(id, "src") ?? "")).ok() is .Some(u) { url = u.text.clone() }
     } else { source = t.vm.page.dom.text_of(id) }
-    if t.vm.page.dom.attr(id, "type") == .Some("module") {
-        // A bundled module without imports is a strict script with its own scope. One that does
-        // import fails to parse here, which the log reports.
-        source = "(async function () { 'use strict'; $source\n})()"
-    }
     let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
     t.evaluate(source, url)
     let _ = t.hook("current", [marrow.js.Val.int(-1)])
@@ -493,21 +658,25 @@ priv fn Tab.refresh_tag(mut t: Tab) {
 
 /// Sends a page's request, or its preflight, under the same-origin policy.
 priv fn Tab.launch(mut t: Tab, call: Call, script: u32) needs { marrow.net.Sys } {
+    t.launch_ex(call, script, marrow.js.NONE, false)
+}
+
+priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_creds: bool) needs { marrow.net.Sys } {
     let own: str = t.vm.page.origin()
     let cross: bool = origin_of(call.url) != own
     // An https page may not pull content over http.
     let mixed: bool = t.vm.page.url.starts_with("https:") && !call.url.starts_with("https:")
-    if mixed || (cross && call.mode == 3) { return t.reject(call, script) }
+    if mixed || (cross && call.mode == 3) { return t.reject_ex(call, script, mod_id) }
     let req: marrow.net.Request = marrow.net.Request { method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: call.body.clone() }
     let stage: u8 = if call.preflight.is_empty() { 0 } else { 1 }
     if stage == 1 {
         req = marrow.net.Request { method: "OPTIONS", url: call.url.clone(), headers: [("Access-Control-Request-Method", call.method.clone())], body: [] }
         if call.preflight != "*" { req.headers.push(("Access-Control-Request-Headers", call.preflight.clone())) }
     }
-    t.dispatch(call, req, stage, 0, script, cross)
+    t.dispatch_ex(call, req, stage, 0, script, mod_id, mod_creds, cross)
 }
 
-priv fn Tab.dispatch(mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, crossed: bool) needs { marrow.net.Sys } {
+priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, mod_id: u32, mod_creds: bool, crossed: bool) needs { marrow.net.Sys } {
     let own: str = t.vm.page.origin()
     let kept: Vec<(str, str)> = []
     for h in req.headers { if h.0 != "Origin" && h.0 != "Referer" { kept.push((h.0.clone(), h.1.clone())) } }
@@ -517,12 +686,18 @@ priv fn Tab.dispatch(mut t: Tab, call: Call, move req: marrow.net.Request, stage
     if !secure_down { req.headers.push(("Referer", if crossed { "$own/" } else { t.vm.page.url[0..(t.vm.page.url.find("#") ?? t.vm.page.url.len())].clone() })) }
     let site: marrow.vault.Site = if site_between(t.vm.page.url, req.url) { .Same } else { .CrossResource }
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.unix_ms() / 1000, site, call.credentials && stage == 0)
-    let id: u64 = t.client.send(req.clone(), t.who.proxy, t.limits.load_ms) catch { _ => return t.reject(call, script) }
-    t.flights.push(Flight { id, call: call.clone(), req, stage, hops, script, crossed })
+    let id: u64 = t.client.send(req.clone(), t.who.proxy, t.limits.load_ms) catch { _ => return t.reject_ex(call, script, mod_id) }
+    t.flights.push(Flight { id, call: call.clone(), req, stage, hops, script, mod_id, mod_creds, crossed })
 }
 
 /// Queues a failure for delivery from the event loop, never synchronously.
-priv fn Tab.reject(mut t: Tab, call: Call, script: u32) { if script == NIL { t.vm.page.aborted.push(FAILED | call.id) } }
+priv fn Tab.reject_ex(mut t: Tab, call: Call, script: u32, mod_id: u32) {
+    if mod_id != marrow.js.NONE {
+        t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to fetch module: ${call.url}")
+    } else if script == NIL {
+        t.vm.page.aborted.push(FAILED | call.id)
+    }
+}
 
 const FAILED: u64 = 1 << 62
 
@@ -547,7 +722,8 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         let f: Flight = t.flights.remove(i) catch { _ => continue }
         let r: marrow.net.Response = t.client.take(id) catch { e => {
             t.vm.log.push("Request to ${f.req.url} failed: $e")
-            if f.script == NIL { t.fail_fetch(f.call.id) }
+            if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module ${f.req.url}: $e") }
+                else if f.script == NIL { t.fail_fetch(f.call.id) }
             continue
         } }
         let own: str = t.vm.page.origin()
@@ -559,11 +735,12 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             if f.call.preflight != "*" { for h in f.call.preflight.split(",") { if !listed(names, h) && !(names.contains("*") && !f.call.credentials) { ok = false } } }
             if !ok {
                 t.vm.log.push("CORS preflight refused for ${f.call.url}")
-                t.fail_fetch(f.call.id)
+                if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "CORS preflight refused for ${f.call.url}") }
+                    else { t.fail_fetch(f.call.id) }
                 continue
             }
             let req: marrow.net.Request = marrow.net.Request { method: f.call.method.clone(), url: f.call.url.clone(), headers: f.call.headers.clone(), body: f.call.body.clone() }
-            t.dispatch(f.call, req, 0, 0, f.script, true)
+            t.dispatch_ex(f.call, req, 0, 0, f.script, f.mod_id, f.mod_creds, true)
             continue
         }
         if f.call.credentials { if marrow.net.absorb(mut t.vm.page.jar, r, marrow.net.Sys.unix_ms() / 1000) { t.vm.page.dirty = true } }
@@ -571,16 +748,38 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         if marrow.net.redirect(r, f.req) is .Some(next) {
             let away: bool = f.crossed || origin_of(next.url) != own
             if f.hops >= 20 || !readable || (away && f.call.mode == 3) || (t.vm.page.url.starts_with("https:") && !next.url.starts_with("https:")) {
-                if f.script == NIL { t.fail_fetch(f.call.id) }
+                if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to follow module redirect: ${f.call.url}") }
+                    else if f.script == NIL { t.fail_fetch(f.call.id) }
                 continue
             }
             let call: Call = f.call.clone()
             // A same-origin request that wanders off becomes a CORS request.
             if away && call.mode == 0 { call.mode = 1 }
-            t.dispatch(call, next.clone(), 0, f.hops + 1, f.script, away)
+            if f.mod_id != marrow.js.NONE && away && !f.mod_creds { call.credentials = false }
+            t.dispatch_ex(call, next.clone(), 0, f.hops + 1, f.script, f.mod_id, f.mod_creds, away)
             continue
         }
         marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+        if f.mod_id != marrow.js.NONE {
+            if !readable {
+                t.vm.log.push("Blocked by CORS: ${f.call.url}")
+                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module due to CORS: ${f.call.url}")
+                continue
+            }
+            if r.status < 200 || r.status >= 300 {
+                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to fetch module: HTTP ${r.status} for ${f.call.url}")
+                continue
+            }
+            let ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+            if !marrow.js.is_js_mime(ct) {
+                t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to load module script: Expected JavaScript MIME type, got '$ct' for ${f.call.url}")
+                continue
+            }
+            let mod_text: str = decode_text(r.body, marrow.vault.ascii_lower(ct))
+            t.vm.finish_module_source(f.mod_id, r.url.clone(), mod_text)
+            t.fetch_module_deps(f.mod_id, f.mod_creds)
+            continue
+        }
         let text: str = std.text.from_utf8_lossy(r.body)
         if f.script != NIL {
             if r.status >= 200 && r.status < 300 { bodies.insert(f.script, text) }
@@ -633,10 +832,11 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
             }
         }
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
+        t.pump_modules()
         let now: i64 = marrow.net.Sys.now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
-            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() { return }
+            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() { return }
             continue
         }
         if t.flights.len() > 0 { quiet_since = now }
@@ -644,13 +844,15 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         let next: i64 = std.i64.MAX
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         // Nothing in flight, and any timer is far off (or we have waited long enough): done.
-        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() { continue }
         t.client.pump(std.num.clamp(next, 1, 250), -1)
         t.land(mut bodies)
         for k in bodies.keys_view().to_vec() {
             t.run_script(k, bodies)
             let _ = bodies.remove(k)
         }
+        t.pump_modules()
     }
 }
 
@@ -669,8 +871,20 @@ priv fn Tab.due_timer(mut t: Tab, now: i64) -> Option<u64> {
 
 /// A script element added by script: inline ones run now, external ones once loaded.
 priv fn Tab.inserted(mut t: Tab, id: u32) needs { marrow.js.Host, marrow.net.Sys } {
-    let kind: str = t.vm.page.dom.attr(id, "type") ?? ""
-    if kind != "module" && !is_script_type(kind) { return }
+    let kind: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "type") ?? "").trim().clone()
+    if kind == "importmap" {
+        if (t.vm.page.dom.attr(id, "src") ?? "").is_empty() {
+            let text: str = t.vm.page.dom.text_of(id)
+            if t.vm.import_map.parse_and_merge(text, t.base_url()) is .Err(msg) { t.vm.log.push(msg) }
+        }
+        return
+    }
+    if kind == "module" {
+        let mod_id: u32 = t.start_module_element(id)
+        if t.vm.module_graph_ready(mod_id) == 0 { t.pending_mod_scripts.push((id, mod_id)) } else { t.run_module_script(id, mod_id) }
+        return
+    }
+    if !is_script_type(kind) || t.vm.page.dom.has_attr(id, "nomodule") { return }
     let src: str = t.vm.page.dom.attr(id, "src") ?? ""
     if src.is_empty() { t.run_script(id, Map.new()) } else { t.request_script(id, src) }
 }
@@ -879,6 +1093,7 @@ pub fn Tab.finish_eval(mut t: Tab, keep: u64, v0: marrow.js.Val, navigated: bool
 priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, source: str, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } {
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    t.pending_mod_scripts.clear()
     t.refs = Map.new()
     t.by_ref.clear()
     t.status = status
@@ -916,14 +1131,8 @@ priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, sourc
     r.now_scripts.clear()
     r.later_scripts.clear()
     r.bodies = Map.new()
-    for id in list {
-        let kind: str = t.vm.page.dom.attr(id, "type") ?? ""
-        let module: bool = kind == "module"
-        if !module && !is_script_type(kind) { continue }
-        let src: str = t.vm.page.dom.attr(id, "src") ?? ""
-        if !src.is_empty() { t.request_script(id, src) }
-        if module || (!src.is_empty() && (t.vm.page.dom.has_attr(id, "defer") || t.vm.page.dom.has_attr(id, "async"))) { r.later_scripts.push(id) } else { r.now_scripts.push(id) }
-    }
+    r.mod_scripts = Map.new()
+    t.prepare_scripts(list, mut r.now_scripts, mut r.later_scripts, mut r.mod_scripts)
     r.script_until = marrow.net.Sys.now_ms() + t.limits.load_ms
     r.stage = 2
 }
@@ -984,10 +1193,15 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             r.now_scripts.append_copy(r.later_scripts)
             r.later_scripts.clear()
             for id in std.mem.take(mut r.now_scripts) {
-                t.run_script(id, r.bodies)
+                if r.mod_scripts.lookup(id) is .Some(mod_id) {
+                    t.run_module_script(id, mod_id)
+                } else {
+                    t.run_script(id, r.bodies)
+                }
                 if t.vm.page.nav.is_some() { break }
             }
             r.bodies = Map.new()
+            r.mod_scripts = Map.new()
             if t.vm.page.nav.is_some() {
                 r.stage = 0
                 continue
@@ -1025,10 +1239,11 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             }
         }
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
+        t.pump_modules()
         let now: i64 = marrow.net.Sys.now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
-            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() {
+            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() {
                 r.stage = 0
                 continue
             }
@@ -1041,11 +1256,11 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         let next: i64 = std.i64.MAX
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
-        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
+        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
             r.stage = 0
             continue
         }
-        if t.client.ready().len() > 0 { continue }
+        if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.client.ready().len() > 0 { continue }
         return .Some(std.num.clamp(next, 1, 250))
     }
 }

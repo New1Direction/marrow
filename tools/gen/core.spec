@@ -12,6 +12,11 @@ priv const N_CAPABILITY: u32 = 8
 priv const N_SYNC_NEXT: u32 = 9
 priv const N_SYNC_UNWRAP: u32 = 10
 pub const N_ITER_NEXT: u32 = 11
+pub const N_MOD_FULFILLED: u32 = 12
+pub const N_MOD_REJECTED: u32 = 13
+pub const N_MOD_DYN_OK: u32 = 14
+pub const N_MOD_DYN_ERR: u32 = 15
+pub const N_IMPORT_META_RESOLVE: u32 = 16
 
 /// A property descriptor under construction. Absent parts are `EMPTY`.
 priv struct Desc {
@@ -120,12 +125,14 @@ pub fn Vm.from_prop(mut vm: Vm, p: Prop) -> Val {
 
 pub fn Vm.own_desc(mut vm: Vm, id: u32, k: Key) -> Val needs { Host } fails { Throw } {
     if vm.h.objs[id.to_u64()].cls == Cls.Proxy { return vm.proxy_descriptor(id, k)? }
+    if vm.h.objs[id.to_u64()].cls == Cls.ModuleNs { return vm.module_ns_own_desc(id, k)? }
     let p: Prop = vm.own(id, k)
     vm.from_prop(p)
 }
 
 pub fn Vm.define_from(mut vm: Vm, id: u32, k: Key, d: Val) -> bool needs { Host } fails { Throw } {
     if vm.h.objs[id.to_u64()].cls == Cls.Proxy { return vm.proxy_define_desc(id, k, d)? }
+    if vm.h.objs[id.to_u64()].cls == Cls.ModuleNs { return vm.module_ns_define(id, k, d)? }
     let parsed: Desc = vm.to_desc(d)?
     vm.apply_desc(id, k, parsed)?
 }
@@ -143,6 +150,13 @@ pub fn Vm.define_all(mut vm: Vm, id: u32, from: Val) needs { Host } fails { Thro
 /// `level`: 1 prevent extensions, 2 seal, 3 freeze.
 pub fn Vm.lock(mut vm: Vm, id: u32, level: u8) needs { Host } fails { Throw } {
     let at: u64 = id.to_u64()
+    if vm.h.objs[at].cls == Cls.ModuleNs {
+        if level >= 2 { vm.module_ns_check_all_tdz(id)? }
+        if level == 3 && !vm.h.mod_ns.items[vm.h.objs[at].data.to_u64()].keys.is_empty() {
+            fail vm.type_error("Cannot freeze module namespace object with exports")
+        }
+        return
+    }
     if vm.h.objs[at].cls == Cls.Proxy {
         if !vm.prevent(id)? { fail vm.type_error("'preventExtensions' on proxy: trap returned falsish") }
         for k in vm.own_keys(id)? {
@@ -170,6 +184,11 @@ pub fn Vm.lock(mut vm: Vm, id: u32, level: u8) needs { Host } fails { Throw } {
 
 pub fn Vm.is_locked(mut vm: Vm, id: u32, frozen: bool) -> bool needs { Host } fails { Throw } {
     let at: u64 = id.to_u64()
+    if vm.h.objs[at].cls == Cls.ModuleNs {
+        vm.module_ns_check_all_tdz(id)?
+        if !frozen { return true }
+        return vm.h.mod_ns.items[vm.h.objs[at].data.to_u64()].keys.is_empty()
+    }
     if vm.h.objs[at].flags & O_FROZEN_EXT == 0 { return false }
     for k in vm.own_keys(id)? {
         let p: Prop = vm.own(id, k)
@@ -396,6 +415,34 @@ pub fn Vm.internal_native(mut vm: Vm, id: u32, this_val: Val, args: Args) -> Val
             let (x, done) = vm.step_native(this_val.id())?
             vm.roots.push(x)
             vm.iter_result(x, done)
+        },
+        N_MOD_FULFILLED => {
+            let mod_id: u32 = vm.captured(args, 0).f().to_u32()
+            vm.on_module_fulfilled(mod_id)?
+            UNDEF
+        },
+        N_MOD_REJECTED => {
+            let mod_id: u32 = vm.captured(args, 0).f().to_u32()
+            vm.on_module_rejected(mod_id, v)
+            UNDEF
+        },
+        N_MOD_DYN_OK => {
+            let p: Val = vm.captured(args, 0)
+            let mod_id: u32 = vm.captured(args, 1).f().to_u32()
+            let ns: Val = vm.get_module_namespace(mod_id)
+            vm.roots.push(ns)
+            vm.resolve(p, ns)?
+            let _ = try vm.roots.pop()
+            UNDEF
+        },
+        N_MOD_DYN_ERR => {
+            let p: Val = vm.captured(args, 0)
+            vm.reject(p, v)
+            UNDEF
+        },
+        N_IMPORT_META_RESOLVE => {
+            let mod_id: u32 = vm.captured(args, 0).f().to_u32()
+            vm.import_meta_resolve(mod_id, v)?
         },
         _ => fail vm.abort("unknown builtin"),
     }

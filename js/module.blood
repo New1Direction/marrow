@@ -1,0 +1,1443 @@
+/// ES Modules: import maps, specifier resolution, module record graph, live-binding linker,
+/// sync and top-level-await evaluation, `import.meta`, dynamic `import()`, and namespace objects.
+namespace marrow.js
+
+pub const MOD_FETCHING: u8 = 0
+pub const MOD_PARSED: u8 = 1
+pub const MOD_LINKING: u8 = 2
+pub const MOD_LINKED: u8 = 3
+pub const MOD_EVALUATING: u8 = 4
+pub const MOD_EVALUATING_ASYNC: u8 = 5
+pub const MOD_EVALUATED: u8 = 6
+pub const MOD_FAILED: u8 = 7
+
+pub const MAX_MODULES: u64 = 2000
+pub const MAX_PENDING_IMPORTS: u64 = 500
+const MAX_IMPORT_MAP_RULES: u64 = 1024
+const MAX_IMPORT_MAP_SCOPES: u64 = 256
+const MAX_DATA_URL_BYTES: u64 = 2_000_000
+const MAX_RESOLVE_DEPTH: u64 = 256
+
+// ---- Import Map & Specifier Resolution ----
+
+pub struct ImportRule {
+    pub key: str
+    pub value: str
+}
+
+pub struct ImportScope {
+    pub prefix: str
+    pub rules: Vec<ImportRule>
+}
+
+pub struct ImportMap {
+    pub imports: Vec<ImportRule>
+    pub scopes: Vec<ImportScope>
+}
+
+pub fn ImportMap.empty() -> ImportMap { ImportMap { imports: [], scopes: [] } }
+
+pub fn ImportMap.is_empty(m: ImportMap) -> bool { m.imports.is_empty() && m.scopes.is_empty() }
+
+priv fn has_url_scheme(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    let c0: u8 = b[0] | 0x20
+    if c0 < 'a' || c0 > 'z' { return false }
+    for i in 1..b.len() {
+        let c: u8 = b[i]
+        if c == ':' { return true }
+        let lo: u8 = c | 0x20
+        if !((lo >= 'a' && lo <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') { return false }
+    }
+    false
+}
+
+priv fn try_resolve_url_like(spec: str, base_url: str) -> Option<str> {
+    if spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../") {
+        if base_url.contains("://") {
+            return (try std.url.resolve(base_url, spec)).ok().map { move u => u.text }
+        }
+        // Standalone test referrers without a scheme (e.g. "main.js" or "/dir/main.js").
+        let synthetic_base: str = if base_url.starts_with("/") { "https://marrow.local$base_url" } else { "https://marrow.local/$base_url" }
+        let .Some(u) = (try std.url.resolve(synthetic_base, spec)).ok() else { return .None }
+        let prefix: str = "https://marrow.local"
+        if u.text.starts_with(prefix) {
+            let rest: str = u.text[prefix.len()..].clone()
+            if !base_url.starts_with("/") && rest.starts_with("/") { return .Some(rest[1..].clone()) }
+            return .Some(rest)
+        }
+        return .Some(u.text)
+    }
+    if has_url_scheme(spec) {
+        if spec.starts_with("data:") { return .Some(spec.clone()) }
+        return (try std.url.parse(spec)).ok().map { move u => u.text }
+    }
+    .None
+}
+
+priv fn sort_rules_desc(mut rules: Vec<ImportRule>) {
+    for i in 1..std.num.max(rules.len(), 1) {
+        let k: u64 = i
+        while k > 0 && rules[k - 1].key < rules[k].key {
+            let a: ImportRule = ImportRule { key: rules[k - 1].key.clone(), value: rules[k - 1].value.clone() }
+            let b: ImportRule = ImportRule { key: rules[k].key.clone(), value: rules[k].value.clone() }
+            rules[k - 1] = b
+            rules[k] = a
+            k -= 1
+        }
+    }
+}
+
+priv fn sort_scopes_desc(mut scopes: Vec<ImportScope>) {
+    for i in 1..std.num.max(scopes.len(), 1) {
+        let k: u64 = i
+        while k > 0 && scopes[k - 1].prefix < scopes[k].prefix {
+            let a: ImportScope = scopes[k - 1].clone()
+            let b: ImportScope = scopes[k].clone()
+            scopes[k - 1] = b
+            scopes[k] = a
+            k -= 1
+        }
+    }
+}
+
+priv fn normalize_import_dict(keys: [str], values: [std.json.Value], base_url: str, mut out: Vec<ImportRule>) {
+    for i in 0..keys.len() {
+        let raw_key: str = keys[i].clone()
+        if raw_key.is_empty() { continue }
+        let norm_key: str = try_resolve_url_like(raw_key, base_url) ?? raw_key
+        let addr: str = ""
+        match values[i] {
+            .Str { value } => {
+                let .Some(resolved) = try_resolve_url_like(value, base_url) else { continue }
+                if norm_key.ends_with("/") && !resolved.ends_with("/") { continue }
+                addr = resolved
+            },
+            .Null => { addr = "" },
+            _ => continue,
+        }
+        let replaced: bool = false
+        for r in mut out {
+            if r.key == norm_key {
+                r.value = addr.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced && out.len() < MAX_IMPORT_MAP_RULES { out.push(ImportRule { key: norm_key, value: addr }) }
+    }
+    sort_rules_desc(mut out)
+}
+
+/// Parses an `<script type="importmap">` JSON payload and merges it into `m`.
+pub fn ImportMap.parse_and_merge(mut m: ImportMap, text: str, base_url: str) -> Result<(), str> {
+    let val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(text), 64) catch {
+        _ => return .Err("Failed to parse import map: invalid JSON")
+    }
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "imports" {
+                    match values[i] {
+                        .Object { keys: ik, values: iv } => normalize_import_dict(ik.view_of(), iv.view_of(), base_url, mut m.imports),
+                        _ => return .Err("Import map 'imports' must be a JSON object"),
+                    }
+                } else if keys[i] == "scopes" {
+                    match values[i] {
+                        .Object { keys: sk, values: sv } => {
+                            for j in 0..sk.len() {
+                                let .Some(prefix) = try_resolve_url_like(sk[j], base_url) else { continue }
+                                match sv[j] {
+                                    .Object { keys: rk, values: rv } => {
+                                        let found: bool = false
+                                        for sc in mut m.scopes {
+                                            if sc.prefix == prefix {
+                                                normalize_import_dict(rk.view_of(), rv.view_of(), base_url, mut sc.rules)
+                                                found = true
+                                                break
+                                            }
+                                        }
+                                        if !found && m.scopes.len() < MAX_IMPORT_MAP_SCOPES {
+                                            let rules: Vec<ImportRule> = []
+                                            normalize_import_dict(rk.view_of(), rv.view_of(), base_url, mut rules)
+                                            m.scopes.push(ImportScope { prefix, rules })
+                                        }
+                                    },
+                                    _ => return .Err("Import map scope value must be a JSON object"),
+                                }
+                            }
+                            sort_scopes_desc(mut m.scopes)
+                        },
+                        _ => return .Err("Import map 'scopes' must be a JSON object"),
+                    }
+                }
+            }
+            .Ok(())
+        },
+        _ => .Err("Import map top-level value must be a JSON object"),
+    }
+}
+
+priv fn match_import_rules(rules: Vec<ImportRule>, norm: str) -> Result<Option<str>, str> {
+    for r in rules {
+        if r.key == norm {
+            if r.value.is_empty() { return .Err("Resolution of specifier '$norm' was blocked by a null entry.") }
+            return .Ok(.Some(r.value.clone()))
+        }
+        if r.key.ends_with("/") && norm.starts_with(r.key) {
+            if r.value.is_empty() { return .Err("Resolution of specifier '$norm' was blocked by a null entry.") }
+            let after: str = norm[r.key.len()..].clone()
+            let .Some(resolved) = (try std.url.resolve(r.value, after)).ok() else {
+                return .Err("Failed to resolve module specifier '$norm'")
+            }
+            if !resolved.text.starts_with(r.value) {
+                return .Err("Resolution of specifier '$norm' backtracked above its prefix.")
+            }
+            return .Ok(.Some(resolved.text))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Resolves a module specifier against `referrer` and `map` per the WHATWG HTML import map spec.
+pub fn resolve_module_specifier(spec: str, referrer: str, map: ImportMap) -> Result<str, str> {
+    let as_url: Option<str> = try_resolve_url_like(spec, referrer)
+    let norm: str = match as_url {
+        .Some(u) => u.clone(),
+        .None => spec.clone(),
+    }
+    if !map.is_empty() {
+        for sc in map.scopes {
+            if referrer == sc.prefix || (sc.prefix.ends_with("/") && referrer.starts_with(sc.prefix)) {
+                match match_import_rules(sc.rules, norm) {
+                    .Ok(.Some(hit)) => return .Ok(hit),
+                    .Err(msg) => return .Err(msg),
+                    .Ok(.None) => {},
+                }
+            }
+        }
+        match match_import_rules(map.imports, norm) {
+            .Ok(.Some(hit)) => return .Ok(hit),
+            .Err(msg) => return .Err(msg),
+            .Ok(.None) => {},
+        }
+    }
+    if as_url is .Some(u) { return .Ok(u) }
+    .Err("Failed to resolve module specifier '$spec'. Relative references must start with either '/', './', or '../'.")
+}
+
+/// Checks whether a Content-Type header (possibly with `; charset=...`) is a JavaScript MIME type.
+pub fn is_js_mime(content_type: str) -> bool {
+    let cut: u64 = content_type.find(";") ?? content_type.len()
+    let mime: str = std.text.ascii_lower_str(content_type[0..cut].trim())
+    match mime {
+        "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript"
+        | "application/ecmascript" | "text/jscript" | "text/livescript" | "text/javascript1.0"
+        | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3" | "text/javascript1.4"
+        | "text/javascript1.5" | "text/x-ecmascript" | "text/x-javascript" | "application/x-ecmascript" => true,
+        _ => false,
+    }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            if hex_value(b[i + 1]) is .Some(hi) {
+                if hex_value(b[i + 2]) is .Some(lo) {
+                    out.push((hi * 16 + lo).to_u8())
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn base64_decode_bytes(s: str) -> Option<Vec<u8>> {
+    let abc: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = []
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        if c >= 0x80 { return .None }
+        let v: u64 = abc.find(std.text.from_utf8_lossy([c])) ?? { return .None }
+        acc = ((acc << 6) | v.to_u32()) & 0xFF_FFFF
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+/// Decodes a `data:` JavaScript module URL into source text, or `.None` if invalid/non-JS MIME.
+pub fn decode_data_module(url: str) -> Option<str> {
+    if !url.starts_with("data:") || url.len() > MAX_DATA_URL_BYTES { return .None }
+    let comma: u64 = url.find(",") ?? { return .None }
+    let meta: str = url[5..comma].clone()
+    let payload: str = url[comma + 1..].clone()
+    let is_b64: bool = false
+    let mime: str = meta.clone()
+    if std.text.ascii_lower_str(meta).ends_with(";base64") {
+        is_b64 = true
+        mime = meta[0..meta.len() - 7].clone()
+    }
+    if !is_js_mime(mime) { return .None }
+    if is_b64 {
+        let clean: str = percent_decode(payload)
+        let .Some(bytes) = base64_decode_bytes(clean) else { return .None }
+        return .Some(std.text.from_utf8_lossy(bytes))
+    }
+    .Some(percent_decode(payload))
+}
+
+// ---- Module Record & Graph ----
+
+@derive(Copy)
+pub struct ModImport {
+    pub req_idx: u32
+    pub remote: u32
+    pub slot: u32
+    pub kind: ImportKind
+}
+
+@derive(Copy)
+pub struct ModExport {
+    pub exported: u32
+    pub target: u32
+    pub req_idx: u32
+    pub kind: ExportKind
+}
+
+pub struct ModuleRec {
+    pub id: u32
+    pub url: str
+    pub state: u8
+    pub has_tla: bool
+    pub async_eval: bool
+    pub async_order: u32
+    pub pending_async_deps: u32
+    pub async_parents: Vec<u32>
+    pub root_code: u32
+    pub root_fn: Val
+    pub mod_slots: u32
+    pub slot_kinds: Vec<u8>
+    pub cells: Vec<u32>
+    pub star_ns_cells: Vec<(u32, u32)>
+    pub requests: Vec<str>
+    pub deps: Vec<u32>
+    pub imports: Vec<ModImport>
+    pub exports: Vec<ModExport>
+    pub hoisted: Vec<HoistedFn>
+    pub ns_obj: Val
+    pub import_meta: Val
+    pub eval_promise: Val
+    pub has_error: bool
+    pub eval_error: Val
+    pub load_err_kind: u64
+    pub load_error: str
+    pub dfs_index: u32
+    pub dfs_ancestor: u32
+    pub cycle_root: u32
+}
+
+pub struct DynImport {
+    pub promise: Val
+    pub url: str
+    pub mod_id: u32
+    pub started: bool
+}
+
+priv fn blank_module(id: u32, url: str, state: u8) -> ModuleRec {
+    ModuleRec {
+        id, url: url.clone(), state, has_tla: false, async_eval: false, async_order: 0, pending_async_deps: 0,
+        async_parents: [], root_code: NONE, root_fn: UNDEF, mod_slots: 0, slot_kinds: [], cells: [],
+        star_ns_cells: [], requests: [], deps: [], imports: [], exports: [], hoisted: [],
+        ns_obj: UNDEF, import_meta: UNDEF, eval_promise: UNDEF, has_error: false, eval_error: UNDEF,
+        load_err_kind: E_TYPE, load_error: "", dfs_index: 0, dfs_ancestor: 0, cycle_root: NONE,
+    }
+}
+
+/// Registers an in-memory module source by URL (for standalone tests without HTTP).
+pub fn Vm.register_module_source(mut vm: Vm, url: str, source: str) {
+    vm.mod_sources.insert(url.clone(), source.clone())
+}
+
+/// Allocates a placeholder module record in `MOD_FETCHING` and registers it in `mod_by_url`.
+pub fn Vm.alloc_fetching_module(mut vm: Vm, url: str) -> u32 {
+    if vm.mod_by_url.lookup(url) is .Some(existing) { return existing }
+    let id: u32 = vm.modules.len().to_u32()
+    vm.modules.push(blank_module(id, url.clone(), MOD_FETCHING))
+    vm.mod_by_url.insert(url.clone(), id)
+    id
+}
+
+/// Marks a module as failed during fetch/MIME/CORS/parse.
+pub fn Vm.fail_module_load(mut vm: Vm, mod_id: u32, err_kind: u64, message: str) {
+    let m: u64 = mod_id.to_u64()
+    vm.modules[m].state = MOD_FAILED
+    vm.modules[m].load_err_kind = err_kind
+    vm.modules[m].load_error = message.clone()
+}
+
+/// Compiles `source` and populates an existing module record (`mod_id`), transitioning it to
+/// `MOD_PARSED` (or `MOD_FAILED` on syntax error). Updates `url` (e.g. after HTTP redirect).
+pub fn Vm.finish_module_source(mut vm: Vm, mod_id: u32, url: str, source: str) {
+    vm.modules[mod_id.to_u64()].url = url.clone()
+    let unit: Unit = compile_module_source(source) catch {
+        SyntaxError { message, pos } => {
+            let (line, col) = line_col(source, pos)
+            vm.fail_module_load(mod_id, E_SYNTAX, "$message ($url:$line:$col)")
+            return
+        }
+    }
+    vm.populate_module_unit(mod_id, url, source, move unit)
+}
+
+/// Compiles an inline `<script type="module">` (NOT cached in `mod_by_url`).
+pub fn Vm.alloc_inline_module(mut vm: Vm, url: str, source: str) -> u32 {
+    let id: u32 = vm.modules.len().to_u32()
+    vm.modules.push(blank_module(id, url.clone(), MOD_FETCHING))
+    vm.finish_module_source(id, url, source)
+    id
+}
+
+priv fn Vm.populate_module_unit(mut vm: Vm, mod_id: u32, url: str, source: str, move unit: Unit) {
+    let .Some(meta) = std.mem.replace(mut unit.module, .None) else {
+        vm.fail_module_load(mod_id, E_SYNTAX, "Not a module")
+        return
+    }
+    let strs: Vec<Vec<u8>> = unit.strs.clone()
+    let base: u32 = vm.codes.len().to_u32()
+    let root_code: u32 = vm.load_owned(move unit, url, source)
+    let script_id: u64 = vm.codes[root_code.to_u64()].script.to_u64()
+    vm.scripts[script_id].module_id = mod_id
+    let req_strs: Vec<str> = []
+    for r in meta.requests { req_strs.push(std.text.from_utf8_lossy(strs[r.to_u64()])) }
+    let imports: Vec<ModImport> = []
+    for imp in meta.imports {
+        let spec_s: str = std.text.from_utf8_lossy(strs[imp.spec.to_u64()])
+        let req_idx: u32 = (req_strs.find_index({ s => s == spec_s }) ?? 0).to_u32()
+        let remote: u32 = if imp.kind == ImportKind.Named { vm.h.atom_bytes(strs[imp.remote.to_u64()]) } else { NONE }
+        imports.push(ModImport { req_idx, remote, slot: imp.slot, kind: imp.kind })
+    }
+    let exports: Vec<ModExport> = []
+    for exp in meta.exports {
+        let exported: u32 = if exp.kind == ExportKind.Star { NONE } else { vm.h.atom_bytes(strs[exp.exported.to_u64()]) }
+        let req_idx: u32 = NONE
+        let target: u32 = exp.target
+        if exp.kind != ExportKind.Local {
+            let spec_s: str = std.text.from_utf8_lossy(strs[exp.spec.to_u64()])
+            req_idx = (req_strs.find_index({ s => s == spec_s }) ?? 0).to_u32()
+            if exp.kind == ExportKind.Indirect { target = vm.h.atom_bytes(strs[exp.target.to_u64()]) }
+        }
+        exports.push(ModExport { exported, target, req_idx, kind: exp.kind })
+    }
+    let hoisted: Vec<HoistedFn> = []
+    for hf in meta.hoisted { hoisted.push(HoistedFn { slot: hf.slot, proto: hf.proto + base }) }
+    let deps: Vec<u32> = Vec.filled(req_strs.len(), NONE)
+    let m: u64 = mod_id.to_u64()
+    vm.modules[m].state = MOD_PARSED
+    vm.modules[m].has_tla = meta.has_top_await
+    vm.modules[m].root_code = root_code
+    vm.modules[m].mod_slots = meta.mod_slots
+    vm.modules[m].slot_kinds = meta.slot_kinds
+    vm.modules[m].requests = req_strs
+    vm.modules[m].deps = deps
+    vm.modules[m].imports = imports
+    vm.modules[m].exports = exports
+    vm.modules[m].hoisted = hoisted
+}
+
+/// Checks if the entire transitive dependency graph rooted at `root_id` has finished fetching:
+/// 0 = still fetching, 1 = ready to link/evaluate, 2 = some module failed to load/parse.
+pub fn Vm.module_graph_ready(vm: Vm, root_id: u32) -> u8 {
+    let seen: Vec<u32> = []
+    let work: Vec<u32> = [root_id]
+    let failed: bool = false
+    while (try work.pop()).ok() is .Some(id) {
+        if seen.contains(id) { continue }
+        seen.push(id)
+        let st: u8 = vm.modules[id.to_u64()].state
+        if st == MOD_FETCHING { return 0 }
+        if st == MOD_FAILED { failed = true; continue }
+        for d in vm.modules[id.to_u64()].deps {
+            if d == NONE { return 2 }
+            if !seen.contains(d) { work.push(d) }
+        }
+    }
+    if failed { 2 } else { 1 }
+}
+
+/// Returns `(err_kind, message)` for the first failed module reachable from `root_id`.
+pub fn Vm.module_graph_error(vm: Vm, root_id: u32) -> (u64, str) {
+    let seen: Vec<u32> = []
+    let work: Vec<u32> = [root_id]
+    while (try work.pop()).ok() is .Some(id) {
+        if seen.contains(id) { continue }
+        seen.push(id)
+        if vm.modules[id.to_u64()].state == MOD_FAILED {
+            return (vm.modules[id.to_u64()].load_err_kind, vm.modules[id.to_u64()].load_error.clone())
+        }
+        for d in vm.modules[id.to_u64()].deps {
+            if d == NONE { return (E_TYPE, "Failed to resolve module dependency") }
+            if !seen.contains(d) { work.push(d) }
+        }
+    }
+    (E_TYPE, "Failed to load module")
+}
+
+// ---- Export Resolution & Namespace Exotic Objects ----
+
+@derive(Copy, Eq)
+priv enum ResolveResult {
+    NotFound
+    Ambiguous
+    /// Local binding at `(mod_id, slot)`, or when `ns_mod != NONE`, namespace object of `ns_mod`.
+    Found { mod_id: u32, slot: u32, ns_mod: u32 }
+}
+
+priv fn Vm.resolve_export(vm: Vm, mod_id: u32, name: u32, mut visited: Vec<(u32, u32)>) -> ResolveResult {
+    if visited.len() >= MAX_RESOLVE_DEPTH { return .NotFound }
+    for v in visited { if v.0 == mod_id && v.1 == name { return .NotFound } }
+    visited.push((mod_id, name))
+    let m: view ModuleRec = vm.modules[mod_id.to_u64()]
+    for exp in m.exports {
+        if exp.kind == ExportKind.Star || exp.exported != name { continue }
+        match exp.kind {
+            .Local => {
+                // If this local binding was itself a named import, follow through to its origin.
+                for imp in m.imports {
+                    if imp.slot == exp.target && imp.kind == ImportKind.Named {
+                        let dep: u32 = m.deps[imp.req_idx.to_u64()]
+                        return vm.resolve_export(dep, imp.remote, mut visited)
+                    }
+                }
+                return .Found { mod_id, slot: exp.target, ns_mod: NONE }
+            },
+            .Indirect => {
+                let dep: u32 = m.deps[exp.req_idx.to_u64()]
+                return vm.resolve_export(dep, exp.target, mut visited)
+            },
+            .StarAs => {
+                let dep: u32 = m.deps[exp.req_idx.to_u64()]
+                return .Found { mod_id: dep, slot: NONE, ns_mod: dep }
+            },
+            .Star => {},
+        }
+    }
+    // `export * from` never re-exports `"default"`.
+    if vm.h.strs[name.to_u64()].len == 7 && !vm.h.strs[name.to_u64()].wide
+        && std.bytes.eq(vm.h.strs[name.to_u64()].data, std.bytes.of_str("default")) {
+        return .NotFound
+    }
+    let star_res: ResolveResult = .NotFound
+    for exp in m.exports {
+        if exp.kind != ExportKind.Star { continue }
+        let dep: u32 = m.deps[exp.req_idx.to_u64()]
+        let r: ResolveResult = vm.resolve_export(dep, name, mut visited)
+        if r == ResolveResult.Ambiguous { return .Ambiguous }
+        if r != ResolveResult.NotFound {
+            if star_res == ResolveResult.NotFound {
+                star_res = r
+            } else if star_res != r {
+                return .Ambiguous
+            }
+        }
+    }
+    star_res
+}
+
+priv fn Vm.get_exported_names(vm: Vm, mod_id: u32, mut visited: Vec<u32>, mut out: Vec<u32>) {
+    if visited.len() >= MAX_RESOLVE_DEPTH || visited.contains(mod_id) { return }
+    visited.push(mod_id)
+    let m: view ModuleRec = vm.modules[mod_id.to_u64()]
+    for exp in m.exports {
+        if exp.kind != ExportKind.Star {
+            if !out.contains(exp.exported) { out.push(exp.exported) }
+        }
+    }
+    for exp in m.exports {
+        if exp.kind != ExportKind.Star { continue }
+        let dep: u32 = m.deps[exp.req_idx.to_u64()]
+        let sub: Vec<u32> = []
+        vm.get_exported_names(dep, mut visited, mut sub)
+        for name in sub {
+            if vm.h.strs[name.to_u64()].len == 7 && !vm.h.strs[name.to_u64()].wide
+                && std.bytes.eq(vm.h.strs[name.to_u64()].data, std.bytes.of_str("default")) { continue }
+            if !out.contains(name) { out.push(name) }
+        }
+    }
+}
+
+priv fn Vm.star_ns_cell(mut vm: Vm, owner_mod: u32, target_mod: u32) -> u32 {
+    for pair in vm.modules[owner_mod.to_u64()].star_ns_cells {
+        if pair.0 == target_mod { return pair.1 }
+    }
+    let ns: Val = vm.get_module_namespace(target_mod)
+    let cell: u32 = vm.h.cell(ns)
+    vm.modules[owner_mod.to_u64()].star_ns_cells.push((target_mod, cell))
+    cell
+}
+
+/// Returns (creating once on demand) the Module Namespace Exotic Object for `mod_id`.
+pub fn Vm.get_module_namespace(mut vm: Vm, mod_id: u32) -> Val {
+    let existing: Val = vm.modules[mod_id.to_u64()].ns_obj
+    if existing.is_obj() { return existing }
+    let tag_val: Val = vm.h.str("Module")
+    let data: u32 = vm.h.mod_ns.put(ModuleNsData { keys: [], cells: [], tag_val })
+    let obj: u32 = vm.h.obj(.ModuleNs, NONE)
+    vm.h.objs[obj.to_u64()].data = data
+    vm.h.objs[obj.to_u64()].flags = O_FROZEN_EXT
+    let ns: Val = Val.obj_id(obj)
+    // Cache before resolving entries so cyclic `export * as` terminates immediately.
+    vm.modules[mod_id.to_u64()].ns_obj = ns
+    let visited: Vec<u32> = []
+    let names: Vec<u32> = []
+    vm.get_exported_names(mod_id, mut visited, mut names)
+    let entries: Vec<(u32, u32)> = []
+    for name in names {
+        let rvis: Vec<(u32, u32)> = []
+        match vm.resolve_export(mod_id, name, mut rvis) {
+            .Found { mod_id: target_m, slot, ns_mod } => {
+                let cell: u32 = if ns_mod != NONE { vm.star_ns_cell(mod_id, ns_mod) } else { vm.modules[target_m.to_u64()].cells[slot.to_u64()] }
+                entries.push((name, cell))
+            },
+            _ => {},
+        }
+    }
+    // Sort exported names in ascending UTF-16 code unit order (ECMAScript 10.4.6.12).
+    for i in 1..std.num.max(entries.len(), 1) {
+        let k: u64 = i
+        while k > 0 && vm.h.str_cmp(entries[k - 1].0, entries[k].0) > 0 {
+            let tmp: (u32, u32) = entries[k - 1]
+            entries[k - 1] = entries[k]
+            entries[k] = tmp
+            k -= 1
+        }
+    }
+    let keys: Vec<u32> = Vec.with_capacity(entries.len())
+    let cells: Vec<u32> = Vec.with_capacity(entries.len())
+    for e in entries {
+        keys.push(e.0)
+        cells.push(e.1)
+    }
+    vm.h.charge(keys.len() * 8)
+    vm.h.mod_ns.items[data.to_u64()].keys = keys
+    vm.h.mod_ns.items[data.to_u64()].cells = cells
+    ns
+}
+
+// ---- Module Namespace Exotic Object Operations ----
+
+pub fn Vm.module_ns_find(vm: Vm, obj: u32, atom: u32) -> Option<u32> {
+    let d: u64 = vm.h.objs[obj.to_u64()].data.to_u64()
+    let keys: view Vec<u32> = vm.h.mod_ns.items[d].keys
+    for i in 0..keys.len() {
+        if keys[i] == atom { return .Some(vm.h.mod_ns.items[d].cells[i]) }
+    }
+    .None
+}
+
+pub fn Vm.module_ns_has(mut vm: Vm, obj: u32, k: Key) -> bool {
+    if k.idx == NONE {
+        if k.id == vm.a.sym_to_string_tag { return true }
+        if is_sym_key(k.id) { return false }
+        return vm.module_ns_find(obj, k.id).is_some()
+    }
+    let atom: u32 = vm.h.atom_of("${k.idx}")
+    vm.module_ns_find(obj, atom).is_some()
+}
+
+pub fn Vm.module_ns_get(mut vm: Vm, obj: u32, k: Key) -> Val fails { Throw } {
+    let d: u64 = vm.h.objs[obj.to_u64()].data.to_u64()
+    if k.idx == NONE {
+        if k.id == vm.a.sym_to_string_tag { return vm.h.mod_ns.items[d].tag_val }
+        if is_sym_key(k.id) { return UNDEF }
+    }
+    let atom: u32 = if k.idx != NONE { vm.h.atom_of("${k.idx}") } else { k.id }
+    let .Some(cell) = vm.module_ns_find(obj, atom) else { return UNDEF }
+    let v: Val = vm.h.cells[cell.to_u64()]
+    if v.is_empty() {
+        let shown: str = vm.h.text(atom)
+        fail vm.error(E_REFERENCE, "Cannot access '$shown' before initialization")
+    }
+    v
+}
+
+pub fn Vm.module_ns_own_keys(vm: Vm, obj: u32) -> Vec<Key> {
+    let d: u64 = vm.h.objs[obj.to_u64()].data.to_u64()
+    let keys: view Vec<u32> = vm.h.mod_ns.items[d].keys
+    let out: Vec<Key> = Vec.with_capacity(keys.len() + 1)
+    for k in keys { out.push(vm.atom_key(k)) }
+    out.push(named(vm.a.sym_to_string_tag))
+    out
+}
+
+pub fn Vm.module_ns_own_desc(mut vm: Vm, obj: u32, k: Key) -> Val fails { Throw } {
+    let d: u64 = vm.h.objs[obj.to_u64()].data.to_u64()
+    if k.idx == NONE {
+        if k.id == vm.a.sym_to_string_tag {
+            let tv: Val = vm.h.mod_ns.items[d].tag_val
+            return vm.from_prop(Prop { kind: 1, flags: 0, val: tv })
+        }
+        if is_sym_key(k.id) { return UNDEF }
+    }
+    let atom: u32 = if k.idx != NONE { vm.h.atom_of("${k.idx}") } else { k.id }
+    let .Some(cell) = vm.module_ns_find(obj, atom) else { return UNDEF }
+    let v: Val = vm.h.cells[cell.to_u64()]
+    if v.is_empty() {
+        let shown: str = vm.h.text(atom)
+        fail vm.error(E_REFERENCE, "Cannot access '$shown' before initialization")
+    }
+    vm.from_prop(Prop { kind: 1, flags: F_WRITE | F_ENUM, val: v })
+}
+
+pub fn Vm.module_ns_define(mut vm: Vm, obj: u32, k: Key, desc_val: Val) -> bool needs { Host } fails { Throw } {
+    let d: u64 = vm.h.objs[obj.to_u64()].data.to_u64()
+    let parsed: Desc = vm.to_desc(desc_val)?
+    if k.idx == NONE && is_sym_key(k.id) {
+        if k.id != vm.a.sym_to_string_tag { return false }
+        if !parsed.get.is_empty() || !parsed.set.is_empty() { return false }
+        if parsed.configurable == 1 || parsed.enumerable == 1 || parsed.writable == 1 { return false }
+        let tv: Val = vm.h.mod_ns.items[d].tag_val
+        if !parsed.value.is_empty() && !vm.same_value(parsed.value, tv, true) { return false }
+        return true
+    }
+    let atom: u32 = if k.idx != NONE { vm.h.atom_of("${k.idx}") } else { k.id }
+    let .Some(cell) = vm.module_ns_find(obj, atom) else { return false }
+    let cur: Val = vm.h.cells[cell.to_u64()]
+    if cur.is_empty() {
+        let shown: str = vm.h.text(atom)
+        fail vm.error(E_REFERENCE, "Cannot access '$shown' before initialization")
+    }
+    if !parsed.get.is_empty() || !parsed.set.is_empty() { return false }
+    if parsed.configurable == 1 || parsed.enumerable == 0 || parsed.writable == 0 { return false }
+    if !parsed.value.is_empty() && !vm.same_value(parsed.value, cur, true) { return false }
+    true
+}
+
+pub fn Vm.module_ns_check_all_tdz(mut vm: Vm, obj: u32) fails { Throw } {
+    let d: u64 = vm.h.objs[obj.to_u64()].data.to_u64()
+    let n: u64 = vm.h.mod_ns.items[d].keys.len()
+    for i in 0..n {
+        let cell: u32 = vm.h.mod_ns.items[d].cells[i]
+        if vm.h.cells[cell.to_u64()].is_empty() {
+            let shown: str = vm.h.text(vm.h.mod_ns.items[d].keys[i])
+            fail vm.error(E_REFERENCE, "Cannot access '$shown' before initialization")
+        }
+    }
+}
+
+// ---- Module Linking & Instantiation ----
+
+priv fn Vm.collect_unlinked(vm: Vm, root_id: u32, mut out: Vec<u32>) {
+    if out.contains(root_id) { return }
+    let st: u8 = vm.modules[root_id.to_u64()].state
+    if st >= MOD_LINKED && st != MOD_FAILED { return }
+    out.push(root_id)
+    for d in vm.modules[root_id.to_u64()].deps {
+        if d != NONE { vm.collect_unlinked(d, mut out) }
+    }
+}
+
+/// Links and instantiates `root_id` and all its unlinked transitive dependencies.
+pub fn Vm.link_module(mut vm: Vm, root_id: u32) fails { Throw } {
+    let st0: u8 = vm.modules[root_id.to_u64()].state
+    if st0 >= MOD_LINKED && st0 <= MOD_EVALUATED { return }
+    let group: Vec<u32> = []
+    vm.collect_unlinked(root_id, mut group)
+    for id in group {
+        if vm.modules[id.to_u64()].state == MOD_FAILED {
+            let kind: u64 = vm.modules[id.to_u64()].load_err_kind
+            let msg: str = vm.modules[id.to_u64()].load_error.clone()
+            fail vm.error(kind, msg)
+        }
+        if vm.modules[id.to_u64()].state != MOD_PARSED {
+            fail vm.error(E_TYPE, "Module is not ready to link")
+        }
+    }
+    // Pass 1: Allocate all local binding cells before resolving cross-module links.
+    for id in group {
+        let m: u64 = id.to_u64()
+        vm.modules[m].state = MOD_LINKING
+        let kinds: Vec<u8> = vm.modules[m].slot_kinds.clone()
+        let cells: Vec<u32> = Vec.with_capacity(kinds.len())
+        for k in kinds {
+            if k == 0 || k == 3 {
+                cells.push(vm.h.cell(UNDEF))
+            } else if k == 1 {
+                cells.push(vm.h.cell(EMPTY))
+            } else {
+                // Named import: placeholder until Pass 2 resolves the target cell.
+                cells.push(NONE)
+            }
+        }
+        vm.modules[m].cells = cells
+    }
+    // Pass 2: Validate indirect exports and wire all import bindings (live cells or namespaces).
+    try {
+        for id in group {
+            let exports: Vec<ModExport> = vm.modules[id.to_u64()].exports.clone()
+            for exp in exports {
+                if exp.kind != ExportKind.Indirect { continue }
+                let dep: u32 = vm.modules[id.to_u64()].deps[exp.req_idx.to_u64()]
+                let vis: Vec<(u32, u32)> = []
+                match vm.resolve_export(dep, exp.target, mut vis) {
+                    .NotFound => {
+                        let req_name: str = vm.modules[id.to_u64()].requests[exp.req_idx.to_u64()].clone()
+                        let target_name: str = vm.h.text(exp.target)
+                        fail vm.error(E_SYNTAX, "The requested module '$req_name' does not provide an export named '$target_name'")
+                    },
+                    .Ambiguous => {
+                        let req_name: str = vm.modules[id.to_u64()].requests[exp.req_idx.to_u64()].clone()
+                        let target_name: str = vm.h.text(exp.target)
+                        fail vm.error(E_SYNTAX, "The requested module '$req_name' contains conflicting star exports for name '$target_name'")
+                    },
+                    .Found { .. } => {},
+                }
+            }
+            let imports: Vec<ModImport> = vm.modules[id.to_u64()].imports.clone()
+            for imp in imports {
+                let dep: u32 = vm.modules[id.to_u64()].deps[imp.req_idx.to_u64()]
+                if imp.kind == ImportKind.Namespace {
+                    let ns: Val = vm.get_module_namespace(dep)
+                    let cell: u32 = vm.modules[id.to_u64()].cells[imp.slot.to_u64()]
+                    vm.h.cells[cell.to_u64()] = ns
+                } else if imp.kind == ImportKind.Named {
+                    let vis: Vec<(u32, u32)> = []
+                    match vm.resolve_export(dep, imp.remote, mut vis) {
+                        .NotFound => {
+                            let req_name: str = vm.modules[id.to_u64()].requests[imp.req_idx.to_u64()].clone()
+                            let remote_name: str = vm.h.text(imp.remote)
+                            fail vm.error(E_SYNTAX, "The requested module '$req_name' does not provide an export named '$remote_name'")
+                        },
+                        .Ambiguous => {
+                            let req_name: str = vm.modules[id.to_u64()].requests[imp.req_idx.to_u64()].clone()
+                            let remote_name: str = vm.h.text(imp.remote)
+                            fail vm.error(E_SYNTAX, "The requested module '$req_name' contains conflicting star exports for name '$remote_name'")
+                        },
+                        .Found { mod_id: target_m, slot, ns_mod } => {
+                            let cell: u32 = if ns_mod != NONE { vm.star_ns_cell(id, ns_mod) } else { vm.modules[target_m.to_u64()].cells[slot.to_u64()] }
+                            vm.modules[id.to_u64()].cells[imp.slot.to_u64()] = cell
+                        },
+                    }
+                }
+            }
+        }
+    } catch {
+        e => {
+            // Spec 16.2.1.5.1: rollback unlinked modules on link failure.
+            for id in group {
+                let m: u64 = id.to_u64()
+                if vm.modules[m].state == MOD_LINKING {
+                    vm.modules[m].state = MOD_PARSED
+                    vm.modules[m].cells.clear()
+                    vm.modules[m].star_ns_cells.clear()
+                    vm.modules[m].ns_obj = UNDEF
+                }
+            }
+            fail e
+        }
+    }
+    // Pass 3: Instantiate hoisted top-level functions (so cyclic importers can call them early)
+    // and construct each module's root closure.
+    for id in group {
+        let m: u64 = id.to_u64()
+        let mcells: Vec<u32> = vm.modules[m].cells.clone()
+        let hoisted: Vec<HoistedFn> = vm.modules[m].hoisted.clone()
+        for hf in hoisted {
+            let fn_val: Val = vm.module_closure(hf.proto, mcells)
+            vm.h.cells[mcells[hf.slot.to_u64()].to_u64()] = fn_val
+        }
+        let root_code: u32 = vm.modules[m].root_code
+        let root_fn: Val = vm.module_root_closure(root_code, mcells)
+        vm.modules[m].root_fn = root_fn
+        vm.modules[m].state = MOD_LINKED
+    }
+}
+
+priv fn Vm.module_closure(mut vm: Vm, code: u32, mcells: Vec<u32>) -> Val {
+    let at: u64 = code.to_u64()
+    let cells: Vec<u32> = []
+    for link in vm.codes[at].ups { cells.push(mcells[(link >> 1).to_u64()]) }
+    vm.h.charge(48 + cells.len() * 4)
+    let data: u32 = vm.h.closures.put(Closure { code, cells, this_val: UNDEF, home: NONE, fields: NONE, new_target: UNDEF })
+    let id: u32 = vm.h.obj(.Function, vm.r.function)
+    vm.h.objs[id.to_u64()].data = data
+    let kind: FuncKind = vm.codes[at].kind
+    let plain: bool = kind == FuncKind.Normal && !vm.codes[at].is_async && !vm.codes[at].is_gen
+    vm.h.objs[id.to_u64()].flags = O_LAZY | (if plain { O_CTOR } else { 0 })
+    Val.obj_id(id)
+}
+
+priv fn Vm.module_root_closure(mut vm: Vm, code: u32, mcells: Vec<u32>) -> Val {
+    vm.h.charge(48 + mcells.len() * 4)
+    let data: u32 = vm.h.closures.put(Closure { code, cells: mcells.clone(), this_val: UNDEF, home: NONE, fields: NONE, new_target: UNDEF })
+    let id: u32 = vm.h.obj(.Function, vm.r.function)
+    vm.h.objs[id.to_u64()].data = data
+    Val.obj_id(id)
+}
+
+// ---- Module Evaluation (Sync + Top-Level Await) ----
+
+priv fn Vm.graph_has_async(vm: Vm, root_id: u32) -> bool {
+    let seen: Vec<u32> = []
+    let work: Vec<u32> = [root_id]
+    while (try work.pop()).ok() is .Some(id) {
+        if seen.contains(id) { continue }
+        seen.push(id)
+        let m: view ModuleRec = vm.modules[id.to_u64()]
+        if m.has_tla || m.state == MOD_EVALUATING_ASYNC { return true }
+        for d in m.deps { if d != NONE && !seen.contains(d) { work.push(d) } }
+    }
+    false
+}
+
+/// Evaluates `root_id` (must already be linked). Returns `UNDEF` when synchronous evaluation
+/// completed, or a `Promise` when top-level `await` makes evaluation asynchronous.
+pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails { Throw } {
+    let m0: u64 = root_id.to_u64()
+    if vm.modules[m0].state == MOD_EVALUATED {
+        if vm.modules[m0].has_error { fail vm.throw(vm.modules[m0].eval_error) }
+        return UNDEF
+    }
+    if vm.modules[m0].state == MOD_EVALUATING {
+        if vm.modules[m0].async_eval {
+            let ep: Val = vm.modules[m0].eval_promise
+            if vm.is_promise(ep) { return ep }
+            let p: Val = vm.new_promise()
+            vm.modules[m0].eval_promise = p
+            return p
+        }
+        return UNDEF
+    }
+    if vm.modules[m0].state == MOD_EVALUATING_ASYNC {
+        let ep: Val = vm.modules[m0].eval_promise
+        if vm.is_promise(ep) { return ep }
+        let p: Val = vm.new_promise()
+        vm.modules[m0].eval_promise = p
+        return p
+    }
+    let async_mode: bool = vm.graph_has_async(root_id)
+    let stack: Vec<u32> = []
+    let idx: u32 = 0
+    if !async_mode {
+        vm.inner_eval_sync(root_id, mut stack, mut idx) catch {
+            e => {
+                if !e.fatal {
+                    let err: Val = vm.exc
+                    for sid in stack {
+                        let s: u64 = sid.to_u64()
+                        vm.modules[s].state = MOD_EVALUATED
+                        vm.modules[s].has_error = true
+                        vm.modules[s].eval_error = err
+                    }
+                }
+                fail e
+            }
+        }
+        return UNDEF
+    }
+    let ok: bool = true
+    let failed_err: Val = UNDEF
+    vm.inner_eval_async(root_id, mut stack, mut idx) catch {
+        e => {
+            if e.fatal { fail e }
+            let err: Val = vm.exc
+            vm.exc = UNDEF
+            failed_err = err
+            for sid in stack {
+                let s: u64 = sid.to_u64()
+                vm.modules[s].state = MOD_EVALUATED
+                vm.modules[s].has_error = true
+                vm.modules[s].eval_error = err
+                let ep: Val = vm.modules[s].eval_promise
+                if vm.is_promise(ep) { vm.reject(ep, err) }
+            }
+            ok = false
+        }
+    }
+    if !ok {
+        let rej: Val = vm.new_promise()
+        vm.reject(rej, failed_err)
+        return rej
+    }
+    let root_final: u32 = if vm.modules[m0].cycle_root != NONE { vm.modules[m0].cycle_root } else { root_id }
+    let rf: u64 = root_final.to_u64()
+    if vm.modules[rf].state == MOD_EVALUATED {
+        let ep: Val = vm.modules[rf].eval_promise
+        let p: Val = if vm.is_promise(ep) { ep } else { vm.new_promise() }
+        if vm.modules[rf].has_error {
+            vm.reject(p, vm.modules[rf].eval_error)
+        } else {
+            vm.resolve(p, UNDEF)?
+        }
+        return p
+    }
+    let existing: Val = vm.modules[rf].eval_promise
+    if vm.is_promise(existing) { return existing }
+    let top_p: Val = vm.new_promise()
+    vm.modules[rf].eval_promise = top_p
+    top_p
+}
+
+priv fn Vm.inner_eval_sync(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut idx: u32) needs { Host } fails { Throw } {
+    let m: u64 = mod_id.to_u64()
+    if vm.modules[m].state == MOD_EVALUATED {
+        if vm.modules[m].has_error { fail vm.throw(vm.modules[m].eval_error) }
+        return
+    }
+    if vm.modules[m].state == MOD_EVALUATING { return }
+    vm.modules[m].state = MOD_EVALUATING
+    vm.modules[m].dfs_index = idx
+    vm.modules[m].dfs_ancestor = idx
+    idx += 1
+    stack.push(mod_id)
+    let deps: Vec<u32> = vm.modules[m].deps.clone()
+    for dep in deps {
+        let d: u64 = dep.to_u64()
+        let dst: u8 = vm.modules[d].state
+        if dst == MOD_LINKED {
+            vm.inner_eval_sync(dep, mut stack, mut idx)?
+            let da: u32 = vm.modules[d].dfs_ancestor
+            if da < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = da }
+        } else if dst == MOD_EVALUATING {
+            let di: u32 = vm.modules[d].dfs_index
+            if di < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = di }
+        } else if dst == MOD_EVALUATED && vm.modules[d].has_error {
+            fail vm.throw(vm.modules[d].eval_error)
+        }
+    }
+    let root_fn: Val = vm.modules[m].root_fn
+    let _ = vm.call(root_fn, UNDEF, [])?
+    if vm.modules[m].dfs_ancestor == vm.modules[m].dfs_index {
+        loop {
+            let top: u32 = stack.pop() catch { _ => break }
+            vm.modules[top.to_u64()].state = MOD_EVALUATED
+            vm.modules[top.to_u64()].cycle_root = mod_id
+            if top == mod_id { break }
+        }
+    }
+}
+
+priv fn Vm.inner_eval_async(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut idx: u32) needs { Host } fails { Throw } {
+    let m: u64 = mod_id.to_u64()
+    if vm.modules[m].state == MOD_EVALUATED {
+        if vm.modules[m].has_error { fail vm.throw(vm.modules[m].eval_error) }
+        return
+    }
+    if vm.modules[m].state == MOD_EVALUATING || vm.modules[m].state == MOD_EVALUATING_ASYNC { return }
+    vm.modules[m].state = MOD_EVALUATING
+    vm.modules[m].dfs_index = idx
+    vm.modules[m].dfs_ancestor = idx
+    vm.modules[m].pending_async_deps = 0
+    idx += 1
+    stack.push(mod_id)
+    let deps: Vec<u32> = vm.modules[m].deps.clone()
+    for dep in deps {
+        let d: u64 = dep.to_u64()
+        if vm.modules[d].state == MOD_LINKED {
+            vm.inner_eval_async(dep, mut stack, mut idx)?
+        }
+        let dst: u8 = vm.modules[d].state
+        if dst == MOD_EVALUATING {
+            let da: u32 = vm.modules[d].dfs_ancestor
+            if da < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = da }
+            if vm.modules[d].async_eval {
+                vm.modules[m].pending_async_deps += 1
+                if !vm.modules[d].async_parents.contains(mod_id) { vm.modules[d].async_parents.push(mod_id) }
+            }
+        } else {
+            let root_dep: u32 = if vm.modules[d].cycle_root != NONE { vm.modules[d].cycle_root } else { dep }
+            let rd: u64 = root_dep.to_u64()
+            if vm.modules[rd].state == MOD_EVALUATED && vm.modules[rd].has_error {
+                fail vm.throw(vm.modules[rd].eval_error)
+            }
+            if vm.modules[rd].state == MOD_EVALUATING_ASYNC {
+                vm.modules[m].pending_async_deps += 1
+                if !vm.modules[rd].async_parents.contains(mod_id) { vm.modules[rd].async_parents.push(mod_id) }
+            }
+        }
+    }
+    if vm.modules[m].pending_async_deps > 0 || vm.modules[m].has_tla {
+        vm.modules[m].async_eval = true
+        vm.modules[m].async_order = vm.async_eval_seq
+        vm.async_eval_seq += 1
+        if vm.modules[m].pending_async_deps == 0 {
+            vm.execute_async_module(mod_id)?
+        }
+    } else {
+        let root_fn: Val = vm.modules[m].root_fn
+        let _ = vm.call(root_fn, UNDEF, [])?
+    }
+    if vm.modules[m].dfs_ancestor == vm.modules[m].dfs_index {
+        loop {
+            let top: u32 = stack.pop() catch { _ => break }
+            let t: u64 = top.to_u64()
+            vm.modules[t].cycle_root = mod_id
+            if vm.modules[t].async_eval {
+                if vm.modules[t].state != MOD_EVALUATED { vm.modules[t].state = MOD_EVALUATING_ASYNC }
+            } else {
+                vm.modules[t].state = MOD_EVALUATED
+            }
+            if top == mod_id { break }
+        }
+    }
+}
+
+priv fn Vm.execute_async_module(mut vm: Vm, mod_id: u32) needs { Host } fails { Throw } {
+    let root_fn: Val = vm.modules[mod_id.to_u64()].root_fn
+    let p: Val = vm.call(root_fn, UNDEF, [])?
+    vm.roots.push(p)
+    let on_ok: Val = vm.native_fn(N_MOD_FULFILLED, "", 1, [Val.int(mod_id.to_i64())])
+    vm.roots.push(on_ok)
+    let on_err: Val = vm.native_fn(N_MOD_REJECTED, "", 1, [Val.int(mod_id.to_i64())])
+    vm.roots.push(on_err)
+    vm.subscribe(p, Reaction { on_ok, on_err, target: UNDEF, resume: NONE })
+    vm.roots.truncate(vm.roots.len() - 3)
+}
+
+pub fn Vm.on_module_fulfilled(mut vm: Vm, mod_id: u32) needs { Host } fails { Throw } {
+    let m: u64 = mod_id.to_u64()
+    if vm.modules[m].state == MOD_EVALUATED { return }
+    vm.modules[m].state = MOD_EVALUATED
+    let ep: Val = vm.modules[m].eval_promise
+    if vm.is_promise(ep) { vm.resolve(ep, UNDEF)? }
+    let parents: Vec<u32> = std.mem.take(mut vm.modules[m].async_parents)
+    let ready: Vec<u32> = []
+    for p in parents {
+        let pa: u64 = p.to_u64()
+        if vm.modules[pa].state != MOD_EVALUATING_ASYNC { continue }
+        if vm.modules[pa].pending_async_deps > 0 { vm.modules[pa].pending_async_deps -= 1 }
+        if vm.modules[pa].pending_async_deps == 0 { ready.push(p) }
+    }
+    for i in 1..std.num.max(ready.len(), 1) {
+        let k: u64 = i
+        while k > 0 && vm.modules[ready[k - 1].to_u64()].async_order > vm.modules[ready[k].to_u64()].async_order {
+            let tmp: u32 = ready[k - 1]
+            ready[k - 1] = ready[k]
+            ready[k] = tmp
+            k -= 1
+        }
+    }
+    for p in ready {
+        let pa: u64 = p.to_u64()
+        if vm.modules[pa].state != MOD_EVALUATING_ASYNC { continue }
+        if vm.modules[pa].has_tla {
+            vm.execute_async_module(p)?
+        } else {
+            let root_fn: Val = vm.modules[pa].root_fn
+            let failed: bool = false
+            let _ = vm.call(root_fn, UNDEF, []) catch {
+                e => {
+                    if e.fatal { fail e }
+                    failed = true
+                    UNDEF
+                }
+            }
+            if failed {
+                let err: Val = vm.exc
+                vm.exc = UNDEF
+                vm.on_module_rejected(p, err)
+            } else {
+                vm.on_module_fulfilled(p)?
+            }
+        }
+    }
+}
+
+pub fn Vm.on_module_rejected(mut vm: Vm, mod_id: u32, err: Val) {
+    let m: u64 = mod_id.to_u64()
+    if vm.modules[m].state == MOD_EVALUATED { return }
+    vm.modules[m].state = MOD_EVALUATED
+    vm.modules[m].has_error = true
+    vm.modules[m].eval_error = err
+    let ep: Val = vm.modules[m].eval_promise
+    if vm.is_promise(ep) { vm.reject(ep, err) }
+    let parents: Vec<u32> = std.mem.take(mut vm.modules[m].async_parents)
+    for p in parents { vm.on_module_rejected(p, err) }
+}
+
+// ---- import.meta & dynamic import() ----
+
+pub fn Vm.get_import_meta(mut vm: Vm, mod_id: u32) -> Val {
+    if mod_id == NONE || mod_id.to_u64() >= vm.modules.len() { return Val.obj_id(vm.h.obj(.Plain, NONE)) }
+    let existing: Val = vm.modules[mod_id.to_u64()].import_meta
+    if existing.is_obj() { return existing }
+    let obj: u32 = vm.h.obj(.Plain, NONE)
+    let url_str: Val = vm.h.str(vm.modules[mod_id.to_u64()].url.clone())
+    let k_url: u32 = vm.h.atom_of("url")
+    vm.h.put(obj, k_url, url_str, F_ALL)
+    let resolve_fn: Val = vm.native_fn(N_IMPORT_META_RESOLVE, "resolve", 1, [Val.int(mod_id.to_i64())])
+    let k_resolve: u32 = vm.h.atom_of("resolve")
+    vm.h.put(obj, k_resolve, resolve_fn, F_ALL)
+    let meta: Val = Val.obj_id(obj)
+    vm.modules[mod_id.to_u64()].import_meta = meta
+    meta
+}
+
+pub fn Vm.import_meta_resolve(mut vm: Vm, mod_id: u32, spec_val: Val) -> Val needs { Host } fails { Throw } {
+    let spec: str = vm.to_text(spec_val)?
+    let base: str = if mod_id != NONE && mod_id.to_u64() < vm.modules.len() { vm.modules[mod_id.to_u64()].url.clone() } else { vm.page.url.clone() }
+    match resolve_module_specifier(spec, base, vm.import_map) {
+        .Ok(u) => vm.h.str(u),
+        .Err(msg) => fail vm.type_error(msg),
+    }
+}
+
+/// Settles a dynamic `import()` promise once `mod_id` and its dependency graph are ready.
+pub fn Vm.settle_dynamic_import(mut vm: Vm, promise: Val, mod_id: u32) needs { Host } fails { Throw } {
+    let ready: u8 = vm.module_graph_ready(mod_id)
+    if ready == 2 {
+        let (kind, msg) = vm.module_graph_error(mod_id)
+        let e: Val = vm.make_error(vm.r.errors[kind], msg)
+        vm.reject(promise, e)
+        return
+    }
+    let link_failed: bool = false
+    vm.link_module(mod_id) catch {
+        e => {
+            if e.fatal { fail e }
+            link_failed = true
+        }
+    }
+    if link_failed {
+        let err: Val = vm.exc
+        vm.exc = UNDEF
+        vm.reject(promise, err)
+        return
+    }
+    let eval_failed: bool = false
+    let res: Val = vm.evaluate_module(mod_id) catch {
+        e => {
+            if e.fatal { fail e }
+            eval_failed = true
+            UNDEF
+        }
+    }
+    if eval_failed {
+        let err: Val = vm.exc
+        vm.exc = UNDEF
+        vm.reject(promise, err)
+        return
+    }
+    if vm.is_promise(res) {
+        vm.roots.push(res)
+        let ok_fn: Val = vm.native_fn(N_MOD_DYN_OK, "", 1, [promise, Val.int(mod_id.to_i64())])
+        vm.roots.push(ok_fn)
+        let err_fn: Val = vm.native_fn(N_MOD_DYN_ERR, "", 1, [promise])
+        vm.roots.push(err_fn)
+        vm.subscribe(res, Reaction { on_ok: ok_fn, on_err: err_fn, target: UNDEF, resume: NONE })
+        vm.roots.truncate(vm.roots.len() - 3)
+    } else {
+        let ns: Val = vm.get_module_namespace(mod_id)
+        vm.roots.push(ns)
+        vm.resolve(promise, ns)?
+        let _ = try vm.roots.pop()
+    }
+}
+
+/// Executes `import(spec_val)` from `referrer_url`, returning a Promise that never throws synchronously.
+pub fn Vm.dynamic_import(mut vm: Vm, spec_val: Val, referrer_url: str) -> Val needs { Host } fails { Throw } {
+    let p: Val = vm.new_promise()
+    vm.roots.push(p)
+    let bad: bool = false
+    let spec: str = vm.to_text(spec_val) catch {
+        e => {
+            let _ = try vm.roots.pop()
+            if e.fatal { fail e }
+            let err: Val = vm.exc
+            vm.exc = UNDEF
+            vm.reject(p, err)
+            return p
+        }
+    }
+    let resolved: str = match resolve_module_specifier(spec, referrer_url, vm.import_map) {
+        .Ok(u) => u,
+        .Err(msg) => {
+            let e: Val = vm.make_error(vm.r.errors[E_TYPE], msg)
+            vm.reject(p, e)
+            let _ = try vm.roots.pop()
+            return p
+        },
+    }
+    // 1. Already cached in module map.
+    if vm.mod_by_url.lookup(resolved) is .Some(mod_id) {
+        let st: u8 = vm.modules[mod_id.to_u64()].state
+        if st == MOD_EVALUATED || st == MOD_EVALUATING_ASYNC || st == MOD_EVALUATING || st == MOD_LINKED {
+            vm.settle_dynamic_import(p, mod_id)?
+            let _ = try vm.roots.pop()
+            return p
+        }
+        if st == MOD_FAILED {
+            let (kind, msg) = vm.module_graph_error(mod_id)
+            let e: Val = vm.make_error(vm.r.errors[kind], msg)
+            vm.reject(p, e)
+            let _ = try vm.roots.pop()
+            return p
+        }
+        // Still fetching: attach waiter.
+        vm.pending_imports.push(DynImport { promise: p, url: resolved, mod_id, started: true })
+        let _ = try vm.roots.pop()
+        return p
+    }
+    // 2. Inline `data:` module URL.
+    if vm.modules.len() >= MAX_MODULES || vm.pending_imports.len() >= MAX_PENDING_IMPORTS {
+        let e: Val = vm.make_error(vm.r.errors[E_RANGE], "Too many modules loaded")
+        vm.reject(p, e)
+        let _ = try vm.roots.pop()
+        return p
+    }
+    if resolved.starts_with("data:") {
+        let mod_id: u32 = vm.alloc_fetching_module(resolved.clone())
+        if decode_data_module(resolved) is .Some(src) {
+            vm.finish_module_source(mod_id, resolved.clone(), src)
+            if vm.modules[mod_id.to_u64()].state == MOD_PARSED && vm.modules[mod_id.to_u64()].requests.is_empty() {
+                vm.settle_dynamic_import(p, mod_id)?
+                let _ = try vm.roots.pop()
+                return p
+            }
+            if vm.modules[mod_id.to_u64()].state == MOD_PARSED {
+                // Has static imports; let Tab fetch dependencies if in a browser, or resolve locally.
+                if vm.page.url != "about:blank" {
+                    vm.pending_imports.push(DynImport { promise: p, url: resolved, mod_id, started: false })
+                    let _ = try vm.roots.pop()
+                    return p
+                }
+                vm.resolve_local_graph(mod_id)
+                vm.settle_dynamic_import(p, mod_id)?
+                let _ = try vm.roots.pop()
+                return p
+            }
+            let (kind, msg) = vm.module_graph_error(mod_id)
+            let e: Val = vm.make_error(vm.r.errors[kind], msg)
+            vm.reject(p, e)
+            let _ = try vm.roots.pop()
+            return p
+        }
+        vm.fail_module_load(mod_id, E_TYPE, "Failed to load data: module URL")
+        let e: Val = vm.make_error(vm.r.errors[E_TYPE], "Failed to load data: module URL")
+        vm.reject(p, e)
+        let _ = try vm.roots.pop()
+        return p
+    }
+    // 3. Standalone in-memory module registry (unit tests without HTTP).
+    if vm.mod_sources.contains(resolved) {
+        let mod_id: u32 = vm.load_local_module(resolved.clone())
+        vm.settle_dynamic_import(p, mod_id)?
+        let _ = try vm.roots.pop()
+        return p
+    }
+    // 4. Browser page: queue for async HTTP fetch by Tab.settle / Tab.step_run.
+    if vm.page.url != "about:blank" {
+        vm.pending_imports.push(DynImport { promise: p, url: resolved, mod_id: NONE, started: false })
+        let _ = try vm.roots.pop()
+        return p
+    }
+    // 5. No loader available (e.g. Host.Null).
+    let _ = bad
+    let e: Val = vm.make_error(vm.r.errors[E_TYPE], "Failed to load module: $resolved")
+    vm.reject(p, e)
+    let _ = try vm.roots.pop()
+    p
+}
+
+// ---- Standalone In-Memory Module Loading (for unit tests) ----
+
+priv fn Vm.resolve_local_graph(mut vm: Vm, mod_id: u32) {
+    if vm.modules[mod_id.to_u64()].state != MOD_PARSED { return }
+    let base: str = vm.modules[mod_id.to_u64()].url.clone()
+    let reqs: Vec<str> = vm.modules[mod_id.to_u64()].requests.clone()
+    for i in 0..reqs.len() {
+        match resolve_module_specifier(reqs[i], base, vm.import_map) {
+            .Ok(dep_url) => {
+                let dep_id: u32 = vm.load_local_module(dep_url)
+                vm.modules[mod_id.to_u64()].deps[i] = dep_id
+            },
+            .Err(msg) => {
+                vm.fail_module_load(mod_id, E_TYPE, msg)
+                return
+            },
+        }
+    }
+}
+
+priv fn Vm.load_local_module(mut vm: Vm, url: str) -> u32 {
+    if vm.mod_by_url.lookup(url) is .Some(existing) { return existing }
+    let mod_id: u32 = vm.alloc_fetching_module(url.clone())
+    if url.starts_with("data:") {
+        if decode_data_module(url) is .Some(src) {
+            vm.finish_module_source(mod_id, url, src)
+            vm.resolve_local_graph(mod_id)
+        } else {
+            vm.fail_module_load(mod_id, E_TYPE, "Invalid data: module URL")
+        }
+        return mod_id
+    }
+    let .Some(src) = vm.mod_sources.lookup(url) else {
+        vm.fail_module_load(mod_id, E_TYPE, "Failed to load module: $url")
+        return mod_id
+    }
+    vm.finish_module_source(mod_id, url, src)
+    vm.resolve_local_graph(mod_id)
+    mod_id
+}
+
+/// Parses, links, evaluates a root module (resolving deps from `register_module_source`), and
+/// drains microtasks. Returns the module's namespace object.
+pub fn Vm.eval_module(mut vm: Vm, source: str, url: str) -> Val needs { Host } fails { Throw } {
+    vm.register_module_source(url.clone(), source)
+    let mod_id: u32 = vm.load_local_module(url)
+    let ready: u8 = vm.module_graph_ready(mod_id)
+    if ready == 2 {
+        let (kind, msg) = vm.module_graph_error(mod_id)
+        fail vm.error(kind, msg)
+    }
+    vm.link_module(mod_id)?
+    let res: Val = vm.evaluate_module(mod_id)?
+    vm.roots.push(res)
+    vm.drain()?
+    let _ = try vm.roots.pop()
+    if vm.is_promise(res) {
+        let (st, inner) = vm.promise_state(res)
+        if st == 2 { fail vm.throw(inner) }
+    }
+    vm.get_module_namespace(mod_id)
+}
+
+// ---- GC Marking ----
+
+pub fn Vm.mark_modules(mut vm: Vm) {
+    for i in 0..vm.modules.len() {
+        for j in 0..vm.modules[i].cells.len() {
+            let c: u32 = vm.modules[i].cells[j]
+            if c != NONE { vm.h.mark_cell(c) }
+        }
+        for j in 0..vm.modules[i].star_ns_cells.len() {
+            vm.h.mark_cell(vm.modules[i].star_ns_cells[j].1)
+        }
+        for j in 0..vm.modules[i].imports.len() { vm.h.mark_key(vm.modules[i].imports[j].remote) }
+        for j in 0..vm.modules[i].exports.len() {
+            vm.h.mark_key(vm.modules[i].exports[j].exported)
+            if vm.modules[i].exports[j].kind == ExportKind.Indirect { vm.h.mark_key(vm.modules[i].exports[j].target) }
+        }
+        vm.h.mark(vm.modules[i].root_fn)
+        vm.h.mark(vm.modules[i].ns_obj)
+        vm.h.mark(vm.modules[i].import_meta)
+        vm.h.mark(vm.modules[i].eval_promise)
+        vm.h.mark(vm.modules[i].eval_error)
+    }
+    for i in 0..vm.pending_imports.len() { vm.h.mark(vm.pending_imports[i].promise) }
+}
