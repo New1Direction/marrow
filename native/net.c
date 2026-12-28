@@ -27,13 +27,14 @@
 
 void mw_net_init(void) {
     signal(SIGPIPE, SIG_IGN);
-    /* Size malloc arenas to CPU count (capped at 8) so sharded worker lanes never contend on a
-     * shared arena lock, and raise trim/mmap thresholds to avoid kernel mmap_lock mprotect storms. */
+    /* Size malloc arenas to ncpu + 2 (worker lanes + reactor + WAL writer, capped at 10) so no two
+     * worker lanes contend on a shared arena lock, and raise mmap threshold above transient AST
+     * allocations (~1.4 MiB) to eliminate kernel mmap_lock munmap storms while keeping RSS bounded. */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int arenas = (ncpu > 0 && ncpu <= 8) ? (int)ncpu : 8;
+    int arenas = (ncpu > 0 && ncpu <= 8) ? (int)ncpu + 2 : 10;
     mallopt(M_ARENA_MAX, arenas);
     mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
-    mallopt(M_MMAP_THRESHOLD, 1024 * 1024);
+    mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
 }
 
 void mw_trim(void) { malloc_trim(0); }
