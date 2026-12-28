@@ -83,4 +83,28 @@ int32_t  mw_sem_new(void);
 void     mw_sem_post(int32_t fd);
 void     mw_sem_wait(int32_t fd);
 void     mw_stop_on_signal(int32_t fd);
+
+/* Private file creation (0600, O_NOFOLLOW) and CLI working directory helper. */
+int32_t  mw_write_file_private(const uint8_t *path, size_t path_len,
+                               const uint8_t *data, size_t data_len);
+size_t   mw_getcwd(uint8_t *out, size_t cap);
+
+/* Optional Tier-3 Heavy Browser Adapter: process supervisor & native RFC 6455 CDP WebSocket client. */
+uint64_t mw_heavy_spawn(const uint8_t *bin, size_t bin_len,
+                        const uint8_t *proxy_server, size_t proxy_len,
+                        const uint8_t *lang, size_t lang_len,
+                        uint32_t viewport_w, uint32_t viewport_h,
+                        int32_t timeout_ms,
+                        uint8_t *err_out, size_t err_cap);
+uint64_t mw_heavy_connect(const uint8_t *ws_url, size_t ws_url_len,
+                          int32_t timeout_ms,
+                          uint8_t *err_out, size_t err_cap);
+size_t   mw_heavy_ws_url(uint64_t h, uint8_t *out, size_t cap);
+size_t   mw_heavy_temp_dir(uint64_t h, uint8_t *out, size_t cap);
+int64_t  mw_heavy_pid(uint64_t h);
+int32_t  mw_heavy_send(uint64_t h, const uint8_t *data, size_t data_len, int32_t timeout_ms);
+int64_t  mw_heavy_recv(uint64_t h, int32_t timeout_ms);
+size_t   mw_heavy_msg_copy(uint64_t h, uint8_t *out, size_t cap);
+size_t   mw_heavy_last_error(uint64_t h, uint8_t *out, size_t cap);
+void     mw_heavy_close(uint64_t h);
 #endif
