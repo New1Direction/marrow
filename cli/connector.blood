@@ -353,7 +353,70 @@ priv fn match_bytes_at(b: [u8], at: u64, lit: str) -> bool {
     true
 }
 
-/// Redacts credentials, tokens, cookies, passwords, and proxy userinfo without truncating valid JSON.
+priv fn scan_dquote_end(b: [u8], open_q: u64) -> Option<u64> {
+    let j: u64 = open_q + 1
+    while j < b.len() {
+        let ch: u8 = b[j]
+        if ch == '\n' || ch == '\r' { return .None }
+        if ch == '\\' {
+            j += 2
+            continue
+        }
+        if ch == '"' { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+priv fn scan_esc_quote_end(b: [u8], open_bs: u64) -> Option<u64> {
+    let j: u64 = open_bs + 2
+    while j < b.len() {
+        let ch: u8 = b[j]
+        if ch == '\n' || ch == '\r' || ch == '"' { return .None }
+        if ch == '\\' && j + 1 < b.len() {
+            if b[j + 1] == '"' { return .Some(j) }
+            j += 2
+            continue
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn scan_squote_end(b: [u8], open_sq: u64) -> Option<u64> {
+    let j: u64 = open_sq + 1
+    while j < b.len() {
+        let ch: u8 = b[j]
+        if ch == '\n' || ch == '\r' || ch == '"' { return .None }
+        if ch == '\\' {
+            j += 2
+            continue
+        }
+        if ch == '\'' { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+priv fn is_cookie_hdr_end(b: [u8], pos: u64) -> bool {
+    let ch: u8 = b[pos]
+    if ch == '\n' || ch == '\r' || ch == '"' || ch == '}' || ch == ']' { return true }
+    if ch == '\\' && pos + 1 < b.len() {
+        let nx: u8 = b[pos + 1]
+        return nx == 'r' || nx == 'n' || nx == '"'
+    }
+    false
+}
+
+priv fn skip_hws(b: [u8], from: u64) -> u64 {
+    let p: u64 = from
+    while p < b.len() && (b[p] == ' ' || b[p] == '\t') { p += 1 }
+    p
+}
+
+/// Redacts credentials, tokens, cookies, passwords, and proxy userinfo without truncating or
+/// corrupting JSON syntax. Handles unquoted, single/double/escaped-quoted, JSON key/value pairs,
+/// multi-pair `Cookie:` headers, and preserves benign empty-value labels like `"Enter password:"`.
 pub fn redact_secrets(raw: str) -> str {
     if raw.is_empty() { return "" }
     let low: str = marrow.vault.ascii_lower(raw)
@@ -365,6 +428,7 @@ pub fn redact_secrets(raw: str) -> str {
     ]
     let out: str = ""
     let i: u64 = 0
+    let in_dquote: bool = false
     while i < b.len() {
         // Redact URL userinfo `scheme://user:pass@host` -> `scheme://[redacted]@host`.
         if i + 3 < b.len() && b[i] == ':' && b[i + 1] == '/' && b[i + 2] == '/' {
@@ -384,35 +448,155 @@ pub fn redact_secrets(raw: str) -> str {
                 continue
             }
         }
+
+        // 1) JSON object key/value: `"secret_key": "value"` (preserves valid JSON quotes/syntax).
+        if in_dquote && i > 0 && b[i - 1] == '"' {
+            let matched_k: u64 = 0
+            for k in keys {
+                if i + k.len() < b.len() && b[i + k.len()] == '"' && match_bytes_at(b, i, k) {
+                    matched_k = k.len()
+                    break
+                }
+            }
+            if matched_k > 0 {
+                let after_kq: u64 = skip_hws(b, i + matched_k + 1)
+                if after_kq < b.len() && b[after_kq] == ':' {
+                    let val_at: u64 = skip_hws(b, after_kq + 1)
+                    if val_at < b.len() && b[val_at] == '"' {
+                        if scan_dquote_end(b, val_at) is .Some(cq) {
+                            if cq > val_at + 1 {
+                                out.push(raw[i..val_at + 1])
+                                out.push("[redacted]\"")
+                                in_dquote = false
+                                i = cq + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Escaped JSON object key/value inside a JSON string: `\"secret_key\":\"value\"`.
+        if in_dquote && i >= 2 && b[i - 2] == '\\' && b[i - 1] == '"' {
+            let matched_k: u64 = 0
+            for k in keys {
+                if i + k.len() + 1 < b.len() && b[i + k.len()] == '\\' && b[i + k.len() + 1] == '"' && match_bytes_at(b, i, k) {
+                    matched_k = k.len()
+                    break
+                }
+            }
+            if matched_k > 0 {
+                let after_kq: u64 = skip_hws(b, i + matched_k + 2)
+                if after_kq < b.len() && b[after_kq] == ':' {
+                    let val_at: u64 = skip_hws(b, after_kq + 1)
+                    if val_at + 1 < b.len() && b[val_at] == '\\' && b[val_at + 1] == '"' {
+                        if scan_esc_quote_end(b, val_at) is .Some(cb) {
+                            if cb > val_at + 2 {
+                                out.push(raw[i..val_at + 2])
+                                out.push("[redacted]\\\"")
+                                i = cb + 2
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) Inline `key=value`, `key: value`, `Cookie: a=1; b=2`, and `Bearer <token>`.
         let hit_len: u64 = 0
+        let hit_sep: u8 = 0
         let is_auth: bool = false
+        let is_cookie_hdr: bool = false
         if i == 0 || is_key_edge(b[i - 1]) {
             for k in keys {
                 if i + k.len() < b.len() && match_bytes_at(b, i, k) {
                     let sep: u8 = b[i + k.len()]
                     if sep == '=' || sep == ':' || (k == "bearer" && sep == ' ') {
                         hit_len = k.len() + 1
+                        hit_sep = sep
                         is_auth = k == "authorization"
+                        is_cookie_hdr = k == "cookie" && sep == ':'
                         break
                     }
                 }
             }
         }
         if hit_len > 0 {
-            let end_key: u64 = i + hit_len
-            while end_key < b.len() && (b[end_key] == ' ' || b[end_key] == '\t') { end_key += 1 }
-            // Preserve JSON structure if value starts with quote/brace/bracket/digit-only count.
-            out.push(raw[i..end_key])
-            out.push("[redacted]")
-            let j: u64 = end_key
-            if is_auth && (match_bytes_at(b, j, "bearer ") || match_bytes_at(b, j, "basic ")) {
-                while j < b.len() && b[j] != ' ' { j += 1 }
-                while j < b.len() && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+            let val_at: u64 = skip_hws(b, i + hit_len)
+            if val_at < b.len() {
+                // 3a) Double-quoted value in non-JSON plain text: `password="secret"`, `token: "abc"`.
+                if !in_dquote && b[val_at] == '"' {
+                    if scan_dquote_end(b, val_at) is .Some(cq) {
+                        if cq > val_at + 1 {
+                            out.push(raw[i..val_at + 1])
+                            out.push("[redacted]\"")
+                            i = cq + 1
+                            continue
+                        }
+                    }
+                }
+                // 3b) Escaped double-quoted value inside a JSON string: `password=\"secret\"`.
+                if b[val_at] == '\\' && val_at + 1 < b.len() && b[val_at + 1] == '"' {
+                    if scan_esc_quote_end(b, val_at) is .Some(cb) {
+                        if cb > val_at + 2 {
+                            out.push(raw[i..val_at + 2])
+                            out.push("[redacted]\\\"")
+                            i = cb + 2
+                            continue
+                        }
+                    }
+                }
+                // 3c) Single-quoted value: `password='secret'`, `token: 'abc'`.
+                if b[val_at] == '\'' {
+                    if scan_squote_end(b, val_at) is .Some(cs) {
+                        if cs > val_at + 1 {
+                            out.push(raw[i..val_at + 1])
+                            out.push("[redacted]'")
+                            i = cs + 1
+                            continue
+                        }
+                    }
+                }
+                // 3d) Multi-pair HTTP `Cookie:` header: redact all `k=v; k2=v2` pairs to end of header/string.
+                if is_cookie_hdr {
+                    let j: u64 = val_at
+                    while j < b.len() && !is_cookie_hdr_end(b, j) { j += 1 }
+                    let trimmed: u64 = j
+                    while trimmed > val_at && (b[trimmed - 1] == ' ' || b[trimmed - 1] == '\t') { trimmed -= 1 }
+                    if trimmed > val_at {
+                        out.push(raw[i..val_at])
+                        out.push("[redacted]")
+                        i = trimmed
+                        continue
+                    }
+                } else {
+                    // 3e) Unquoted value: only redact when a non-empty value follows `:`/`=` (never corrupt `"Enter password:"`).
+                    let j: u64 = val_at
+                    if is_auth && (match_bytes_at(b, j, "bearer ") || match_bytes_at(b, j, "basic ")) {
+                        while j < b.len() && b[j] != ' ' { j += 1 }
+                        j = skip_hws(b, j)
+                    }
+                    let v_end: u64 = j
+                    while v_end < b.len() && !is_secret_end(b[v_end]) { v_end += 1 }
+                    if v_end > j {
+                        out.push(raw[i..val_at])
+                        out.push("[redacted]")
+                        i = v_end
+                        continue
+                    }
+                }
             }
-            while j < b.len() && !is_secret_end(b[j]) { j += 1 }
-            i = j
+            let _ = hit_sep
+        }
+
+        if in_dquote && b[i] == '\\' && i + 1 < b.len() {
+            out.push(raw[i..i + 2])
+            i += 2
             continue
         }
+        if b[i] == '"' { in_dquote = !in_dquote }
         let next_i: u64 = i + 1
         while next_i < b.len() && (b[next_i] & 0xC0) == 0x80 { next_i += 1 }
         out.push(raw[i..next_i])

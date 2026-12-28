@@ -158,12 +158,13 @@ const server = http.createServer((req, res) => {
       <button id="btn">Primary Action</button>
       <button id="btn2">Secondary Action</button>
       <input id="name" type="text" aria-label="Full Name" value="">
+      <p>Enter password:</p>
       <input id="pw" type="password" aria-label="Secret Pass" value="my_pw_999">
       <div id="out">initial</div>
       <div id="echo-cookie">${req.headers.cookie || ''}</div>
       <script>
-        console.log('boot-ok sid=secret_sid_777; password=secret_pw_555');
-        console.warn('Authorization: Bearer secret_bearer_444 http://bob:secret_proxy_333@127.0.0.1:8080/x');
+        console.log('boot-ok sid=secret_sid_777; password="secret_pw_555" Cookie: a=ck_one_111; b=ck_two_222');
+        console.warn('Authorization: Bearer secret_bearer_444 http://bob:secret_proxy_333@127.0.0.1:8080/x {"password":"secret_json_666"}');
         window.__clicks = 0;
         window.__clicks2 = 0;
         document.getElementById('btn').addEventListener('click', () => {
@@ -282,15 +283,24 @@ const stopDaemon = async () => {
   const snapText = rSnap.result.contents[0].text;
   const consText = rCons.result.contents[0].text;
   check('mcp resource marrow://stats', [typeof statsJson.rss_bytes === 'number', statsJson.vaulted_profiles >= 4], [true, true]);
-  check('mcp resource snapshot masks password', [snapText.includes('Connectors App'), snapText.includes('•••'), snapText.includes('my_pw_999')], [true, true, false]);
-  check('mcp resource console redacts all secrets', [
+  check('mcp resource snapshot masks password and preserves benign labels', [
+    snapText.includes('Connectors App'),
+    snapText.includes('Enter password:'),
+    snapText.includes('Enter password:[redacted]'),
+    snapText.includes('•••'),
+    snapText.includes('my_pw_999'),
+  ], [true, true, false, true, false]);
+  check('mcp resource console redacts all secrets (quoted, JSON, multi-cookie)', [
     consText.includes('boot-ok'),
     consText.includes('[redacted]'),
     consText.includes('secret_sid_777'),
     consText.includes('secret_pw_555'),
+    consText.includes('ck_one_111'),
+    consText.includes('ck_two_222'),
+    consText.includes('secret_json_666'),
     consText.includes('secret_bearer_444'),
     consText.includes('secret_proxy_333'),
-  ], [true, true, false, false, false, false]);
+  ], [true, true, false, false, false, false, false, false, false]);
   check('mcp resource unknown URI returns -32002', rBad.error && rBad.error.code, -32002);
 
   // Concurrent multiplexing (no HOL blocking) + ping responsiveness while wait is in flight!
