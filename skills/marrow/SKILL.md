@@ -1,6 +1,6 @@
 ---
 name: marrow
-description: Drive Marrow (`marrow` CLI, `marrow auth mint`, `marrow batch`, `marrow checkpoint`, `marrow policy`, `marrow preview`, `marrow trace`, `marrow connect`, and `marrow mcp`), a headless agent browser with isolated AES-256-GCM encrypted profiles (cookies, storage, IndexedDB), semantic locators across Shadow DOM & iframes on both Tier 2 and Tier 3, Markdown/table/interactive/diff accessibility snapshots, prompt-injection sanitizer, declarative session policies & dry-run preview, policy-driven Tier-2 <-> Tier-3 auto-escalation/demotion (incl. nested/module iframes), honest human-interactive "Mint Once, Vault Forever" auth handoff, state effects ledger, idempotency keys, live state checkpointing & speculative exploration, streaming JSONL batch & `.marrowtrace` time-travel flight recorder, cooperative `wait`, Tier 1 `fetch`, loopback Prometheus `/metrics`, and actionable error diagnostics. Use when automating web tasks, inspecting pages, minting authenticated sessions, managing multi-profile sessions, enforcing security policies, running speculative branches, or calling Marrow MCP/connector tools.
+description: Drive Marrow (`marrow` CLI, `marrow doctor`, `marrow lease`, `marrow auth mint`, `marrow batch`, `marrow checkpoint`, `marrow policy`, `marrow preview`, `marrow trace`, `marrow connect`, `marrow mcp --profile core|standard|full`, plus zero-dep `@marrow/sdk` and `marrow-browser` SDKs), a headless agent browser with isolated AES-256-GCM encrypted profiles (cookies, storage, IndexedDB, durable checkpoints, durable idempotency), atomic profile pools & fencing leases, 1-to-N speculative fan-out, semantic locators across Shadow DOM & iframes on both Tier 2 and Tier 3, Markdown/table/interactive/diff accessibility snapshots, prompt-injection sanitizer, declarative session policies & dry-run preview, policy-driven Tier-2 <-> Tier-3 auto-escalation/demotion (incl. nested/module iframes), honest human-interactive "Mint Once, Vault Forever" auth handoff, state effects ledger, streaming JSONL batch & `.marrowtrace` time-travel flight recorder, cooperative `wait`, Tier 1 `fetch`, loopback Prometheus `/metrics`, and actionable error diagnostics. Use when automating web tasks, inspecting pages, minting authenticated sessions, managing multi-profile swarms and leases, enforcing security policies, running speculative branches, or calling Marrow MCP/SDK/connector tools.
 ---
 
 # Marrow
@@ -9,9 +9,15 @@ Marrow is a headless browser built specifically for AI agents. `marrowd` runs th
 
 Results are JSON on stdout; errors are JSON on stderr with non-zero exit status.
 
-## Starting the Daemon
+## Installing, Diagnostics & Starting the Daemon
 
 ```sh
+# 1-line Linux x86_64/aarch64 install (strict SHA-256 verification before extract + runs `marrow doctor`)
+curl -fsSL https://new1direction.github.io/marrow/install.sh | bash
+
+# 100% read-only self-diagnostics (never creates files, never launches browsers, leaks 0 secrets)
+marrow doctor --json [--strict] [--human] [--socket PATH] [--vault PATH] [--cdp-file PATH]
+
 export MARROW_MASTER_KEY='at-least-16-chars-stored-safely'
 marrowd --socket /tmp/marrowd.sock --vault ~/.marrow/vault.db \
   [--cdp-port 9222] [--metrics-port 9464] \
@@ -145,27 +151,46 @@ Minimize tokens and avoid polling loops by combining semantic locators, `--forma
   ```
   Enforced across Tier 1, Tier 2 (including `WebSocket`, `EventSource`, and iframes), Tier-3 handoffs, and CDP. Blocked requests fail closed with `-32016` (`policy_blocked`); approval-gated actions/requests return `-32017` (`approval_required`) with a single-use `approval_token` to pass via `--approval-token`.
 
-## Live State Checkpointing & Speculative Exploration (`marrow checkpoint`)
+## Profile Pools, Atomic Fencing Leases & Multi-Agent Swarms (`marrow lease`)
 
-Capture complete live tab state (DOM, `@eN` refs, JS heap, closures, `Map`/`Set`, `TypedArray`, `BigInt`, ES module bindings, `IndexedDB`, relative timers, cookies, storage, and WebAssembly linear memory/globals/tables) and explore parallel branches safely:
+Coordinate concurrent agents safely over shared vaults without profile collisions:
 
 ```sh
-marrow checkpoint create p1 --label before-checkout         # -> {"checkpoint_id":"cp1",...}
-marrow checkpoint list [p1]
-marrow checkpoint restore p1 cp1                            # atomic rollback
-marrow checkpoint delete cp1
+marrow lease acquire --pool workers --owner agent-1 --ttl-ms 60000 [--profile p1] [--auto-create]
+# -> {"ok":true,"profile":"p1","pool":"workers","owner":"agent-1","lease_token":"<32hex>","ttl_ms":60000,"expires_in_ms":60000}
 
-# Parallel speculative branches (in-memory only, never write SQLite!)
-marrow checkpoint fork p1 [cp1] --speculative --net-policy readonly --into try-a
-marrow checkpoint fork p1 [cp1] --speculative --net-policy offline  --into try-b
-marrow act try-a click @e4 --diff                           # mutating POST/PUT/PATCH/DELETE/WS/Tier-3 -> -32015 SpeculativeBlocked
-marrow checkpoint promote try-a [--into p1]                 # atomically commit winner to vaulted parent & discard branch
-marrow checkpoint discard try-b                             # immediately free RAM without touching SQLite
+marrow open p1 https://example.com --lease-token "$TOK" -i
+marrow lease renew p1 --token "$TOK" --ttl-ms 60000
+marrow lease list [--pool workers]                          # never exposes lease_token
+marrow lease release p1 --token "$TOK" [--evict]            # optional --evict flushes & frees RAM
 ```
 
-- `--net-policy readonly` (default for `--speculative`): allows read-only `GET`/`HEAD` only; blocks `POST`/`PUT`/`PATCH`/`DELETE`, `WebSocket`, and Tier-3 escalation with `-32015` (`SpeculativeBlocked`).
+- Fencing tokens are constant-time verified across all profile operations (`open`, `snapshot`, `act`, `preview`, `wait`, `fetch`, `screenshot`, `console`, `evict`, `checkpoint.*`, `auth.mint`, `policy.*`); missing/wrong tokens fail closed with `-32018` (`profile_leased`) without leaking the active token. Unleased profiles require no token.
+- Monotonic TTLs auto-release crashed workers cleanly; `--auto-create` expands the pool atomically when all existing profiles are leased.
+
+## Live & Durable Checkpointing and 1-to-N Speculative Fan-Out (`marrow checkpoint`)
+
+Capture live in-memory tab state (DOM, `@eN` refs, JS heap, closures, `Map`/`Set`, `TypedArray`, `BigInt`, ES module bindings, `IndexedDB`, relative timers, cookies, storage, and WebAssembly linear memory/globals/tables) OR AES-256-GCM durable vault checkpoints (`--durable`, bounded 16/profile LRU) that survive `SIGKILL` and daemon restarts:
+
+```sh
+marrow checkpoint create p1 --label before-checkout [--durable]  # live cp1 or durable dcp_... in vault.db
+marrow checkpoint list [p1]                                      # lists both durable:true and durable:false
+marrow checkpoint restore p1 cp1                                 # atomic rollback (live or post-restart durable)
+marrow checkpoint delete cp1                                     # removes from both memory and vault.db
+
+# 1-to-N speculative fan-out across all worker lanes in one atomic call (0 SQLite writes!)
+marrow checkpoint fork p1 [cp1] --count 10 --policy readonly     # 1..32 branches, readonly or offline
+marrow checkpoint fork p1 [cp1] --speculative --net-policy readonly --into try-a
+marrow act try-a click @e4 --diff                                # mutating POST/PUT/PATCH/DELETE/WS/Tier-3 -> -32015 SpeculativeBlocked
+marrow checkpoint promote try-a [--into p1]                      # atomically commit winner to vaulted parent & discard branch
+marrow checkpoint discard try-b                                  # free single branch RAM
+marrow checkpoint discard-all p1                                 # tear down ALL speculative branches of p1 atomically
+```
+
+- `--idempotency-key` receipts are also persisted AES-256-GCM encrypted in `vault.db` (bounded 64/profile, SHA-256 key hashes) so post-restart retries return `"deduplicated": true` with zero duplicate server mutations.
+- `--net-policy readonly` (default for `--speculative` and `--count` fan-out): allows read-only `GET`/`HEAD` only; blocks `POST`/`PUT`/`PATCH`/`DELETE`, `WebSocket`, durable vault writes, and Tier-3 escalation with `-32015` (`SpeculativeBlocked`).
 - `--net-policy offline`: blocks all network requests (including `EventSource`).
-- `--net-policy live`: permits all HTTP methods (explicit opt-in).
+- `--net-policy live`: permits all HTTP methods (explicit opt-in on single-branch fork).
 
 ## Streaming JSONL Batch & Time-Travel Flight Recorder (`marrow batch` & `marrow trace`)
 
@@ -189,46 +214,57 @@ marrow trace fork run.marrowtrace --step 4 --profile p1 --into debug-a --specula
 - Input JSONL lines support `id`, `method`, `params`, optional `timeout_ms`, and `depends_on: ["id1", ...]` (failed dependencies cascade-skip downstream jobs without hitting the network).
 - Inline control lines (`{"op":"cancel","id":"..."}` and `{"op":"cancel_all"}`) cooperatively cancel in-flight JS execution and HTTP requests; `SIGTERM`/`SIGINT` triggers a clean drain and flushes valid JSONL.
 
-## Connectors (`marrow connect` & `marrow mcp`)
+## Native SDKs & Progressive Connectors (`@marrow/sdk`, `marrow-browser`, `marrow connect`, `marrow mcp`)
 
-All native connectors share one canonical Blood interface (`cli/connector.blood`) with 21 tools, safety annotations, secret redaction, and non-blocking multiplexed I/O:
+- **Zero-dependency native SDKs:**
+  - TypeScript/JavaScript (`sdk/js/`, `@marrow/sdk`): `createMarrow()` with lazy startup, persistent multiplexed Unix socket, `AbortSignal` -> `cancel` RPC, `acquireLease()` / `Symbol.asyncDispose`, `fork({ count })` / `discardAllBranches()`, `batch`/`batchStream`, and `asTools({ profile: 'core' | 'standard' | 'full' })` for OpenAI, Anthropic, and Vercel AI SDK.
+  - Python (`sdk/python/`, `marrow-browser`): sync `Marrow` + async `AsyncMarrow` with lazy startup, 1-socket thread/asyncio multiplexing, `asyncio.Task.cancel()` -> `cancel` RPC, context-managed `acquire_lease()`, `as_openai_tools()` / `as_anthropic_tools()`, and `execute_tool()`.
+
+All native connectors share one canonical Blood interface (`cli/connector.blood`) with **25 tools**, progressive MCP profiles, safety annotations, secret redaction, and non-blocking multiplexed I/O:
 
 ```sh
-marrow connect mcp [--socket PATH]                        # MCP 2025-06-18 over stdio (alias: marrow mcp)
-marrow connect recodeing [--socket PATH] [--manifest]     # Recodeing native connector / manifest
-marrow connect cdp --print-url [--http] [--json]          # Loopback CDP discovery from mode-0600 <socket>.cdp
+marrow mcp --profile core                                         # 5 essential tools (-88.8% payload) + marrow://tools/catalog
+marrow mcp --profile standard                                     # 11 tools (-47.2% payload)
+marrow connect mcp [--socket PATH] [--profile core|standard|full] # default: full (25 tools) or MARROW_MCP_PROFILE
+marrow connect recodeing [--socket PATH] [--manifest]             # Recodeing native connector / 25-tool manifest
+marrow connect cdp --print-url [--http] [--json]                  # Loopback CDP discovery from mode-0600 <socket>.cdp
 ```
 
-Drop-in `playwright-core` and `puppeteer-core` adapters (`connectMarrow` / `launchMarrow`) are documented in `connectors/README.md`.
+Under `--profile core` or `standard`, agents can still discover every tool via read-only `marrow://tools/catalog` and invoke any of the 25 canonical tools on demand via `tools/call`. Drop-in `playwright-core` and `puppeteer-core` adapters (`connectMarrow` / `launchMarrow`) are documented in `connectors/README.md`.
 
-### Canonical 21 MCP Tools
+### Canonical 25 MCP Tools
 
 | Tool | Key Arguments |
 |---|---|
 | `profile_create` | `count`, `proxies?` |
 | `profile_get` | `profile` |
-| `open` | `profile`, `url`, `tier?`, `auto_escalate?`, `require_visual?`, `snapshot?`, `interactive?`, `diff?`, `format?` (`a11y`\|`markdown`\|`tables`), `main_only?`, `sanitize?`, `untrusted_boundaries?`, `effects?`, `idempotency_key?`, `approval_token?` |
-| `snapshot` | `profile`, `interactive?`, `diff?`, `format?`, `main_only?`, `scope?`, `sanitize?`, `untrusted_boundaries?` |
-| `act` | `profile`, `action` (`click`\|`type`\|`select`\|`submit`\|`eval`), `ref` (`@eN`, semantic locator, or CSS), `value?`, `snapshot?`, `interactive?`, `diff?`, `sanitize?`, `untrusted_boundaries?`, `dry_run?`, `effects?`, `idempotency_key?`, `approval_token?` |
-| `preview` | `profile`, `action`, `ref`, `value?`, `snapshot?`, `interactive?`, `sanitize?`, `untrusted_boundaries?` |
-| `wait` | `profile`, `selector?`, `text?`, `url?`, `idle?`, `timeout_ms?`, `snapshot?`, `interactive?`, `diff?`, `sanitize?`, `untrusted_boundaries?`, `effects?`, `idempotency_key?`, `approval_token?` |
-| `fetch` | `profile`, `url`, `method?`, `headers?`, `body?`, `json?`, `effects?`, `idempotency_key?`, `approval_token?` |
-| `screenshot` | `profile`, `out?`, `full_page?`, `auto_escalate?`, `require_visual?`, `effects?` |
-| `auth_mint` | `profile`, `url`, `cdp?`, `bin?`, `user_data_dir?`, `headed?`, `origins?`, `wait_url?`, `wait_selector?`, `wait_cookie?`, `timeout_ms?`, `effects?`, `approval_token?` |
-| `policy_set` | `policy`, `profile?` |
-| `policy_get` | `profile?` |
-| `policy_clear` | `profile?`, `all?` |
-| `checkpoint_create` | `profile`, `label?` |
-| `checkpoint_list` | `profile?` |
-| `checkpoint_restore` | `profile`, `checkpoint_id` |
-| `checkpoint_delete` | `checkpoint_id` |
-| `checkpoint_fork` | `profile`, `checkpoint_id?`, `into?`, `speculative?`, `net_policy?` (`readonly`\|`offline`\|`live`) |
-| `checkpoint_promote` | `profile`, `into?` |
+| `open` *(core)* | `profile`, `url`, `tier?`, `auto_escalate?`, `require_visual?`, `snapshot?`, `interactive?`, `diff?`, `format?` (`a11y`\|`markdown`\|`tables`), `main_only?`, `sanitize?`, `untrusted_boundaries?`, `effects?`, `idempotency_key?`, `approval_token?`, `lease_token?` |
+| `snapshot` *(core)* | `profile`, `interactive?`, `diff?`, `format?`, `main_only?`, `scope?`, `sanitize?`, `untrusted_boundaries?`, `lease_token?` |
+| `act` *(core)* | `profile`, `action` (`click`\|`type`\|`select`\|`submit`\|`eval`), `ref` (`@eN`, semantic locator, or CSS), `value?`, `snapshot?`, `interactive?`, `diff?`, `sanitize?`, `untrusted_boundaries?`, `dry_run?`, `effects?`, `idempotency_key?`, `approval_token?`, `lease_token?` |
+| `preview` | `profile`, `action`, `ref`, `value?`, `snapshot?`, `interactive?`, `sanitize?`, `untrusted_boundaries?`, `lease_token?` |
+| `wait` *(core)* | `profile`, `selector?`, `text?`, `url?`, `idle?`, `timeout_ms?`, `snapshot?`, `interactive?`, `diff?`, `sanitize?`, `untrusted_boundaries?`, `effects?`, `idempotency_key?`, `approval_token?`, `lease_token?` |
+| `fetch` *(core)* | `profile`, `url`, `method?`, `headers?`, `body?`, `json?`, `effects?`, `idempotency_key?`, `approval_token?`, `lease_token?` |
+| `screenshot` | `profile`, `out?`, `full_page?`, `auto_escalate?`, `require_visual?`, `effects?`, `lease_token?` |
+| `auth_mint` | `profile`, `url`, `cdp?`, `bin?`, `user_data_dir?`, `headed?`, `origins?`, `wait_url?`, `wait_selector?`, `wait_cookie?`, `timeout_ms?`, `effects?`, `approval_token?`, `lease_token?` |
+| `policy_set` | `policy`, `profile?`, `lease_token?` |
+| `policy_get` | `profile?`, `lease_token?` |
+| `policy_clear` | `profile?`, `all?`, `lease_token?` |
+| `checkpoint_create` | `profile`, `label?`, `durable?`, `lease_token?` |
+| `checkpoint_list` | `profile?`, `lease_token?` |
+| `checkpoint_restore` | `profile`, `checkpoint_id`, `lease_token?` |
+| `checkpoint_delete` | `checkpoint_id`, `lease_token?` |
+| `checkpoint_fork` | `profile`, `checkpoint_id?`, `into?`, `count?` (`1..32`), `policy?`, `speculative?`, `net_policy?` (`readonly`\|`offline`\|`live`), `lease_token?` |
+| `checkpoint_promote` | `profile`, `into?`, `lease_token?` |
 | `checkpoint_discard` | `profile` |
+| `lease_acquire` | `pool?`, `profile?`, `owner?`, `ttl_ms?` (`1000..3600000`), `auto_create?` |
+| `lease_renew` | `profile`, `token` / `lease_token`, `ttl_ms?` |
+| `lease_release` | `profile`, `token` / `lease_token`, `evict?` |
+| `lease_list` | `pool?` |
 | `stats` | `{}` |
 
 MCP 2025-06-18 also supports `ping`, `notifications/cancelled`, and read-only secret-redacted resources:
 - `marrow://stats`
+- `marrow://tools/catalog`
 - `marrow://profile/{id}/snapshot`
 - `marrow://profile/{id}/console`
 
@@ -243,8 +279,9 @@ Failed calls return structured diagnostics (in `error.data` on CLI/RPC, or JSON 
 - `reason: "speculative_blocked"` (`-32015`): speculative branch tried an external mutation, WebSocket, or Tier-3 escalation disallowed by its `net_policy`; promote the branch or fork with `--net-policy live`.
 - `reason: "policy_blocked"` (`-32016`): blocked by active session policy (`rule`, `method`, `url`). Adjust policy or stay within allowed domains/methods.
 - `reason: "approval_required"` (`-32017`): requires explicit human/coordinator approval; obtain consent and retry once with `--approval-token` (`approval_token` from `error.data`).
+- `reason: "profile_leased"` (`-32018`): profile holds an active exclusive lease (or named pool is exhausted); pass the matching `--lease-token`, wait `expires_in_ms`, or acquire with `--auto-create`.
 - `-32022` (`auth_mint_timeout`): `auth mint` exceeded `--timeout-ms` waiting for `pending` criteria; zero partial state was written to the vault.
-- `-32009`: `--idempotency-key` reused with different parameters; mint a fresh key for the new operation.
+- `-32009`: `--idempotency-key` reused with different parameters (including across restarts); mint a fresh key for the new operation.
 
 ## Verification & Eval Bundles
 
