@@ -837,7 +837,7 @@ export function buildTasks({ mainOrigin, partnerOrigin, tier3Bin }) {
       return makeOutcome([
         ['escalated to Tier 3 on module_iframe', r1?.tier === 3 && r1?.escalation_reason === 'module_iframe'],
         ['child ES module executed in Tier 3 (answer=42)', steps[1]?.ok === true && textOf(r2).includes('module-iframe:ready:42')],
-        ['demoted cleanly back to Tier 2', r3?.tier === 2 && r3?.demoted === true && textOf(r3).includes('"t3_mod_answer":"42"')],
+        ['demoted cleanly back to Tier 2 with synced module state', r3?.tier === 2 && r3?.demoted === true && (textOf(r3).includes('\\"t3_mod_answer\\":\\"42\\"') || textOf(r3).includes('"t3_mod_answer":"42"'))],
       ], steps, { tierExecuted: tier });
     },
   });
@@ -918,7 +918,6 @@ export function buildTasks({ mainOrigin, partnerOrigin, tier3Bin }) {
         params: {
           profile: 'p31',
           url: `${mainOrigin}/auth/sso`,
-          bin: tier3Bin,
           wait_url: '/auth/dashboard',
           wait_cookie: 'marrow_sso_sid',
           wait_selector: '#auth-ready',
@@ -926,7 +925,7 @@ export function buildTasks({ mainOrigin, partnerOrigin, tier3Bin }) {
         },
       },
       { id: 's2', method: 'open', params: { profile: 'p31', url: `${mainOrigin}/auth/dashboard`, tier: '2' }, observe: true },
-      { id: 's3', method: 'wait', params: { profile: 'p31', text: 'stores:token=true,user=ada@acme.test,scope=acme-prod,idb=true', timeout_ms: 4000, snapshot: true }, observe: true },
+      { id: 's3', method: 'wait', params: { profile: 'p31', text: 'stores:token=true,user=ada@acme.test,scope=acme-prod,idb=true', timeout_ms: 2500, snapshot: true }, observe: true },
       { id: 's4', method: 'fetch', params: { profile: 'p31', method: 'GET', url: `${mainOrigin}/auth/api/me` }, observe: true },
     ],
     verify(steps) {
