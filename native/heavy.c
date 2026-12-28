@@ -44,6 +44,7 @@ typedef struct {
     uint8_t *msg_buf;
     size_t   msg_len;
     size_t   msg_cap;
+    int      in_frag;
     char     last_err[256];
 } HeavyConn;
 
@@ -924,8 +925,7 @@ int64_t mw_heavy_recv(uint64_t h, int32_t timeout_ms) {
     if (c == NULL || c->ws_fd < 0) return -3;
 
     int64_t deadline = mono_ms() + (timeout_ms > 0 ? timeout_ms : 15000);
-    int in_frag = 0;
-    c->msg_len = 0;
+    if (!c->in_frag) c->msg_len = 0;
 
     for (;;) {
         /* Try decoding a complete frame already in rx_buf. */
@@ -984,6 +984,7 @@ int64_t mw_heavy_recv(uint64_t h, int32_t timeout_ms) {
                 size_t rem = c->rx_len - total;
                 if (rem > 0) memmove(c->rx_buf, c->rx_buf + total, rem);
                 c->rx_len = rem;
+                c->in_frag = 0;
                 set_last_err(c, "Tier 3 WebSocket closed");
                 return -2;
             }
@@ -1005,7 +1006,8 @@ int64_t mw_heavy_recv(uint64_t h, int32_t timeout_ms) {
                 continue;
             }
             if (op == 0x1u || op == 0x2u) {
-                if (in_frag) {
+                if (c->in_frag) {
+                    c->in_frag = 0;
                     set_last_err(c, "unexpected data frame inside fragmented WebSocket message");
                     return -3;
                 }
@@ -1018,21 +1020,26 @@ int64_t mw_heavy_recv(uint64_t h, int32_t timeout_ms) {
                 size_t rem = c->rx_len - total;
                 if (rem > 0) memmove(c->rx_buf, c->rx_buf + total, rem);
                 c->rx_len = rem;
-                if (fin) return (int64_t)c->msg_len;
-                in_frag = 1;
+                if (fin) {
+                    c->in_frag = 0;
+                    return (int64_t)c->msg_len;
+                }
+                c->in_frag = 1;
                 continue;
             }
             if (op == 0x0u) {
-                if (!in_frag) {
+                if (!c->in_frag) {
                     set_last_err(c, "unexpected WebSocket continuation frame");
                     return -3;
                 }
                 if ((size_t)plen > HEAVY_MAX_WS_MSG - c->msg_len) {
+                    c->in_frag = 0;
                     set_last_err(c, "fragmented WebSocket message exceeds 32 MiB limit");
                     return -3;
                 }
                 if (!ensure_buf(&c->msg_buf, &c->msg_cap, c->msg_len + (size_t)plen + 1,
                                 HEAVY_MAX_WS_MSG + 1)) {
+                    c->in_frag = 0;
                     set_last_err(c, "out of memory growing fragmented WebSocket message");
                     return -3;
                 }
@@ -1041,7 +1048,10 @@ int64_t mw_heavy_recv(uint64_t h, int32_t timeout_ms) {
                 size_t rem = c->rx_len - total;
                 if (rem > 0) memmove(c->rx_buf, c->rx_buf + total, rem);
                 c->rx_len = rem;
-                if (fin) return (int64_t)c->msg_len;
+                if (fin) {
+                    c->in_frag = 0;
+                    return (int64_t)c->msg_len;
+                }
                 continue;
             }
             set_last_err(c, "unsupported WebSocket opcode from Tier 3 browser");

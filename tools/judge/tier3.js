@@ -112,22 +112,43 @@ function createMockCdpServer(opts = {}) {
       if (!storageByOrigin.has(origin)) storageByOrigin.set(origin, new Map());
       return storageByOrigin.get(origin);
     };
+    let fragLock = false;
+    let pendingFrames = [];
+    const writeFrameOrQueue = bufFrame => {
+      if (fragLock) pendingFrames.push(bufFrame);
+      else if (!sock.destroyed) sock.write(bufFrame);
+    };
     const sendJson = (obj, fragment = false) => {
       const raw = Buffer.from(JSON.stringify(obj), 'utf8');
       if (fragment && raw.length > 20) {
         const mid = Math.floor(raw.length / 2);
-        sock.write(wsFrame(0x1, raw.subarray(0, mid), false));
-        sock.write(wsFrame(0x0, raw.subarray(mid), true));
+        writeFrameOrQueue(wsFrame(0x1, raw.subarray(0, mid), false));
+        writeFrameOrQueue(wsFrame(0x0, raw.subarray(mid), true));
       } else {
-        sock.write(wsFrame(0x1, raw, true));
+        writeFrameOrQueue(wsFrame(0x1, raw, true));
       }
+    };
+    const sendDelayedFragmentedEvent = (obj, delayMs) => {
+      const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+      const cut = Math.floor(raw.length / 2);
+      fragLock = true;
+      if (!sock.destroyed) sock.write(wsFrame(0x1, raw.subarray(0, cut), false));
+      setTimeout(() => {
+        if (!sock.destroyed) sock.write(wsFrame(0x0, raw.subarray(cut), true));
+        fragLock = false;
+        const flush = pendingFrames;
+        pendingFrames = [];
+        for (const f of flush) if (!sock.destroyed) sock.write(f);
+      }, delayMs);
     };
 
     const buildAxNodes = () => {
-      const kids = ['2', '3', '4', '5'];
+      const kids = ['2', '2b', '3', '4', '5'];
       const nodes = [
         { nodeId: '1', ignored: false, role: { type: 'role', value: 'RootWebArea' }, name: { type: 'computedString', value: page.title }, childIds: kids },
         { nodeId: '2', ignored: false, role: { type: 'role', value: 'heading' }, name: { type: 'computedString', value: page.submitted ? `Welcome ${page.userVal}` : 'Tier3 Portal' }, properties: [{ name: 'level', value: { type: 'integer', value: 1 } }], childIds: [] },
+        // Malformed AX heading level must fall back to numeric 2 without producing invalid JSON.
+        { nodeId: '2b', ignored: false, role: { type: 'role', value: 'heading' }, name: { type: 'computedString', value: 'Fallback Heading' }, properties: [{ name: 'level', value: { type: 'string', value: 'bad"level' } }], childIds: [] },
         { nodeId: '3', ignored: false, role: { type: 'role', value: 'StaticText' }, name: { type: 'computedString', value: 'Rich catalog prose that interactive mode hides.' }, childIds: [] },
         {
           nodeId: '4', ignored: false, role: { type: 'role', value: 'form' }, name: { type: 'computedString', value: 'Account' },
@@ -232,8 +253,19 @@ function createMockCdpServer(opts = {}) {
         case 'DOM.enable':
         case 'Accessibility.enable':
         case 'Emulation.setDeviceMetricsOverride':
-        case 'Runtime.releaseObject':
           return reply({});
+        case 'Runtime.releaseObject': {
+          reply({});
+          if (params.objectId === 'obj-add') {
+            // Split a console event into 2 valid RFC 6455 WS fragments across act's 25ms settle recv timeout!
+            sendDelayedFragmentedEvent({
+              ...(sid ? { sessionId: sid } : {}),
+              method: 'Runtime.consoleAPICalled',
+              params: { type: 'log', args: [{ type: 'string', value: 'split-across-timeout-ok' }] },
+            }, 70);
+          }
+          return;
+        }
         case 'Fetch.enable':
           page.fetchAuth = Boolean(params.handleAuthRequests);
           return reply({});
@@ -381,7 +413,10 @@ function createMockCdpServer(opts = {}) {
           if (oid === 'obj-104') { page.remember = !page.remember; return reply({ result: { type: 'object', value: { ok: true } } }); }
           if (oid === 'obj-105') { page.submitted = true; return reply({ result: { type: 'object', value: { ok: true } } }); }
           if (oid === 'obj-107') { page.detachedBtnRemoved = true; return reply({ result: { type: 'object', value: { ok: true } } }); }
-          if (oid === 'obj-add') { page.extraItems.push(`Dynamic item ${page.extraItems.length + 1}`); return reply({ result: { type: 'object', value: { ok: true } } }); }
+          if (oid === 'obj-add') {
+            page.extraItems.push(`Dynamic item ${page.extraItems.length + 1}`);
+            return reply({ result: { type: 'object', value: { ok: true } } });
+          }
           return reply({ result: { type: 'object', value: { ok: true } } });
         }
         case 'Page.captureScreenshot': {
@@ -723,8 +758,13 @@ srv.listen(0, '127.0.0.1', () => {
     (await cli(['act', 'p2', 'eval', 'localStorage.getItem("saw_pre_key")'])).json,
   ], [true, true, { value: 'vault_before_t3' }]);
 
-  // Verify password masking on initial snapshot (empty) and after typing (via DOM.describeNode fallback!).
-  check('initial Tier 3 snapshot has Password control with @eN ref', Boolean(refByName(t3Open.json, 'Password')), true);
+  // Verify password masking on initial snapshot (empty) and after typing (via DOM.describeNode fallback!),
+  // plus malformed AX heading level sanitized cleanly to numeric 2.
+  const fbHead = t3Open.json && t3Open.json.nodes && t3Open.json.nodes.find(n => n.name === 'Fallback Heading');
+  check('initial Tier 3 snapshot has Password control & sanitized heading level', [
+    Boolean(refByName(t3Open.json, 'Password')),
+    fbHead && fbHead.level,
+  ], [true, 2]);
 
   // Interactive snapshot (-i) and diff snapshot (--diff).
   const t3Inter = await cli(['snapshot', 'p2', '-i']);
@@ -798,11 +838,13 @@ srv.listen(0, '127.0.0.1', () => {
   check('Tier 3 eval returns value', (await cli(['act', 'p2', 'eval', '1+41'])).json, { value: 42 });
   check('Tier 3 eval script error', (await cli(['act', 'p2', 'eval', 'throw new Error("x")'])).errJson.error.data.reason, 'script_error');
 
-  // Console redaction & wait on Tier 3.
+  // Console redaction + delayed fragmented WS event across recv timeout boundary + wait on Tier 3.
   const conOut = (await cli(['console', 'p2'])).out;
-  check('Tier 3 console redacts cookie tokens', [
-    conOut.includes('sid=[redacted]'), conOut.includes('secret_console_999'),
-  ], [true, false]);
+  check('Tier 3 console redacts cookie tokens and reassembles cross-timeout WS fragments', [
+    conOut.includes('sid=[redacted]'),
+    conOut.includes('secret_console_999'),
+    conOut.includes('split-across-timeout-ok'),
+  ], [true, false, true]);
   const waitOut = (await cli(['wait', 'p2', '--selector', '#ready', '--text', 'Ready', '--idle', '--timeout-ms', '1000'])).json;
   check('Tier 3 wait matches selector+text+idle', [waitOut.ok, waitOut.matched], [true, 'selector,text,idle']);
 
