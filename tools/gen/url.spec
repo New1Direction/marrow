@@ -140,6 +140,12 @@ URL/1:
     vm.h.objs[id.to_u64()].prim = s
     Val.obj_id(id)
 canParse/1: Val.of_bool(vm.make_url(args)?.is_some())
+parse/1:
+    let .Some(u) = vm.make_url(args)? else { return NULL }
+    let id: u32 = vm.h.obj(.Host, vm.url_proto)
+    let s: Val = vm.h.str(u.text)
+    vm.h.objs[id.to_u64()].prim = s
+    Val.obj_id(id)
 get:href/0:
     let u: std.url.Url = vm.url_of(this_val)?
     vm.h.str(u.text)
