@@ -1,5 +1,5 @@
 /// Shared coordination state for the sharded daemon: per-lane inboxes, batched WAL writer queue,
-/// lock-free counters, and cold mount/eviction metadata.
+/// lock-free counters, cold mount/eviction metadata, and optional CDP session/event routing.
 namespace marrow.daemon
 
 /// Work for a tab lane.
@@ -12,6 +12,8 @@ pub struct Job {
     pub params: std.json.Value
     /// Replies are wrapped for a CDP client rather than JSON-RPC.
     pub cdp: bool
+    /// Flattened CDP `sessionId` (`""` for direct `/devtools/page/pN` or non-CDP RPC).
+    pub cdp_session: str = ""
 }
 
 /// A Tier 1 request, run by the fetcher without any page.
@@ -56,6 +58,7 @@ pub struct WalItem {
     pub write: Option<WalWrite>
     pub conn: u64
     pub reply: str
+    pub cdp: bool = false
 }
 
 /// A `profile.create` request executed on the single SQLite writer thread.
@@ -67,15 +70,30 @@ pub struct CreateReq {
     pub now: i64
 }
 
+/// An async CDP `Target.createTarget` or HTTP `/json/new` request executed on the WAL writer thread.
+pub struct CreateTargetReq {
+    pub conn: u64
+    pub req_id: str
+    pub session_id: str
+    pub url: str
+    pub browser_context_id: str
+    pub proxy: str
+    pub width: u32
+    pub height: u32
+    pub is_http: bool
+    pub now: i64
+}
+
 pub struct WalInbox {
     pub creates: Vec<CreateReq>
+    pub target_creates: Vec<CreateTargetReq>
     pub items: Vec<WalItem>
     pub next_seq: u64
     pub stopping: bool
 }
 
 pub fn WalInbox.new() -> WalInbox {
-    WalInbox { creates: [], items: [], next_seq: 1, stopping: false }
+    WalInbox { creates: [], target_creates: [], items: [], next_seq: 1, stopping: false }
 }
 
 pub struct FetchInbox {
@@ -119,6 +137,87 @@ pub fn PoolMeta.swapped(mut m: PoolMeta, ns: u64) {
     }
 }
 
+// ---- CDP Registry & Outbound Message Queue (completely idle when `cdp_port == 0`) ----
+
+/// One outbound CDP/HTTP message delivered by the reactor in strict FIFO order.
+/// `kind`: 0 = CDP command reply (decrements `pending`), 1 = CDP push event (does not decrement `pending`),
+/// 2 = HTTP 200 JSON response (closes conn), 3 = HTTP 500 JSON error (closes conn), 4 = close WS cleanly.
+pub struct OutMsg {
+    pub conn: u64
+    pub kind: u8
+    pub text: str
+}
+
+pub struct CdpConnInfo {
+    pub is_browser: bool
+    pub discover: bool
+    pub auto_attach: bool
+    pub wait_for_debugger: bool
+    pub flatten: bool
+    pub reported: Set<u64>
+    pub created_profiles: Vec<u64>
+    pub created_contexts: Vec<str>
+}
+
+pub fn CdpConnInfo.new(is_browser: bool) -> CdpConnInfo {
+    CdpConnInfo {
+        is_browser, discover: false, auto_attach: false, wait_for_debugger: false, flatten: true,
+        reported: Set.new(), created_profiles: [], created_contexts: [],
+    }
+}
+
+pub struct CdpSession {
+    pub conn: u64
+    pub session_id: str
+    pub profile: u64
+    pub domains: u32
+    pub waiting_for_debugger: bool
+}
+
+pub struct CdpContextInfo {
+    pub id: str
+    pub proxy: str
+    pub profiles: Vec<u64>
+}
+
+pub struct CdpState {
+    pub conns: Map<u64, CdpConnInfo>
+    /// Keyed by `"${conn}:${session_id}"` (`""` session_id for direct `/devtools/page/pN`).
+    pub sessions: Map<str, CdpSession>
+    /// Reverse index: profile id -> session keys attached to that profile.
+    pub profile_sessions: Map<u64, Vec<str>>
+    pub contexts: Map<str, CdpContextInfo>
+    pub target_ctx: Map<u64, str>
+    pub target_titles: Map<u64, str>
+    pub target_viewports: Map<u64, (u32, u32)>
+    pub target_urls: Map<u64, str>
+    pub active_target: u64
+    pub next_session: u64
+    pub next_context: u64
+    pub outbox: Vec<OutMsg>
+}
+
+pub fn CdpState.new() -> CdpState {
+    CdpState {
+        conns: Map.new(), sessions: Map.new(), profile_sessions: Map.new(),
+        contexts: Map.new(), target_ctx: Map.new(), target_titles: Map.new(),
+        target_viewports: Map.new(), target_urls: Map.new(), active_target: 0,
+        next_session: 1, next_context: 1, outbox: [],
+    }
+}
+
+pub fn cdp_sess_key(conn: u64, session_id: str) -> str { "$conn:$session_id" }
+
+pub fn cdp_event_json(method: str, params: str, session_id: str) -> str {
+    if session_id.is_empty() {
+        return "{\"method\":\"$method\",\"params\":$params}"
+    }
+    let out: str = "{\"method\":\"$method\",\"params\":$params,\"sessionId\":"
+    marrow.dom.json_str(mut out, session_id)
+    out.push("}")
+    out
+}
+
 pub struct Config {
     pub socket: str
     pub vault: str
@@ -145,6 +244,7 @@ pub linear struct Hub {
     pub outbox: Shared<Mutex<Vec<(u64, str)>>>
     pub meta: Shared<Mutex<PoolMeta>>
     pub fetches: Shared<Mutex<FetchInbox>>
+    pub cdp: Shared<Mutex<CdpState>>
     pub wal_done: Shared<std.sync.Atomic<u64>>
     pub active: Shared<std.sync.Atomic<u64>>
     pub queued: Shared<std.sync.Atomic<u64>>
@@ -163,6 +263,7 @@ pub fn Hub.new(n_lanes: u64, vaulted: u64) -> Hub {
         outbox: Shared.new_mutex([]),
         meta: Shared.new_mutex(PoolMeta.new(vaulted)),
         fetches: Shared.new_mutex(FetchInbox.new()),
+        cdp: Shared.new_mutex(CdpState.new()),
         wal_done: Shared.new_atomic(0u64),
         active: Shared.new_atomic(0u64),
         queued: Shared.new_atomic(0u64),
@@ -182,6 +283,7 @@ pub fn Hub.share(h: Hub) -> Hub {
         outbox: h.outbox.share(),
         meta: h.meta.share(),
         fetches: h.fetches.share(),
+        cdp: h.cdp.share(),
         wal_done: h.wal_done.share(),
         active: h.active.share(),
         queued: h.queued.share(),
@@ -193,12 +295,13 @@ pub fn Hub.share(h: Hub) -> Hub {
 }
 
 pub fn Hub.release(move h: Hub) {
-    let Hub { lanes, wal, outbox, meta, fetches, wal_done, active, queued, in_flight, tier1, tier2, errors } = move h
+    let Hub { lanes, wal, outbox, meta, fetches, cdp, wal_done, active, queued, in_flight, tier1, tier2, errors } = move h
     Vec.drain_with(move lanes) { move l => Shared.release_mutex(move l) }
     Shared.release_mutex(move wal)
     Shared.release_mutex(move outbox)
     Shared.release_mutex(move meta)
     Shared.release_mutex(move fetches)
+    Shared.release_mutex(move cdp)
     Shared.release_atomic(move wal_done)
     Shared.release_atomic(move active)
     Shared.release_atomic(move queued)
@@ -210,19 +313,233 @@ pub fn Hub.release(move h: Hub) {
 
 pub fn lane_for(profile: u64, n_lanes: u64) -> u64 { profile % n_lanes }
 
-/// Pushes one reply to the reactor outbox and wakes the reactor.
+/// Pushes one JSON-RPC reply to the reactor outbox and wakes the reactor.
 pub fn Hub.reply(h: Hub, cfg: Config, conn: u64, move text: str) needs { marrow.net.Sys } {
     if conn == 0 { return }
     h.outbox.with_mutex { mut out => out.push((conn, move text)) }
     marrow.net.Sys.event_set(cfg.wake)
 }
 
+/// Pushes one CDP command reply or event/HTTP message in strict FIFO order on the CDP outbox.
+pub fn Hub.cdp_send(h: Hub, cfg: Config, conn: u64, kind: u8, move text: str) needs { marrow.net.Sys } {
+    if conn == 0 { return }
+    h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind, text: move text }) }
+    marrow.net.Sys.event_set(cfg.wake)
+}
+
+/// Fans out a CDP push event for `profile` to every session subscribed to `domain_mask`.
+/// Zero work when `cfg.cdp_port == 0` or no session is subscribed.
+pub fn Hub.emit_cdp(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method: str, params: str) needs { marrow.net.Sys } {
+    if cfg.cdp_port == 0 { return }
+    let sent: bool = h.cdp.with_mutex { mut st => {
+        let .Some(keys) = st.profile_sessions.get_view(profile) else { return false }
+        let any: bool = false
+        for key in keys.clone() {
+            let .Some(sess) = st.sessions.get_view(key) else { continue }
+            if domain_mask != 0 && (sess.domains & domain_mask) != domain_mask { continue }
+            st.outbox.push(OutMsg { conn: sess.conn, kind: 1, text: cdp_event_json(method, params, sess.session_id) })
+            any = true
+        }
+        any
+    } }
+    if sent { marrow.net.Sys.event_set(cfg.wake) }
+}
+
+/// Emits a CDP event directly to one `(conn, session_id)`.
+pub fn Hub.emit_cdp_to(h: Hub, cfg: Config, conn: u64, session_id: str, method: str, params: str) needs { marrow.net.Sys } {
+    if conn == 0 { return }
+    h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, session_id) }) }
+    marrow.net.Sys.event_set(cfg.wake)
+}
+
+/// Registers a newly upgraded WebSocket connection in `CdpState`.
+pub fn Hub.cdp_register_conn(h: Hub, conn: u64, is_browser: bool, page_profile: u64) {
+    h.cdp.with_mutex { mut st => {
+        st.conns.insert(conn, CdpConnInfo.new(is_browser))
+        if !is_browser && page_profile > 0 {
+            let key: str = cdp_sess_key(conn, "")
+            st.sessions.insert(key.clone(), CdpSession { conn, session_id: "", profile: page_profile, domains: 0, waiting_for_debugger: false })
+            let list: Vec<str> = if st.profile_sessions.remove(page_profile) is .Some(v) { v } else { [] }
+            if !list.contains(key) { list.push(key) }
+            st.profile_sessions.insert(page_profile, list)
+        }
+    } }
+}
+
+/// Cleans up all sessions and connection state when a WebSocket disconnects.
+pub fn Hub.cdp_unregister_conn(h: Hub, conn: u64) {
+    h.cdp.with_mutex { mut st => {
+        let _ = st.conns.remove(conn)
+        let prefix: str = "$conn:"
+        let drop_keys: Vec<(str, u64)> = []
+        for k in st.sessions.keys_view() {
+            if k.starts_with(prefix) {
+                if st.sessions.get_view(k) is .Some(s) { drop_keys.push((k.clone(), s.profile)) }
+            }
+        }
+        for pair in drop_keys {
+            let _ = st.sessions.remove(pair.0)
+            if st.profile_sessions.remove(pair.1) is .Some(list) {
+                let kept: Vec<str> = []
+                for x in list { if x != pair.0 { kept.push(x.clone()) } }
+                if !kept.is_empty() { st.profile_sessions.insert(pair.1, kept) }
+            }
+        }
+    } }
+}
+
+/// Updates a session's domain enable bitmask.
+pub fn Hub.cdp_set_domain(h: Hub, conn: u64, session_id: str, bit: u32, on: bool) {
+    let key: str = cdp_sess_key(conn, session_id)
+    h.cdp.with_mutex { mut st => {
+        if st.sessions.remove(key) is .Some(s) {
+            let sess: CdpSession = s
+            sess.domains = if on { sess.domains | bit } else { sess.domains & (0xFFFF_FFFF ^ bit) }
+            st.sessions.insert(key, sess)
+        }
+    } }
+}
+
+/// Returns the profile bound to `(conn, session_id)`, or `.None`.
+pub fn Hub.cdp_resolve_profile(h: Hub, conn: u64, session_id: str) -> Option<u64> {
+    let key: str = cdp_sess_key(conn, session_id)
+    h.cdp.with_mutex { mut st => {
+        if st.sessions.get_view(key) is .Some(s) { .Some(s.profile) } else { .None }
+    } }
+}
+
+/// Builds a CDP `Target.TargetInfo` JSON object for profile `pid`.
+pub fn build_target_info(pid: u64, url: str, title: str, attached: bool, ctx_id: str) -> str {
+    let out: str = "{\"targetId\":\"p$pid\",\"type\":\"page\",\"title\":"
+    marrow.dom.json_str(mut out, title)
+    out.push(",\"url\":")
+    marrow.dom.json_str(mut out, if url.is_empty() { "about:blank" } else { url })
+    out.push(",\"attached\":${if attached { "true" } else { "false" }},\"canAccessOpener\":false")
+    if !ctx_id.is_empty() {
+        out.push(",\"browserContextId\":")
+        marrow.dom.json_str(mut out, ctx_id)
+    }
+    out.push("}")
+    out
+}
+
+/// Collects a snapshot of all known live/CDP targets `(pid, url)`.
+pub fn Hub.snapshot_targets(h: Hub) -> Vec<(u64, str)> {
+    let seen: Set<u64> = Set.new()
+    let rows: Vec<(u64, str)> = []
+    h.meta.with_mutex { mut m => {
+        for k in m.live.keys_view() {
+            if m.live.get_view(k) is .Some(x) {
+                let _ = seen.insert(k)
+                rows.push((k, x.url.clone()))
+            }
+        }
+    } }
+    h.cdp.with_mutex { mut st => {
+        for k in st.target_urls.keys_view() {
+            if seen.contains(k) { continue }
+            if st.target_urls.lookup(k) is .Some(u) { rows.push((k, u)) }
+        }
+    } }
+    rows
+}
+
+/// Builds a `Target.TargetInfo` JSON string for profile `pid`.
+pub fn Hub.cdp_target_info_json(h: Hub, pid: u64, fallback_url: str) -> str {
+    let live_url: str = h.meta.with_mutex { mut m => {
+        if m.live.get_view(pid) is .Some(x) { x.url.clone() } else { fallback_url.clone() }
+    } }
+    h.cdp.with_mutex { mut st => {
+        let url: str = if !live_url.is_empty() { live_url } else { st.target_urls.lookup(pid) ?? "about:blank" }
+        let title: str = st.target_titles.lookup(pid) ?? ""
+        let ctx: str = st.target_ctx.lookup(pid) ?? ""
+        let attached: bool = if st.profile_sessions.get_view(pid) is .Some(l) { !l.is_empty() } else { false }
+        build_target_info(pid, url, title, attached, ctx)
+    } }
+}
+
+/// Attaches `conn` to profile `pid`, emits `Target.attachedToTarget` into `cdp.outbox`, and returns the new `sessionId`.
+pub fn Hub.cdp_attach_target(h: Hub, cfg: Config, conn: u64, pid: u64, waiting_for_debugger: bool) -> str needs { marrow.net.Sys } {
+    let info: str = h.cdp_target_info_json(pid, "about:blank")
+    let sid: str = h.cdp.with_mutex { mut st => {
+        let id_n: u64 = st.next_session
+        st.next_session += 1
+        let s: str = "s$id_n"
+        let key: str = cdp_sess_key(conn, s)
+        st.sessions.insert(key.clone(), CdpSession { conn, session_id: s.clone(), profile: pid, domains: 0, waiting_for_debugger })
+        let list: Vec<str> = if st.profile_sessions.remove(pid) is .Some(v) { v } else { [] }
+        list.push(key)
+        st.profile_sessions.insert(pid, list)
+        let ev: str = "{\"sessionId\":\"$s\",\"targetInfo\":$info,\"waitingForDebugger\":${if waiting_for_debugger { "true" } else { "false" }}}"
+        st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json("Target.attachedToTarget", ev, "") })
+        s
+    } }
+    marrow.net.Sys.event_set(cfg.wake)
+    sid
+}
+
+/// Closes/evicts target `pid`, detaches all sessions bound to it, and notifies discoverers.
+pub fn Hub.cdp_close_target(h: Hub, cfg: Config, pid: u64) -> bool needs { marrow.net.Sys } {
+    let existed: bool = h.meta.with_mutex { mut m => m.live.remove(pid).is_some() }
+    let lane_id: u64 = lane_for(pid, cfg.threads)
+    h.lanes[lane_id].with_mutex { mut box => box.evict_profiles.push(pid) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+    let cdp_had: bool = h.cdp.with_mutex { mut st => {
+        let had: bool = st.target_urls.remove(pid).is_some()
+        let _ = st.target_titles.remove(pid)
+        let _ = st.target_viewports.remove(pid)
+        if st.target_ctx.remove(pid) is .Some(ctx_id) {
+            if st.contexts.remove(ctx_id) is .Some(c) {
+                let ci: CdpContextInfo = c
+                let kept: Vec<u64> = []
+                for p in ci.profiles { if p != pid { kept.push(p) } }
+                ci.profiles = kept
+                st.contexts.insert(ctx_id, ci)
+            }
+        }
+        if st.profile_sessions.remove(pid) is .Some(keys) {
+            had = true
+            for key in keys {
+                if st.sessions.remove(key) is .Some(sess) {
+                    if !sess.session_id.is_empty() {
+                        let ev: str = "{\"sessionId\":${cdp_q(sess.session_id)},\"targetId\":\"p$pid\"}"
+                        st.outbox.push(OutMsg { conn: sess.conn, kind: 1, text: cdp_event_json("Target.detachedFromTarget", ev, "") })
+                    }
+                }
+            }
+        }
+        for cid in st.conns.keys_view().to_vec() {
+            if st.conns.remove(cid) is .Some(ci) {
+                let info: CdpConnInfo = ci
+                if info.discover {
+                    let _ = info.reported.remove(pid)
+                    st.outbox.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json("Target.targetDestroyed", "{\"targetId\":\"p$pid\"}", "") })
+                }
+                st.conns.insert(cid, info)
+            }
+        }
+        had
+    } }
+    if existed || cdp_had { marrow.net.Sys.event_set(cfg.wake) }
+    existed || cdp_had
+}
+
+priv fn cdp_q(s: str) -> str {
+    let out: str = ""
+    marrow.dom.json_str(mut out, s)
+    out
+}
+
 /// Enqueues a dirty write (or ordered reply) on the dedicated WAL writer thread. Returns its sequence number.
 pub fn Hub.enqueue_wal(h: Hub, cfg: Config, move write: Option<WalWrite>, conn: u64, move reply: str) -> u64 needs { marrow.net.Sys } {
+    h.enqueue_wal_ex(cfg, move write, conn, move reply, false)
+}
+
+pub fn Hub.enqueue_wal_ex(h: Hub, cfg: Config, move write: Option<WalWrite>, conn: u64, move reply: str, cdp: bool) -> u64 needs { marrow.net.Sys } {
     let seq: u64 = h.wal.with_mutex { mut w => {
         let s: u64 = w.next_seq
         w.next_seq += 1
-        w.items.push(WalItem { seq: s, write, conn, reply: move reply })
+        w.items.push(WalItem { seq: s, write, conn, reply: move reply, cdp })
         s
     } }
     marrow.net.Sys.event_set(cfg.wal_wake)
@@ -247,17 +564,44 @@ pub fn Hub.stats(h: Hub, cfg: Config) -> str needs { marrow.vault.Sys } {
     "{\"rss_bytes\":${marrow.vault.Sys.rss_bytes()},\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"active_workers\":$busy,\"live_workers\":$live_n,\"max_workers\":${cfg.max_workers},\"vaulted_profiles\":$vaulted,\"tier1_in_flight\":$in_flight,\"tier1_total\":$tier1,\"tier2_total\":$tier2,\"mounts\":$mounts,\"evictions\":$evictions,\"errors\":$errors,\"queued\":$queued,\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
 }
 
+/// HTTP `/json` and `/json/list` descriptor array.
 pub fn targets(h: Hub, cfg: Config) -> str {
-    h.meta.with_mutex { mut m => {
+    let rows: Vec<(u64, str)> = h.snapshot_targets()
+    h.cdp.with_mutex { mut st => {
         let out: str = "["
         let first: bool = true
-        for k in m.live.keys_view() {
-            let .Some(x) = m.live.get_view(k) else { continue }
+        for row in rows {
+            let k: u64 = row.0
+            let url: str = if !row.1.is_empty() { row.1 } else { "about:blank" }
+            let title: str = st.target_titles.lookup(k) ?? ""
             if !first { out.push(",") }
             first = false
-            out.push("{\"id\":\"p$k\",\"type\":\"page\",\"url\":")
-            marrow.dom.json_str(mut out, x.url)
-            out.push(",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${cfg.cdp_port}/${cfg.token}/devtools/page/p$k\"}")
+            out.push("{\"id\":\"p$k\",\"targetId\":\"p$k\",\"type\":\"page\",\"title\":")
+            marrow.dom.json_str(mut out, title)
+            out.push(",\"url\":")
+            marrow.dom.json_str(mut out, url)
+            out.push(",\"description\":\"\",\"devtoolsFrontendUrl\":\"\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${cfg.cdp_port}/${cfg.token}/devtools/page/p$k\"}")
+        }
+        out.push("]")
+        out
+    } }
+}
+
+/// CDP `Target.getTargets` `targetInfos` JSON array.
+pub fn target_infos(h: Hub) -> str {
+    let rows: Vec<(u64, str)> = h.snapshot_targets()
+    h.cdp.with_mutex { mut st => {
+        let out: str = "["
+        let first: bool = true
+        for row in rows {
+            let k: u64 = row.0
+            let url: str = if !row.1.is_empty() { row.1 } else { "about:blank" }
+            let title: str = st.target_titles.lookup(k) ?? ""
+            let ctx: str = st.target_ctx.lookup(k) ?? ""
+            let attached: bool = if st.profile_sessions.get_view(k) is .Some(l) { !l.is_empty() } else { false }
+            if !first { out.push(",") }
+            first = false
+            out.push(build_target_info(k, url, title, attached, ctx))
         }
         out.push("]")
         out

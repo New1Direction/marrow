@@ -1,0 +1,595 @@
+// End-to-end native CDP test gate driving real marrowd --cdp-port over loopback HTTP + RFC 6455 WebSocket.
+// usage: node tools/judge/cdp.js WORKDIR
+const { spawn, spawnSync } = require('child_process');
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const crypto = require('crypto');
+
+const [dir] = process.argv.slice(2);
+const root = __dirname + '/../..';
+const sock = dir + '/m.sock';
+const vault = dir + '/v.db';
+const log = dir + '/marrowd.log';
+const KEY = 'cdp-gate-master-key-123456';
+const cdpPort = 25000 + Math.floor(Math.random() * 15000);
+
+let ok = 0, bad = 0;
+const check = (name, got, want) => {
+  const g = typeof got === 'string' ? got : JSON.stringify(got);
+  const pass = want instanceof RegExp ? want.test(g) : g === (typeof want === 'string' ? want : JSON.stringify(want));
+  if (pass) ok++;
+  else {
+    bad++;
+    console.error(`FAIL ${name}\n  want: ${want}\n  got:  ${String(g).slice(0, 700)}`);
+  }
+};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const cli = (...a) => {
+  const r = spawnSync(root + '/build/marrow', ['--socket', sock, ...a], { encoding: 'utf8', timeout: 15000 });
+  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim(), json: (() => { try { return JSON.parse(r.stdout); } catch { return null; } })() };
+};
+
+// Local fixture HTTP server capturing headers & cookies and serving CDP test pages.
+const seenRequests = [];
+const server = http.createServer((req, res) => {
+  seenRequests.push({ url: req.url, method: req.method, headers: { ...req.headers } });
+  if (req.url === '/api/data') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-Api': 'yes', 'Set-Cookie': 'srv=secret999; HttpOnly; Path=/' });
+    res.end(JSON.stringify({ msg: 'async-ok', ua: req.headers['user-agent'] || '', custom: req.headers['x-cdp-test'] || '', cookie: req.headers.cookie || '' }));
+    return;
+  }
+  if (req.url === '/cdp-app') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': 'page_sid=hidden_val_123; HttpOnly; Path=/' });
+    res.end(`<!doctype html><html><head><title>CDP App</title><style>
+      body { margin: 0; font-family: sans-serif; }
+      #box { position: fixed; left: 24px; top: 32px; width: 140px; height: 48px; padding: 6px; border: 2px solid #000; margin: 4px; box-sizing: border-box; }
+      #field { position: fixed; left: 24px; top: 100px; width: 180px; height: 32px; }
+      #pw { position: fixed; left: 24px; top: 150px; width: 180px; height: 32px; }
+    </style></head><body>
+      <h1>CDP Harness</h1>
+      <button id="box">Press Me</button>
+      <input id="field" type="text" aria-label="Message" value="">
+      <input id="pw" type="password" aria-label="Secret" value="supersecret">
+      <div id="status">idle</div>
+      <script>
+        window.__fromInit = window.__injected || 0;
+        console.log('app-boot', 123);
+        console.warn('app-warn');
+        window.__clicks = 0;
+        document.getElementById('box').addEventListener('click', () => {
+          window.__clicks++;
+          document.getElementById('status').textContent = 'clicked:' + window.__clicks;
+        });
+        fetch('/api/data').then(r => r.json()).then(d => { window.__fetched = d; });
+      </script>
+    </body></html>`);
+    return;
+  }
+  if (req.url === '/echo') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>Echo</title></head><body><pre id="hdr">${JSON.stringify({ ua: req.headers['user-agent'] || '', custom: req.headers['x-cdp-test'] || '', cookie: req.headers.cookie || '' })}</pre></body></html>`);
+    return;
+  }
+  if (req.url === '/page2') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Page Two</title></head><body><h2>Second</h2></body></html>');
+    return;
+  }
+  res.writeHead(404); res.end('not found');
+});
+
+const httpReq = (method, path, headers = {}) => new Promise((resolve, reject) => {
+  const req = http.request({ host: '127.0.0.1', port: cdpPort, method, path, headers }, res => {
+    let b = ''; res.on('data', d => b += d); res.on('end', () => resolve({ code: res.statusCode, body: b }));
+  });
+  req.on('error', reject);
+  req.end();
+});
+
+// Full RFC 6455 WebSocket test client supporting masked frames, fragmentation, ping/pong, close, and event capture.
+class WsClient {
+  constructor(socket, initialBuf) {
+    this.sock = socket;
+    this.buf = initialBuf;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.events = [];
+    this.pongs = [];
+    this.closed = null;
+    this.waiters = [];
+    socket.on('data', d => { this.buf = Buffer.concat([this.buf, d]); this._drain(); });
+    socket.on('close', () => { this.closed ??= { code: 1006 }; this._wake(); });
+    this._drain();
+  }
+  static connect(path) {
+    return new Promise((resolve, reject) => {
+      const s = net.connect(cdpPort, '127.0.0.1');
+      const key = crypto.randomBytes(16).toString('base64');
+      const wantAccept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      let buf = Buffer.alloc(0);
+      const onData = d => {
+        buf = Buffer.concat([buf, d]);
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        s.off('data', onData);
+        const head = buf.subarray(0, idx).toString();
+        const rest = buf.subarray(idx + 4);
+        if (!head.startsWith('HTTP/1.1 101') || !head.includes(wantAccept)) {
+          s.destroy();
+          return reject(new Error('bad handshake: ' + head));
+        }
+        resolve({ client: new WsClient(s, rest), acceptValid: head.includes(wantAccept) });
+      };
+      s.on('data', onData);
+      s.on('error', reject);
+      s.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${cdpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+    });
+  }
+  _wake() { const ws = this.waiters.splice(0); ws.forEach(f => f()); }
+  _drain() {
+    for (;;) {
+      if (this.buf.length < 2) break;
+      const op = this.buf[0] & 0x0f;
+      let len = this.buf[1] & 0x7f, at = 2;
+      if (len === 126) { if (this.buf.length < 4) break; len = this.buf.readUInt16BE(2); at = 4; }
+      else if (len === 127) { if (this.buf.length < 10) break; len = Number(this.buf.readBigUInt64BE(2)); at = 10; }
+      if (this.buf.length < at + len) break;
+      const payload = this.buf.subarray(at, at + len);
+      this.buf = this.buf.subarray(at + len);
+      if (op === 8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+        this.closed = { code };
+        this._wake();
+        continue;
+      }
+      if (op === 10) {
+        this.pongs.push(payload.toString());
+        this._wake();
+        continue;
+      }
+      if (op === 1) {
+        const msg = JSON.parse(payload.toString());
+        if (msg.id !== undefined && this.pending.has(msg.id)) {
+          const { resolve } = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          resolve(msg);
+        } else {
+          this.events.push(msg);
+          this._wake();
+        }
+      }
+    }
+  }
+  writeFrame(fin, opcode, payloadBuf, masked = true) {
+    const len = payloadBuf.length;
+    const b0 = (fin ? 0x80 : 0) | (opcode & 0x0f);
+    let head;
+    if (len < 126) head = Buffer.from([b0, (masked ? 0x80 : 0) | len]);
+    else if (len < 65536) { head = Buffer.alloc(4); head[0] = b0; head[1] = (masked ? 0x80 : 0) | 126; head.writeUInt16BE(len, 2); }
+    else { head = Buffer.alloc(10); head[0] = b0; head[1] = (masked ? 0x80 : 0) | 127; head.writeBigUInt64BE(BigInt(len), 2); }
+    if (!masked) { this.sock.write(Buffer.concat([head, payloadBuf])); return; }
+    const mask = crypto.randomBytes(4);
+    const out = Buffer.alloc(len);
+    for (let i = 0; i < len; i++) out[i] = payloadBuf[i] ^ mask[i % 4];
+    this.sock.write(Buffer.concat([head, mask, out]));
+  }
+  send(method, params = {}, sessionId = undefined) {
+    const id = this.nextId++;
+    const body = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    const p = new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`CDP timeout on ${method} (id=${id})`)), 10000);
+      this.pending.set(id, { resolve: msg => { clearTimeout(t); resolve(msg); } });
+    });
+    this.writeFrame(true, 1, Buffer.from(JSON.stringify(body)), true);
+    return p;
+  }
+  sendFragmented(method, params = {}, sessionId = undefined, pingMid = null) {
+    const id = this.nextId++;
+    const body = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    const raw = Buffer.from(JSON.stringify(body));
+    const c1 = Math.floor(raw.length / 3), c2 = Math.floor((raw.length * 2) / 3);
+    const p = new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`CDP fragmented timeout on ${method}`)), 10000);
+      this.pending.set(id, { resolve: msg => { clearTimeout(t); resolve(msg); } });
+    });
+    this.writeFrame(false, 1, raw.subarray(0, c1), true);
+    if (pingMid !== null) this.writeFrame(true, 9, Buffer.from(pingMid), true);
+    this.writeFrame(false, 0, raw.subarray(c1, c2), true);
+    this.writeFrame(true, 0, raw.subarray(c2), true);
+    return p;
+  }
+  async waitEvent(pred, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const hit = this.events.find(pred);
+      if (hit) return hit;
+      const left = deadline - Date.now();
+      if (left <= 0) return null;
+      await new Promise(r => { const t = setTimeout(r, Math.min(left, 100)); this.waiters.push(() => { clearTimeout(t); r(); }); });
+    }
+  }
+  async waitPong(want, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.pongs.includes(want)) return true;
+      const left = deadline - Date.now();
+      if (left <= 0) return false;
+      await new Promise(r => { const t = setTimeout(r, Math.min(left, 100)); this.waiters.push(() => { clearTimeout(t); r(); }); });
+    }
+  }
+  close() { try { this.writeFrame(true, 8, Buffer.from([0x03, 0xe8]), true); } catch {} try { this.sock.end(); } catch {} }
+}
+
+let daemon;
+const startDaemon = async () => {
+  const fd = fs.openSync(log, 'a', 0o600);
+  daemon = spawn(root + '/build/marrowd', ['--socket', sock, '--vault', vault, '--max-workers', '8', '--threads', '2', '--settle-ms', '300', '--cdp-port', String(cdpPort)], {
+    stdio: ['ignore', fd, fd],
+    env: { ...process.env, MARROW_MASTER_KEY: KEY },
+  });
+  daemon.done = new Promise(r => daemon.on('exit', (c, s) => r(s || c)));
+  for (let i = 0; i < 100 && !fs.existsSync(sock + '.cdp'); i++) await sleep(20);
+  await sleep(50);
+};
+const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
+
+(async () => {
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const site = `http://127.0.0.1:${server.address().port}`;
+  await startDaemon();
+
+  // 1. Security & HTTP Discovery endpoints
+  check('cdp file mode 0600', (fs.statSync(sock + '.cdp').mode & 0o777).toString(8), '600');
+  const base = new URL(fs.readFileSync(sock + '.cdp', 'utf8').trim());
+  const token = base.pathname.split('/')[1];
+  check('missing token 404', (await httpReq('GET', '/json/version')).code, 404);
+  check('wrong token 404', (await httpReq('GET', '/deadbeef/json/version')).code, 404);
+  check('origin rejected 403', (await httpReq('GET', `/${token}/json/version`, { Origin: 'https://evil.example' })).code, 403);
+  check('rebound host rejected 403', (await httpReq('GET', `/${token}/json/version`, { Host: 'localhost.evil.example' })).code, 403);
+
+  const verRes = await httpReq('GET', `/${token}/json/version`);
+  const ver = JSON.parse(verRes.body);
+  check('json/version fields', [verRes.code, ver.Browser, ver['Protocol-Version'], ver.webSocketDebuggerUrl.includes(`/${token}/devtools/browser/`)], [200, 'Marrow/0.1', '1.3', true]);
+
+  const protoRes = await httpReq('GET', `/${token}/json/protocol`);
+  const proto = JSON.parse(protoRes.body);
+  check('json/protocol lists domains', [protoRes.code, proto.domains.some(d => d.domain === 'Target'), proto.domains.some(d => d.domain === 'Accessibility')], [200, true, true]);
+
+  const newRes = await httpReq('PUT', `/${token}/json/new?${encodeURIComponent(site + '/page2')}`);
+  const created = JSON.parse(newRes.body);
+  check('json/new creates target', [newRes.code, /^p\d+$/.test(created.id), created.webSocketDebuggerUrl.includes('/devtools/page/' + created.id)], [200, true, true]);
+
+  const list1 = JSON.parse((await httpReq('GET', `/${token}/json/list`)).body);
+  check('json/list includes created target', list1.some(t => t.id === created.id), true);
+  check('json/activate works', (await httpReq('GET', `/${token}/json/activate/${created.id}`)).code, 200);
+  check('json/close works', (await httpReq('GET', `/${token}/json/close/${created.id}`)).code, 200);
+  const list2 = JSON.parse((await httpReq('GET', `/${token}/json/list`)).body);
+  check('json/close removes target from list', list2.some(t => t.id === created.id), false);
+
+  // 2. RFC 6455 WebSocket transport (handshake, fragmentation, ping/pong, unmasked rejection)
+  const browserPath = new URL(ver.webSocketDebuggerUrl).pathname;
+  const { client: ws, acceptValid } = await WsClient.connect(browserPath);
+  check('browser WS handshake SHA-1 accept', acceptValid, true);
+
+  // Fragmented client text frame with interleaved ping!
+  const fragReply = await ws.sendFragmented('Browser.getVersion', {}, undefined, 'mid-frag-ping');
+  check('fragmented message + interleaved ping/pong', [fragReply.result.product, fragReply.result.protocolVersion, await ws.waitPong('mid-frag-ping')], ['Marrow/0.1', '1.3', true]);
+
+  // Unmasked client frame is closed with 1002 protocol error.
+  const { client: badWs } = await WsClient.connect(browserPath);
+  badWs.writeFrame(true, 1, Buffer.from('{"id":1,"method":"Browser.getVersion"}'), false);
+  for (let i = 0; i < 40 && !badWs.closed; i++) await sleep(20);
+  check('unmasked WS frame rejected with 1002', badWs.closed && badWs.closed.code, 1002);
+
+  // 3. Target & BrowserContext lifecycle + flattened sessionId routing
+  check('Target.setDiscoverTargets', (await ws.send('Target.setDiscoverTargets', { discover: true })).result, {});
+  check('Target.setAutoAttach flatten', (await ws.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })).result, {});
+
+  const bc1 = (await ws.send('Target.createBrowserContext')).result.browserContextId;
+  const bc2 = (await ws.send('Target.createBrowserContext')).result.browserContextId;
+  const bcs = (await ws.send('Target.getBrowserContexts')).result.browserContextIds;
+  check('BrowserContexts created and listed', [bcs.includes(bc1), bcs.includes(bc2), bc1 !== bc2], [true, true, true]);
+
+  const t1Res = await ws.send('Target.createTarget', { url: 'about:blank', browserContextId: bc1 });
+  const targetId1 = t1Res.result.targetId;
+  const createdEv = await ws.waitEvent(e => e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === targetId1);
+  const attachEv = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.targetId === targetId1);
+  check('Target.createTarget emits targetCreated + attachedToTarget', [Boolean(createdEv), Boolean(attachEv), Boolean(attachEv && attachEv.params.sessionId)], [true, true, true]);
+  const sid1 = attachEv.params.sessionId;
+
+  check('Browser.getWindowForTarget', (await ws.send('Browser.getWindowForTarget', { targetId: targetId1 })).result.bounds.width, 1280);
+  check('Target.getTargets includes target', (await ws.send('Target.getTargets')).result.targetInfos.some(t => t.targetId === targetId1), true);
+  check('Target.getTargetInfo', (await ws.send('Target.getTargetInfo', { targetId: targetId1 })).result.targetInfo.browserContextId, bc1);
+  check('Target.activateTarget', (await ws.send('Target.activateTarget', { targetId: targetId1 })).result, {});
+
+  // Concurrent second WS client explicitly attaching to same target to verify multi-client event fan-out.
+  const { client: ws2 } = await WsClient.connect(browserPath);
+  const att2 = await ws2.send('Target.attachToTarget', { targetId: targetId1, flatten: true });
+  const sid2 = att2.result.sessionId;
+  check('second WS attachToTarget + event', [Boolean(sid2), Boolean(await ws2.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.sessionId === sid2))], [true, true]);
+  await ws2.send('Page.enable', {}, sid2);
+
+  // 4. Enable all domains + handshake stubs over flattened sessionId
+  for (const m of ['Page.enable', 'Runtime.enable', 'DOM.enable', 'Network.enable', 'Accessibility.enable', 'Security.enable', 'Log.enable', 'Fetch.enable', 'Runtime.runIfWaitingForDebugger']) {
+    const r = await ws.send(m, {}, sid1);
+    check(`enable ${m}`, [r.sessionId, r.error], [sid1, undefined]);
+  }
+  await ws.send('Page.setLifecycleEventsEnabled', { enabled: true }, sid1);
+  const initCtxEv = await ws.waitEvent(e => e.method === 'Runtime.executionContextCreated' && e.sessionId === sid1);
+  check('Runtime.enable emits executionContextCreated', Boolean(initCtxEv && initCtxEv.params.context.id >= 1), true);
+
+  // Init script + extra HTTP header + Page.navigate with full push event verification!
+  const initScriptId = (await ws.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__injected = 42;' }, sid1)).result.identifier;
+  await ws.send('Network.setExtraHTTPHeaders', { headers: { 'X-CDP-Test': 'marrow-cdp-hdr' } }, sid1);
+
+  ws.events.length = 0;
+  ws2.events.length = 0;
+  const navRes = await ws.send('Page.navigate', { url: site + '/cdp-app' }, sid1);
+  const loaderId = navRes.result.loaderId;
+  check('Page.navigate frameId + loaderId', [navRes.result.frameId, Boolean(loaderId), navRes.sessionId], ['main', true, sid1]);
+
+  const evs1 = ws.events.filter(e => e.sessionId === sid1);
+  const methods1 = evs1.map(e => e.method);
+  const lifecycles = evs1.filter(e => e.method === 'Page.lifecycleEvent' && e.params.loaderId === loaderId).map(e => e.params.name);
+  check('Page push events emitted', [
+    methods1.includes('Page.frameStartedLoading'),
+    methods1.includes('Page.frameNavigated'),
+    methods1.includes('Page.domContentEventFired'),
+    methods1.includes('Page.loadEventFired'),
+    methods1.includes('Page.frameStoppedLoading'),
+    methods1.includes('DOM.documentUpdated'),
+  ], [true, true, true, true, true, true]);
+  check('Page.lifecycleEvent stages with matching loaderId', [
+    lifecycles.includes('init'),
+    lifecycles.includes('DOMContentLoaded'),
+    lifecycles.includes('load'),
+    lifecycles.includes('networkIdle'),
+  ], [true, true, true, true]);
+  check('Runtime context + consoleAPICalled push events', [
+    methods1.includes('Runtime.executionContextDestroyed'),
+    methods1.includes('Runtime.executionContextCreated'),
+    evs1.some(e => e.method === 'Runtime.consoleAPICalled' && e.params.type === 'log' && e.params.args[0].value === 'app-boot'),
+    evs1.some(e => e.method === 'Runtime.consoleAPICalled' && e.params.type === 'warning' && e.params.args[0].value === 'app-warn'),
+  ], [true, true, true, true]);
+  const netReqs = evs1.filter(e => e.method === 'Network.requestWillBeSent');
+  const netResps = evs1.filter(e => e.method === 'Network.responseReceived');
+  const netFin = evs1.filter(e => e.method === 'Network.loadingFinished');
+  check('Network push events (Document + Fetch) & header scrub', [
+    netReqs.some(e => e.params.type === 'Document' && e.params.request.headers['X-CDP-Test'] === 'marrow-cdp-hdr'),
+    netReqs.some(e => e.params.type === 'Fetch' && e.params.request.url.endsWith('/api/data')),
+    netResps.every(e => !('set-cookie' in e.params.response.headers)),
+    netFin.length >= 2,
+  ], [true, true, true, true]);
+
+  // Multi-client fan-out check: ws2 also received Page.loadEventFired on sid2!
+  const ws2Load = await ws2.waitEvent(e => e.method === 'Page.loadEventFired' && e.sessionId === sid2, 2000);
+  check('multi-client WS event fan-out', Boolean(ws2Load), true);
+  await ws2.send('Target.detachFromTarget', { sessionId: sid2 });
+  check('Target.detachFromTarget event', Boolean(await ws2.waitEvent(e => e.method === 'Target.detachedFromTarget' && e.params.sessionId === sid2)), true);
+  ws2.close();
+
+  // Verify init script ran BEFORE page script + fetch received extra header.
+  const initCheck = (await ws.send('Runtime.evaluate', { expression: '({ init: window.__fromInit, fetched: window.__fetched })', returnByValue: true }, sid1)).result.result.value;
+  check('addScriptToEvaluateOnNewDocument + extra header on fetch', [initCheck.init, initCheck.fetched.msg, initCheck.fetched.custom], [42, 'async-ok', 'marrow-cdp-hdr']);
+  await ws.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: initScriptId }, sid1);
+
+  // Page.getFrameTree, getNavigationHistory, bringToFront, createIsolatedWorld
+  const ft = (await ws.send('Page.getFrameTree', {}, sid1)).result.frameTree.frame;
+  check('Page.getFrameTree', [ft.id, ft.url.endsWith('/cdp-app')], ['main', true]);
+  const hist = (await ws.send('Page.getNavigationHistory', {}, sid1)).result;
+  check('Page.getNavigationHistory', [hist.entries.length >= 1, hist.entries[hist.currentIndex].title], [true, 'CDP App']);
+  check('Page.bringToFront', (await ws.send('Page.bringToFront', {}, sid1)).result, {});
+  const iso = (await ws.send('Page.createIsolatedWorld', { frameId: 'main', worldName: 'iso' }, sid1)).result;
+  check('Page.createIsolatedWorld emits context', [iso.executionContextId > 0, Boolean(await ws.waitEvent(e => e.method === 'Runtime.executionContextCreated' && e.params.context.id === iso.executionContextId && e.params.context.auxData.isDefault === false))], [true, true]);
+
+  // 5. Runtime: awaitPromise, objectId + callFunctionOn + getProperties + releaseObject/Group + compileScript, exceptionThrown
+  const asyncRes = await ws.send('Runtime.evaluate', { expression: 'new Promise(r => setTimeout(() => r({ ok: 7 }), 40))', awaitPromise: true, returnByValue: true }, sid1);
+  check('Runtime.evaluate awaitPromise', asyncRes.result.result.value, { ok: 7 });
+
+  const objEval = await ws.send('Runtime.evaluate', { expression: '({ n: 10, label: "marrow" })', objectGroup: 'g1' }, sid1);
+  const objId = objEval.result.result.objectId;
+  const callRes = await ws.send('Runtime.callFunctionOn', { objectId: objId, functionDeclaration: 'function(add) { return this.label + ":" + (this.n + add); }', arguments: [{ value: 5 }], returnByValue: true }, sid1);
+  const propsRes = await ws.send('Runtime.getProperties', { objectId: objId, ownProperties: true }, sid1);
+  check('Runtime objectId + callFunctionOn + getProperties', [
+    Boolean(objId),
+    callRes.result.result.value,
+    propsRes.result.result.some(p => p.name === 'label' && p.value.value === 'marrow'),
+  ], [true, 'marrow:15', true]);
+  await ws.send('Runtime.releaseObject', { objectId: objId }, sid1);
+  const afterRel = await ws.send('Runtime.getProperties', { objectId: objId }, sid1);
+  check('Runtime.releaseObject invalidates handle', Boolean(afterRel.error), true);
+
+  const grpObj = (await ws.send('Runtime.evaluate', { expression: '({ g: 1 })', objectGroup: 'grp-drop' }, sid1)).result.result.objectId;
+  await ws.send('Runtime.releaseObjectGroup', { objectGroup: 'grp-drop' }, sid1);
+  check('Runtime.releaseObjectGroup invalidates group', Boolean((await ws.send('Runtime.getProperties', { objectId: grpObj }, sid1)).error), true);
+
+  const csOk = (await ws.send('Runtime.compileScript', { expression: '20 + 22', sourceURL: 's.js', persistScript: true }, sid1)).result;
+  const csBad = (await ws.send('Runtime.compileScript', { expression: 'function(', sourceURL: 'b.js', persistScript: false }, sid1)).result;
+  check('Runtime.compileScript ok + syntax error', [Boolean(csOk.scriptId), Boolean(csBad.exceptionDetails)], [true, true]);
+
+  ws.events.length = 0;
+  const excEval = await ws.send('Runtime.evaluate', { expression: 'throw new Error("cdp-boom")' }, sid1);
+  check('Runtime.exceptionThrown event + exceptionDetails', [
+    Boolean(excEval.result.exceptionDetails && excEval.result.exceptionDetails.text.includes('cdp-boom')),
+    Boolean(await ws.waitEvent(e => e.method === 'Runtime.exceptionThrown' && e.sessionId === sid1)),
+  ], [true, true]);
+
+  // 6. DOM: getDocument, querySelector/All, getBoxModel, describeNode, resolveNode/requestNode, focus, attrs, get/setOuterHTML
+  const doc = (await ws.send('DOM.getDocument', { depth: -1 }, sid1)).result.root;
+  const btnId = (await ws.send('DOM.querySelector', { nodeId: doc.nodeId, selector: '#box' }, sid1)).result.nodeId;
+  const allInputs = (await ws.send('DOM.querySelectorAll', { nodeId: doc.nodeId, selector: 'input' }, sid1)).result.nodeIds;
+  check('DOM.querySelectorAll', allInputs.length, 2);
+  const bm = (await ws.send('DOM.getBoxModel', { nodeId: btnId }, sid1)).result.model;
+  check('DOM.getBoxModel layout geometry (margin/border/padding/content)', [
+    bm.width, bm.height,
+    bm.margin[0], bm.margin[1],
+    bm.border[0], bm.border[1],
+    bm.padding[0], bm.padding[1],
+    bm.content[0], bm.content[1],
+  ], [140, 48, 24, 32, 28, 36, 30, 38, 36, 44]);
+
+  const desc = (await ws.send('DOM.describeNode', { nodeId: btnId }, sid1)).result.node;
+  check('DOM.describeNode', [desc.nodeId, desc.localName], [btnId, 'button']);
+  await ws.send('DOM.setAttributeValue', { nodeId: btnId, name: 'data-cdp', value: 'v1' }, sid1);
+  const attrs1 = (await ws.send('DOM.getAttributes', { nodeId: btnId }, sid1)).result.attributes;
+  await ws.send('DOM.removeAttribute', { nodeId: btnId, name: 'data-cdp' }, sid1);
+  const attrs2 = (await ws.send('DOM.getAttributes', { nodeId: btnId }, sid1)).result.attributes;
+  check('DOM.setAttributeValue/getAttributes/removeAttribute', [attrs1.includes('data-cdp') && attrs1.includes('v1'), attrs2.includes('data-cdp')], [true, false]);
+  check('DOM.getOuterHTML', (await ws.send('DOM.getOuterHTML', { nodeId: btnId }, sid1)).result.outerHTML, /Press Me/);
+
+  const resolved = (await ws.send('DOM.resolveNode', { nodeId: btnId }, sid1)).result.object;
+  const tagOut = (await ws.send('Runtime.callFunctionOn', { objectId: resolved.objectId, functionDeclaration: 'function() { return this.tagName; }', returnByValue: true }, sid1)).result.result.value;
+  const reqNode = (await ws.send('DOM.requestNode', { objectId: resolved.objectId }, sid1)).result.nodeId;
+  check('DOM.resolveNode <-> DOM.requestNode', [tagOut, reqNode], ['BUTTON', btnId]);
+
+  // 7. Input: dispatchMouseEvent (hit-tested via element_from_point) + dispatchKeyEvent + insertText
+  const cx = (bm.border[0] + bm.border[2]) / 2, cy = (bm.border[1] + bm.border[5]) / 2;
+  await ws.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sid1);
+  await ws.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sid1);
+  const clickOut = (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("status").textContent' }, sid1)).result.result.value;
+  check('Input.dispatchMouseEvent click hits layout box', clickOut, 'clicked:1');
+
+  const fieldId = (await ws.send('DOM.querySelector', { nodeId: 1, selector: '#field' }, sid1)).result.nodeId;
+  await ws.send('DOM.focus', { nodeId: fieldId }, sid1);
+  await ws.send('Input.insertText', { text: 'hello' }, sid1);
+  await ws.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace' }, sid1);
+  await ws.send('Input.dispatchKeyEvent', { type: 'keyDown', key: '!', text: '!' }, sid1);
+  const typedOut = (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("field").value' }, sid1)).result.result.value;
+  check('DOM.focus + Input.insertText + dispatchKeyEvent', typedOut, 'hell!');
+
+  // 8. Accessibility.getFullAXTree (with password redaction!)
+  const ax = (await ws.send('Accessibility.getFullAXTree', {}, sid1)).result.nodes;
+  const axStr = JSON.stringify(ax);
+  check('Accessibility.getFullAXTree backed by AX tree & masks passwords', [
+    ax[0].role.value,
+    ax.some(n => n.role.value === 'heading' && n.name.value === 'CDP Harness'),
+    ax.some(n => n.role.value === 'button' && n.name.value === 'Press Me'),
+    axStr.includes('•••'),
+    axStr.includes('supersecret'),
+  ], ['RootWebArea', true, true, true, false]);
+
+  // 9. Emulation: viewport, userAgent, timezone
+  await ws.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sid1);
+  await ws.send('Emulation.setUserAgentOverride', { userAgent: 'MarrowCDPTest/1.0', acceptLanguage: 'ja-JP' }, sid1);
+  await ws.send('Emulation.setTimezoneOverride', { timezoneId: 'Asia/Tokyo' }, sid1);
+  const emuOut = (await ws.send('Runtime.evaluate', { expression: '({ w: innerWidth, h: innerHeight, ua: navigator.userAgent, lang: navigator.language, tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: new Date().getTimezoneOffset() })', returnByValue: true }, sid1)).result.result.value;
+  check('Emulation overrides take effect', emuOut, { w: 390, h: 844, ua: 'MarrowCDPTest/1.0', lang: 'ja-JP', tz: 'Asia/Tokyo', off: -540 });
+
+  // 10. Network cookies (vault-backed, redacted on getCookies, isolated across BrowserContexts!)
+  await ws.send('Network.clearBrowserCookies', {}, sid1);
+  await ws.send('Network.setCookies', { cookies: [
+    { name: 'vis', value: 'yes', url: site + '/' },
+    { name: 'sec', value: 'vault_secret_xyz', url: site + '/', httpOnly: true },
+  ] }, sid1);
+  await ws.send('Page.navigate', { url: site + '/echo' }, sid1);
+  const echo = JSON.parse((await ws.send('Runtime.evaluate', { expression: 'document.getElementById("hdr").textContent' }, sid1)).result.result.value);
+  const jsCookies = (await ws.send('Runtime.evaluate', { expression: 'document.cookie' }, sid1)).result.result.value;
+  const cdpCookies = (await ws.send('Network.getCookies', { urls: [site + '/'] }, sid1)).result.cookies;
+  check('Network cookies sent on wire, HttpOnly hidden from JS, redacted on CDP', [
+    echo.ua,
+    echo.cookie.includes('vis=yes') && echo.cookie.includes('sec=vault_secret_xyz'),
+    jsCookies,
+    cdpCookies.length,
+    cdpCookies.every(c => c.value === '' && c.redacted === true),
+    JSON.stringify(cdpCookies).includes('vault_secret_xyz'),
+  ], ['MarrowCDPTest/1.0', true, 'vis=yes', 2, true, false]);
+
+  await ws.send('Network.deleteCookies', { name: 'vis', url: site + '/' }, sid1);
+  const afterDel = (await ws.send('Network.getCookies', {}, sid1)).result.cookies;
+  check('Network.deleteCookies removes target cookie', afterDel.map(c => c.name), ['sec']);
+
+  // Second BrowserContext is 100% isolated (sees 0 cookies from bc1!).
+  const t2Res = await ws.send('Target.createTarget', { url: 'about:blank', browserContextId: bc2 });
+  const targetId2 = t2Res.result.targetId;
+  const attEv2 = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.targetId === targetId2);
+  const sidBc2 = attEv2.params.sessionId;
+  await ws.send('Page.navigate', { url: site + '/echo' }, sidBc2);
+  const echo2 = JSON.parse((await ws.send('Runtime.evaluate', { expression: 'document.getElementById("hdr").textContent' }, sidBc2)).result.result.value);
+  check('BrowserContext isolation (no cookie bleed)', echo2.cookie, '');
+
+  // Failed navigation emits Network.loadingFailed + errorText.
+  ws.events.length = 0;
+  await ws.send('Network.enable', {}, sidBc2);
+  const failNav = await ws.send('Page.navigate', { url: 'http://127.0.0.1:1/unreachable' }, sidBc2);
+  check('failed navigation returns errorText + loadingFailed event', [
+    Boolean(failNav.result && failNav.result.errorText),
+    Boolean(await ws.waitEvent(e => e.method === 'Network.loadingFailed' && e.sessionId === sidBc2, 2000)),
+  ], [true, true]);
+
+  // Page.setDocumentContent, DOM.setOuterHTML, Page.reload, and non-blocking concurrency check!
+  await ws.send('DOM.enable', {}, sidBc2);
+  await ws.send('Page.enable', {}, sidBc2);
+  await ws.send('Page.setDocumentContent', { frameId: 'main', html: '<html><body><p id="p">inline</p></body></html>' }, sidBc2);
+  check('Page.setDocumentContent updates DOM', (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("p").textContent' }, sidBc2)).result.result.value, 'inline');
+
+  ws.events.length = 0;
+  const pId = (await ws.send('DOM.querySelector', { nodeId: 1, selector: '#p' }, sidBc2)).result.nodeId;
+  await ws.send('DOM.setOuterHTML', { nodeId: pId, outerHTML: '<em id="p2">replaced</em>' }, sidBc2);
+  check('DOM.setOuterHTML updates DOM + documentUpdated event', [
+    (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("p2").textContent' }, sidBc2)).result.result.value,
+    Boolean(await ws.waitEvent(e => e.method === 'DOM.documentUpdated' && e.sessionId === sidBc2)),
+  ], ['replaced', true]);
+
+  // Page.reload + data: URL navigation
+  await ws.send('Page.navigate', { url: 'data:text/html,' + encodeURIComponent('<h1 id="d">DataOK</h1>') }, sidBc2);
+  check('data: URL navigation', (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("d").textContent' }, sidBc2)).result.result.value, 'DataOK');
+  check('Page.reload', (await ws.send('Page.reload', {}, sidBc2)).result, {});
+
+  // Non-blocking concurrency: 250ms awaitPromise on sid1 does NOT block sidBc2 or CLI stats!
+  const slowEval = ws.send('Runtime.evaluate', { expression: 'new Promise(r => setTimeout(() => r("slow-done"), 250))', awaitPromise: true }, sid1);
+  await sleep(30);
+  const t0 = Date.now();
+  const fastPeer = await ws.send('Runtime.evaluate', { expression: '6 * 7' }, sidBc2);
+  const fastCli = cli('stats');
+  const peerMs = Date.now() - t0;
+  const slowOut = await slowEval;
+  check('CDP async eval does not block peer session or daemon RPC', [peerMs < 180, fastPeer.result.result.value, fastCli.code, slowOut.result.result.value], [true, 42, 0, 'slow-done']);
+
+  // Page.disable & Runtime.disable suppress subsequent events on that session.
+  await ws.send('Page.disable', {}, sidBc2);
+  await ws.send('Runtime.disable', {}, sidBc2);
+  ws.events.length = 0;
+  await ws.send('Runtime.evaluate', { expression: 'console.log("muted")' }, sidBc2);
+  await sleep(30);
+  check('Runtime.disable suppresses consoleAPICalled', ws.events.some(e => e.method === 'Runtime.consoleAPICalled' && e.sessionId === sidBc2), false);
+
+  // Page.close removes target cleanly (and does not resurrect in /json/list).
+  const t3Res = await ws.send('Target.createTarget', { url: 'about:blank', browserContextId: bc2 });
+  const targetId3 = t3Res.result.targetId;
+  const attEv3 = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.targetId === targetId3);
+  await ws.send('Page.close', {}, attEv3.params.sessionId);
+  await sleep(50);
+  const listAfterClose = JSON.parse((await httpReq('GET', `/${token}/json/list`)).body);
+  check('Page.close destroys target without resurrecting it', listAfterClose.some(t => t.id === targetId3), false);
+
+  // Dispose BrowserContext destroys its targets.
+  ws.events.length = 0;
+  await ws.send('Target.disposeBrowserContext', { browserContextId: bc2 });
+  check('disposeBrowserContext emits targetDestroyed', Boolean(await ws.waitEvent(e => e.method === 'Target.targetDestroyed' && e.params.targetId === targetId2)), true);
+
+  // Target.closeTarget & Browser.close keep daemon healthy.
+  check('Target.closeTarget', (await ws.send('Target.closeTarget', { targetId: targetId1 })).result.success, true);
+  check('Browser.close succeeds', (await ws.send('Browser.close')).result, {});
+  for (let i = 0; i < 40 && !ws.closed; i++) await sleep(20);
+  check('Browser.close closes WS cleanly', Boolean(ws.closed), true);
+  check('daemon stays healthy after CDP client closes', cli('stats').code, 0);
+
+  check('clean daemon stop', await stopDaemon(), 0);
+  // Secrets check on logs & vault!
+  const logText = fs.readFileSync(log, 'latin1');
+  const dbText = fs.readFileSync(vault, 'latin1');
+  check('no secret leaks in log or vault', [
+    logText.includes(token), logText.includes(KEY), logText.includes('vault_secret_xyz'),
+    dbText.includes('vault_secret_xyz'),
+  ], [false, false, false, false]);
+
+  server.close();
+  console.log(JSON.stringify({ checks: ok + bad, passed: ok, failed: bad }));
+  process.exit(bad ? 1 : 0);
+})().catch(e => {
+  console.error('FAIL cdp_gate crashed:', e);
+  try { daemon && daemon.kill(); } catch {}
+  try { server.close(); } catch {}
+  process.exit(1);
+});

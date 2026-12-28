@@ -1016,8 +1016,8 @@ def(String.prototype, { localeCompare(t, l, o) { return l === undefined && o ===
 let lang = null, frozenLang = null;
 const getLang = () => lang || (lang = $.languages(), frozenLang = Object.freeze(lang), lang);
 // Automation is declared, as the WebDriver specification asks: this is not a person's browser.
-const navigator = {}; for (const [k, v] of Object.entries({ userAgent: $.agent(), appName: 'Netscape', appVersion: $.agent().replace(/^Mozilla\//, ''), appCodeName: 'Mozilla', product: 'Gecko', platform: 'Linux x86_64', vendor: '', onLine: true, cookieEnabled: true, doNotTrack: null, webdriver: true, hardwareConcurrency: 1, maxTouchPoints: 0, plugins: [], mimeTypes: [] })) Object.defineProperty(navigator, k, { get: () => v, enumerable: true });
-Object.defineProperties(navigator, { language: { get: () => getLang()[0], enumerable: true }, languages: { get: () => (getLang(), frozenLang), enumerable: true } });
+const navigator = {}; for (const [k, v] of Object.entries({ appName: 'Netscape', appCodeName: 'Mozilla', product: 'Gecko', platform: 'Linux x86_64', vendor: '', onLine: true, cookieEnabled: true, doNotTrack: null, webdriver: true, hardwareConcurrency: 1, maxTouchPoints: 0, plugins: [], mimeTypes: [] })) Object.defineProperty(navigator, k, { get: () => v, enumerable: true, configurable: true });
+Object.defineProperties(navigator, { userAgent: { get: () => $.agent(), enumerable: true, configurable: true }, appVersion: { get: () => $.agent().replace(/^Mozilla\//, ''), enumerable: true, configurable: true }, language: { get: () => getLang()[0], enumerable: true, configurable: true }, languages: { get: () => (getLang(), frozenLang), enumerable: true, configurable: true } });
 def(navigator, { sendBeacon(u, b) { try { fetch(u, { method: 'POST', body: b, credentials: 'include', mode: 'no-cors' }).catch(() => {}); return true; } catch { return false; } }, javaEnabled: () => false, clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) } });
 let view = null;
 const getView = () => view || (view = $.viewport());
@@ -1047,6 +1047,48 @@ return {
   type(id, v) { return type(wrap(id), v); },
   select(id, v) { const e = wrap(id), all = e.options || [], hit = all.find(o => o.value === v) || all.find(o => o.text === v); if (!hit) return false; e.focus(); hit.selected = true; fire(e, new InputEvent('input', { bubbles: true })); fire(e, new Event('change', { bubbles: true })); return true; },
   submit(id) { const e = wrap(id), f = e.localName === 'form' ? e : e.form || e.closest('form'); if (!f) return false; f.requestSubmit(e !== f && e.type === 'submit' ? e : f.querySelector('button:not([type]),button[type=submit],input[type=submit]')); return true; },
-  value(id) { const e = wrap(id); return 'value' in e ? String(e.value) : null; }
+  value(id) { const e = wrap(id); return 'value' in e ? String(e.value) : null; },
+  wrap(id) { return wrap(id); },
+  nodeId(n) { return n && typeof n === 'object' && n[ID] !== undefined ? n[ID] : -1; },
+  focus(id) { const e = wrap(id); if (e) focusTo(e); },
+  resetEnv(resized) { view = null; lang = null; frozenLang = null; if (resized) fire(W, new Event('resize')); },
+  mouse(id, kind, x, y, btn, btns, clicks, mods) {
+    const e = id >= 0 ? wrap(id) : (document.body || document.documentElement); if (!e) return;
+    const o = { bubbles: true, cancelable: true, composed: true, view: W, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, button: btn, buttons: btns, detail: clicks, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+    if (kind === 'mousePressed') {
+      fire(e, new PointerEvent('pointerdown', o)); fire(e, new MouseEvent('mousedown', o));
+      const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex]') : null;
+      if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e);
+    } else if (kind === 'mouseReleased') {
+      fire(e, new PointerEvent('pointerup', o)); fire(e, new MouseEvent('mouseup', o));
+      if (btn === 0) { activate(e, new PointerEvent('click', o)); if (clicks >= 2) fire(e, new MouseEvent('dblclick', o)); }
+    } else if (kind === 'mouseMoved') {
+      fire(e, new PointerEvent('pointermove', o)); fire(e, new MouseEvent('mousemove', o));
+    } else if (kind === 'mouseWheel') {
+      fire(e, new Event('wheel', { bubbles: true, cancelable: true, composed: true }));
+    }
+  },
+  key(kind, key, code, keyCode, text, mods, repeat) {
+    const e = document.activeElement || document.body || document.documentElement; if (!e) return;
+    const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+    const edit = (fn, data, it) => { if (e.disabled || e.readOnly) return; if (e.isContentEditable && !('value' in e)) e.textContent = fn(e.textContent); else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? HTMLTextAreaElement : HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, fn(e.value)); } else return; fire(e, new InputEvent('input', { bubbles: true, data, inputType: it, composed: true })); };
+    if (kind === 'keyDown' || kind === 'rawKeyDown') {
+      if (!fire(e, new KeyboardEvent('keydown', o))) return;
+      if (key === 'Backspace') edit(v => v.slice(0, -1), null, 'deleteContentBackward');
+      else if (key === 'Enter') { if (e.localName === 'textarea') edit(v => v + '\n', '\n', 'insertLineBreak'); else if (e.localName === 'input' && e.form) e.form.requestSubmit(); else if (e.localName === 'button' || e.localName === 'a') e.click(); }
+      else if (text && kind === 'keyDown') { fire(e, new KeyboardEvent('keypress', o)); edit(v => v + text, text, 'insertText'); }
+    } else if (kind === 'char') {
+      if (fire(e, new KeyboardEvent('keypress', o)) && text) edit(v => v + text, text, 'insertText');
+    } else if (kind === 'keyUp') {
+      fire(e, new KeyboardEvent('keyup', o));
+    }
+  },
+  insertText(text) {
+    const e = document.activeElement || document.body; if (!e || !text || e.disabled || e.readOnly) return;
+    if (e.isContentEditable && !('value' in e)) e.textContent += text;
+    else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? HTMLTextAreaElement : HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, e.value + text); }
+    else return;
+    fire(e, new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText', composed: true })); fire(e, new Event('change', { bubbles: true }));
+  }
 };
 })
