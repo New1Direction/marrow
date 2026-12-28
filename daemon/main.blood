@@ -5,9 +5,11 @@ const USAGE: str = """
     usage: marrowd [--socket PATH] [--vault PATH] [--max-workers N] [--threads N]
                    [--max-rss-mb N] [--js-heap-mb N] [--settle-ms N] [--cdp-port N]
                    [--tier3-bin PATH] [--tier3-cdp WS_URL]
+                   [--record TAPE.jsonl] [--replay TAPE.jsonl] [--replay-seed N]
 
     MARROW_MASTER_KEY must hold the vault key (16 characters or more).
     Optional Tier 3 env vars: MARROW_TIER3_BIN, MARROW_TIER3_CDP.
+    Optional Replay env var:  MARROW_REPLAY_SEED.
     """
 
 priv fn flag(args: Vec<str>, name: str, default: u64) -> u64 fails { Failure } {
@@ -44,7 +46,7 @@ pub fn main() -> u8 {
 priv fn known(args: Vec<str>) fails { Failure } {
     let i: u64 = 0
     while i < args.len() {
-        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--max-rss-mb", "--js-heap-mb", "--settle-ms", "--cdp-port", "--tier3-bin", "--tier3-cdp"]
+        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--max-rss-mb", "--js-heap-mb", "--settle-ms", "--cdp-port", "--tier3-bin", "--tier3-cdp", "--record", "--replay", "--replay-seed"]
         if !names.contains(args[i]) { fail Failure { code: 2, message: "unknown option: ${args[i]}" } }
         if i + 1 >= args.len() { fail Failure { code: 2, message: "${args[i]} needs a value" } }
         i += 2
@@ -76,6 +78,38 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     let flag_cdp: str = option(args, "--tier3-cdp", "")
     let tier3_bin: str = if !flag_bin.is_empty() { flag_bin } else if flag_cdp.is_empty() { std.sys.Env.var("MARROW_TIER3_BIN") ?? "" } else { "" }
     let tier3_cdp: str = if !flag_cdp.is_empty() { flag_cdp } else if tier3_bin.is_empty() { std.sys.Env.var("MARROW_TIER3_CDP") ?? "" } else { "" }
+    let record_path: str = option(args, "--record", "")
+    let replay_path: str = option(args, "--replay", "")
+    if !record_path.is_empty() && !replay_path.is_empty() {
+        marrow.vault.Vault.close(move vault)
+        fail Failure { code: 2, message: "--record and --replay cannot both be set" }
+    }
+    let seed_opt: str = option(args, "--replay-seed", std.sys.Env.var("MARROW_REPLAY_SEED") ?? "")
+    let replay_seed: u64 = 0
+    let has_seed: bool = false
+    if !seed_opt.is_empty() {
+        replay_seed = std.num.parse_u64(seed_opt) catch { _ => {
+            marrow.vault.Vault.close(move vault)
+            fail Failure { code: 2, message: "--replay-seed / MARROW_REPLAY_SEED must be an unsigned integer" }
+        } }
+        has_seed = true
+    }
+    let replay_locked: bool = !replay_path.is_empty()
+    if replay_locked {
+        let hdr: marrow.net.TapeHeader = marrow.net.replay_load_and_arm(replay_path) catch { e => {
+            marrow.vault.Vault.close(move vault)
+            fail Failure { code: 1, message: "cannot load replay tape: ${net_text(e)}" }
+        } }
+        std.sys.Stdio.eprintln("marrowd: offline replay armed from $replay_path (${hdr.fixtures} fixtures, seed=${hdr.seed})")
+    } else if !record_path.is_empty() {
+        if !has_seed {
+            let rb: Vec<u8> = Vec.filled(8, 0)
+            let _ = marrow.vault.Sys.random(mut rb)
+            for b in rb { replay_seed = (replay_seed << 8) | b.to_u64() }
+        }
+        marrow.net.replay_begin_record(replay_seed, marrow.net.Sys.unix_ms())
+        std.sys.Stdio.eprintln("marrowd: recording deterministic tape to $record_path (seed=$replay_seed)")
+    }
     let cfg: Config = Config {
         socket: option(args, "--socket", "/tmp/marrowd.sock"), vault: path.clone(), max_workers,
         threads: n_lanes,
@@ -83,6 +117,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         limits: marrow.dom.Limits { heap: flag(args, "--js-heap-mb", 32)? * 1_048_576, settle_ms: flag(args, "--settle-ms", 1500)?.to_i64() },
         wake: marrow.net.Sys.event_new(), fetch_wake: marrow.net.Sys.event_new(), wal_wake: marrow.net.Sys.event_new(),
         lane_wakes, token: std.text.from_utf8_lossy(hex), vault_key, tier3_bin, tier3_cdp,
+        replay_locked, record_path: record_path.clone(),
     }
     let listener: i32 = marrow.net.Sys.listen_unix(std.bytes.of_str(cfg.socket))
     if listener < 0 {
@@ -112,6 +147,8 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     }
 
     let hub: Hub = Hub.new(n_lanes, vaulted)
+    if replay_locked { hub.replay_noflush.with { a => a.store(1, .Release) } }
+    if !record_path.is_empty() { hub.record_active.with { a => a.store(1, .Release) } }
     let prelude: Shared<marrow.dom.BootSnap> = Shared.new(marrow.dom.prelude_boot())
     let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(8_388_608) }
 
@@ -168,6 +205,14 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     hub.wal.with_mutex { mut w => w.stopping = true }
     marrow.net.Sys.event_set(cfg.wal_wake)
     Vec.drain_with(move wal_thread) { move t => std.sys.Thread.join(move t) }
+
+    if !cfg.record_path.is_empty() && hub.record_active.with({ a => a.load(.Acquire) }) != 0 {
+        let saved: Result<u64, marrow.net.NetError> = try marrow.net.replay_finish_record(cfg.record_path, [], "", 0)
+        match saved {
+            .Ok(n) => std.sys.Stdio.eprintln("marrowd: saved deterministic tape ${cfg.record_path} ($n fixtures)"),
+            .Err(e) => std.sys.Stdio.eprintln("marrowd: failed saving tape ${cfg.record_path}: ${net_text(e)}"),
+        }
+    }
 
     Shared.release(move prelude)
     Hub.release(move hub)

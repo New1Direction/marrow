@@ -30,6 +30,15 @@ pub struct Failure {
     pub data: str = ""
 }
 
+pub fn cancelled_failure() -> Failure { Failure { code: -32800, message: "request cancelled", data: "{\"cancelled\":true}" } }
+
+pub fn cancel_matches(cancels: Vec<(u64, str)>, conn: u64, id: str) -> bool {
+    for c in cancels {
+        if c.0 == conn && (c.1.is_empty() || c.1 == id) { return true }
+    }
+    false
+}
+
 pub fn text_param(p: std.json.Value, name: str) -> str { if p.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
 
 priv fn bool_param(p: std.json.Value, name: str, default: bool) -> bool { if p.get_view(name) is .Some(v) { v.as_bool() ?? default } else { default } }
@@ -480,6 +489,7 @@ priv struct Lane {
     local_tick: u64
     last_rss_ms: i64
     evict_deficit: u64
+    local_epoch: u64
 }
 
 /// Runs one worker lane until shutdown.
@@ -492,27 +502,88 @@ priv fn host_lane(id: u64, hub: Hub, cfg: Config, boot: marrow.dom.BootSnap) nee
     provide { marrow.dom.PageHost(boot) } { serve_lane(id, hub, cfg) }
 }
 
+priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.net.Sys, HeavySys } {
+    let ep: u64 = hub.tab_epoch.with { a => a.load(.Acquire) }
+    if ep == lane.local_epoch { return }
+    lane.local_epoch = ep
+    // Drop any in-memory tabs cleanly without flushing ephemeral replay state to vault.
+    let dropped: Vec<u64> = lane.slots.keys_view().to_vec()
+    for k in dropped {
+        if lane.slots.remove(k) is .Some(found) {
+            let s: LaneSlot = found
+            lane.close_heavy(k)
+            s.tab.close()
+        }
+    }
+    if !dropped.is_empty() {
+        hub.meta.with_mutex { mut m => {
+            for k in dropped { let _ = m.live.remove(k) }
+        } }
+    }
+    let _ = cfg
+}
+
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), heavy: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0 }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), heavy: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0, local_epoch: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
-        let (new_jobs, evicts, evict_any, cookies, stopping) = hub.lanes[id].with_mutex { mut box => {
+        lane.sync_epoch(hub, cfg)
+        let (new_jobs, cancels, evicts, evict_any, cookies, stopping) = hub.lanes[id].with_mutex { mut box => {
             let j: std.VecDeque<Job> = std.mem.replace(mut box.jobs, std.VecDeque.new())
+            let cs: Vec<(u64, str)> = std.mem.take(mut box.cancels)
             let ep: Vec<u64> = std.mem.take(mut box.evict_profiles)
             let ea: u64 = box.evict_any
             box.evict_any = 0
             let mc: Vec<(u64, Vec<(str, marrow.vault.Target)>)> = std.mem.take(mut box.merge_cookies)
-            (j, ep, ea, mc, box.stopping)
+            (j, cs, ep, ea, mc, box.stopping)
         } }
         // Merge any Tier 1 cookies into live tabs in this lane.
         if cookies.len() > 0 {
-            let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+            let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
             for entry in cookies {
                 if lane.slots.remove(entry.0) is .Some(found) {
                     let s: LaneSlot = found
                     for c in entry.1 { if marrow.vault.parse_set_cookie(c.0, c.1, now_s) is .Some(k) { s.tab.vm.page.jar.store(k.clone(), now_s) } }
                     lane.slots.insert(entry.0, s)
+                }
+            }
+        }
+        // Apply pending cancellations to waiting and active jobs immediately.
+        if !cancels.is_empty() {
+            let slot_keys: Vec<u64> = lane.slots.keys_view().to_vec()
+            for sk in slot_keys {
+                if lane.slots.remove(sk) is .Some(found) {
+                    let s: LaneSlot = found
+                    if !s.waiting.is_empty() {
+                        let kept: std.VecDeque<Job> = std.VecDeque.new()
+                        while s.waiting.pop_front() is .Some(wj) {
+                            if cancel_matches(cancels, wj.conn, wj.id) {
+                                let msg: str = reply_error(wj, cancelled_failure())
+                                if wj.cdp { hub.cdp_send(cfg, wj.conn, 0, move msg) } else { hub.reply(cfg, wj.conn, move msg) }
+                            } else {
+                                kept.push_back(move wj)
+                            }
+                        }
+                        s.waiting = kept
+                    }
+                    lane.slots.insert(sk, s)
+                }
+            }
+            let ci: u64 = 0
+            while ci < lane.active.len() {
+                if cancel_matches(cancels, lane.active[ci].job.conn, lane.active[ci].job.id) {
+                    let aj: ActiveJob = lane.active.remove(ci) catch { _ => break }
+                    let pid: u64 = aj.job.profile
+                    if lane.slots.remove(pid) is .Some(found) {
+                        let s: LaneSlot = found
+                        if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) } else { s.tab.cancel_run(mut aj.run) }
+                        if aj.kind == 2 || aj.kind == 6 { s.tab.drop_eval_pins(aj.eval_keep) }
+                        lane.slots.insert(pid, s)
+                    }
+                    lane.complete_job(aj.job, .Err(cancelled_failure()), hub, cfg)
+                } else {
+                    ci += 1
                 }
             }
         }
@@ -524,16 +595,23 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         for _i in 0..evict_any {
             if lane.evict_lru_local(hub, cfg) { trimmed = true }
         }
-        // Dispatch newly arrived jobs.
+        // Dispatch newly arrived jobs (skipping any cancelled before execution).
         while new_jobs.pop_front() is .Some(job) {
             hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+            if !cancels.is_empty() && cancel_matches(cancels, job.conn, job.id) {
+                let msg: str = reply_error(job, cancelled_failure())
+                if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
+                continue
+            }
             lane.dispatch(move job, hub, cfg)
         }
         // Advance all active async jobs; any that finish may immediately start queued waiting jobs on that profile.
         let i: u64 = 0
         while i < lane.active.len() {
             let aj: ActiveJob = lane.active.remove(i) catch { _ => break }
+            marrow.net.Sys.lane_bind(id.to_i32(), aj.job.conn, cancel_id_hash(aj.job.id))
             let keep_waiting: Option<ActiveJob> = lane.step_active(aj, hub, cfg)
+            marrow.net.Sys.lane_unbind(id.to_i32())
             if keep_waiting is .Some(still) {
                 lane.active.insert(i, still) catch { _ => {} }
                 i += 1
@@ -608,6 +686,16 @@ priv fn Lane.close_heavy(mut lane: Lane, id: u64) needs { HeavySys } {
 }
 
 priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, conn: u64, move reply: str, last_seq: u64, cdp: bool) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
+    if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+        let nc: u64 = t.vm.page.jar.cookies.len()
+        let nl: u64 = t.vm.page.local.len()
+        let lu: str = if t.vm.page.url != "about:blank" { t.vm.page.url.clone() } else { t.saved_url.clone() }
+        hub.replay_profiles.with_mutex { mut m => m.insert(id, (nc, nl, lu)) }
+        if conn != 0 && !reply.is_empty() {
+            if cdp { hub.cdp_send(cfg, conn, 0, move reply) } else { hub.reply(cfg, conn, move reply) }
+        }
+        return last_seq
+    }
     if t.is_dirty() {
         let p: marrow.vault.Profile = t.to_profile()
         let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
@@ -722,6 +810,7 @@ priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool need
 
 /// Starts or queues a job for its profile in this lane.
 priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    lane.sync_epoch(hub, cfg)
     let pid: u64 = job.profile
     lane.local_tick += 1
     let ltick: u64 = lane.local_tick
@@ -754,6 +843,17 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
         return
     } }
+    if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+        let extra: Vec<(str, marrow.vault.Target)> = hub.replay_cookies.with_mutex { mut m => {
+            let out: Vec<(str, marrow.vault.Target)> = []
+            if m.get_view(pid) is .Some(v) { for x in v { out.push((x.0.clone(), x.1.clone())) } }
+            out
+        } }
+        if !extra.is_empty() {
+            let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+            for c in extra { if marrow.vault.parse_set_cookie(c.0, c.1, now_s) is .Some(k) { profile.jar.store(k.clone(), now_s) } }
+        }
+    }
     let last_url: str = profile.last_url.clone()
     let tab: marrow.dom.Tab = marrow.dom.Tab.new(profile, cfg.limits) catch { e => {
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
@@ -808,6 +908,9 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
 
 /// Begins executing `job` on its mounted (and marked busy) slot in this lane.
 priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    marrow.net.Sys.lane_bind(lane.id.to_i32(), job.conn, cancel_id_hash(job.id))
+    marrow.net.Sys.det_bind(job.profile)
+    defer marrow.net.Sys.lane_unbind(lane.id.to_i32())
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
@@ -1124,7 +1227,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
                 match start_res {
                     .Err(e) => {
-                        let fail_err: Failure = act_failure(s.tab, "eval", "", e, before_log)
+                        let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, "eval", "", e, before_log) }
                         lane.slots.insert(pid, s)
                         lane.complete_job(job, .Err(fail_err), hub, cfg)
                     },
@@ -1149,7 +1252,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
             match start_res {
                 .Err(e) => {
-                    let fail_err: Failure = act_failure(s.tab, action, on, e, before_log)
+                    let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, action, on, e, before_log) }
                     lane.slots.insert(pid, s)
                     lane.complete_job(job, .Err(fail_err), hub, cfg)
                 },
@@ -1169,7 +1272,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(text_param(p, "expression"))
             match start_res {
                 .Err(e) => {
-                    let fail_err: Failure = act_failure(s.tab, "eval", "", e, before_log)
+                    let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, "eval", "", e, before_log) }
                     lane.slots.insert(pid, s)
                     lane.complete_job(job, .Err(fail_err), hub, cfg)
                 },
@@ -1211,7 +1314,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             },
             .Ok(.None) => {},
         }
-        let elapsed: i64 = std.num.max(marrow.net.Sys.now_ms() - aj.wait_run.began, 0)
+        let elapsed: i64 = std.num.max(marrow.net.Sys.det_now_ms() - aj.wait_run.began, 0)
         let out: str = "{\"ok\":${if aj.wait_run.ok { "true" } else { "false" }},\"matched\":"
         if aj.wait_run.ok {
             marrow.dom.json_str(mut out, aj.wait_run.matched)
@@ -1267,7 +1370,9 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 }
                 return .None
             }
-            let fail_err: Failure = if aj.kind == 1 {
+            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                cancelled_failure()
+            } else if aj.kind == 1 {
                 act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
             } else if aj.kind == 2 {
                 act_failure(s.tab, "eval", "", e, aj.before_log)

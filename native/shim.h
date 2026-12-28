@@ -33,6 +33,12 @@ int32_t  mw_derive_key(const uint8_t *secret, size_t secret_len, const uint8_t *
 int32_t  mw_random(uint8_t *out, size_t n);
 /* SHA-1 for the WebSocket handshake only; it protects nothing. */
 void     mw_sha1(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+/* SHA-256 one-shot and streaming digest for replay tape integrity & cookie hashing. */
+void     mw_sha256(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+uint64_t mw_sha256_new(void);
+void     mw_sha256_update(uint64_t h, const uint8_t *in, size_t n);
+void     mw_sha256_final(uint64_t h, uint8_t *out, size_t cap);
+void     mw_sha256_free(uint64_t h);
 
 int32_t  mw_umask_private(void);
 int32_t  mw_chmod_private(const uint8_t *path, size_t path_len);
@@ -83,6 +89,46 @@ int32_t  mw_sem_new(void);
 void     mw_sem_post(int32_t fd);
 void     mw_sem_wait(int32_t fd);
 void     mw_stop_on_signal(int32_t fd);
+
+/* Streaming file descriptors & flag helpers for JSONL batch I/O. */
+int32_t  mw_open_read(const uint8_t *path, size_t path_len);
+int32_t  mw_open_write_private(const uint8_t *path, size_t path_len, int32_t append);
+int32_t  mw_fd_getfl(int32_t fd);
+int32_t  mw_fd_setfl(int32_t fd, int32_t flags);
+int32_t  mw_fd_is_stream(int32_t fd);
+
+/* Per-lane cooperative script-fuel cancellation signal. */
+void     mw_lane_bind(int32_t lane, uint64_t conn, uint64_t job_hash);
+void     mw_lane_unbind(int32_t lane);
+void     mw_lane_cancel_bump(int32_t lane, uint64_t conn, uint64_t job_hash);
+int32_t  mw_lane_cancelled(void);
+
+/* Deterministic virtual clock, seeded PRNG, offline egress guard, and cross-thread replay tape store. */
+void     mw_det_configure(int32_t mode, uint64_t seed, int64_t base_unix_ms, int64_t base_mono_ms);
+int32_t  mw_det_mode(void);
+uint64_t mw_det_seed(void);
+int64_t  mw_det_base_unix_ms(void);
+int64_t  mw_det_base_mono_ms(void);
+void     mw_det_bind(uint64_t profile_id);
+int64_t  mw_det_now_ms(void);
+int64_t  mw_det_unix_ms(void);
+void     mw_det_advance(int64_t target_mono_ms);
+uint64_t mw_det_random_u64(void);
+void     mw_det_random_bytes(uint8_t *out, size_t n);
+uint64_t mw_det_now_calls(void);
+uint64_t mw_det_rng_calls(void);
+void     mw_tape_rec_clear(void);
+int32_t  mw_tape_rec_push(const uint8_t *line, size_t n);
+uint64_t mw_tape_rec_count(void);
+size_t   mw_tape_rec_len(uint64_t idx);
+size_t   mw_tape_rec_copy(uint64_t idx, uint8_t *out, size_t cap);
+void     mw_tape_rpl_clear(void);
+int32_t  mw_tape_rpl_add(const uint8_t *k1, size_t k1_n, const uint8_t *k2, size_t k2_n,
+                         const uint8_t *payload, size_t payload_n);
+int64_t  mw_tape_rpl_match(const uint8_t *k1, size_t k1_n, const uint8_t *k2, size_t k2_n);
+size_t   mw_tape_rpl_len(uint64_t idx);
+size_t   mw_tape_rpl_copy(uint64_t idx, uint8_t *out, size_t cap);
+void     mw_tape_rpl_reset(void);
 
 /* Private file creation (0600, O_NOFOLLOW) and CLI working directory helper. */
 int32_t  mw_write_file_private(const uint8_t *path, size_t path_len,

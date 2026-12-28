@@ -174,6 +174,38 @@ void mw_sha1(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
     if (cap >= SHA_DIGEST_LENGTH) SHA1(in, n, out);
 }
 
+void mw_sha256(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    if (cap >= SHA256_DIGEST_LENGTH) SHA256(in, n, out);
+}
+
+uint64_t mw_sha256_new(void) {
+    SHA256_CTX *ctx = malloc(sizeof *ctx);
+    if (ctx == NULL) return 0;
+    if (SHA256_Init(ctx) != 1) {
+        free(ctx);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)ctx;
+}
+
+void mw_sha256_update(uint64_t h, const uint8_t *in, size_t n) {
+    if (h == 0 || in == NULL || n == 0) return;
+    SHA256_Update((SHA256_CTX *)(uintptr_t)h, in, n);
+}
+
+void mw_sha256_final(uint64_t h, uint8_t *out, size_t cap) {
+    if (h == 0) return;
+    SHA256_CTX *ctx = (SHA256_CTX *)(uintptr_t)h;
+    if (out != NULL && cap >= SHA256_DIGEST_LENGTH) {
+        SHA256_Final(out, ctx);
+    }
+    free(ctx);
+}
+
+void mw_sha256_free(uint64_t h) {
+    if (h != 0) free((SHA256_CTX *)(uintptr_t)h);
+}
+
 int32_t mw_random(uint8_t *out, size_t n) { return RAND_bytes(out, n) == 1 ? 0 : -1; }
 
 int32_t mw_umask_private(void) { return (int32_t)umask(0077); }
