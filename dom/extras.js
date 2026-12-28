@@ -42,6 +42,7 @@ const makeSubDoc = (html, title, type = 'text/html') => {
     createElement: n => document.createElement(n), createElementNS: (ns, n) => document.createElementNS(ns, n),
     createTextNode: s => document.createTextNode(s), createComment: s => document.createComment(s),
     createDocumentFragment: () => document.createDocumentFragment(), createRange: () => document.createRange(),
+    createTreeWalker: (r, w, f) => createTreeWalker(r, w, f), createNodeIterator: (r, w, f) => createNodeIterator(r, w, f),
     getElementById: i => d.querySelector('#' + CSS.escape(String(i))),
     getElementsByName: n => d.querySelectorAll(`[name="${CSS.escape(String(n))}"]`),
     importNode: (n, deep) => n.cloneNode(deep), adoptNode: n => { if (n.parentNode) n.parentNode.removeChild(n); return n; },
@@ -1446,7 +1447,11 @@ const ToggleEvent = sub('ToggleEvent', Event, { oldState: '', newState: '' });
 class Attr {
   constructor(e, n, v = '') { def(this, { ownerElement: e || null, _v: String(v) }); this.name = String(n); }
   get nodeType() { return 2; }
-  get localName() { return this.name; } get nodeName() { return this.name; }
+  _info() { return this.ownerElement ? $.hyd(18, this.ownerElement[ID], this.name) : null; }
+  get namespaceURI() { const i = this._info(); return i ? i[0] : null; }
+  get prefix() { const i = this._info(); return i ? i[1] : null; }
+  get localName() { const i = this._info(); return i ? i[2] : this.name; }
+  get nodeName() { return this.name; }
   get value() { return this.ownerElement ? (this.ownerElement.getAttribute(this.name) || '') : this._v; }
   set value(v) { v = String(v); if (this.ownerElement) this.ownerElement.setAttribute(this.name, v); else def(this, { _v: v }); }
   get nodeValue() { return this.value; } set nodeValue(v) { this.value = v; }
@@ -1668,8 +1673,190 @@ const lightDismiss = clicked => {
   hideAutoPopoversExcept(docRoot, keep);
 };
 
+// ---- Spec-Exact TreeWalker & NodeIterator (WHATWG DOM 6.1 / 6.2, backed by Pure-Blood traversal) ----
+const filterNode = (w, n) => {
+  if (w._act) throw new DOMException('Recursive filter invocation.', 'InvalidStateError');
+  const bit = n.nodeType - 1;
+  if (bit < 0 || bit > 31 || !((w.whatToShow >>> bit) & 1)) return 3;
+  const f = w.filter;
+  if (!f) return 1;
+  w._act = true;
+  try { return Number(typeof f === 'function' ? f(n) : f.acceptNode(n)); }
+  finally { w._act = false; }
+};
+class TreeWalker {
+  constructor(root, what = 0xFFFFFFFF, filter = null) {
+    if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
+    def(this, { root, whatToShow: (what === undefined ? 0xFFFFFFFF : Number(what)) >>> 0, filter: filter || null, _cur: root, _act: false });
+  }
+  get currentNode() { return this._cur; }
+  set currentNode(n) {
+    if (!(n instanceof Node)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': Failed to convert value to 'Node'.");
+    this._cur = n;
+  }
+  parentNode() {
+    let n = this._cur;
+    while (n && n !== this.root) {
+      n = n.parentNode;
+      if (n && filterNode(this, n) === 1) return this._cur = n;
+    }
+    return null;
+  }
+  _kids(first) {
+    let n = first ? this._cur.firstChild : this._cur.lastChild;
+    while (n) {
+      const res = filterNode(this, n);
+      if (res === 1) return this._cur = n;
+      if (res === 3) {
+        const ch = first ? n.firstChild : n.lastChild;
+        if (ch) { n = ch; continue; }
+      }
+      while (n) {
+        const sib = first ? n.nextSibling : n.previousSibling;
+        if (sib) { n = sib; break; }
+        const p = n.parentNode;
+        if (!p || p === this.root || p === this._cur) return null;
+        n = p;
+      }
+    }
+    return null;
+  }
+  firstChild() { return this._kids(true); }
+  lastChild() { return this._kids(false); }
+  _sibs(next) {
+    let n = this._cur;
+    if (n === this.root) return null;
+    for (;;) {
+      let sib = next ? n.nextSibling : n.previousSibling;
+      while (sib) {
+        n = sib;
+        const res = filterNode(this, n);
+        if (res === 1) return this._cur = n;
+        sib = next ? n.firstChild : n.lastChild;
+        if (res === 2 || !sib) sib = next ? n.nextSibling : n.previousSibling;
+      }
+      n = n.parentNode;
+      if (!n || n === this.root) return null;
+      if (filterNode(this, n) === 1) return null;
+    }
+  }
+  nextSibling() { return this._sibs(true); }
+  previousSibling() { return this._sibs(false); }
+  nextNode() {
+    if (!this.filter && $.within(this._cur[ID], this.root[ID])) {
+      const hit = $.hyd(13, this._cur[ID], this.root[ID], this.whatToShow);
+      return hit >= 0 ? (this._cur = wrap(hit)) : null;
+    }
+    let n = this._cur, res = 1;
+    for (;;) {
+      while (res !== 2 && n.firstChild) {
+        n = n.firstChild;
+        res = filterNode(this, n);
+        if (res === 1) return this._cur = n;
+      }
+      let tmp = n;
+      n = null;
+      while (tmp) {
+        if (tmp === this.root) return null;
+        const sib = tmp.nextSibling;
+        if (sib) { n = sib; break; }
+        tmp = tmp.parentNode;
+      }
+      if (!n) return null;
+      res = filterNode(this, n);
+      if (res === 1) return this._cur = n;
+    }
+  }
+  previousNode() {
+    if (!this.filter && $.within(this._cur[ID], this.root[ID])) {
+      const hit = $.hyd(14, this._cur[ID], this.root[ID], this.whatToShow);
+      return hit >= 0 ? (this._cur = wrap(hit)) : null;
+    }
+    let n = this._cur;
+    while (n !== this.root) {
+      let sib = n.previousSibling;
+      while (sib) {
+        n = sib;
+        let res = filterNode(this, n);
+        while (res !== 2 && n.lastChild) {
+          n = n.lastChild;
+          res = filterNode(this, n);
+        }
+        if (res === 1) return this._cur = n;
+        sib = n.previousSibling;
+      }
+      if (n === this.root || !n.parentNode) return null;
+      n = n.parentNode;
+      if (filterNode(this, n) === 1) return this._cur = n;
+    }
+    return null;
+  }
+}
+class NodeIterator {
+  constructor(root, what = 0xFFFFFFFF, filter = null) {
+    if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
+    def(this, { root, whatToShow: (what === undefined ? 0xFFFFFFFF : Number(what)) >>> 0, filter: filter || null, referenceNode: root, pointerBeforeReferenceNode: true, _act: false });
+  }
+  nextNode() {
+    let n = this.referenceNode, before = this.pointerBeforeReferenceNode;
+    for (;;) {
+      if (before) {
+        before = false;
+      } else if (!this.filter && $.within(n[ID], this.root[ID])) {
+        const hit = $.hyd(13, n[ID], this.root[ID], this.whatToShow);
+        if (hit < 0) return null;
+        this.referenceNode = wrap(hit);
+        this.pointerBeforeReferenceNode = false;
+        return this.referenceNode;
+      } else {
+        const nextId = $.following(n[ID], this.root[ID]);
+        if (nextId < 0) return null;
+        n = wrap(nextId);
+      }
+      if (filterNode(this, n) === 1) {
+        this.referenceNode = n;
+        this.pointerBeforeReferenceNode = false;
+        return n;
+      }
+    }
+  }
+  previousNode() {
+    let n = this.referenceNode, before = this.pointerBeforeReferenceNode;
+    for (;;) {
+      if (!before) {
+        before = true;
+      } else if (!this.filter && $.within(n[ID], this.root[ID])) {
+        const hit = $.hyd(14, n[ID], this.root[ID], this.whatToShow);
+        if (hit < 0) return null;
+        this.referenceNode = wrap(hit);
+        this.pointerBeforeReferenceNode = true;
+        return this.referenceNode;
+      } else {
+        const prevId = $.hyd(12, n[ID], this.root[ID]);
+        if (prevId < 0) return null;
+        n = wrap(prevId);
+      }
+      if (filterNode(this, n) === 1) {
+        this.referenceNode = n;
+        this.pointerBeforeReferenceNode = true;
+        return n;
+      }
+    }
+  }
+  detach() {}
+}
+const createTreeWalker = (root, what, filter) => new TreeWalker(root, what, filter);
+const createNodeIterator = (root, what, filter) => new NodeIterator(root, what, filter);
+class MathMLElement extends Element {
+  get style() { return Object.getOwnPropertyDescriptor(W.HTMLElement.prototype, 'style').get.call(this); }
+  get dataset() { return Object.getOwnPropertyDescriptor(W.HTMLElement.prototype, 'dataset').get.call(this); }
+  focus() { focusTo(this); }
+  blur() {}
+}
+handlers(MathMLElement.prototype, EVENTS);
+
 return {
-  DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, CSSStyleSheet, cssSupports,
+  DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement, CSSStyleSheet, cssSupports,
   PerformanceEntry, PerformanceMark, PerformanceMeasure, perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures,
   XPathEvaluator, XPathResult, XPathExpression,
   ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy,

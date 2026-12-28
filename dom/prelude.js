@@ -181,8 +181,11 @@ const wrap = id => {
   const kind = $.kind(id);
   let C;
   if (kind === 1) {
-    if ($.ns(id)) C = $.name(id) === 'svg' ? SVGSVGElement : SVGElement;
-    else { const nm = $.name(id); C = TAGS[nm] || (nm.includes('-') ? HTMLElement : HTMLUnknownElement); }
+    const ns = $.ns(id) & 0x7F;
+    if (ns === 1) C = $.name(id) === 'svg' ? SVGSVGElement : SVGElement;
+    else if (ns === 2) C = getExtras().MathMLElement;
+    else if (ns >= 3) C = Element;
+    else { const raw = $.name(id), nm = ($.ns(id) & 0x80) ? raw.slice(raw.indexOf(':') + 1) : raw; C = TAGS[nm] || (nm.includes('-') ? HTMLElement : HTMLUnknownElement); }
   } else {
     C = kind === 3 ? Text : kind === 8 || kind === 7 ? Comment : kind === 9 ? Document : kind === 11 ? DocumentFragment : DocumentType;
   }
@@ -260,8 +263,8 @@ class Node extends EventTarget {
   replaceChild(n, old) { const next = old.nextSibling === n ? n.nextSibling : old.nextSibling; this.removeChild(old); insert(this, n, next); return old; }
   cloneNode(deep) { return wrap($.clone(this[ID], !!deep)); }
   isSameNode(o) { return this === o; }
-  isEqualNode(o) { return !!o && $.html(this[ID], true) === $.html(idOf(o), true); }
-  normalize() {}
+  isEqualNode(o) { return !!o && $.hyd(10, this[ID], idOf(o)); }
+  normalize() { $.hyd(8, this[ID]); }
   compareDocumentPosition(o) {
     if (!(o instanceof Node)) throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
     if (o === this) return 0;
@@ -291,7 +294,8 @@ const parentNode = { append(...a) { for (const x of a) insert(this, toNode(x), n
   replaceChildren(...a) { for (const c of this.childNodes) this.removeChild(c); for (const x of a) insert(this, toNode(x), null); },
   querySelector(s) { const r = query(this, s, false); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(s) { return listOf(query(this, s, true).map(wrap)); },
-  getElementsByTagName(n) { return this.querySelectorAll(n === '*' ? '*' : CSS.escape(n)); },
+  getElementsByTagName(n) { return listOf($.hyd(15, this[ID], String(n)).map(wrap)); },
+  getElementsByTagNameNS(ns, n) { const s = ns == null ? '' : String(ns); return listOf($.hyd(16, this[ID], s, String(n), s === '*').map(wrap)); },
   getElementsByClassName(n) { const cs = String(n).trim().split(/\s+/).filter(Boolean); return cs.length ? this.querySelectorAll(cs.map(c => '.' + CSS.escape(c)).join('')) : listOf([]); },
   get children() { return kids(this[ID], true); }, get childElementCount() { return this.children.length; },
   get firstElementChild() { return this.children[0] || null; }, get lastElementChild() { const c = this.children; return c[c.length - 1] || null; } };
@@ -304,9 +308,9 @@ class CharacterData extends Node {
   replaceData(a, n, s) { const d = this.data; this.data = d.slice(0, a) + s + d.slice(a + n); } substringData(a, n) { return this.data.substr(a, n); }
 }
 def(CharacterData.prototype, childNode);
-class Text extends CharacterData { constructor(s = '') { return wrap($.create(3, '', String(s), 0)); } get wholeText() { return this.data; } get assignedSlot() { return shadowCount > 0 ? _ex.assignedSlot(this) : null; } splitText(i) { const d = this.data, t = document.createTextNode(d.slice(i)); this.data = d.slice(0, i); if (this.parentNode) insert(this.parentNode, t, this.nextSibling); return t; } }
+class Text extends CharacterData { constructor(s = '') { return wrap($.create(3, '', String(s), 0)); } get wholeText() { return $.hyd(9, this[ID]); } get assignedSlot() { return shadowCount > 0 ? _ex.assignedSlot(this) : null; } splitText(i) { const d = this.data, t = document.createTextNode(d.slice(i)); this.data = d.slice(0, i); if (this.parentNode) insert(this.parentNode, t, this.nextSibling); return t; } }
 class Comment extends CharacterData { constructor(s = '') { return wrap($.create(8, '', String(s), 0)); } }
-class DocumentType extends Node { get name() { return $.name(this[ID]); } get publicId() { return ''; } get systemId() { return ''; } }
+class DocumentType extends Node { get name() { return $.name(this[ID]); } get publicId() { return ''; } get systemId() { return ''; } get textContent() { return null; } set textContent(v) {} }
 def(DocumentType.prototype, childNode);
 class DocumentFragment extends Node { constructor() { return wrap($.create(11, '', '', 0)); } getElementById(i) { return this.querySelector('#' + CSS.escape(i)); } }
 def(DocumentFragment.prototype, parentNode);
@@ -351,15 +355,20 @@ const cache = (e, k, make) => { if (!e[k]) Object.defineProperty(e, k, { value: 
 const mkRect = (x = 0, y = 0, w = 0, h = 0) => ({ x, y, top: y, left: x, right: x + w, bottom: y + h, width: w, height: h, toJSON() { return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left }; } });
 const rect = () => mkRect(0, 0, 0, 0);
 class Element extends Node {
-  get tagName() { const n = $.name(this[ID]); return $.ns(this[ID]) ? n : n.toUpperCase(); } get localName() { return $.name(this[ID]); } get prefix() { return null; }
-  get namespaceURI() { return ['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg', 'http://www.w3.org/1998/Math/MathML'][$.ns(this[ID])]; }
-  _k(n) { n = String(n); return $.ns(this[ID]) ? n : n.toLowerCase(); }
+  get tagName() { const n = $.name(this[ID]); return ($.ns(this[ID]) & 0x7F) === 0 ? n.toUpperCase() : n; }
+  get localName() { const n = $.name(this[ID]); if ($.ns(this[ID]) & 0x80) { const i = n.indexOf(':'); if (i >= 0) return n.slice(i + 1); } return n; }
+  get prefix() { if ($.ns(this[ID]) & 0x80) { const n = $.name(this[ID]), i = n.indexOf(':'); if (i >= 0) return n.slice(0, i); } return null; }
+  get namespaceURI() { const c = $.ns(this[ID]) & 0x7F; return c === 0 ? 'http://www.w3.org/1999/xhtml' : c === 1 ? 'http://www.w3.org/2000/svg' : c === 2 ? 'http://www.w3.org/1998/Math/MathML' : c === 3 ? null : $.hyd(3, this[ID]); }
+  _k(n) { n = String(n); return ($.ns(this[ID]) & 0x7F) === 0 ? n.toLowerCase() : n; }
   getAttribute(n) { return $.attr(this[ID], this._k(n)); } hasAttribute(n) { return $.attr(this[ID], this._k(n)) !== null; } hasAttributes() { return $.attrs(this[ID]).length > 0; }
-  setAttribute(n, v) { n = this._k(n); if (n === '' || /[\s"'>/=\0]/.test(n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const vs = String(v); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe'; const watch = hasObs || (this.constructor.observedAttributes && this.attributeChangedCallback); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
+  setAttribute(n, v) { n = this._k(n); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const vs = String(v); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe'; const watch = hasObs || (this.constructor.observedAttributes && this.attributeChangedCallback); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
   removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; $.removeAttr(this[ID], n); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe'; if (hasObs || isF || (this.constructor.observedAttributes && this.attributeChangedCallback) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
   _changed(n, old, v) { if (hasObs) _ex.mutated(this, { type: 'attributes', attributeName: n, oldValue: old }); const o = this.constructor.observedAttributes; if (o && this.attributeChangedCallback && o.includes(n)) this.attributeChangedCallback(n, old, v); if (n.length > 2 && n[0] === 'o' && n[1] === 'n' && EVENTS_SET.has(n.slice(2))) inline(this, n.slice(2), v); if ((n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe' && this.isConnected) $.frame(5, this[ID]); if (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot'))) _ex.slotAttrChanged(this, n); }
   toggleAttribute(n, f) { const has = this.hasAttribute(n); if (f === undefined ? !has : f) { if (!has) this.setAttribute(n, ''); return true; } this.removeAttribute(n); return false; }
-  getAttributeNS(x, n) { return this.getAttribute(n); } setAttributeNS(x, n, v) { this.setAttribute(n, v); } removeAttributeNS(x, n) { this.removeAttribute(n); } hasAttributeNS(x, n) { return this.hasAttribute(n); }
+  getAttributeNS(x, n) { return $.hyd(4, this[ID], x == null ? '' : String(x), String(n)); }
+  hasAttributeNS(x, n) { return $.hyd(5, this[ID], x == null ? '' : String(x), String(n)); }
+  setAttributeNS(x, n, v) { const ns = x == null ? '' : String(x), qn = String(n), vs = String(v), watch = hasObs || (this.constructor.observedAttributes && this.attributeChangedCallback), loc = ns && qn.includes(':') ? qn.slice(qn.indexOf(':') + 1) : qn, old = watch ? $.hyd(4, this[ID], ns, loc) : null, rc = $.hyd(6, this[ID], ns, qn, vs); if (rc === -1) throw new DOMException(`'${qn}' is not a valid attribute name.`, 'InvalidCharacterError'); if (rc === -2) throw new DOMException(`The namespace URI provided ('${ns}') is not valid for the qualified name provided ('${qn}').`, 'NamespaceError'); if (watch) this._changed(loc, old, vs); }
+  removeAttributeNS(x, n) { const ns = x == null ? '' : String(x), loc = String(n), old = $.hyd(7, this[ID], ns, loc); if (old !== null && (hasObs || (this.constructor.observedAttributes && this.attributeChangedCallback))) this._changed(loc, old, null); }
   getAttributeNames() { return $.attrs(this[ID]).filter((x, i) => i % 2 === 0); } getAttributeNode(n) { return this.hasAttribute(n) ? new (getExtras().Attr)(this, this._k(n)) : null; }
   setAttributeNode(a) { return getExtras().setAttrNode(this, a); }
   setAttributeNodeNS(a) { return getExtras().setAttrNode(this, a); }
@@ -371,10 +380,11 @@ class Element extends Node {
   get slot() { return this.getAttribute('slot') || ''; } set slot(v) { this.setAttribute('slot', v); } get assignedSlot() { return shadowCount > 0 ? _ex.assignedSlot(this) : null; } get part() { return new DOMTokenList(this, 'part'); }
   get innerHTML() { return $.html(this[ID], false); }
   set innerHTML(v) { const old = this.childNodes; $.setHtml(this[ID], str(v)); mutated(this, { type: 'childList', addedNodes: this.childNodes, removedNodes: old }); old.forEach(unplaced); for (const e of this.querySelectorAll('*')) { const ln = e.localName; if (ln.includes('-') || ln === 'iframe') placed(e); } if (shadowCount > 0) _ex.notifySlotTree(this); }
-  get outerHTML() { return $.html(this[ID], true); } set outerHTML(v) { const t = document.createElement('template'); t.innerHTML = v; this.replaceWith(t.content); }
-  insertAdjacentHTML(w, h) { const p = String(w).toLowerCase(); if ((p === 'beforebegin' || p === 'afterend') && !this.parentNode) throw new DOMException('The element has no parent.', 'NoModificationAllowedError'); const f = wrap($.fragment((p === 'afterbegin' || p === 'beforeend' ? this : this.parentElement || this)[ID], String(h))); this._adj(p, f); }
-  insertAdjacentElement(w, e) { if (!(e instanceof Element)) throw new TypeError("Failed to execute 'insertAdjacentElement' on 'Element': parameter 2 is not of type 'Element'."); const p = String(w).toLowerCase(); if ((p === 'beforebegin' || p === 'afterend') && !this.parentNode) return null; this._adj(p, e); return e; }
-  insertAdjacentText(w, s) { const p = String(w).toLowerCase(); if ((p === 'beforebegin' || p === 'afterend') && !this.parentNode) return; this._adj(p, document.createTextNode(s)); }
+  get outerHTML() { return $.html(this[ID], true); }
+  set outerHTML(v) { const p = this.parentNode; if (!p) return; if (p.nodeType === 9) throw new DOMException('This element has no parent node or its parent is a Document.', 'NoModificationAllowedError'); const ctx = p.nodeType === 1 ? p : (document.body || document.documentElement || this); const f = wrap($.fragment(ctx[ID], str(v))); this.replaceWith(f); }
+  insertAdjacentHTML(w, h) { const p = String(w).toLowerCase(); if (p !== 'beforebegin' && p !== 'afterbegin' && p !== 'beforeend' && p !== 'afterend') throw new DOMException('invalid position', 'SyntaxError'); if ((p === 'beforebegin' || p === 'afterend') && (!this.parentNode || this.parentNode.nodeType === 9)) throw new DOMException('The element has no parent.', 'NoModificationAllowedError'); const ctx = (p === 'afterbegin' || p === 'beforeend') ? this : (this.parentNode.nodeType === 1 ? this.parentNode : (document.body || document.documentElement || this)); const f = wrap($.fragment(ctx[ID], String(h))); this._adj(p, f); }
+  insertAdjacentElement(w, e) { if (!(e instanceof Element)) throw new TypeError("Failed to execute 'insertAdjacentElement' on 'Element': parameter 2 is not of type 'Element'."); const p = String(w).toLowerCase(); if (p !== 'beforebegin' && p !== 'afterbegin' && p !== 'beforeend' && p !== 'afterend') throw new DOMException('invalid position', 'SyntaxError'); if ((p === 'beforebegin' || p === 'afterend') && !this.parentNode) return null; this._adj(p, e); return e; }
+  insertAdjacentText(w, s) { const p = String(w).toLowerCase(); if (p !== 'beforebegin' && p !== 'afterbegin' && p !== 'beforeend' && p !== 'afterend') throw new DOMException('invalid position', 'SyntaxError'); if ((p === 'beforebegin' || p === 'afterend') && !this.parentNode) return; this._adj(p, document.createTextNode(s)); }
   _adj(w, n) { switch (String(w).toLowerCase()) { case 'beforebegin': insert(this.parentNode, n, this); break; case 'afterbegin': insert(this, n, this.firstChild); break; case 'beforeend': insert(this, n, null); break; case 'afterend': insert(this.parentNode, n, this.nextSibling); break; default: throw new DOMException('invalid position', 'SyntaxError'); } }
   matches(s) { const r = $.matches(this[ID], String(s)); if (r === null) throw new DOMException(`'${s}' is not a valid selector.`, 'SyntaxError'); return r; }
   closest(s) { for (let e = this; e; e = e.parentElement) if (e.matches(s)) return e; return null; }
@@ -607,24 +617,26 @@ class Document extends Node {
   get forms() { return this.querySelectorAll('form'); } get links() { return this.querySelectorAll('a[href],area[href]'); } get images() { return this.querySelectorAll('img'); } get scripts() { return this.querySelectorAll('script'); } get styleSheets() { return []; } get adoptedStyleSheets() { if (!this._as) def(this, { _as: [] }); return this._as; } set adoptedStyleSheets(v) { def(this, { _as: Array.from(v || []) }); } get all() { return this.querySelectorAll('*'); }
   get implementation() { return cache(this, '_im', () => new (getExtras().DOMImplementation)()); } get fonts() { return { ready: Promise.resolve(), load: () => Promise.resolve([]), addEventListener() {}, check: () => true }; }
   getElementById(i) { return wrap($.byId(this[ID], String(i))); } getElementsByName(n) { return this.querySelectorAll(`[name="${CSS.escape(n)}"]`); }
+  get textContent() { return null; } set textContent(v) {}
   createElement(n) {
     const di = this[ID] >>> 22, known = typeof n === 'string' && TAGS[n];
     if (known) return makeNode(known.prototype, $.create(1, n, '', 0, di));
-    n = String(n).toLowerCase();
-    if (!/^[a-z][^\s/>\0]*$/.test(n)) throw new DOMException(`The tag name provided ('${n}') is not a valid name.`, 'InvalidCharacterError');
+    const raw = String(n);
+    if (!$.hyd(0, raw)) throw new DOMException(`The tag name provided ('${raw}') is not a valid name.`, 'InvalidCharacterError');
+    n = raw.replace(/[A-Z]/g, c => c.toLowerCase());
     const C = TAGS[n] || (n.includes('-') ? HTMLElement : HTMLUnknownElement);
     const e = makeNode(C.prototype, $.create(1, n, '', 0, di));
     if (registry && registry.size > 0) { const R = registry.get(n); if (R) construct(e, R); }
     return e;
   }
-  createElementNS(ns, n) { const k = ns === 'http://www.w3.org/2000/svg' ? 1 : ns === 'http://www.w3.org/1998/Math/MathML' ? 2 : 0; return wrap($.create(1, k ? String(n) : String(n).toLowerCase(), '', k, this[ID] >>> 22)); }
+  createElementNS(ns, n) { const nsStr = ns == null ? '' : String(ns), qn = String(n), id = $.hyd(2, nsStr, qn, this[ID] >>> 22); if (id === -1) throw new DOMException(`The qualified name provided ('${qn}') contains invalid characters.`, 'InvalidCharacterError'); if (id === -2) throw new DOMException(`The namespace URI provided ('${nsStr}') is not valid for the qualified name provided ('${qn}').`, 'NamespaceError'); return wrap(id); }
   createTextNode(s) { return makeNode(Text.prototype, $.create(3, '', String(s), 0, this[ID] >>> 22)); } createComment(s) { return makeNode(Comment.prototype, $.create(8, '', String(s), 0, this[ID] >>> 22)); } createDocumentFragment() { return makeNode(DocumentFragment.prototype, $.create(11, '', '', 0, this[ID] >>> 22)); }
   createEvent(t) { const C = { mouseevent: MouseEvent, mouseevents: MouseEvent, customevent: CustomEvent, keyboardevent: KeyboardEvent, uievent: UIEvent, uievents: UIEvent }[String(t).toLowerCase()] || Event, e = new C(''); if (C === CustomEvent) def(e, { initCustomEvent(t, b, c, d) { e.initEvent(t, b, c); e.detail = d; } }); return e; }
   createRange() { return new (getExtras().Range)(); }
   evaluate(expr, ctx, ns, type, res) { return new (getExtras().XPathEvaluator)().evaluate(expr, ctx || this, ns, type, res); }
-  createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { const ok = n => (what >> (n.nodeType - 1) & 1) && (!filter || (typeof filter === 'function' ? filter(n) : filter.acceptNode(n)) === 1); return { root, currentNode: root, nextNode() { for (let i = $.following(this.currentNode[ID], root[ID]); i >= 0; i = $.following(i, root[ID])) { const n = wrap(i); if (ok(n)) return this.currentNode = n; } return null; } }; }
-  createNodeIterator(r, w, f) { return this.createTreeWalker(r, w, f); }
-  importNode(n, d) { const di = this[ID] >>> 22; if ((n[ID] >>> 22) === di) return n.cloneNode(d); if (n.nodeType === 3) return this.createTextNode(n.data); if (n.nodeType === 8) return this.createComment(n.data); const t = this.createElement('template'); t.innerHTML = d ? n.outerHTML : `<${n.localName}></${n.localName}>`; return t.content.firstChild; } adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
+  createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createTreeWalker(root, what, filter); }
+  createNodeIterator(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createNodeIterator(root, what, filter); }
+  importNode(n, d = false) { return wrap($.hyd(17, this[ID], idOf(n), !!d)); } adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
   getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) out.push(e); return out; } execCommand() { return false; } queryCommandSupported() { return false; }
   write(...a) { const at = (this[ID] >>> 22) === 0 && current && current.isConnected ? current : null, t = this.createElement('template'); t.innerHTML = a.join(''); if (at) at.after(t.content); else if (this.body) this.body.append(t.content); } writeln(...a) { this.write(...a, '\n'); } open() { return this; } close() {}
 }
@@ -1048,7 +1060,7 @@ class Crypto {
 
 // ---- Lazy Intl, Extras & IndexedDB (zero BootSnap / per-page cost until first accessed) ----
 lazy('Intl', () => (0, eval)($.intlSrc())($, getLang, def));
-for (const n of ['DOMImplementation', 'DOMParser', 'XMLSerializer', 'Range', 'Selection', 'CSSStyleSheet', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'XPathEvaluator', 'XPathResult', 'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'XMLHttpRequest', 'MutationObserver', 'IntersectionObserver', 'ResizeObserver', 'PerformanceObserver', 'MediaQueryList', 'MediaQueryListEvent', 'CloseEvent', 'ToggleEvent', 'Attr', 'WebSocket', 'EventSource', 'Worker', 'BroadcastChannel', 'MessageChannel', 'MessagePort']) Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = getExtras()[n]; Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
+for (const n of ['DOMImplementation', 'DOMParser', 'XMLSerializer', 'Range', 'Selection', 'TreeWalker', 'NodeIterator', 'MathMLElement', 'CSSStyleSheet', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'XPathEvaluator', 'XPathResult', 'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'XMLHttpRequest', 'MutationObserver', 'IntersectionObserver', 'ResizeObserver', 'PerformanceObserver', 'MediaQueryList', 'MediaQueryListEvent', 'CloseEvent', 'ToggleEvent', 'Attr', 'WebSocket', 'EventSource', 'Worker', 'BroadcastChannel', 'MessageChannel', 'MessagePort']) Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = getExtras()[n]; Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
 let _idb = null;
 const getIdb = () => _idb || (_idb = (0, eval)($.idb(0))($, W, Event, EventTarget, DOMException, def, fire, handlers));
 for (const n of ['indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBIndex', 'IDBTransaction', 'IDBRequest', 'IDBOpenDBRequest', 'IDBCursor', 'IDBCursorWithValue', 'IDBKeyRange', 'IDBVersionChangeEvent']) Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = getIdb()[n]; Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
@@ -1095,7 +1107,7 @@ expose({ window: W, self: W,
   customElements: new CustomElementRegistry(), screen, get innerWidth() { return getView()[0]; }, get innerHeight() { return getView()[1]; }, get outerWidth() { return getView()[0]; }, get outerHeight() { return getView()[1]; }, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, get isSecureContext() { return location.protocol === 'https:'; }, get origin() { return location.origin; },
   performance, crypto: new Crypto(), Crypto,
   fetch, Headers, Request, Response, AbortController, AbortSignal, DOMRect, DOMRectReadOnly, atob, btoa, CSS, DOMException, Storage, History, Navigator, Location, Screen, CustomElementRegistry,
-  Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGSVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window: class Window {}, event: undefined,
+  Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGSVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window: class Window {}, event: undefined,
   getComputedStyle: e => { const id = idOf(e); const api = { getPropertyValue(k) { const s = String(k); return $.computedStyle(id, s.startsWith('--') ? s : s.toLowerCase()); }, getPropertyPriority() { return ''; }, setProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, removeProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, item() { return ''; }, length: 0 }; const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-'); return new Proxy(api, { get: (t, k) => typeof k === 'symbol' ? undefined : k in t ? t[k] : t.getPropertyValue(key(k)) }); },
   matchMedia: q => getExtras().matchMedia(q), getSelection: () => getSel(),
   alert(m) { console.log('alert:', String(m)); }, confirm: m => { console.log('confirm:', String(m)); return true; }, prompt: () => null, print() {}, open: () => null, close() {}, stop() {}, focus() {}, blur() {}, scrollTo() {}, scrollBy() {}, scroll() {}, moveTo() {}, resizeTo() {}, reportError: report,
