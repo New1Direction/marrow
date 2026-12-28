@@ -48,11 +48,14 @@ export function collectBinaryMetadata(bins) {
     }
   };
   const gitRev = (() => {
-    try {
-      return execFileSync('git', ['-C', repoRoot, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
-    } catch {
-      return 'unknown';
+    const candidates = [resolve(dirname(bins.marrow), '..'), repoRoot];
+    for (const dir of candidates) {
+      try {
+        const rev = execFileSync('git', ['-C', dir, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
+        if (rev) return rev;
+      } catch {}
     }
+    return 'unknown';
   })();
 
   const marrowHelp = safeExec(bins.marrow, ['--help']);

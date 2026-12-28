@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -347,6 +347,33 @@ export async function runTokenEfficiency(bins, baseUrl) {
   };
 }
 
+function runMarrowCmd(bin, args, env, input = null, timeoutMs = 20000) {
+  return new Promise((resolveCmd, rejectCmd) => {
+    const t0 = performance.now();
+    const p = spawn(bin, args, { env, stdio: [input !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { p.kill('SIGKILL'); } catch {}
+      rejectCmd(new Error(`marrow cmd timeout (${timeoutMs}ms): ${args.join(' ')}`));
+    }, timeoutMs);
+    p.stdout.on('data', d => { stdout += d.toString('utf8'); });
+    p.stderr.on('data', d => { stderr += d.toString('utf8'); });
+    p.on('error', e => { clearTimeout(timer); rejectCmd(e); });
+    p.on('close', code => {
+      clearTimeout(timer);
+      const ms = round2(performance.now() - t0);
+      let json = null;
+      try { json = JSON.parse(stdout.trim()); } catch {}
+      resolveCmd({ code, ms, stdout, stderr, out: stdout.trim(), err: stderr.trim(), json });
+    });
+    if (input !== null) {
+      p.stdin.on('error', () => {});
+      p.stdin.end(input);
+    }
+  });
+}
+
 /**
  * Workload 10: Marrow Native Capabilities — Streaming JSONL Batch & Live State Checkpointing/Speculative Forking.
  * Auto-detects support from the built `marrow` binary so pre-merge Phase A runs cleanly
@@ -382,8 +409,8 @@ export async function runMarrowNative(bins, meta, baseUrl, server, smoke = false
 
       const profiles = 16;
       const totalCmds = smoke ? 64 : 256;
-      const createRes = spawnSync(bins.marrow, ['--socket', sock, 'profile', 'create', '--count', String(profiles)], { encoding: 'utf8', env });
-      if (createRes.status !== 0) throw new Error(`profile create failed: ${createRes.stderr}`);
+      const createRes = await runMarrowCmd(bins.marrow, ['--socket', sock, 'profile', 'create', '--count', String(profiles)], env);
+      if (createRes.code !== 0) throw new Error(`profile create failed: ${createRes.err}`);
 
       const lines = [];
       for (let i = 0; i < totalCmds; i++) {
@@ -397,50 +424,76 @@ export async function runMarrowNative(bins, meta, baseUrl, server, smoke = false
       const input = lines.join('\n') + '\n';
 
       const cpuBefore = sampleCpu([daemon.pid]);
-      const t0 = performance.now();
-      const batchProc = spawn(bins.marrow, ['--socket', sock, 'batch', '--max-inflight', '32'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-      let stdout = '', stderr = '';
-      batchProc.stdout.on('data', d => { stdout += d.toString('utf8'); });
-      batchProc.stderr.on('data', d => { stderr += d.toString('utf8'); });
-      batchProc.stdin.end(input);
-      const code = await new Promise(res => batchProc.on('close', res));
-      const elapsedMs = performance.now() - t0;
+      const batchRes = await runMarrowCmd(bins.marrow, ['--socket', sock, 'batch', '--max-inflight', '32'], env, input, 30000);
+      const elapsedMs = batchRes.ms;
       const cpuAfter = sampleCpu([daemon.pid]);
       const mem = sampleMemory([daemon.pid]);
 
-      const rows = stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+      const rows = batchRes.out.split('\n').filter(Boolean).map(l => JSON.parse(l));
       const okRows = rows.filter(r => r.ok === true);
       const lats = okRows.map(r => r.elapsed_ms).filter(n => typeof n === 'number');
       const cpu = diffCpu(cpuBefore, cpuAfter);
 
-      // Optional record/replay determinism check if supported
-      let replayCheck = null;
-      const batchHelp = spawnSync(bins.marrow, ['batch', '--help'], { encoding: 'utf8', env });
-      const helpTxt = (batchHelp.stdout || '') + (batchHelp.stderr || '');
-      if (helpTxt.includes('--record') && helpTxt.includes('--replay')) {
-        const tape = `${workDir}/tape.jsonl`;
-        const smallLines = lines.slice(0, 16).join('\n') + '\n';
-        const rec = spawnSync(bins.marrow, ['--socket', sock, 'batch', '--ordered', '--record', tape], { input: smallLines, encoding: 'utf8', env });
-        const rep1 = spawnSync(bins.marrow, ['--socket', sock, 'batch', '--ordered', '--replay', tape], { input: smallLines, encoding: 'utf8', env });
-        const rep2 = spawnSync(bins.marrow, ['--socket', sock, 'batch', '--ordered', '--replay', tape], { input: smallLines, encoding: 'utf8', env });
-        const stripMs = s => s.trim().split('\n').filter(Boolean).map(l => {
-          const o = JSON.parse(l); delete o.elapsed_ms; return JSON.stringify(o);
-        }).join('\n');
-        replayCheck = {
-          record_exit: rec.status,
-          replay1_exit: rep1.status,
-          replay2_exit: rep2.status,
-          byte_identical_replay: rep1.status === 0 && rep2.status === 0 && stripMs(rep1.stdout) === stripMs(rep2.stdout)
-        };
-      }
+      // Record & offline replay determinism check (16 ordered commands on fresh profiles & fresh replay daemons)
+      const tape = `${workDir}/tape.jsonl`;
+      const replayInput = Array.from({ length: 16 }, (_, i) => JSON.stringify({
+        id: i + 1,
+        method: 'open',
+        params: { profile: `p${i + 1}`, url: `${baseUrl}/read.html?replay=${i}`, snapshot: false }
+      })).join('\n') + '\n';
+
+      const runFreshBatch = async (tag, extraArgs) => {
+        const subSock = `${workDir}/${tag}.sock`;
+        const subVault = `${workDir}/${tag}.db`;
+        const subDaemon = spawnTracked(bins.marrowd, ['--socket', subSock, '--vault', subVault], env);
+        try {
+          for (let i = 0; i < 400 && !existsSync(subSock) && subDaemon.exitCode === null; i++) await sleep(10);
+          if (!existsSync(subSock)) throw new Error(`marrowd failed for ${tag}: ${subDaemon.err}`);
+          await runMarrowCmd(bins.marrow, ['--socket', subSock, 'profile', 'create', '--count', '16'], env);
+          return await runMarrowCmd(bins.marrow, ['--socket', subSock, 'batch', '--ordered', ...extraArgs], env, replayInput);
+        } finally {
+          await killTree([subDaemon]);
+        }
+      };
+
+      const rec = await runFreshBatch('rec', ['--record', tape, '--replay-seed', '424242']);
+      const rep1 = await runFreshBatch('rep1', ['--replay', tape]);
+      const rep2 = await runFreshBatch('rep2', ['--replay', tape]);
+
+      const stripTransient = s => s.trim().split('\n').filter(Boolean).map(l => {
+        const o = JSON.parse(l);
+        delete o.elapsed_ms;
+        return JSON.stringify(o);
+      }).join('\n');
+      const stripPersistence = s => s.trim().split('\n').filter(Boolean).map(l => {
+        const o = JSON.parse(l);
+        delete o.elapsed_ms;
+        if (o.result?.effects?.persistence) delete o.result.effects.persistence;
+        return JSON.stringify(o);
+      }).join('\n');
+      const replayCheck = {
+        record_exit: rec.code,
+        replay1_exit: rep1.code,
+        replay2_exit: rep2.code,
+        record_ok: rec.out.split('\n').filter(Boolean).every(l => JSON.parse(l).ok === true),
+        replay_ok: rep1.out.split('\n').filter(Boolean).every(l => JSON.parse(l).ok === true),
+        replay_vault_isolated: rep1.out.split('\n').filter(Boolean).every(l => JSON.parse(l).result?.effects?.persistence?.persisted === false),
+        byte_identical_replay:
+          rec.code === 0 &&
+          rep1.code === 0 &&
+          rep2.code === 0 &&
+          rec.out.length > 0 &&
+          stripTransient(rep1.stdout) === stripTransient(rep2.stdout) &&
+          stripPersistence(rec.stdout) === stripPersistence(rep1.stdout)
+      };
 
       out.batch = {
         supported: true,
-        exit_code: code,
+        exit_code: batchRes.code,
         commands: totalCmds,
         verified: okRows.length,
         max_inflight: 32,
-        elapsed_ms: round2(elapsedMs),
+        elapsed_ms: elapsedMs,
         ops_per_s: round2((okRows.length * 1000) / Math.max(0.001, elapsedMs)),
         p50_ms: lats.length ? round2(pct(lats, 0.5)) : null,
         p95_ms: lats.length ? round2(pct(lats, 0.95)) : null,
@@ -448,7 +501,7 @@ export async function runMarrowNative(bins, meta, baseUrl, server, smoke = false
         memory: mem,
         cpu: { ...cpu, ms_per_op: okRows.length ? round3(cpu.total_ms / okRows.length) : null },
         replay: replayCheck,
-        stderr: stderr ? stderr.slice(0, 300) : undefined
+        stderr: batchRes.err ? batchRes.err.slice(0, 300) : undefined
       };
     } finally {
       await killTree([daemon]);
@@ -474,62 +527,57 @@ export async function runMarrowNative(bins, meta, baseUrl, server, smoke = false
     const sock = `${workDir}/m.sock`;
     const vault = `${workDir}/vault.db`;
     const daemon = spawnTracked(bins.marrowd, ['--socket', sock, '--vault', vault], env);
-    const cli = (...args) => {
-      const t0 = performance.now();
-      const r = spawnSync(bins.marrow, ['--socket', sock, ...args], { encoding: 'utf8', env, timeout: 15000 });
-      const ms = round2(performance.now() - t0);
-      let json = null;
-      try { json = JSON.parse(r.stdout); } catch {}
-      return { code: r.status, ms, out: r.stdout.trim(), err: r.stderr.trim(), json };
-    };
+    const cli = (...args) => runMarrowCmd(bins.marrow, ['--socket', sock, ...args], env);
     try {
       for (let i = 0; i < 400 && !existsSync(sock) && daemon.exitCode === null; i++) await sleep(10);
       if (!existsSync(sock)) throw new Error(`marrowd failed for checkpoint: ${daemon.err}`);
 
       server.resetMutateCount();
-      cli('profile', 'create', '--count', '1');
-      cli('open', 'p1', `${baseUrl}/checkpoint.html`, '--no-snapshot');
-      cli('act', 'p1', 'click', '#inc', '--no-snapshot');
+      await cli('profile', 'create', '--count', '1');
+      await cli('open', 'p1', `${baseUrl}/checkpoint.html`, '--no-snapshot');
+      await cli('act', 'p1', 'click', '#inc', '--no-snapshot');
 
       const memBefore = sampleMemory([daemon.pid]);
-      const ck = cli('checkpoint', 'create', 'p1', '--label', 'step1');
+      const ck = await cli('checkpoint', 'create', 'p1', '--label', 'step1');
       if (ck.code !== 0 || !ck.json?.checkpoint_id) {
         throw new Error(`checkpoint create failed: ${ck.err || ck.out}`);
       }
       const ckId = ck.json.checkpoint_id;
 
       // Mutate live page past checkpoint
-      cli('act', 'p1', 'click', '#inc', '--no-snapshot');
-      cli('act', 'p1', 'click', '#inc', '--no-snapshot');
-      const mutated = cli('act', 'p1', 'eval', "[window.__heapCount, document.getElementById('counter').textContent, localStorage.getItem('ck_step')]").json?.value;
+      await cli('act', 'p1', 'click', '#inc', '--no-snapshot');
+      await cli('act', 'p1', 'click', '#inc', '--no-snapshot');
+      const mutated = (await cli('act', 'p1', 'eval', "[window.__heapCount, document.getElementById('counter').textContent, localStorage.getItem('ck_step')]")).json?.value;
 
       // Restore checkpoint and verify exact rollback
-      const rest = cli('checkpoint', 'restore', 'p1', ckId);
-      const restored = cli('act', 'p1', 'eval', "[window.__heapCount, document.getElementById('counter').textContent, localStorage.getItem('ck_step')]").json?.value;
+      const rest = await cli('checkpoint', 'restore', 'p1', ckId);
+      const restored = (await cli('act', 'p1', 'eval', "[window.__heapCount, document.getElementById('counter').textContent, localStorage.getItem('ck_step')]")).json?.value;
       const restoreOk = rest.code === 0 && JSON.stringify(restored) === JSON.stringify([1, '1', 'step-1']);
 
-      // Fork 4 speculative branches in parallel, mutate + trigger POST /mutate inside each, verify 0 server mutations!
+      // Fork 4 speculative branches, explore truly in parallel, trigger POST /mutate inside each, verify 0 server mutations!
       const forkTargets = ['spec1', 'spec2', 'spec3', 'spec4'];
       const tFork0 = performance.now();
-      const forks = forkTargets.map(t => cli('checkpoint', 'fork', 'p1', ckId, '--into', t, '--speculative'));
+      const forks = await Promise.all(
+        forkTargets.map(t => cli('checkpoint', 'fork', 'p1', ckId, '--into', t, '--speculative'))
+      );
       const forkTotalMs = round2(performance.now() - tFork0);
 
       const tExplore0 = performance.now();
-      for (let i = 0; i < forkTargets.length; i++) {
-        const tgt = forkTargets[i];
-        for (let k = 0; k <= i; k++) cli('act', tgt, 'click', '#inc', '--no-snapshot');
-        cli('act', tgt, 'click', '#post-mut', '--no-snapshot');
-      }
+      await Promise.all(forkTargets.map(async (tgt, i) => {
+        for (let k = 0; k <= i; k++) await cli('act', tgt, 'click', '#inc', '--no-snapshot');
+        // Attempt mutating POST — must be blocked by readonly speculative firewall
+        await cli('act', tgt, 'click', '#post-mut', '--no-snapshot');
+      }));
       const exploreMs = round2(performance.now() - tExplore0);
       const memWithForks = sampleMemory([daemon.pid]);
       const serverMutatesDuringSpec = server.getMutateCount();
 
       // Verify parent untouched
-      const parentVal = cli('act', 'p1', 'eval', 'window.__heapCount').json?.value;
+      const parentVal = (await cli('act', 'p1', 'eval', 'window.__heapCount')).json?.value;
 
       // Clean up speculative branches & checkpoint
-      for (const tgt of forkTargets) cli('evict', tgt);
-      cli('checkpoint', 'delete', ckId);
+      for (const tgt of forkTargets) await cli('checkpoint', 'discard', tgt);
+      await cli('checkpoint', 'delete', ckId);
       const memAfterCleanup = sampleMemory([daemon.pid]);
 
       out.checkpoint = {
