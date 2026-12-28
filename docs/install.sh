@@ -32,9 +32,9 @@ Options:
   -h, --help           Show this help text and exit
 
 Environment overrides:
-  MARROW_VERSION       Version tag (e.g. v0.1.0) or "latest"
+  MARROW_VERSION       Version tag (e.g. v0.2.0) or "latest"
   MARROW_INSTALL_DIR   Install directory (default: $HOME/.local/bin)
-  MARROW_BASE_URL      Custom base URL hosting marrow-<os>-<arch>.tar.gz and SHA256SUMS
+  MARROW_BASE_URL      Custom base URL hosting marrow-[vX.Y.Z-]<os>-<arch>.tar.gz and SHA256SUMS
 EOF
 }
 
@@ -150,7 +150,13 @@ sha256_of_file() {
 
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
-TARBALL="marrow-${OS}-${ARCH}.tar.gz"
+if [ "${ARCH}" = "aarch64" ]; then
+  REL_ARCH="arm64"
+  ALT_ARCH="arm64"
+else
+  REL_ARCH="x86_64"
+  ALT_ARCH="amd64"
+fi
 
 if [ -n "${BASE_URL}" ]; then
   RESOLVED_BASE="${BASE_URL%/}"
@@ -160,8 +166,15 @@ else
   RESOLVED_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-TARBALL_URL="${RESOLVED_BASE}/${TARBALL}"
 SUMS_URL="${RESOLVED_BASE}/SHA256SUMS"
+if [ -n "${BASE_URL}" ]; then
+  DRY_TARBALL="marrow-${OS}-${ARCH}.tar.gz"
+elif [ "${VERSION}" = "latest" ]; then
+  DRY_TARBALL="marrow-v<latest>-${OS}-${REL_ARCH}.tar.gz"
+else
+  DRY_TARBALL="marrow-${VERSION}-${OS}-${REL_ARCH}.tar.gz"
+fi
+TARBALL_URL="${RESOLVED_BASE}/${DRY_TARBALL}"
 
 if [ "${DRY_RUN}" -eq 1 ]; then
   printf 'Marrow install dry-run\n'
@@ -175,35 +188,53 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   exit 0
 fi
 
-command -v tar >/dev/null 2>&1 || die "tar is required to extract ${TARBALL}"
+command -v tar >/dev/null 2>&1 || die "tar is required to extract release archive"
 if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
   die "neither sha256sum nor shasum is installed; refusing unverified installation"
 fi
 
 TMP_DIR="$(mktemp -d)"
 SUMS_PATH="${TMP_DIR}/SHA256SUMS"
-TARBALL_PATH="${TMP_DIR}/${TARBALL}"
 EXTRACT_DIR="${TMP_DIR}/extract"
 
-printf 'marrow install: downloading %s and SHA256SUMS...\n' "${TARBALL}" >&2
+printf 'marrow install: fetching SHA256SUMS...\n' >&2
 fetch_to_file "${SUMS_URL}" "${SUMS_PATH}" || die "failed to download ${SUMS_URL}"
-fetch_to_file "${TARBALL_URL}" "${TARBALL_PATH}" || die "failed to download ${TARBALL_URL}"
 
-EXPECTED_SHA="$(awk -v target="${TARBALL}" '
+MATCH="$(awk -v os="${OS}" -v a1="${ARCH}" -v a2="${ALT_ARCH}" -v ver="${VERSION}" '
   $0 ~ /^[0-9A-Fa-f]{64}[[:space:]]+\*?[^[:space:]]+$/ {
     name = $2
     sub(/^\*/, "", name)
     sub(/^\.\//, "", name)
-    if (name == target) {
-      print tolower($1)
+    if (index(name, "/") > 0 || index(name, "..") > 0) next
+    if (name == "marrow-" os "-" a1 ".tar.gz" || name == "marrow-" os "-" a2 ".tar.gz") {
+      print tolower($1), name
       exit 0
+    }
+    if (ver != "latest") {
+      if (name == "marrow-" ver "-" os "-" a1 ".tar.gz" || name == "marrow-" ver "-" os "-" a2 ".tar.gz") {
+        print tolower($1), name
+        exit 0
+      }
+    } else {
+      if (name ~ ("^marrow-v[0-9]+\\.[0-9]+\\.[0-9]+([-.][A-Za-z0-9.]+)?-" os "-(" a1 "|" a2 ")\\.tar\\.gz$")) {
+        print tolower($1), name
+        exit 0
+      }
     }
   }
 ' "${SUMS_PATH}")"
 
-if [ -z "${EXPECTED_SHA}" ]; then
-  die "SHA256SUMS does not contain a valid checksum entry for ${TARBALL}; aborting without extracting"
+if [ -z "${MATCH}" ]; then
+  die "SHA256SUMS does not contain a valid checksum entry for ${OS}/${ARCH} (${VERSION}); aborting without extracting"
 fi
+
+EXPECTED_SHA="${MATCH%% *}"
+TARBALL="${MATCH#* }"
+TARBALL_URL="${RESOLVED_BASE}/${TARBALL}"
+TARBALL_PATH="${TMP_DIR}/${TARBALL}"
+
+printf 'marrow install: downloading %s...\n' "${TARBALL}" >&2
+fetch_to_file "${TARBALL_URL}" "${TARBALL_PATH}" || die "failed to download ${TARBALL_URL}"
 
 ACTUAL_SHA="$(sha256_of_file "${TARBALL_PATH}")"
 if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
