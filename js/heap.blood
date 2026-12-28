@@ -86,6 +86,8 @@ pub struct Dict {
     /// Parallel to `slots`; `NONE` marks a deleted property.
     pub keys: Vec<u32>
     pub flags: Vec<u8>
+    /// Version tag with `DICT_BIT` set, bumped on mutation so `Heap.cache` can cache dict lookups.
+    pub ver: u32
 }
 
 /// Latin-1 when every unit fits a byte, else little-endian UTF-16. Equal text has one form.
@@ -223,6 +225,7 @@ pub struct Heap {
     pub shapes: Vec<Shape>
     priv moves: Map<u64, u32>
     pub dicts: Pool<Dict>
+    priv dict_ver: u32
     priv cache: Vec<CacheLine>
     /// Open-addressed table of atom string ids; `NONE` empty.
     priv atoms: Vec<u32>
@@ -254,7 +257,7 @@ pub fn Heap.new(cap: u64) -> Heap {
     Heap {
         objs: [], obj_free: [], strs: [], str_free: [], syms: [], cells: [], cell_free: [],
         cell_marks: [], shapes: [Shape { parent: NONE, key: NONE, count: 0, flags: 0 }],
-        moves: Map.new(), dicts: Pool.new(),
+        moves: Map.new(), dicts: Pool.new(), dict_ver: 1,
         cache: Vec.filled(CACHE_SIZE, CacheLine { shape: NONE, key: NONE, slot: NONE, flags: 0 }),
         atoms: Vec.filled(256, NONE), atom_count: 0, closures: Pool.new(), bounds: Pool.new(),
         maps: Pool.new(), promises: Pool.new(), gens: Pool.new(), gen_marks: [], iters: Pool.new(),
@@ -267,7 +270,7 @@ pub fn Heap.new(cap: u64) -> Heap {
 pub fn Heap.empty(cap: u64) -> Heap {
     Heap {
         objs: [], obj_free: [], strs: [], str_free: [], syms: [], cells: [], cell_free: [],
-        cell_marks: [], shapes: [], moves: Map.new(), dicts: Pool.new(),
+        cell_marks: [], shapes: [], moves: Map.new(), dicts: Pool.new(), dict_ver: 1,
         cache: [], atoms: [], atom_count: 0, closures: Pool.new(), bounds: Pool.new(),
         maps: Pool.new(), promises: Pool.new(), gens: Pool.new(), gen_marks: [], iters: Pool.new(),
         bytes: 0, next_gc: std.num.min(cap / 2, 2 << 20), live: 0, cap, over: false, collections: 0,
@@ -296,7 +299,7 @@ pub fn Heap.copy_from(src: Heap, cap: u64) -> Heap {
     for y in src.syms { syms.push(Symbol { desc: y.desc, registered: y.registered }) }
     let d_items: Vec<Dict> = Vec.with_capacity(src.dicts.items.len())
     for d in src.dicts.items {
-        d_items.push(Dict { index: d.index.clone(), keys: d.keys.clone(), flags: d.flags.clone() })
+        d_items.push(Dict { index: d.index.clone(), keys: d.keys.clone(), flags: d.flags.clone(), ver: d.ver })
     }
     let c_items: Vec<Closure> = Vec.with_capacity(src.closures.items.len())
     for c in src.closures.items {
@@ -320,7 +323,7 @@ pub fn Heap.copy_from(src: Heap, cap: u64) -> Heap {
         objs, obj_free: src.obj_free.clone(), strs, str_free: src.str_free.clone(), syms,
         cells: src.cells.clone(), cell_free: src.cell_free.clone(), cell_marks: src.cell_marks.clone(),
         shapes: src.shapes.clone(), moves: src.moves.clone(),
-        dicts: Pool { items: d_items, free: src.dicts.free.clone() },
+        dicts: Pool { items: d_items, free: src.dicts.free.clone() }, dict_ver: src.dict_ver,
         cache: Vec.filled(CACHE_SIZE, CacheLine { shape: NONE, key: NONE, slot: NONE, flags: 0 }),
         atoms: src.atoms.clone(), atom_count: src.atom_count,
         closures: Pool { items: c_items, free: src.closures.free.clone() },
@@ -716,23 +719,35 @@ pub fn Heap.array(mut h: Heap, proto: u32, move elems: Vec<Val>) -> Val {
     Val.obj_id(id)
 }
 
+priv fn Heap.next_dict_ver(mut h: Heap) -> u32 {
+    if h.dict_ver >= 0x7FFF_FFFE {
+        for i in 0..h.cache.len() { h.cache[i].shape = NONE }
+        h.dict_ver = 1
+    }
+    let v: u32 = DICT_BIT | h.dict_ver
+    h.dict_ver += 1
+    v
+}
+
 /// The slot and flags of an own named property, or `(NONE, 0)`.
 @inline(always)
 pub fn Heap.find(mut h: Heap, obj: u32, key: u32) -> (u32, u8) {
     let shape: u32 = h.objs[obj.to_u64()].shape
-    let at: u64 = ((shape.wrapping_mul(31) ^ key).wrapping_mul(0x9E37_79B1) >> 22).to_u64()
+    if shape == 0 { return (NONE, 0) }
+    let tag: u32 = if shape & DICT_BIT == 0 { shape } else { h.dicts.items[(shape & 0x7FFF_FFFF).to_u64()].ver }
+    let at: u64 = ((tag.wrapping_mul(31) ^ key).wrapping_mul(0x9E37_79B1) >> 22).to_u64()
     let line: CacheLine = h.cache[at]
-    if line.shape == shape && line.key == key { return (line.slot, line.flags) }
-    h.find_slow(shape, key, at)
+    if line.shape == tag && line.key == key { return (line.slot, line.flags) }
+    h.find_slow(shape, tag, key, at)
 }
 
 @inline(never)
-priv fn Heap.find_slow(mut h: Heap, shape: u32, key: u32, at: u64) -> (u32, u8) {
+priv fn Heap.find_slow(mut h: Heap, shape: u32, tag: u32, key: u32, at: u64) -> (u32, u8) {
     if shape & DICT_BIT != 0 {
-        // Dictionaries mutate in place, so their answers are never cached.
         let d: view Dict = h.dicts.items[(shape & 0x7FFF_FFFF).to_u64()]
-        let .Some(slot) = d.index.lookup(key) else { return (NONE, 0) }
-        return (slot, d.flags[slot.to_u64()])
+        let hit: (u32, u8) = if d.index.lookup(key) is .Some(slot) { (slot, d.flags[slot.to_u64()]) } else { (NONE, 0) }
+        h.cache[at] = CacheLine { shape: tag, key, slot: hit.0, flags: hit.1 }
+        return hit
     }
     let s: u32 = shape
     let hit: (u32, u8) = (NONE, 0)
@@ -744,7 +759,7 @@ priv fn Heap.find_slow(mut h: Heap, shape: u32, key: u32, at: u64) -> (u32, u8) 
         }
         s = x.parent
     }
-    h.cache[at] = CacheLine { shape, key, slot: hit.0, flags: hit.1 }
+    h.cache[at] = CacheLine { shape: tag, key, slot: hit.0, flags: hit.1 }
     hit
 }
 
@@ -777,6 +792,7 @@ pub fn Heap.add(mut h: Heap, obj: u32, key: u32, v: Val, flags: u8) {
     h.dicts.items[d].keys.push(key)
     h.dicts.items[d].flags.push(flags)
     h.dicts.items[d].index.insert(key, slot)
+    h.dicts.items[d].ver = h.next_dict_ver()
     h.charge(32)
 }
 
@@ -784,7 +800,8 @@ priv fn Heap.to_dict(mut h: Heap, obj: u32) {
     let shape: u32 = h.objs[obj.to_u64()].shape
     if shape & DICT_BIT != 0 { return }
     let n: u64 = h.shapes[shape.to_u64()].count.to_u64()
-    let d: Dict = Dict { index: Map.new(), keys: Vec.filled(n, NONE), flags: Vec.filled(n, 0) }
+    let ver: u32 = h.next_dict_ver()
+    let d: Dict = Dict { index: Map.new(), keys: Vec.filled(n, NONE), flags: Vec.filled(n, 0), ver }
     let s: u32 = shape
     while s != 0 {
         let x: Shape = h.shapes[s.to_u64()]
@@ -803,6 +820,7 @@ pub fn Heap.set_flags(mut h: Heap, obj: u32, slot: u32, flags: u8) {
     h.to_dict(obj)
     let d: u64 = (h.objs[obj.to_u64()].shape & 0x7FFF_FFFF).to_u64()
     h.dicts.items[d].flags[slot.to_u64()] = flags
+    h.dicts.items[d].ver = h.next_dict_ver()
 }
 
 pub fn Heap.remove(mut h: Heap, obj: u32, key: u32) {
@@ -811,6 +829,7 @@ pub fn Heap.remove(mut h: Heap, obj: u32, key: u32) {
     let .Some(slot) = h.dicts.items[d].index.remove(key) else { return }
     h.dicts.items[d].keys[slot.to_u64()] = NONE
     h.objs[obj.to_u64()].slots[slot.to_u64()] = EMPTY
+    h.dicts.items[d].ver = h.next_dict_ver()
 }
 
 /// Defines or overwrites a data property without calling setters.
@@ -1024,7 +1043,7 @@ priv fn Heap.free_obj(mut h: Heap, i: u64) {
     let shape: u32 = h.objs[i].shape
     if shape & DICT_BIT != 0 {
         let d: u32 = shape & 0x7FFF_FFFF
-        h.dicts.items[d.to_u64()] = Dict { index: Map.new(), keys: [], flags: [] }
+        h.dicts.items[d.to_u64()] = Dict { index: Map.new(), keys: [], flags: [], ver: NONE }
         h.dicts.free.push(d)
     }
     if data != NONE {
