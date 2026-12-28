@@ -107,4 +107,75 @@ int64_t  mw_heavy_recv(uint64_t h, int32_t timeout_ms);
 size_t   mw_heavy_msg_copy(uint64_t h, uint8_t *out, size_t cap);
 size_t   mw_heavy_last_error(uint64_t h, uint8_t *out, size_t cap);
 void     mw_heavy_close(uint64_t h);
+
+/* Resource-limited C11 WebAssembly validator, decoder, and interpreter (native/wasm.c). */
+uint64_t mw_wasm_compile(const uint8_t *bytes, size_t len, uint8_t *err_out, size_t err_cap);
+int32_t  mw_wasm_validate(const uint8_t *bytes, size_t len);
+void     mw_wasm_mod_retain(uint64_t mod);
+void     mw_wasm_mod_release(uint64_t mod);
+uint32_t mw_wasm_mod_num_imports(uint64_t mod);
+int32_t  mw_wasm_mod_import_info(uint64_t mod, uint32_t idx,
+                                 uint8_t *mod_out, size_t mod_cap,
+                                 uint8_t *name_out, size_t name_cap,
+                                 uint32_t *meta_out, size_t meta_cap);
+uint32_t mw_wasm_mod_num_exports(uint64_t mod);
+int32_t  mw_wasm_mod_export_info(uint64_t mod, uint32_t idx,
+                                 uint8_t *name_out, size_t name_cap,
+                                 uint32_t *meta_out, size_t meta_cap);
+uint32_t mw_wasm_mod_num_custom(uint64_t mod);
+size_t   mw_wasm_mod_custom_name(uint64_t mod, uint32_t idx, uint8_t *out, size_t cap);
+size_t   mw_wasm_mod_custom_data(uint64_t mod, uint32_t idx, uint8_t *out, size_t cap);
+uint32_t mw_wasm_mod_num_func_imports(uint64_t mod);
+uint32_t mw_wasm_mod_num_funcs(uint64_t mod);
+uint32_t mw_wasm_mod_num_tables(uint64_t mod);
+uint32_t mw_wasm_mod_num_mems(uint64_t mod);
+uint32_t mw_wasm_mod_num_globals(uint64_t mod);
+int32_t  mw_wasm_mod_start_func(uint64_t mod);
+int32_t  mw_wasm_mod_mem_info(uint64_t mod, uint32_t *out, size_t cap);
+int32_t  mw_wasm_mod_table_info(uint64_t mod, uint32_t idx, uint32_t *out, size_t cap);
+int32_t  mw_wasm_mod_global_info(uint64_t mod, uint32_t idx, uint32_t *out, size_t cap);
+int32_t  mw_wasm_mod_func_sig(uint64_t mod, uint32_t func_idx, uint8_t *types_out, size_t cap);
+int32_t  mw_wasm_mod_type_sig(uint64_t mod, uint32_t type_idx, uint8_t *types_out, size_t cap);
+int32_t  mw_wasm_types_match(uint64_t mod_a, uint32_t func_a, uint64_t mod_b, uint32_t type_b);
+
+uint64_t mw_wasm_global_new(uint8_t valtype, uint8_t is_mut, uint64_t init_bits);
+void     mw_wasm_global_retain(uint64_t g);
+void     mw_wasm_global_release(uint64_t g);
+uint64_t mw_wasm_global_get(uint64_t g);
+int32_t  mw_wasm_global_set(uint64_t g, uint64_t bits);
+uint32_t mw_wasm_global_meta(uint64_t g);
+
+uint64_t mw_wasm_table_new(uint8_t reftype, uint32_t init_len, uint32_t has_max, uint32_t max_len);
+void     mw_wasm_table_retain(uint64_t t);
+void     mw_wasm_table_release(uint64_t t);
+uint32_t mw_wasm_table_len(uint64_t t);
+uint32_t mw_wasm_table_meta(uint64_t t);
+uint32_t mw_wasm_table_max(uint64_t t);
+int32_t  mw_wasm_table_grow(uint64_t t, uint32_t delta, uint64_t init_ref);
+uint64_t mw_wasm_table_get(uint64_t t, uint32_t idx);
+int32_t  mw_wasm_table_set(uint64_t t, uint32_t idx, uint64_t ref);
+
+uint64_t mw_wasm_inst_new(uint64_t mod, uint32_t inst_tag,
+                          const uint64_t *imported_globals, size_t n_imp_globals,
+                          const uint64_t *imported_tables, size_t n_imp_tables,
+                          uint8_t *err_out, size_t err_cap);
+void     mw_wasm_inst_free(uint64_t inst);
+uint64_t mw_wasm_inst_get_global(uint64_t inst, uint32_t idx);
+uint64_t mw_wasm_inst_get_table(uint64_t inst, uint32_t idx);
+int32_t  mw_wasm_inst_init_segments(uint64_t inst, uint8_t *mem, size_t mem_len,
+                                    uint8_t *err_out, size_t err_cap);
+
+uint64_t mw_wasm_exec_begin(uint64_t inst, uint32_t func_idx,
+                            const uint64_t *args, size_t argc,
+                            uint32_t base_depth,
+                            uint8_t *err_out, size_t err_cap);
+int32_t  mw_wasm_exec_step(uint64_t exec,
+                           uint8_t *mem, size_t mem_len,
+                           const uint64_t *resume_vals, size_t resume_count,
+                           uint64_t *fuel_io, size_t fuel_len,
+                           uint64_t *out_vals, size_t out_cap,
+                           uint64_t *out_info, size_t info_cap,
+                           uint8_t *err_out, size_t err_cap);
+void     mw_wasm_exec_free(uint64_t exec);
+int64_t  mw_wasm_live_objects(void);
 #endif
