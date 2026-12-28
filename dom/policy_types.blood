@@ -1,0 +1,252 @@
+/// Lightweight per-tab policy & dry-run interception types shared between `marrow.dom` and `marrow.daemon`.
+/// Zero idle overhead: `Tab.policy` is `.None` and dry-run buffers stay empty when unused.
+namespace marrow.dom
+
+/// Per-domain HTTP method allow/deny override.
+pub struct DomainMethodRule {
+    pub domain: str
+    pub allow_methods: Vec<str>
+    pub deny_methods: Vec<str>
+}
+
+/// Declarative approval requirement matching either HTTP (method + URL pattern) or UI action
+/// (action + target role/label pattern).
+pub struct ApprovalRule {
+    pub name: str
+    pub methods: Vec<str>
+    pub url_pattern: str
+    pub actions: Vec<str>
+    pub label_pattern: str
+    pub roles: Vec<str>
+}
+
+/// One network request intercepted during a speculative dry-run preview (0 bytes sent on wire).
+pub struct InterceptedReq {
+    pub method: str
+    pub url: str
+    pub blocked: bool
+    pub reason: str
+    pub rule: str
+    pub would_require_approval: bool
+    pub approval_rule: str
+}
+
+/// One `require_approval` rule that would trigger if the previewed action were executed live.
+pub struct DryApprovalHit {
+    pub rule: str
+    pub kind: str
+    pub summary: str
+    pub action: str
+    pub role: str
+    pub label: str
+    pub method: str
+    pub url: str
+}
+
+/// Policy block or approval gate hit during an in-page async operation (e.g. JS `fetch`/XHR).
+pub struct PolicyViolation {
+    pub is_approval: bool
+    pub rule: str
+    pub method: str
+    pub url: str
+    pub detail: str
+}
+
+/// Boxed per-tab transient policy & dry-run state (0 bytes heap when `Tab.guard` is empty).
+pub struct TabGuard {
+    pub policy: Option<TabPolicy>
+    pub action_net_count: u64
+    pub approval_consumed: bool
+    pub policy_violation: Option<PolicyViolation>
+    pub dry_run: bool
+    pub dry_run_intercepted: Vec<InterceptedReq>
+    pub dry_run_approvals: Vec<DryApprovalHit>
+    pub dry_run_target_url: str
+}
+
+pub fn TabGuard.new(pol: Option<TabPolicy>, dry_run: bool) -> TabGuard {
+    TabGuard {
+        policy: pol.clone(),
+        action_net_count: 0,
+        approval_consumed: false,
+        policy_violation: .None,
+        dry_run,
+        dry_run_intercepted: [],
+        dry_run_approvals: [],
+        dry_run_target_url: "",
+    }
+}
+
+/// Active session policy snapshot attached to a `Tab` for the duration of a job.
+pub struct TabPolicy {
+    pub allow_domains: Vec<str>
+    pub deny_domains: Vec<str>
+    pub allow_methods: Vec<str>
+    pub deny_methods: Vec<str>
+    pub domain_methods: Vec<DomainMethodRule>
+    pub block_private_ips: bool
+    pub max_requests_per_action: u64
+    pub require_approval: Vec<ApprovalRule>
+    pub approved_rule: str
+    pub approved_sig: str
+}
+
+pub fn TabPolicy.empty() -> TabPolicy {
+    TabPolicy {
+        allow_domains: [], deny_domains: [], allow_methods: [], deny_methods: [],
+        domain_methods: [], block_private_ips: false, max_requests_per_action: 0,
+        require_approval: [], approved_rule: "", approved_sig: "",
+    }
+}
+
+/// Wildcard glob matcher (`*` matches 0+ chars, case-insensitive).
+priv fn glob_match_ci(pat: [u8], txt: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: u64 = std.u64.MAX
+    let star_t: u64 = 0
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if pi < pat.len() && pat[pi] == txt[ti] {
+            pi += 1
+            ti += 1
+        } else if star_p != std.u64.MAX {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' { pi += 1 }
+    pi == pat.len()
+}
+
+/// Matches pipe-separated (`|`) case-insensitive alternatives (glob if alternative contains `*`, else substring).
+pub fn pattern_matches(pattern: str, text: str) -> bool {
+    if pattern.trim().is_empty() { return true }
+    let tlow: str = marrow.vault.ascii_lower(text)
+    let tb: [u8] = tlow
+    for alt in pattern.split("|") {
+        let alow: str = marrow.vault.ascii_lower(alt.trim())
+        if alow.is_empty() { continue }
+        if alow.contains("*") {
+            let pb: [u8] = alow
+            if glob_match_ci(pb, tb) { return true }
+        } else if tlow.contains(alow) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn list_has_ci(list: Vec<str>, val: str) -> bool {
+    for item in list {
+        if std.text.eq_ignore_ascii_case(item, val) { return true }
+    }
+    false
+}
+
+/// Canonical approval binding signature for an HTTP request (scrubbed URL, never secrets).
+pub fn http_approval_sig(rule: str, method: str, url: str) -> str {
+    "http|$rule|${std.text.ascii_upper_str(method)}|${scrub_origin_path(url)}"
+}
+
+/// Canonical approval binding signature for a UI action on a page.
+pub fn action_approval_sig(rule: str, action: str, target: str, role: str, label: str, page_url: str) -> str {
+    "act|$rule|${marrow.vault.ascii_lower(action)}|$target|${marrow.vault.ascii_lower(role)}|$label|${scrub_origin_path(page_url)}"
+}
+
+/// Evaluates hard blocking rules (`deny_domains`, `allow_domains`, `block_private_ips`,
+/// `deny_methods`, `allow_methods`, `max_requests_per_action`).
+/// Returns `.Some((rule_name, detail))` if blocked, or `.None` if allowed.
+pub fn TabPolicy.check_http_block(pol: TabPolicy, method: str, url: str, current_req_count: u64) -> Option<(str, str)> {
+    let m: str = std.text.ascii_upper_str(method)
+    let (host, hp) = marrow.net.extract_url_host_port(url)
+
+    // 1. Domain rules (deny always wins over allow).
+    if !host.is_empty() {
+        for pat in pol.deny_domains {
+            if marrow.net.host_matches_domain(pat, host, hp) {
+                return .Some(("deny_domains", "domain '$host' is denied by policy"))
+            }
+        }
+        if !pol.allow_domains.is_empty() {
+            let ok: bool = false
+            for pat in pol.allow_domains {
+                if marrow.net.host_matches_domain(pat, host, hp) { ok = true; break }
+            }
+            if !ok {
+                return .Some(("allow_domains", "domain '$host' is not in allow_domains"))
+            }
+        }
+    }
+
+    // 2. SSRF private/internal IP defense (unless explicitly allowed in allow_domains).
+    if pol.block_private_ips && !host.is_empty() {
+        let exempt: bool = marrow.net.host_explicitly_allowed(pol.allow_domains, host, hp)
+        if !exempt && marrow.net.is_private_host(host) {
+            return .Some(("block_private_ips", "private/internal IP or host '$host' blocked by SSRF policy"))
+        }
+    }
+
+    // 3. Per-domain HTTP method rules (deny wins over allow).
+    if !host.is_empty() {
+        for dm in pol.domain_methods {
+            if marrow.net.host_matches_domain(dm.domain, host, hp) {
+                if list_has_ci(dm.deny_methods, m) {
+                    return .Some(("deny_methods", "method $m is denied for domain '${dm.domain}'"))
+                }
+                if !dm.allow_methods.is_empty() && !list_has_ci(dm.allow_methods, m) {
+                    return .Some(("allow_methods", "method $m is not allowed for domain '${dm.domain}'"))
+                }
+            }
+        }
+    }
+
+    // 4. Global HTTP method rules (deny wins over allow).
+    if list_has_ci(pol.deny_methods, m) {
+        return .Some(("deny_methods", "method $m is denied by policy"))
+    }
+    if !pol.allow_methods.is_empty() && !list_has_ci(pol.allow_methods, m) {
+        return .Some(("allow_methods", "method $m is not in allow_methods"))
+    }
+
+    // 5. Network fan-out cap per action.
+    if pol.max_requests_per_action > 0 && current_req_count >= pol.max_requests_per_action {
+        return .Some(("max_requests_per_action", "request fan-out exceeded limit (${pol.max_requests_per_action})"))
+    }
+
+    .None
+}
+
+/// Checks if any HTTP `require_approval` rule matches `(method, url)`. Returns matched rule name.
+pub fn TabPolicy.match_http_approval(pol: TabPolicy, method: str, url: str) -> Option<str> {
+    let m: str = std.text.ascii_upper_str(method)
+    let scrubbed: str = scrub_origin_path(url)
+    for r in pol.require_approval {
+        let is_http: bool = !r.methods.is_empty() || !r.url_pattern.is_empty()
+        if !is_http { continue }
+        if !r.methods.is_empty() && !list_has_ci(r.methods, m) { continue }
+        if !r.url_pattern.is_empty() && !pattern_matches(r.url_pattern, scrubbed) { continue }
+        return .Some(r.name.clone())
+    }
+    .None
+}
+
+/// Checks if any UI action `require_approval` rule matches `(action, role, label)`. Returns matched rule name.
+pub fn TabPolicy.match_action_approval(pol: TabPolicy, action: str, role: str, label: str) -> Option<str> {
+    let act: str = marrow.vault.ascii_lower(action)
+    for r in pol.require_approval {
+        let is_act: bool = !r.actions.is_empty() || !r.label_pattern.is_empty() || !r.roles.is_empty()
+        if !is_act { continue }
+        if !r.actions.is_empty() && !list_has_ci(r.actions, act) { continue }
+        if !r.roles.is_empty() && !list_has_ci(r.roles, role) { continue }
+        if !r.label_pattern.is_empty() && !pattern_matches(r.label_pattern, label) { continue }
+        return .Some(r.name.clone())
+    }
+    .None
+}

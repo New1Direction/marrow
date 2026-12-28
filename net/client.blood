@@ -26,6 +26,33 @@ pub fn Client.new() -> Client { Client { live: [], idle: [], h2: [], dns: Map.ne
 
 /// Starts a request and returns its id.
 pub fn Client.send(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64) -> u64 needs { Sys } fails { NetError } {
+    c.send_checked(move req, proxy, timeout_ms, false, [])?
+}
+
+/// Starts a request with optional SSRF private-IP blocking (checked on literal host AND DNS-resolved IP
+/// before reusing pooled connections or dialing a socket). Zero overhead when `block_private_ips == false`.
+pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>) -> u64 needs { Sys } fails { NetError } {
+    if block_private_ips {
+        let (thost, thp) = extract_url_host_port(req.url)
+        let exempt: bool = !thost.is_empty() && host_explicitly_allowed(allowed_private_hosts, thost, thp)
+        if !exempt {
+            if is_private_host(thost) {
+                fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
+            }
+            if proxy.is_none() && !thost.is_empty() {
+                if !c.dns.contains(thost) {
+                    let out: Vec<u8> = Vec.filled(64, 0)
+                    let n: i64 = Sys.resolve(std.bytes.of_str(thost), mut out)
+                    if n > 0 { c.dns.insert(thost.clone(), std.text.from_utf8_lossy(out.view_of()[0..n.to_u64()])) }
+                }
+                if c.dns.lookup(thost) is .Some(resolved_ip) {
+                    if is_private_ip(resolved_ip) {
+                        fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
+                    }
+                }
+            }
+        }
+    }
     let det_mode: i32 = Sys.det_mode()
     if det_mode == 2 {
         let id: u64 = c.next
@@ -413,4 +440,231 @@ pub fn Client.fetch(mut c: Client, move first: Request, who: Identity, mut jar: 
         return r
     }
     fail .TooManyRedirects
+}
+
+// ---- Host & SSRF Private-IP Matching Helpers ----
+
+/// Extracts lowercased `(host, host_or_host_port)` from a URL, stripping IPv6 brackets from `host`.
+pub fn extract_url_host_port(url: str) -> (str, str) {
+    if (try std.url.parse(url)).ok() is .Some(u) {
+        let h: str = marrow.vault.ascii_lower(u.host.replace("[", "").replace("]", ""))
+        let hp: str = if u.port is .Some(p) { "$h:$p" } else { h.clone() }
+        return (h, hp)
+    }
+    ("", "")
+}
+
+/// Matches a domain rule pattern (`example.com`, `*.example.com`, `127.0.0.1:8080`, or `*`)
+/// against lowercased `host` and `host_port`.
+pub fn host_matches_domain(pattern: str, host: str, host_port: str) -> bool {
+    let pat: str = marrow.vault.ascii_lower(pattern.trim()).replace("[", "").replace("]", "")
+    if pat.is_empty() || host.is_empty() { return false }
+    if pat == "*" { return true }
+    if pat.starts_with("*.") {
+        let suffix: str = pat[1..].clone() // includes leading '.'
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    if pat.contains(":") && !is_ipv6_literal(pat) {
+        return host_port == pat
+    }
+    host == pat
+}
+
+/// Like `host_matches_domain`, but never treats bare `"*"` as an explicit private-IP exemption.
+pub fn host_explicitly_allowed(allow_domains: Vec<str>, host: str, host_port: str) -> bool {
+    for pat in allow_domains {
+        let trimmed: str = pat.trim().clone()
+        if trimmed == "*" { continue }
+        if host_matches_domain(trimmed, host, host_port) { return true }
+    }
+    false
+}
+
+priv fn is_ipv6_literal(s: str) -> bool {
+    let colons: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == ':' { colons += 1 } }
+    colons >= 2
+}
+
+priv fn parse_ipv4_part(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    let low: str = marrow.vault.ascii_lower(part)
+    if low.starts_with("0x") {
+        let hex: str = low[2..].clone()
+        if hex.is_empty() || hex.len() > 8 { return .None }
+        let v: u64 = 0
+        for i in 0..hex.len() {
+            let c: u8 = hex.byte(i)
+            let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+                else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+                else { return .None }
+            v = (v << 4) | d
+        }
+        return .Some(v)
+    }
+    if low.len() > 1 && low.starts_with("0") {
+        // Octal notation (e.g. 0177.0.0.1).
+        let v: u64 = 0
+        for i in 0..low.len() {
+            let c: u8 = low.byte(i)
+            if c < '0' || c > '7' { return .None }
+            v = (v << 3) | (c - '0').to_u64()
+            if v > 0xFFFF_FFFF { return .None }
+        }
+        return .Some(v)
+    }
+    let v: u64 = std.num.parse_u64(low) catch { _ => return .None }
+    if v > 0xFFFF_FFFF { return .None }
+    .Some(v)
+}
+
+/// Parses IPv4 dotted-quad, shorthand (`127.1`), decimal (`2130706433`), hex (`0x7f000001`), or octal (`0177.0.0.1`).
+priv fn parse_ipv4_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let parts: Vec<str> = s.split(".")
+    if parts.is_empty() || parts.len() > 4 { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        let .Some(v) = parse_ipv4_part(p) else { return .None }
+        nums.push(v)
+    }
+    match nums.len() {
+        1 => .Some(nums[0].to_u32()),
+        2 => {
+            if nums[0] > 255 || nums[1] > 0xFF_FFFF { return .None }
+            .Some(((nums[0] << 24) | nums[1]).to_u32())
+        },
+        3 => {
+            if nums[0] > 255 || nums[1] > 255 || nums[2] > 0xFFFF { return .None }
+            .Some(((nums[0] << 24) | (nums[1] << 16) | nums[2]).to_u32())
+        },
+        4 => {
+            if nums[0] > 255 || nums[1] > 255 || nums[2] > 255 || nums[3] > 255 { return .None }
+            .Some(((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]).to_u32())
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_private_ipv4_u32(ip: u32) -> bool {
+    let a: u32 = (ip >> 24) & 255
+    let b: u32 = (ip >> 16) & 255
+    let c: u32 = (ip >> 8) & 255
+    if a == 0 { return true }                          // 0.0.0.0/8
+    if a == 10 { return true }                         // 10.0.0.0/8 (RFC1918)
+    if a == 100 && b >= 64 && b <= 127 { return true } // 100.64.0.0/10 (CGNAT)
+    if a == 127 { return true }                        // 127.0.0.0/8 (loopback)
+    if a == 169 && b == 254 { return true }            // 169.254.0.0/16 (link-local & cloud metadata)
+    if a == 172 && b >= 16 && b <= 31 { return true }  // 172.16.0.0/12 (RFC1918)
+    if a == 192 && b == 0 && c == 0 { return true }    // 192.0.0.0/24
+    if a == 192 && b == 168 { return true }            // 192.168.0.0/16 (RFC1918)
+    if a == 198 && (b == 18 || b == 19) { return true }// 198.18.0.0/15
+    if a >= 224 { return true }                        // multicast & reserved/broadcast
+    false
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() }
+            else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v.to_u16())
+}
+
+priv fn parse_ipv6_groups(raw: str) -> Option<Vec<u16>> {
+    let s: str = marrow.vault.ascii_lower(raw.trim()).replace("[", "").replace("]", "")
+    // Strip zone id (`fe80::1%eth0`).
+    if (try s.find("%")).ok() is .Some(pct) { s = s[0..pct].clone() }
+    if !s.contains(":") { return .None }
+    // Handle IPv4 tail like `::ffff:169.254.169.254`.
+    let tail_v4: Option<u32> = .None
+    if s.contains(".") {
+        let last_c: u64 = 0
+        for i in 0..s.len() { if s.byte(i) == ':' { last_c = i } }
+        let .Some(v4) = parse_ipv4_u32(s[last_c + 1..].clone()) else { return .None }
+        tail_v4 = .Some(v4)
+        s = s[0..last_c + 1].clone()
+        if s.ends_with(":") && !s.ends_with("::") { s = s[0..s.len() - 1].clone() }
+    }
+    let need_groups: u64 = if tail_v4.is_some() { 6 } else { 8 }
+    let left: Vec<u16> = []
+    let right: Vec<u16> = []
+    let has_dc: bool = s.contains("::")
+    if has_dc {
+        let at: u64 = s.find("::") ?? { return .None }
+        let ls: str = s[0..at].clone()
+        let rs: str = s[at + 2..].clone()
+        if rs.contains("::") { return .None }
+        if !ls.is_empty() {
+            for p in ls.split(":") {
+                let .Some(g) = parse_hex_u16(p) else { return .None }
+                left.push(g)
+            }
+        }
+        if !rs.is_empty() {
+            for p in rs.split(":") {
+                let .Some(g) = parse_hex_u16(p) else { return .None }
+                right.push(g)
+            }
+        }
+        if left.len() + right.len() > need_groups { return .None }
+    } else {
+        for p in s.split(":") {
+            let .Some(g) = parse_hex_u16(p) else { return .None }
+            left.push(g)
+        }
+        if left.len() != need_groups { return .None }
+    }
+    let out: Vec<u16> = Vec.with_capacity(8)
+    for g in left { out.push(g) }
+    while out.len() + right.len() < need_groups { out.push(0u16) }
+    for g in right { out.push(g) }
+    if tail_v4 is .Some(v4) {
+        out.push(((v4 >> 16) & 0xFFFF).to_u16())
+        out.push((v4 & 0xFFFF).to_u16())
+    }
+    if out.len() != 8 { return .None }
+    .Some(out)
+}
+
+/// True when `raw_ip` is an IPv4 or IPv6 private, loopback, link-local, metadata, or reserved address.
+pub fn is_private_ip(raw_ip: str) -> bool {
+    let s: str = marrow.vault.ascii_lower(raw_ip.trim()).replace("[", "").replace("]", "")
+    if s.is_empty() { return false }
+    if !s.contains(":") {
+        if parse_ipv4_u32(s) is .Some(ip) { return is_private_ipv4_u32(ip) }
+        return false
+    }
+    let .Some(g) = parse_ipv6_groups(s) else { return false }
+    // `::` (unspecified) and `::1` (loopback)
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && (g[7] == 0 || g[7] == 1) { return true }
+    // IPv4-mapped `::ffff:0:0/96`
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF {
+        let v4: u32 = (g[6].to_u32() << 16) | g[7].to_u32()
+        return is_private_ipv4_u32(v4)
+    }
+    // `fc00::/7` (ULA)
+    if (g[0] & 0xFE00) == 0xFC00 { return true }
+    // `fe80::/10` (link-local)
+    if (g[0] & 0xFFC0) == 0xFE80 { return true }
+    // `ff00::/8` (multicast)
+    if (g[0] & 0xFF00) == 0xFF00 { return true }
+    false
+}
+
+/// True when `host` is a literal private IP, `localhost`, `*.localhost`, or cloud metadata hostname.
+pub fn is_private_host(host: str) -> bool {
+    let h: str = marrow.vault.ascii_lower(host.trim()).replace("[", "").replace("]", "")
+    while h.ends_with(".") && h.len() > 1 { h = h[0..h.len() - 1].clone() }
+    if h.is_empty() { return false }
+    if h == "localhost" || h.ends_with(".localhost")
+        || h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
+        return true
+    }
+    is_private_ip(h)
 }

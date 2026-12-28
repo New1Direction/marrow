@@ -1,0 +1,547 @@
+/// Declarative Session Policy Engine & Single-Use Approval Token Store for Marrow.
+/// Supports global (`marrowd --policy FILE` / `policy.set`) and per-profile live policies:
+/// - `allow_domains` / `deny_domains` (exact & `*.suffix`; deny wins over allow)
+/// - `allow_methods` / `deny_methods` (global and per-domain `domain_methods`)
+/// - `block_private_ips` (SSRF defense blocking RFC1918/loopback/link-local/metadata unless explicitly allowed)
+/// - `max_requests_per_action` (caps network fan-out per `open`/`act`/`fetch`)
+/// - `require_approval` (HTTP method+URL pattern OR action+target role/label pattern -> `-32017` + single-use token)
+/// - Structured `-32016` (`policy_blocked`) and `-32017` (`approval_required`), never leaking cookies or secrets.
+namespace marrow.daemon
+
+pub const MAX_PENDING_APPROVALS: u64 = 512
+pub const APPROVAL_TTL_MS: i64 = 300_000
+
+/// Parsed declarative session policy (global or per-profile).
+pub struct SessionPolicy {
+    pub allow_domains: Vec<str>
+    pub deny_domains: Vec<str>
+    pub allow_methods: Vec<str>
+    pub deny_methods: Vec<str>
+    pub domain_methods: Vec<marrow.dom.DomainMethodRule>
+    pub block_private_ips: bool
+    pub max_requests_per_action: u64
+    pub require_approval: Vec<marrow.dom.ApprovalRule>
+}
+
+pub fn SessionPolicy.empty() -> SessionPolicy {
+    SessionPolicy {
+        allow_domains: [], deny_domains: [], allow_methods: [], deny_methods: [],
+        domain_methods: [], block_private_ips: false, max_requests_per_action: 0,
+        require_approval: [],
+    }
+}
+
+pub fn SessionPolicy.is_empty(p: SessionPolicy) -> bool {
+    p.allow_domains.is_empty() && p.deny_domains.is_empty()
+        && p.allow_methods.is_empty() && p.deny_methods.is_empty()
+        && p.domain_methods.is_empty() && !p.block_private_ips
+        && p.max_requests_per_action == 0 && p.require_approval.is_empty()
+}
+
+pub fn SessionPolicy.clone_full(p: SessionPolicy) -> SessionPolicy {
+    let dms: Vec<marrow.dom.DomainMethodRule> = []
+    for d in p.domain_methods {
+        dms.push(marrow.dom.DomainMethodRule {
+            domain: d.domain.clone(),
+            allow_methods: clone_str_vec(d.allow_methods),
+            deny_methods: clone_str_vec(d.deny_methods),
+        })
+    }
+    let appr: Vec<marrow.dom.ApprovalRule> = []
+    for a in p.require_approval {
+        appr.push(marrow.dom.ApprovalRule {
+            name: a.name.clone(),
+            methods: clone_str_vec(a.methods),
+            url_pattern: a.url_pattern.clone(),
+            actions: clone_str_vec(a.actions),
+            label_pattern: a.label_pattern.clone(),
+            roles: clone_str_vec(a.roles),
+        })
+    }
+    SessionPolicy {
+        allow_domains: clone_str_vec(p.allow_domains),
+        deny_domains: clone_str_vec(p.deny_domains),
+        allow_methods: clone_str_vec(p.allow_methods),
+        deny_methods: clone_str_vec(p.deny_methods),
+        domain_methods: dms,
+        block_private_ips: p.block_private_ips,
+        max_requests_per_action: p.max_requests_per_action,
+        require_approval: appr,
+    }
+}
+
+pub fn SessionPolicy.to_tab_policy(p: SessionPolicy, approved_rule: str, approved_sig: str) -> marrow.dom.TabPolicy {
+    let c: SessionPolicy = p.clone_full()
+    marrow.dom.TabPolicy {
+        allow_domains: c.allow_domains,
+        deny_domains: c.deny_domains,
+        allow_methods: c.allow_methods,
+        deny_methods: c.deny_methods,
+        domain_methods: c.domain_methods,
+        block_private_ips: c.block_private_ips,
+        max_requests_per_action: c.max_requests_per_action,
+        require_approval: c.require_approval,
+        approved_rule: approved_rule.clone(),
+        approved_sig: approved_sig.clone(),
+    }
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+priv fn parse_str_array(obj: std.json.Value, key: str, upper: bool) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let .Some(v) = obj.get_view(key) else { return out }
+    if v is .Null { return out }
+    if !v.encode().starts_with("[") {
+        fail Failure { code: -32602, message: "policy field '$key' must be an array of strings" }
+    }
+    let i: u64 = 0
+    while v.at_view(i) is .Some(item) {
+        let .Some(s) = item.as_str() else {
+            fail Failure { code: -32602, message: "policy field '$key' entries must be strings" }
+        }
+        let trimmed: str = s.trim().clone()
+        if !trimmed.is_empty() {
+            out.push(if upper { std.text.ascii_upper_str(trimmed) } else { marrow.vault.ascii_lower(trimmed) })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_str_array_raw(obj: std.json.Value, key: str) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let .Some(v) = obj.get_view(key) else { return out }
+    if v is .Null { return out }
+    if v.as_str() is .Some(single) {
+        let trimmed: str = single.trim().clone()
+        if !trimmed.is_empty() { out.push(trimmed) }
+        return out
+    }
+    if !v.encode().starts_with("[") {
+        fail Failure { code: -32602, message: "policy field '$key' must be a string or array of strings" }
+    }
+    let i: u64 = 0
+    while v.at_view(i) is .Some(item) {
+        let .Some(s) = item.as_str() else {
+            fail Failure { code: -32602, message: "policy field '$key' entries must be strings" }
+        }
+        let trimmed: str = s.trim().clone()
+        if !trimmed.is_empty() { out.push(trimmed) }
+        i += 1
+    }
+    out
+}
+
+/// Parses and validates a JSON policy object.
+pub fn parse_session_policy(v: std.json.Value) -> SessionPolicy fails { Failure } {
+    if !(v is .Object { .. }) {
+        fail Failure { code: -32602, message: "policy must be a JSON object" }
+    }
+    let allow_domains: Vec<str> = parse_str_array(v, "allow_domains", false)?
+    let deny_domains: Vec<str> = parse_str_array(v, "deny_domains", false)?
+    let allow_methods: Vec<str> = []
+    let deny_methods: Vec<str> = []
+    let domain_methods: Vec<marrow.dom.DomainMethodRule> = []
+
+    // Support both array `["POST","DELETE"]` AND object map `{"api.example.com":["POST"]}` for allow_methods/deny_methods.
+    if v.get_view("allow_methods") is .Some(am) {
+        if am is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let dom: str = marrow.vault.ascii_lower(keys[i].trim())
+                if dom.is_empty() { continue }
+                let ms: Vec<str> = parse_str_array(am.to_owned(), keys[i], true)?
+                domain_methods.push(marrow.dom.DomainMethodRule { domain: dom, allow_methods: ms, deny_methods: [] })
+            }
+        } else {
+            allow_methods = parse_str_array(v, "allow_methods", true)?
+        }
+    }
+    if v.get_view("deny_methods") is .Some(dm) {
+        if dm is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let dom: str = marrow.vault.ascii_lower(keys[i].trim())
+                if dom.is_empty() { continue }
+                let ms: Vec<str> = parse_str_array(dm.to_owned(), keys[i], true)?
+                domain_methods.push(marrow.dom.DomainMethodRule { domain: dom, allow_methods: [], deny_methods: ms })
+            }
+        } else {
+            deny_methods = parse_str_array(v, "deny_methods", true)?
+        }
+    }
+
+    if v.get_view("domain_methods") is .Some(dms_v) {
+        if !(dms_v is .Null) {
+            if !dms_v.encode().starts_with("[") {
+                fail Failure { code: -32602, message: "policy field 'domain_methods' must be an array" }
+            }
+            let i: u64 = 0
+            while dms_v.at_view(i) is .Some(item) {
+                let obj: std.json.Value = item.to_owned()
+                if !(obj is .Object { .. }) { fail Failure { code: -32602, message: "domain_methods entries must be objects" } }
+                let dom: str = marrow.vault.ascii_lower(text_param(obj, "domain").trim())
+                if dom.is_empty() { fail Failure { code: -32602, message: "domain_methods entry requires non-empty 'domain'" } }
+                let am: Vec<str> = parse_str_array(obj, "allow_methods", true)?
+                let dm: Vec<str> = parse_str_array(obj, "deny_methods", true)?
+                domain_methods.push(marrow.dom.DomainMethodRule { domain: dom, allow_methods: am, deny_methods: dm })
+                i += 1
+            }
+        }
+    }
+
+    let block_private_ips: bool = false
+    if v.get_view("block_private_ips") is .Some(bv) {
+        if !(bv is .Null) {
+            block_private_ips = bv.as_bool() ?? { fail Failure { code: -32602, message: "block_private_ips must be a boolean" } }
+        }
+    }
+
+    let max_requests_per_action: u64 = 0
+    if v.get_view("max_requests_per_action") is .Some(mv) {
+        if !(mv is .Null) {
+            max_requests_per_action = mv.as_u64() ?? { fail Failure { code: -32602, message: "max_requests_per_action must be a non-negative integer" } }
+        }
+    }
+
+    let require_approval: Vec<marrow.dom.ApprovalRule> = []
+    if v.get_view("require_approval") is .Some(ra_v) {
+        if !(ra_v is .Null) {
+            if !ra_v.encode().starts_with("[") {
+                fail Failure { code: -32602, message: "policy field 'require_approval' must be an array" }
+            }
+            let i: u64 = 0
+            while ra_v.at_view(i) is .Some(item) {
+                let obj: std.json.Value = item.to_owned()
+                if !(obj is .Object { .. }) { fail Failure { code: -32602, message: "require_approval entries must be objects" } }
+                let name: str = text_param(obj, "name").trim().clone()
+                if name.is_empty() { name = "approval_rule_${i + 1}" }
+                let methods: Vec<str> = []
+                for m in parse_str_array_raw(obj, "methods")? { methods.push(std.text.ascii_upper_str(m)) }
+                if methods.is_empty() {
+                    let single_m: str = text_param(obj, "method").trim().clone()
+                    if !single_m.is_empty() { methods.push(std.text.ascii_upper_str(single_m)) }
+                }
+                let url_pattern: str = text_param(obj, "url_pattern").trim().clone()
+                if url_pattern.is_empty() { url_pattern = text_param(obj, "url").trim().clone() }
+                let actions: Vec<str> = []
+                for a in parse_str_array_raw(obj, "actions")? { actions.push(marrow.vault.ascii_lower(a)) }
+                if actions.is_empty() {
+                    let single_a: str = text_param(obj, "action").trim().clone()
+                    if !single_a.is_empty() { actions.push(marrow.vault.ascii_lower(single_a)) }
+                }
+                let label_pattern: str = text_param(obj, "label_pattern").trim().clone()
+                if label_pattern.is_empty() { label_pattern = text_param(obj, "label").trim().clone() }
+                let roles: Vec<str> = []
+                for r in parse_str_array_raw(obj, "roles")? { roles.push(marrow.vault.ascii_lower(r)) }
+                if roles.is_empty() {
+                    let single_r: str = text_param(obj, "role").trim().clone()
+                    if !single_r.is_empty() { roles.push(marrow.vault.ascii_lower(single_r)) }
+                }
+                if methods.is_empty() && url_pattern.is_empty() && actions.is_empty() && label_pattern.is_empty() && roles.is_empty() {
+                    fail Failure { code: -32602, message: "require_approval rule '$name' must specify HTTP or action matching criteria" }
+                }
+                require_approval.push(marrow.dom.ApprovalRule { name, methods, url_pattern, actions, label_pattern, roles })
+                i += 1
+            }
+        }
+    }
+
+    SessionPolicy {
+        allow_domains, deny_domains, allow_methods, deny_methods, domain_methods,
+        block_private_ips, max_requests_per_action, require_approval,
+    }
+}
+
+/// Loads and validates a JSON session policy file from disk (used by `marrowd --policy FILE`).
+pub fn load_policy_file(path: str) -> SessionPolicy needs { std.sys.Fs } fails { Failure } {
+    let raw: str = std.sys.Fs.read_text(path) catch { _ => fail Failure { code: 2, message: "cannot read policy file: $path" } }
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(raw), 64) catch { _ => fail Failure { code: 2, message: "policy file '$path' is not valid JSON" } }
+    parse_session_policy(v)?
+}
+
+priv fn push_json_str_arr(mut out: str, list: Vec<str>) {
+    out.push("[")
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        marrow.dom.json_str(mut out, list[i])
+    }
+    out.push("]")
+}
+
+pub fn SessionPolicy.to_json(p: SessionPolicy) -> str {
+    let out: str = "{\"allow_domains\":"
+    push_json_str_arr(mut out, p.allow_domains)
+    out.push(",\"deny_domains\":")
+    push_json_str_arr(mut out, p.deny_domains)
+    out.push(",\"allow_methods\":")
+    push_json_str_arr(mut out, p.allow_methods)
+    out.push(",\"deny_methods\":")
+    push_json_str_arr(mut out, p.deny_methods)
+    out.push(",\"domain_methods\":[")
+    for i in 0..p.domain_methods.len() {
+        if i > 0 { out.push(",") }
+        let d: view marrow.dom.DomainMethodRule = p.domain_methods[i]
+        out.push("{\"domain\":")
+        marrow.dom.json_str(mut out, d.domain)
+        out.push(",\"allow_methods\":")
+        push_json_str_arr(mut out, d.allow_methods)
+        out.push(",\"deny_methods\":")
+        push_json_str_arr(mut out, d.deny_methods)
+        out.push("}")
+    }
+    out.push("],\"block_private_ips\":${if p.block_private_ips { "true" } else { "false" }},\"max_requests_per_action\":${p.max_requests_per_action},\"require_approval\":[")
+    for i in 0..p.require_approval.len() {
+        if i > 0 { out.push(",") }
+        let r: view marrow.dom.ApprovalRule = p.require_approval[i]
+        out.push("{\"name\":")
+        marrow.dom.json_str(mut out, r.name)
+        out.push(",\"methods\":")
+        push_json_str_arr(mut out, r.methods)
+        out.push(",\"url_pattern\":")
+        marrow.dom.json_str(mut out, r.url_pattern)
+        out.push(",\"actions\":")
+        push_json_str_arr(mut out, r.actions)
+        out.push(",\"label_pattern\":")
+        marrow.dom.json_str(mut out, r.label_pattern)
+        out.push(",\"roles\":")
+        push_json_str_arr(mut out, r.roles)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+// ---- Pending Single-Use Approval Store ----
+
+pub struct PendingApproval {
+    pub profile: u64
+    pub rule: str
+    pub sig: str
+    pub expires_ms: i64
+    pub tick: u64
+}
+
+pub struct PolicyStore {
+    pub global: Option<SessionPolicy>
+    pub per_profile: Map<u64, SessionPolicy>
+    pub approvals: Map<str, PendingApproval>
+    pub tick: u64
+}
+
+pub fn PolicyStore.new() -> PolicyStore {
+    PolicyStore { global: .None, per_profile: Map.new(), approvals: Map.new(), tick: 0 }
+}
+
+pub fn PolicyStore.is_active(st: PolicyStore) -> bool {
+    st.global.is_some() || !st.per_profile.is_empty()
+}
+
+pub fn PolicyStore.set_global(mut st: PolicyStore, pol: SessionPolicy) {
+    if pol.is_empty() { st.global = .None } else { st.global = .Some(pol.clone_full()) }
+}
+
+pub fn PolicyStore.set_profile(mut st: PolicyStore, profile: u64, pol: SessionPolicy) {
+    if pol.is_empty() { let _ = st.per_profile.remove(profile) }
+    else { st.per_profile.insert(profile, pol.clone_full()) }
+}
+
+pub fn PolicyStore.clear_global(mut st: PolicyStore) { st.global = .None }
+
+pub fn PolicyStore.clear_profile(mut st: PolicyStore, profile: u64) { let _ = st.per_profile.remove(profile) }
+
+pub fn PolicyStore.clear_all(mut st: PolicyStore) {
+    st.global = .None
+    st.per_profile = Map.new()
+    st.approvals = Map.new()
+}
+
+/// Returns the effective `SessionPolicy` for `profile` (per-profile override takes precedence over global).
+pub fn PolicyStore.effective_for(st: PolicyStore, profile: u64) -> Option<SessionPolicy> {
+    if st.per_profile.get_view(profile) is .Some(p) { return .Some(p.clone_full()) }
+    if st.global is .Some(g) { return .Some(g.clone_full()) }
+    .None
+}
+
+priv fn PolicyStore.prune_approvals(mut st: PolicyStore, now_ms: i64) {
+    let drop: Vec<str> = []
+    for k in st.approvals.keys_view() {
+        if st.approvals.get_view(k) is .Some(a) {
+            if now_ms >= a.expires_ms { drop.push(k.clone()) }
+        }
+    }
+    for k in drop { let _ = st.approvals.remove(k) }
+    while st.approvals.len() >= MAX_PENDING_APPROVALS {
+        let oldest_k: str = ""
+        let oldest_t: u64 = std.u64.MAX
+        for k in st.approvals.keys_view() {
+            if st.approvals.get_view(k) is .Some(a) {
+                if a.tick < oldest_t {
+                    oldest_t = a.tick
+                    oldest_k = k.clone()
+                }
+            }
+        }
+        if oldest_k.is_empty() { break }
+        let _ = st.approvals.remove(oldest_k)
+    }
+}
+
+/// Mints a cryptographically random, single-use approval token bound strictly to `(profile, rule, sig)`.
+pub fn PolicyStore.mint_approval(mut st: PolicyStore, profile: u64, rule: str, sig: str, now_ms: i64) -> str needs { marrow.vault.Sys } {
+    st.prune_approvals(now_ms)
+    let rb: Vec<u8> = Vec.filled(16, 0)
+    let _ = marrow.vault.Sys.random(mut rb)
+    let hex: Vec<u8> = Vec.with_capacity(32)
+    for b in rb { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let tok: str = "appr_${std.text.from_utf8_lossy(hex)}"
+    st.tick += 1
+    st.approvals.insert(tok.clone(), PendingApproval {
+        profile, rule: rule.clone(), sig: sig.clone(), expires_ms: now_ms + APPROVAL_TTL_MS, tick: st.tick,
+    })
+    tok
+}
+
+/// Looks up a valid, unexpired approval token for `profile` without consuming it yet.
+pub fn PolicyStore.peek_approval(mut st: PolicyStore, token: str, profile: u64, now_ms: i64) -> Option<(str, str)> {
+    if token.is_empty() { return .None }
+    let .Some(a) = st.approvals.get_view(token) else { return .None }
+    if now_ms >= a.expires_ms {
+        let _ = st.approvals.remove(token)
+        return .None
+    }
+    if a.profile != profile { return .None }
+    .Some((a.rule.clone(), a.sig.clone()))
+}
+
+/// Verifies and consumes a single-use approval token matching `(profile, rule, sig)`.
+pub fn PolicyStore.consume_approval(mut st: PolicyStore, token: str, profile: u64, rule: str, sig: str, now_ms: i64) -> bool {
+    if token.is_empty() { return false }
+    let ok: bool = if st.approvals.get_view(token) is .Some(a) {
+        now_ms < a.expires_ms && a.profile == profile && a.rule == rule && a.sig == sig
+    } else { false }
+    if ok {
+        let _ = st.approvals.remove(token)
+        return true
+    }
+    false
+}
+
+/// Drops a token unconditionally after an async action consumed it.
+pub fn PolicyStore.drop_approval(mut st: PolicyStore, token: str) {
+    if !token.is_empty() { let _ = st.approvals.remove(token) }
+}
+
+// ---- Structured Secret-Safe Policy Error Builders (-32016 / -32017) ----
+
+/// Structured `-32016` (`policy_blocked`) error. Scrubs URLs and never leaks cookies/secrets.
+pub fn policy_blocked_failure(rule: str, method: str, url: str, detail: str) -> Failure {
+    let m: str = std.text.ascii_upper_str(method)
+    let safe_url: str = marrow.dom.scrub_origin_path(url)
+    let safe_detail: str = sanitize_diag(detail)
+    let msg: str = "policy_blocked: $rule blocked $m $safe_url"
+    let data: str = "{\"reason\":\"policy_blocked\",\"policy_blocked\":true,\"rule\":${quoted(rule)},\"method\":${quoted(m)},\"url\":${quoted(safe_url)},\"detail\":${quoted(safe_detail)}}"
+    Failure { code: -32016, message: msg, data }
+}
+
+pub fn format_http_target_json(method: str, url: str) -> str {
+    let m: str = std.text.ascii_upper_str(method)
+    let su: str = marrow.dom.scrub_origin_path(url)
+    "{\"kind\":\"http\",\"method\":${quoted(m)},\"url\":${quoted(su)}}"
+}
+
+pub fn format_action_target_json(action: str, target: str, role: str, label: str, page_url: str) -> str {
+    let su: str = marrow.dom.scrub_origin_path(page_url)
+    let safe_lbl: str = sanitize_diag(label)
+    "{\"kind\":\"action\",\"action\":${quoted(action)},\"ref\":${quoted(target)},\"role\":${quoted(role)},\"label\":${quoted(safe_lbl)},\"url\":${quoted(su)}}"
+}
+
+/// Structured `-32017` (`approval_required`) error with single-use `approval_token`, matched rule, and target summary.
+pub fn approval_required_failure(token: str, rule: str, target_json: str, summary: str) -> Failure {
+    let safe_sum: str = sanitize_diag(summary)
+    let msg: str = "approval_required: rule '$rule' requires explicit approval before $safe_sum"
+    let data: str = "{\"reason\":\"approval_required\",\"approval_required\":true,\"approval_token\":${quoted(token)},\"rule\":${quoted(rule)},\"target\":$target_json,\"summary\":${quoted(safe_sum)},\"hint\":\"re-run with --approval-token <token> (or approval_token in RPC/MCP) to authorize this single operation\"}"
+    Failure { code: -32017, message: msg, data }
+}
+
+// ---- Unit Tests ----
+
+test "SessionPolicy parses JSON, enforces deny-over-allow domains/methods, SSRF private IPs, fan-out cap, and approval rules" {
+    provide { marrow.vault.Sys } {
+        let raw: str = """
+            {
+              "allow_domains": ["example.com", "*.trusted.test", "127.0.0.1"],
+              "deny_domains": ["evil.trusted.test", "blocked.com"],
+              "allow_methods": ["GET", "POST"],
+              "deny_methods": ["DELETE"],
+              "domain_methods": [
+                {"domain": "readonly.trusted.test", "deny_methods": ["POST"]}
+              ],
+              "block_private_ips": true,
+              "max_requests_per_action": 3,
+              "require_approval": [
+                {"name": "pay_post", "methods": ["POST"], "url_pattern": "*/checkout*|*/pay*"},
+                {"name": "danger_click", "actions": ["click", "submit"], "label_pattern": "pay|checkout|delete|transfer|purchase", "roles": ["button", "link"]}
+              ]
+            }
+            """
+        let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(raw), 64)?
+        let pol: SessionPolicy = parse_session_policy(v)?
+        let tp: marrow.dom.TabPolicy = pol.to_tab_policy("", "")
+
+        // Domain allow/deny (deny wins over wildcard allow!)
+        assert tp.check_http_block("GET", "https://example.com/ok", 0).is_none()
+        assert tp.check_http_block("GET", "https://app.trusted.test/ok", 0).is_none()
+        assert tp.check_http_block("GET", "https://evil.trusted.test/x", 0) is .Some(("deny_domains", _))
+        assert tp.check_http_block("GET", "https://other.org/x", 0) is .Some(("allow_domains", _))
+
+        // SSRF private IP blocked unless explicitly in allow_domains
+        assert tp.check_http_block("GET", "http://127.0.0.1:8080/local", 0).is_none()
+        let pol_ssrf: SessionPolicy = parse_session_policy(std.json.decode_value_bytes(std.bytes.of_str("{\"block_private_ips\":true}"), 32)?)?
+        let tp_ssrf: marrow.dom.TabPolicy = pol_ssrf.to_tab_policy("", "")
+        assert tp_ssrf.check_http_block("GET", "http://169.254.169.254/latest/meta-data/", 0) is .Some(("block_private_ips", _))
+        assert tp_ssrf.check_http_block("GET", "http://10.0.0.5/admin", 0) is .Some(("block_private_ips", _))
+        assert tp_ssrf.check_http_block("GET", "http://127.0.0.1:9000/", 0) is .Some(("block_private_ips", _))
+        assert tp_ssrf.check_http_block("GET", "https://example.com/", 0).is_none()
+
+        // Global & per-domain method controls
+        assert tp.check_http_block("DELETE", "https://example.com/item", 0) is .Some(("deny_methods", _))
+        assert tp.check_http_block("PUT", "https://example.com/item", 0) is .Some(("allow_methods", _))
+        assert tp.check_http_block("POST", "https://readonly.trusted.test/api", 0) is .Some(("deny_methods", _))
+        assert tp.check_http_block("POST", "https://app.trusted.test/api", 0).is_none()
+
+        // Fan-out limit
+        assert tp.check_http_block("GET", "https://example.com/3", 2).is_none()
+        assert tp.check_http_block("GET", "https://example.com/4", 3) is .Some(("max_requests_per_action", _))
+
+        // Approval rule matching (HTTP & UI action)
+        assert tp.match_http_approval("POST", "https://example.com/api/checkout?secret=1") == .Some("pay_post")
+        assert tp.match_http_approval("GET", "https://example.com/api/checkout").is_none()
+        assert tp.match_action_approval("click", "button", "Confirm Purchase Now") == .Some("danger_click")
+        assert tp.match_action_approval("click", "button", "Cancel").is_none()
+        assert tp.match_action_approval("type", "textbox", "Pay").is_none()
+
+        // Single-use approval token lifecycle (bound to profile + rule + sig, rejects mismatch & replay)
+        let store: PolicyStore = PolicyStore.new()
+        let sig: str = marrow.dom.http_approval_sig("pay_post", "POST", "https://example.com/api/checkout")
+        let tok: str = store.mint_approval(1, "pay_post", sig, 1000)
+        assert tok.starts_with("appr_")
+        assert store.peek_approval(tok, 2, 1001).is_none() // wrong profile
+        assert store.peek_approval(tok, 1, 1000 + APPROVAL_TTL_MS + 1).is_none() // expired
+        let tok2: str = store.mint_approval(1, "pay_post", sig, 2000)
+        assert !store.consume_approval(tok2, 1, "pay_post", "http|pay_post|POST|https://evil.com/other", 2001)
+        assert store.consume_approval(tok2, 1, "pay_post", sig, 2002)
+        // Second use must fail (single-use!).
+        assert !store.consume_approval(tok2, 1, "pay_post", sig, 2003)
+
+        // Round-trip serialization preserves fields without leaking secrets.
+        let encoded: str = pol.to_json()
+        let re_pol: SessionPolicy = parse_session_policy(std.json.decode_value_bytes(std.bytes.of_str(encoded), 64)?)?
+        assert re_pol.block_private_ips && re_pol.max_requests_per_action == 3
+        assert re_pol.allow_domains.len() == 3 && re_pol.deny_domains.len() == 2
+        assert re_pol.require_approval.len() == 2
+    }
+}

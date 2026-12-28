@@ -254,11 +254,11 @@ const stopDaemon = async () => {
   const tlRes = await mcp.waitMsg(m => m.id === 2);
   const snapTool = tlRes.result.tools.find(t => t.name === 'snapshot');
   const actTool = tlRes.result.tools.find(t => t.name === 'act');
-  check('mcp tools/list 16 tools with annotations', [
+  check('mcp tools/list 20 tools with annotations', [
     tlRes.result.tools.length,
     Boolean(snapTool && snapTool.annotations.readOnlyHint === true && snapTool.annotations.idempotentHint === true),
     Boolean(actTool && actTool.annotations.readOnlyHint === false && actTool.annotations.openWorldHint === true),
-  ], [16, true, true]);
+  ], [20, true, true]);
 
   mcp.send({ jsonrpc: '2.0', id: 3, method: 'resources/list' });
   mcp.send({ jsonrpc: '2.0', id: 4, method: 'resources/templates/list' });
@@ -368,7 +368,7 @@ const stopDaemon = async () => {
     rcManifest && rcManifest.discovery.cdp_file,
     rcManifest && rcManifest.discovery.cdp_available,
     rcManifestRes.out.includes(cdpToken),
-  ], [0, 'marrow.recodeing.connector/v1', 16, sock, sock + '.cdp', true, false]);
+  ], [0, 'marrow.recodeing.connector/v1', 20, sock, sock + '.cdp', true, false]);
 
   // Verify exact safety annotations parity between binary --manifest and connectors/recodeing/manifest.json!
   const safetyMatch = rcManifest.tools.every((t, idx) => {
