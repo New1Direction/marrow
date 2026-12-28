@@ -1,5 +1,5 @@
 // Lazy DOM/Web Platform extras, compiled once per page only when first accessed.
-(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0, Event, EventTarget, MessageEvent, ArrayBuffer, handlers, ShadowRoot, Document, makeNode, nodes, EVENTS, report, invoke, setTimeout, setInterval, clearTimeout, clearInterval, incShadow, getView, clear, sub, toIndex, isBufSrc, HTMLFormElement, listOf, start, calls, Headers, Request, ProgressEvent, setHasObs, multipart, readBlobUrl, snapshotBlobs) {
+(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0, Event, EventTarget, MessageEvent, ArrayBuffer, handlers, ShadowRoot, Document, makeNode, nodes, EVENTS, report, invoke, setTimeout, setInterval, clearTimeout, clearInterval, incShadow, getView, clear, sub, toIndex, isBufSrc, HTMLFormElement, listOf, start, calls, Headers, Request, ProgressEvent, setHasObs, multipart, readBlobUrl, snapshotBlobs, adoptTree, DOMRectReadOnly, OD) {
 'use strict';
 const { DataView, TextEncoder, TextDecoder, Blob, File, FormData, FormDataEvent } = W;
 
@@ -39,13 +39,16 @@ const makeSubDoc = (html, title, type = 'text/html') => {
     documentElement: htmlEl, head: headEl, body: bodyEl, implementation: document.implementation,
     get title() { const ti = d.querySelector('title'); return ti ? ti.textContent.replace(/\s+/g, ' ').trim() : ''; },
     set title(v) { if (!headEl) return; let ti = headEl.querySelector('title'); if (!ti) ti = headEl.appendChild(document.createElement('title')); ti.textContent = String(v); },
-    createElement: n => document.createElement(n), createElementNS: (ns, n) => document.createElementNS(ns, n),
-    createTextNode: s => document.createTextNode(s), createComment: s => document.createComment(s),
+    createElement: n => { const e = document.createElement(n); def(e, { [OD]: d }); return e; },
+    createElementNS: (ns, n) => { const e = document.createElementNS(ns, n); def(e, { [OD]: d }); return e; },
+    createTextNode: s => { const e = document.createTextNode(s); def(e, { [OD]: d }); return e; },
+    createComment: s => { const e = document.createComment(s); def(e, { [OD]: d }); return e; },
     createDocumentFragment: () => document.createDocumentFragment(), createRange: () => document.createRange(),
     createTreeWalker: (r, w, f) => createTreeWalker(r, w, f), createNodeIterator: (r, w, f) => createNodeIterator(r, w, f),
     getElementById: i => d.querySelector('#' + CSS.escape(String(i))),
     getElementsByName: n => d.querySelectorAll(`[name="${CSS.escape(String(n))}"]`),
-    importNode: (n, deep) => n.cloneNode(deep), adoptNode: n => { if (n.parentNode) n.parentNode.removeChild(n); return n; },
+    importNode: (n, deep) => { const c = n.cloneNode(deep); def(c, { [OD]: d }); return c; },
+    adoptNode: n => { const oldDoc = n.ownerDocument || document; if (n.parentNode) n.parentNode.removeChild(n); adoptTree(n, oldDoc, d); return n; },
     evaluate: (e, ctx, ns, t) => evalXPath(e, ctx || d, t)
   });
 };
@@ -199,85 +202,7 @@ let _sel = null;
 if (_sel0) { Object.setPrototypeOf(_sel0, Selection.prototype); def(_sel0, { _r: [] }); _sel = _sel0; }
 const getSelection = () => _sel || (_sel = new Selection());
 
-// ---- CSS.supports & CSSStyleSheet ----
-const CSS_KNOWN = /^(display|position|top|right|bottom|left|inset|inset-inline|inset-block|width|height|min-width|max-width|min-height|max-height|inline-size|block-size|margin|padding|border|outline|box-sizing|flex|grid|gap|row-gap|column-gap|align-|justify-|place-|order|float|clear|overflow|visibility|opacity|z-index|color|background|font|line-height|text-|letter-spacing|word-spacing|white-space|vertical-align|cursor|pointer-events|user-select|transform|transition|animation|filter|backdrop-filter|clip-path|mask|box-shadow|aspect-ratio|object-fit|object-position|content|counter-|list-style|table-layout|border-collapse|scroll-|overscroll-|touch-action|will-change|contain|isolation|mix-blend-mode|appearance|accent-color|color-scheme|container|resize|columns|break-|hyphens|writing-mode|direction|unicode-bidi|fill|stroke|stop-|all)/;
-const cssSupportsPair = (p, v) => {
-  p = String(p).trim(); v = String(v).trim().replace(/\s*!important\s*$/i, '').trim();
-  if (!p || !v) return false;
-  if (p.startsWith('--')) return true;
-  p = p.toLowerCase();
-  if (!/^[a-z-][a-z0-9-]*$/.test(p) || !CSS_KNOWN.test(p)) return false;
-  if (p === 'display') return /^(block|inline|inline-block|flex|inline-flex|grid|inline-grid|none|contents|flow-root|table|table-row|table-cell|list-item|inherit|initial|unset|revert)$/.test(v.toLowerCase());
-  if (p === 'position') return /^(static|relative|absolute|fixed|sticky|inherit|initial|unset|revert)$/.test(v.toLowerCase());
-  return !/[;{}]/.test(v);
-};
-const cssSupportsCond = s => {
-  s = String(s).trim();
-  if (!s) return false;
-  while (s.startsWith('(') && s.endsWith(')')) {
-    let d = 0, wrapped = true;
-    for (let i = 0; i < s.length - 1; i++) { if (s[i] === '(') d++; else if (s[i] === ')') { d--; if (d === 0) { wrapped = false; break; } } }
-    if (!wrapped) break;
-    s = s.slice(1, -1).trim();
-  }
-  if (/^not\s+/i.test(s)) return !cssSupportsCond(s.replace(/^not\s+/i, ''));
-  const splitTop = kw => {
-    const parts = []; let d = 0, start = 0; const re = new RegExp(`^\\s+${kw}\\s+`, 'i');
-    for (let i = 0; i < s.length; i++) {
-      if (s[i] === '(') d++; else if (s[i] === ')') d--;
-      else if (d === 0 && re.test(s.slice(i))) { const m = re.exec(s.slice(i))[0]; parts.push(s.slice(start, i)); i += m.length - 1; start = i + 1; }
-    }
-    parts.push(s.slice(start)); return parts;
-  };
-  const ors = splitTop('or'); if (ors.length > 1) return ors.some(cssSupportsCond);
-  const ands = splitTop('and'); if (ands.length > 1) return ands.every(cssSupportsCond);
-  const sm = /^selector\(([\s\S]+)\)$/i.exec(s);
-  if (sm) { try { return $.matches(0, sm[1].trim()) !== null; } catch { return false; } }
-  const col = s.indexOf(':');
-  return col > 0 ? cssSupportsPair(s.slice(0, col), s.slice(col + 1)) : false;
-};
-const cssSupports = (argc, a, b) => argc >= 2 ? cssSupportsPair(a, b) : cssSupportsCond(a);
-class CSSStyleSheet {
-  constructor(o = {}) { this.cssRules = []; this.disabled = !!(o && o.disabled); this.media = (o && o.media) || ''; this.title = null; this.ownerNode = null; this.href = null; }
-  replaceSync(text) { this.cssRules = String(text || '').trim() ? [{ cssText: String(text) }] : []; }
-  replace(text) { this.replaceSync(text); return Promise.resolve(this); }
-  insertRule(r, i = 0) { this.cssRules.splice(i, 0, { cssText: String(r) }); return i; }
-  deleteRule(i) { this.cssRules.splice(i, 1); }
-}
-
-// ---- User Timing L3 ----
-class PerformanceEntry { constructor(n, t, s, d) { this.name = String(n); this.entryType = String(t); this.startTime = Number(s); this.duration = Number(d); } toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; } }
-class PerformanceMark extends PerformanceEntry { constructor(n, o = {}) { super(n, 'mark', o && o.startTime !== undefined ? Number(o.startTime) : $.now() - $.started(), 0); this.detail = o && o.detail !== undefined ? structuredClone(o.detail) : null; } }
-class PerformanceMeasure extends PerformanceEntry { constructor(n, s, d, det = null) { super(n, 'measure', s, d); this.detail = det; } }
-let perfEntries = null;
-const PERF_NAV = /^(navigationStart|unloadEventStart|unloadEventEnd|redirectStart|redirectEnd|fetchStart|domainLookupStart|domainLookupEnd|connectStart|connectEnd|secureConnectionStart|requestStart|responseStart|responseEnd|domLoading|domInteractive|domContentLoadedEventStart|domContentLoadedEventEnd|domComplete|loadEventStart|loadEventEnd)$/;
-const perfTime = v => {
-  if (typeof v === 'number') return v;
-  const s = String(v);
-  if (perfEntries) for (let i = perfEntries.length - 1; i >= 0; i--) if (perfEntries[i].entryType === 'mark' && perfEntries[i].name === s) return perfEntries[i].startTime;
-  if (PERF_NAV.test(s)) return 0;
-  throw new DOMException(`The mark '${s}' does not exist.`, 'SyntaxError');
-};
-const perfMark = (name, o = {}) => { const m = new PerformanceMark(name, o); (perfEntries || (perfEntries = [])).push(m); return m; };
-const perfMeasure = (name, startOrOpts, endMark) => {
-  const now = $.now() - $.started(); let st = 0, en = now, det = null;
-  if (startOrOpts && typeof startOrOpts === 'object') {
-    det = startOrOpts.detail !== undefined ? structuredClone(startOrOpts.detail) : null;
-    const hasS = startOrOpts.start !== undefined, hasE = startOrOpts.end !== undefined, hasD = startOrOpts.duration !== undefined;
-    if (hasS) st = perfTime(startOrOpts.start);
-    if (hasE) en = perfTime(startOrOpts.end);
-    if (hasD) { if (hasS) en = st + Number(startOrOpts.duration); else st = en - Number(startOrOpts.duration); }
-  } else {
-    if (startOrOpts !== undefined) st = perfTime(startOrOpts);
-    if (endMark !== undefined) en = perfTime(endMark);
-  }
-  const m = new PerformanceMeasure(name, st, en - st, det); (perfEntries || (perfEntries = [])).push(m); return m;
-};
-const perfGetEntries = () => perfEntries ? perfEntries.slice() : [];
-const perfGetByType = t => perfEntries ? perfEntries.filter(e => e.entryType === String(t)) : [];
-const perfGetByName = (n, t) => perfEntries ? perfEntries.filter(e => e.name === String(n) && (t === undefined || e.entryType === String(t))) : [];
-const perfClearMarks = n => { if (!perfEntries) return; perfEntries = n === undefined ? perfEntries.filter(e => e.entryType !== 'mark') : perfEntries.filter(e => !(e.entryType === 'mark' && e.name === String(n))); };
-const perfClearMeasures = n => { if (!perfEntries) return; perfEntries = n === undefined ? perfEntries.filter(e => e.entryType !== 'measure') : perfEntries.filter(e => !(e.entryType === 'measure' && e.name === String(n))); };
+// ---- CSS.supports moved to Pure Blood (`$.cssom`); CSSStyleSheet/ElementInternals/URLPattern/Streams/Perf moved to lazy `platform.js` ----
 
 // ---- XPath ----
 const XPathResult = { ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3, UNORDERED_NODE_ITERATOR_TYPE: 4, ORDERED_NODE_ITERATOR_TYPE: 5, UNORDERED_NODE_SNAPSHOT_TYPE: 6, ORDERED_NODE_SNAPSHOT_TYPE: 7, ANY_UNORDERED_NODE_TYPE: 8, FIRST_ORDERED_NODE_TYPE: 9 };
@@ -729,7 +654,7 @@ const attachShadow = (el, o) => {
   $.frame(11, el[ID], rootId, mode === 'closed');
   incShadow();
   def(el, { _sr: f, shadowRoot: mode === 'closed' ? null : f });
-  def(f, { host: el, mode, delegatesFocus: !!o.delegatesFocus, slotAssignment: o.slotAssignment === 'manual' ? 'manual' : 'named', adoptedStyleSheets: [] });
+  def(f, { host: el, mode, delegatesFocus: !!o.delegatesFocus, slotAssignment: o.slotAssignment === 'manual' ? 'manual' : 'named' });
   return f;
 };
 const parentShadow = (t, composed, targetRoot) => {
@@ -1367,14 +1292,19 @@ class ResizeObserver {
     if (typeof f !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
     def(this, { _f: f, _t: new Set(), _p: new Set(), _tm: 0 });
   }
-  observe(e) {
+  observe(e, opts) {
+    void opts;
     if (!(e instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
     this._t.add(e); this._p.add(e);
     if (!this._tm) this._tm = setTimeout(() => {
       this._tm = 0; const out = [];
       for (const el of this._p) if (this._t.has(el) && el.isConnected) {
-        const r = el.getBoundingClientRect(), box = [{ inlineSize: r.width, blockSize: r.height }];
-        out.push({ target: el, contentRect: r, borderBoxSize: box, contentBoxSize: box, devicePixelContentBoxSize: box });
+        const bs = $.plat(410, el[ID]);
+        const bw = bs ? bs[0] : 0, bh = bs ? bs[1] : 0, cw = bs ? bs[2] : 0, ch = bs ? bs[3] : 0, pl = bs ? bs[4] : 0, pt = bs ? bs[5] : 0;
+        const borderBox = Object.freeze([{ inlineSize: bw, blockSize: bh }]);
+        const contentBox = Object.freeze([{ inlineSize: cw, blockSize: ch }]);
+        const contentRect = new DOMRectReadOnly(pl, pt, cw, ch);
+        out.push({ target: el, contentRect, borderBoxSize: borderBox, contentBoxSize: contentBox, devicePixelContentBoxSize: contentBox });
       }
       this._p.clear();
       if (out.length) try { this._f(out, this); } catch (x) { report(x); }
@@ -1383,7 +1313,6 @@ class ResizeObserver {
   unobserve(e) { this._t.delete(e); this._p.delete(e); }
   disconnect() { this._t.clear(); this._p.clear(); if (this._tm) { clear(this._tm, 0); this._tm = 0; } }
 }
-class PerformanceObserver { observe() {} disconnect() {} takeRecords() { return []; } }
 const MediaQueryListEvent = sub('MediaQueryListEvent', Event, { media: '', matches: false });
 class MediaQueryList extends EventTarget {
   constructor(q, m) { super(); this.media = q; this.matches = m; }
@@ -1856,12 +1785,11 @@ class MathMLElement extends Element {
 handlers(MathMLElement.prototype, EVENTS);
 
 return {
-  DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement, CSSStyleSheet, cssSupports,
-  PerformanceEntry, PerformanceMark, PerformanceMeasure, perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures,
+  DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement,
   XPathEvaluator, XPathResult, XPathExpression,
   ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy,
   XMLHttpRequest, MutationObserver, mutated, sendForm,
-  IntersectionObserver, ResizeObserver, PerformanceObserver, MediaQueryList, MediaQueryListEvent, matchMedia,
+  IntersectionObserver, ResizeObserver, MediaQueryList, MediaQueryListEvent, matchMedia,
   CloseEvent, ToggleEvent, Attr, WebSocket, EventSource, Worker, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
