@@ -4,7 +4,7 @@
 // against real Marrow binaries, records secret-scrubbed `.marrowtrace` files (mode 0644),
 // measures honest payload/HTML/a11y token counts & latencies, verifies offline inspect/replay,
 // and generates eval/agent-eval/eval_results.json + eval/agent-eval/EVAL_REPORT.md.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -18,6 +18,40 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const MASTER_KEY = 'marrow-eval-bundle-master-key-2026';
+
+function findGitCommonRoot(dir) {
+  try {
+    const res = spawnSync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' });
+    const raw = (res.stdout || '').trim();
+    if (res.status === 0 && raw) {
+      return path.resolve(dir, raw, '..');
+    }
+  } catch {}
+  return null;
+}
+
+function resolveRepoBinary(relPath) {
+  const local = path.join(REPO_ROOT, relPath);
+  if (fs.existsSync(local)) return local;
+  const commonRoot = findGitCommonRoot(REPO_ROOT);
+  if (commonRoot) {
+    const shared = path.join(commonRoot, relPath);
+    if (fs.existsSync(shared)) return shared;
+  }
+  return local;
+}
+
+function portablePath(filePath) {
+  const abs = path.resolve(filePath);
+  const roots = [REPO_ROOT, findGitCommonRoot(REPO_ROOT)].filter(Boolean);
+  for (const root of roots) {
+    const rel = path.relative(root, abs);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join('/');
+    }
+  }
+  return filePath;
+}
 
 function parseArgs(argv) {
   const args = {
@@ -41,14 +75,10 @@ function parseArgs(argv) {
     else throw new Error(`Unknown flag: ${a}`);
   }
   if (!args.marrow) {
-    const local = path.join(REPO_ROOT, 'build/marrow');
-    const mainBin = '/Users/clubpenguin/Projects/marrow/build/marrow';
-    args.marrow = fs.existsSync(local) ? local : mainBin;
+    args.marrow = resolveRepoBinary('build/marrow');
   }
   if (!args.marrowd) {
-    const local = path.join(REPO_ROOT, 'build/marrowd');
-    const mainBin = '/Users/clubpenguin/Projects/marrow/build/marrowd';
-    args.marrowd = fs.existsSync(local) ? local : mainBin;
+    args.marrowd = resolveRepoBinary('build/marrowd');
   }
   if (!fs.existsSync(args.marrow) || !fs.existsSync(args.marrowd)) {
     throw new Error(`Marrow binaries not found: marrow=${args.marrow} marrowd=${args.marrowd}`);
@@ -885,10 +915,10 @@ async function main() {
       },
       binaries: {
         git_head: gitHeadOf(binDir),
-        marrow_path: opts.marrow,
+        marrow_path: portablePath(opts.marrow),
         marrow_sha256: sha256File(opts.marrow),
         marrow_bytes: fs.statSync(opts.marrow).size,
-        marrowd_path: opts.marrowd,
+        marrowd_path: portablePath(opts.marrowd),
         marrowd_sha256: sha256File(opts.marrowd),
         marrowd_bytes: fs.statSync(opts.marrowd).size,
         tier3_bin: opts.tier3Bin || null,

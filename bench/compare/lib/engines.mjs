@@ -4,7 +4,7 @@ import http from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from './cdp.mjs';
@@ -39,6 +39,26 @@ export function resolveBinaries() {
   return bins;
 }
 
+function findGitCommonRoot(dir) {
+  try {
+    const common = execFileSync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' }).trim();
+    if (common) return resolve(dir, common, '..');
+  } catch {}
+  return null;
+}
+
+function portablePath(filePath) {
+  const abs = resolve(filePath);
+  const roots = [repoRoot, findGitCommonRoot(repoRoot)].filter(Boolean);
+  for (const root of roots) {
+    const rel = relative(root, abs);
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+      return rel.split(sep).join('/');
+    }
+  }
+  return filePath;
+}
+
 export function collectBinaryMetadata(bins) {
   const safeExec = (bin, args) => {
     try {
@@ -65,23 +85,23 @@ export function collectBinaryMetadata(bins) {
   return {
     git_commit: gitRev,
     marrow: {
-      path: bins.marrow,
+      path: portablePath(bins.marrow),
       sha256: sha256(readFileSync(bins.marrow)),
       version: `Marrow/0.1 (${gitRev})`,
       has_batch: /\bbatch\b/.test(marrowHelp),
       has_checkpoint: /\bcheckpoint\b/.test(marrowHelp)
     },
     marrowd: {
-      path: bins.marrowd,
+      path: portablePath(bins.marrowd),
       sha256: sha256(readFileSync(bins.marrowd))
     },
     lightpanda: {
-      path: bins.lightpanda,
+      path: portablePath(bins.lightpanda),
       sha256: sha256(readFileSync(bins.lightpanda)),
       version: `Lightpanda ${lpVer}`
     },
     chromium: {
-      path: bins.chromium,
+      path: portablePath(bins.chromium),
       sha256: sha256(readFileSync(bins.chromium)),
       version: chVer
     }

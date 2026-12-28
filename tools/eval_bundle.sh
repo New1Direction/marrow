@@ -11,11 +11,22 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EVAL_DIR="$ROOT/eval/agent-eval"
 
 # Resolve Marrow binaries cleanly (supports running from main checkout OR sibling worktree).
+COMMON_ROOT=""
+if command -v git >/dev/null 2>&1; then
+  GIT_COMMON_DIR="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -n "$GIT_COMMON_DIR" ]; then
+    case "$GIT_COMMON_DIR" in
+      /*) COMMON_ROOT="$(cd "$GIT_COMMON_DIR/.." 2>/dev/null && pwd || true)" ;;
+      *)  COMMON_ROOT="$(cd "$ROOT/$GIT_COMMON_DIR/.." 2>/dev/null && pwd || true)" ;;
+    esac
+  fi
+fi
+
 if [ -z "${MARROW_BIN:-}" ]; then
   if [ -x "$ROOT/build/marrow" ]; then
     MARROW_BIN="$ROOT/build/marrow"
-  elif [ -x "/Users/clubpenguin/Projects/marrow/build/marrow" ]; then
-    MARROW_BIN="/Users/clubpenguin/Projects/marrow/build/marrow"
+  elif [ -n "$COMMON_ROOT" ] && [ -x "$COMMON_ROOT/build/marrow" ]; then
+    MARROW_BIN="$COMMON_ROOT/build/marrow"
   else
     echo "error: marrow binary not found (set MARROW_BIN or run tools/build.sh)" >&2
     exit 2
@@ -24,8 +35,8 @@ fi
 if [ -z "${MARROW_DAEMON_BIN:-}" ]; then
   if [ -x "$ROOT/build/marrowd" ]; then
     MARROW_DAEMON_BIN="$ROOT/build/marrowd"
-  elif [ -x "/Users/clubpenguin/Projects/marrow/build/marrowd" ]; then
-    MARROW_DAEMON_BIN="/Users/clubpenguin/Projects/marrow/build/marrowd"
+  elif [ -n "$COMMON_ROOT" ] && [ -x "$COMMON_ROOT/build/marrowd" ]; then
+    MARROW_DAEMON_BIN="$COMMON_ROOT/build/marrowd"
   else
     echo "error: marrowd binary not found (set MARROW_DAEMON_BIN or run tools/build.sh)" >&2
     exit 2

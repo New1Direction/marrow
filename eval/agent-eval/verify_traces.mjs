@@ -25,6 +25,28 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const MASTER_KEY = 'marrow-offline-verify-key-20260000';
 const MAX_BUNDLE_BYTES = 4 * 1024 * 1024; // 4 MiB compact cap
 
+function findGitCommonRoot(dir) {
+  try {
+    const res = spawnSync('git', ['-C', dir, 'rev-parse', '--git-common-dir'], { encoding: 'utf8' });
+    const raw = (res.stdout || '').trim();
+    if (res.status === 0 && raw) {
+      return path.resolve(dir, raw, '..');
+    }
+  } catch {}
+  return null;
+}
+
+function resolveRepoBinary(relPath) {
+  const local = path.join(REPO_ROOT, relPath);
+  if (fs.existsSync(local)) return local;
+  const commonRoot = findGitCommonRoot(REPO_ROOT);
+  if (commonRoot) {
+    const shared = path.join(commonRoot, relPath);
+    if (fs.existsSync(shared)) return shared;
+  }
+  return local;
+}
+
 function parseArgs(argv) {
   const args = {
     marrow: process.env.MARROW_BIN || '',
@@ -39,14 +61,10 @@ function parseArgs(argv) {
     else throw new Error(`Unknown flag: ${a}`);
   }
   if (!args.marrow) {
-    const local = path.join(REPO_ROOT, 'build/marrow');
-    const mainBin = '/Users/clubpenguin/Projects/marrow/build/marrow';
-    args.marrow = fs.existsSync(local) ? local : mainBin;
+    args.marrow = resolveRepoBinary('build/marrow');
   }
   if (!args.marrowd) {
-    const local = path.join(REPO_ROOT, 'build/marrowd');
-    const mainBin = '/Users/clubpenguin/Projects/marrow/build/marrowd';
-    args.marrowd = fs.existsSync(local) ? local : mainBin;
+    args.marrowd = resolveRepoBinary('build/marrowd');
   }
   return args;
 }

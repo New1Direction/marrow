@@ -79,7 +79,9 @@ There is no way to recover a vault without its key.
 
 Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
 
-## Phase 5 Capabilities
+## Capabilities
+
+### Tier-3 Parity, Human-Interactive Auth Mint & Reproducible Agent Eval
 
 - **Tier-3 Security, Semantic Locator, Low-Token Read Mode & Diff Parity + Nested/Module-Iframe
   Auto-Escalation.** Escalated Tier-3 tabs now share Tier 2's full CLI/RPC/MCP surface via a
@@ -136,7 +138,7 @@ Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
     full a11y tokens (**1.77x smaller**; **2.12x** on live public web), backed by 40 compact,
     secret-scrubbed `.marrowtrace` artifacts (**869.7 KB** total, `0` secret leaks).
 
-## Phase 4 Capabilities
+### Modern Web Compatibility, Guardian Security, Auto-Escalation & Ergonomics
 
 - **Modern Web Compatibility (Tier 2, Zero Chromium).** Full top-level-owned `<iframe>` lifecycle
   (same-origin `contentDocument`/`contentWindow` + site-isolated cross-origin child VMs, `srcdoc`,
@@ -189,7 +191,7 @@ Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
   8 Web APIs) by +77% to overtake V8-based Lightpanda (`641/s` vs. `540/s`) while cutting 50-agent
   React PSS by ~20 MiB (`203.7 MiB` CDP / `224.0 MiB` MCP).
 
-## Phase 3 Capabilities
+### State Effects, Streaming Batch, Connectors, Checkpointing & WebAssembly
 
 - **State Effects Ledger & Idempotency.** Pass `--effects` (or `"effects": true`) on `open`, `act`,
   `wait`, `fetch`, `screenshot`, or `evict` to attach an exact per-action effects ledger (`dom`,
@@ -333,7 +335,7 @@ browsers will block this one.
 Reproducible 4-round interleaved benchmark (`bash tools/compare_bench.sh`, full data and
 methodology in [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md)) on an idle 8-vCPU Linux
 ARM64 VM (7.74 GiB RAM, `Cache-Control: no-store`, 100% DOM outcome verification, zero errors)
-comparing integrated Phase-4 Marrow (`aae1395`), Lightpanda `1.0.11`, and Headless Chromium
+comparing Marrow (`aae1395`), Lightpanda `1.0.11`, and Headless Chromium
 `161.0.8219.4`:
 
 ### 50 Concurrent Agents (4-Round Medians)
@@ -367,7 +369,6 @@ comparing integrated Phase-4 Marrow (`aae1395`), Lightpanda `1.0.11`, and Headle
   `marrow checkpoint` creates in `2.47 ms` (`1.24 MB`), restores in `2.41 ms`, forks 4 parallel
   speculative branches in `4.70 ms`, and explores all 4 in `17.04 ms` with `0/4` mutating `POST`s
   reaching the server.
-
 - **40-task end-to-end agent eval (live web + WebArena/Mind2Web workflows)**:
   **40/40 PASS** (`30/30` Cohort A deterministic p50 `3.97 ms`, `10/10` Cohort B live public web
   with honest `Marrow/0.1` UA p50 `279.85 ms`, **3.85x** fewer tokens than raw HTML / **4.54x** on
@@ -399,9 +400,9 @@ All 28 gates verified green on integrated `main`:
 | 15 | Checkpointing & Speculative | `tools/checkpoint_gate.sh` | 71 of 71 (live restore incl. IDB, 4-lane parallel fork `293 ms`, `21 MB` RSS, mutation firewall, vault isolation) |
 | 16 | WebAssembly | `tools/wasm_gate.sh` | 56 of 56 (`idle_rss_mb: 15.71`, `gc_rss_delta_mb: 0.32`, OOB/fuel/depth bounds, `--no-wasm`) |
 | 17 | Scale | `tools/scale_gate.sh` | 257.4 MB peak RSS (258.1 MB sampled `< 260 MB`), 20.0 MB idle, `-4,281 KB` delta, 7,548 clicks, 0 errors |
-| 18 | JavaScript (Test262 core) | `tools/t262_core.sh TEST262_DIR` | 95.96%: 32,867 of 34,250 run (incl. `BigInt`), no crashes (zero `js/` changes in Phase 5) |
-| 19 | HTML parsing (html5lib) | `build/htmltests OUT FILES` | 3,531 of 3,549 (99.49%, html5lib tree-construction @ `9329e64`; zero parser changes in Phase 5) |
-| 20 | 50-agent MCP stress | 50-agent `duel.mjs` (4 rounds) | 2,200 of 2,200 verified, React PSS 217.4–220.1 MiB (`< 250 MiB`), `module` PASS, `box` PASS |
+| 18 | JavaScript (Test262 core) | `tools/t262_core.sh TEST262_DIR` | 95.96%: 32,867 of 34,250 run (incl. `BigInt`), no crashes |
+| 19 | HTML parsing (html5lib) | `build/htmltests OUT FILES` | 3,531 of 3,549 (99.49%, html5lib tree-construction @ `9329e64`) |
+| 20 | 50-agent MCP & CDP stress | `bash tools/compare_bench.sh` (`N=50`, 4 rounds) | 2,400 of 2,400 verified per engine, React PSS 224.0 MiB MCP / 203.7 MiB CDP (`< 250 MiB`), 8/8 compat PASS |
 | 21 | Zero-JIT VM Opt & PICs | `tools/vmopt_gate.sh` | PASS (113/113 `marrow.js`, mono 1M `26 ms`, poly4 1M `23 ms`, typed 512k `14 ms`, bigint 250k `15 ms`, `snap_clone: 212 µs`) |
 | 22 | Web Compatibility | `tools/webcompat_gate.sh` | 117 of 117 (iframes, Shadow DOM slots/events, in-page WS & SSE, encrypted IndexedDB, offline corpus) |
 | 23 | Guardian Security & Dry-Run | `tools/guardian_gate.sh` | 36 of 36 (prompt-injection sanitizer, declarative policy `-32016`/`-32017` + SSRF DNS, `--dry-run`/`preview`) |
