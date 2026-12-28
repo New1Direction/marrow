@@ -248,7 +248,7 @@ printf 'marrow install: installed marrow and marrowd to %s\n' "${INSTALL_DIR}" >
 case ":${PATH:-}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    printf 'marrow install: add to PATH: export PATH="%s:$PATH"\n' "${INSTALL_DIR}" >&2
+    printf "marrow install: add to PATH: export PATH=\"%s:\$PATH\"\n" "${INSTALL_DIR}" >&2
     ;;
 esac
 
