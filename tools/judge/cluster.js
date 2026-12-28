@@ -29,6 +29,7 @@ const AUTH_TOKEN_B = 'marrow-cluster-bearer-token-podB-77335599';
 const WRONG_TOKEN = 'marrow-cluster-wrong-bearer-token-00000000';
 const BUNDLE_KEY = 'portable-export-passphrase-cluster-2026!';
 const WRONG_BUNDLE_KEY = 'wrong-portable-passphrase-cluster-00000!';
+const DAEMON_LOCAL_BUNDLE_KEY = 'daemon-local-bundle-key-allowlist-2026!';
 
 let ok = 0;
 let bad = 0;
@@ -251,6 +252,62 @@ function rawPlainTcpRequest({ host, port, writeData }) {
   });
 }
 
+function rawUnixRpc(sockPath, payloadObj) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ path: sockPath });
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.once('connect', () => {
+      sock.write(`${JSON.stringify(payloadObj)}\n`);
+    });
+    sock.on('data', chunk => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl >= 0) {
+        const line = buf.slice(0, nl);
+        sock.destroy();
+        try { resolve(JSON.parse(line)); } catch (e) { reject(e); }
+      }
+    });
+    sock.once('error', reject);
+    setTimeout(() => { try { sock.destroy(); } catch {} reject(new Error('rawUnixRpc timeout')); }, 5000);
+  });
+}
+
+function rawTlsAuthedRpc({ host, port, ca, cert, key, token, payloadObj }) {
+  return new Promise((resolve, reject) => {
+    const opts = { host, port, ca: fs.readFileSync(ca), rejectUnauthorized: true, minVersion: 'TLSv1.2' };
+    if (cert && key) {
+      opts.cert = fs.readFileSync(cert);
+      opts.key = fs.readFileSync(key);
+    }
+    const sock = tls.connect(opts);
+    let buf = '';
+    const lines = [];
+    sock.setEncoding('utf8');
+    sock.once('secureConnect', () => {
+      sock.write(`${JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'auth.bearer', params: { token } })}\n`);
+      sock.write(`${JSON.stringify(payloadObj)}\n`);
+    });
+    sock.on('data', chunk => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const l = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (l) lines.push(JSON.parse(l));
+        if (lines.length >= 2) {
+          sock.destroy();
+          resolve(lines[1]);
+          return;
+        }
+      }
+    });
+    sock.once('error', reject);
+    setTimeout(() => { try { sock.destroy(); } catch {} reject(new Error('rawTlsAuthedRpc timeout')); }, 5000);
+  });
+}
+
 async function startDaemon(name, args, env, sockPath, logPath) {
   const fd = fs.openSync(logPath, 'a', 0o600);
   const proc = spawn(marrowdBin, args, {
@@ -373,7 +430,11 @@ async function startDaemon(name, args, env, sockPath, logPath) {
     '--socket', sockA, '--vault', vaultA, '--max-workers', '32', '--threads', '4', '--settle-ms', '200',
     '--listen', `127.0.0.1:${portA}`, '--tls-cert', pki.srvCrt, '--tls-key', pki.srvKey,
     '--auth-token-file', tokFileA,
-  ], { MARROW_MASTER_KEY: KEY_A }, sockA, logA);
+  ], {
+    MARROW_MASTER_KEY: KEY_A,
+    MARROW_BUNDLE_KEY: DAEMON_LOCAL_BUNDLE_KEY,
+    MARROW_BUNDLE_LOCAL_OK: DAEMON_LOCAL_BUNDLE_KEY,
+  }, sockA, logA);
 
   const sockB = path.join(dir, 'b.sock');
   const vaultB = path.join(dir, 'b.db');
@@ -450,6 +511,46 @@ async function startDaemon(name, args, env, sockPath, logPath) {
       httpOk.data.startsWith('HTTP/1.1 200 OK'),
       Boolean(httpOkBody && httpOkBody.id === 7 && typeof httpOkBody.result.rss_bytes === 'number'),
     ], [true, true, true, true, true]);
+
+    // HTTP/1.1 /rpc framing hardening: reject Transfer-Encoding, duplicate Content-Length, obs-fold, header space, dup Authorization
+    const clLen = Buffer.byteLength(rpcBody);
+    const httpClTe = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nTransfer-Encoding: chunked\r\nContent-Length: ${clLen}\r\n\r\n${rpcBody}`,
+    });
+    const httpTeOnly = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n`,
+    });
+    const httpDupClDiff = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nContent-Length: ${clLen}\r\nContent-Length: ${clLen + 5}\r\n\r\n${rpcBody}`,
+    });
+    const httpDupClSame = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nContent-Length: ${clLen}\r\nContent-Length: ${clLen}\r\n\r\n${rpcBody}`,
+    });
+    const httpHdrSpace = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nContent-Length : ${clLen}\r\n\r\n${rpcBody}`,
+    });
+    const httpObsFold = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\n folded: bad\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nContent-Length: ${clLen}\r\n\r\n${rpcBody}`,
+    });
+    const httpDupAuth = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nContent-Length: ${clLen}\r\n\r\n${rpcBody}`,
+    });
+    check('TLS HTTP/1.1 /rpc rejects Transfer-Encoding, duplicate Content-Length/Authorization, obs-fold & bad header names (400)', [
+      httpClTe.data.startsWith('HTTP/1.1 400 Bad Request'),
+      httpTeOnly.data.startsWith('HTTP/1.1 400 Bad Request'),
+      httpDupClDiff.data.startsWith('HTTP/1.1 400 Bad Request'),
+      httpDupClSame.data.startsWith('HTTP/1.1 400 Bad Request'),
+      httpHdrSpace.data.startsWith('HTTP/1.1 400 Bad Request'),
+      httpObsFold.data.startsWith('HTTP/1.1 400 Bad Request'),
+      httpDupAuth.data.startsWith('HTTP/1.1 400 Bad Request'),
+    ], [true, true, true, true, true, true, true]);
 
     // ---- 4. STRICT mTLS VERIFICATION ON DAEMON B ----
     const mtlsNoCert = await rawTlsRequest({
@@ -756,7 +857,7 @@ print(json.dumps({
     const bundleSha = crypto.createHash('sha256').update(bundleBuf).digest('hex');
     const secretsToCheck = [
       'podA_httponly_secret_987', 'podA_ls_secret_654', 'podA_ss_secret_321',
-      'podA_idb_secret_111', KEY_A, KEY_B, AUTH_TOKEN_A, AUTH_TOKEN_B, BUNDLE_KEY,
+      'podA_idb_secret_111', KEY_A, KEY_B, AUTH_TOKEN_A, AUTH_TOKEN_B, BUNDLE_KEY, DAEMON_LOCAL_BUNDLE_KEY,
     ];
     const anySecretInBundle = secretsToCheck.some(s => bundleBuf.includes(Buffer.from(s, 'utf8')));
     const anySecretInStdout = secretsToCheck.some(s => expWithLease.out.includes(s));
@@ -915,6 +1016,113 @@ print(json.dumps({
       jsImpRes.overwritten,
       JSON.parse(jsBVerify.body).cookie.includes('sid=podA_httponly_secret_987'),
     ], [true, 0o600, true, true, true]);
+
+    // ---- 8b. SECURITY HARDENING REGRESSIONS (ENV-VAR ORACLE & REMOTE SERVER-PATH REFUSAL) ----
+    // 1. Daemon-side passphrase_env allowlist on local Unix socket + full prohibition over remote TLS!
+    const localMasterKeyOracle = await rawUnixRpc(sockA, {
+      jsonrpc: '2.0', id: 101, method: 'profile.export',
+      params: { profile: 'p1', passphrase_env: 'MARROW_MASTER_KEY' },
+    });
+    const localAuthTokOracle = await rawUnixRpc(sockA, {
+      jsonrpc: '2.0', id: 102, method: 'profile.export',
+      params: { profile: 'p1', passphrase_env: 'MARROW_AUTH_TOKEN' },
+    });
+    const localHomeOracle = await rawUnixRpc(sockA, {
+      jsonrpc: '2.0', id: 103, method: 'profile.export',
+      params: { profile: 'p1', passphrase_env: 'HOME' },
+    });
+    const localBarePrefix = await rawUnixRpc(sockA, {
+      jsonrpc: '2.0', id: 104, method: 'profile.export',
+      params: { profile: 'p1', passphrase_env: 'MARROW_BUNDLE_' },
+    });
+    const localAllowlisted = await rawUnixRpc(sockA, {
+      jsonrpc: '2.0', id: 105, method: 'profile.export',
+      params: { profile: 'p1', passphrase_env: 'MARROW_BUNDLE_LOCAL_OK' },
+    });
+    const remoteEnvBundleKey = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 106, method: 'profile.export', params: { profile: 'p1', passphrase_env: 'MARROW_BUNDLE_KEY' } },
+    });
+    const remoteEnvCustom = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 107, method: 'profile.export', params: { profile: 'p1', passphrase_env: 'MARROW_BUNDLE_LOCAL_OK' } },
+    });
+    const remoteEnvMasterKey = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 108, method: 'profile.export', params: { profile: 'p1', passphrase_env: 'MARROW_MASTER_KEY' } },
+    });
+    const remoteOmitPass = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 109, method: 'profile.export', params: { profile: 'p1' } },
+    });
+    const remoteImpEnv = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 110, method: 'profile.import', params: { bundle_b64: bundleBuf.toString('base64'), passphrase_env: 'MARROW_BUNDLE_KEY' } },
+    });
+    check('passphrase_env allowlists MARROW_BUNDLE_* locally (blocks MARROW_MASTER_KEY/AUTH_TOKEN) and is forbidden over remote TLS', [
+      localMasterKeyOracle.error && localMasterKeyOracle.error.code,
+      localAuthTokOracle.error && localAuthTokOracle.error.code,
+      localHomeOracle.error && localHomeOracle.error.code,
+      localBarePrefix.error && localBarePrefix.error.code,
+      Boolean(localAllowlisted.result && localAllowlisted.result.ok === true),
+      remoteEnvBundleKey.error && remoteEnvBundleKey.error.code,
+      remoteEnvCustom.error && remoteEnvCustom.error.code,
+      remoteEnvMasterKey.error && remoteEnvMasterKey.error.code,
+      remoteOmitPass.error && remoteOmitPass.error.code,
+      remoteImpEnv.error && remoteImpEnv.error.code,
+    ], [-32602, -32602, -32602, -32602, true, -32602, -32602, -32602, -32602, -32602]);
+
+    // 2. Authenticated remote TLS clients MUST NOT read or write server-side filesystem paths!
+    const evilExpPath = path.join(dir, 'evil_remote_export.marrowprofile');
+    const evilShotPath = path.join(dir, 'evil_remote_shot.png');
+    const evilTapePath = path.join(dir, 'evil_remote_tape.bin');
+    const remExpOut = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 201, method: 'profile.export', params: { profile: 'p1', out: evilExpPath, passphrase: BUNDLE_KEY } },
+    });
+    const remExpPath = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 202, method: 'profile.export', params: { profile: 'p1', path: evilExpPath, passphrase: BUNDLE_KEY } },
+    });
+    const remImpPath = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 203, method: 'profile.import', params: { path: bundlePath, passphrase: BUNDLE_KEY } },
+    });
+    const remImpFile = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 204, method: 'profile.import', params: { file: bundlePath, passphrase: BUNDLE_KEY } },
+    });
+    const remShotOut = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 205, method: 'screenshot', params: { profile: 'p1', out: evilShotPath } },
+    });
+    const remReplayStop = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 206, method: 'replay.stop_record', params: { path: evilTapePath } },
+    });
+    const remReplayStart = await rawTlsAuthedRpc({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt, token: AUTH_TOKEN_A,
+      payloadObj: { jsonrpc: '2.0', id: 207, method: 'replay.start_replay', params: { path: bundlePath } },
+    });
+    const httpEvilExpBody = JSON.stringify({ jsonrpc: '2.0', id: 208, method: 'profile.export', params: { profile: 'p1', out: evilExpPath, passphrase: BUNDLE_KEY } });
+    const httpEvilExp = await rawTlsRequest({
+      host: '127.0.0.1', port: portA, ca: pki.caCrt,
+      writeData: `POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${AUTH_TOKEN_A}\r\nContent-Length: ${Buffer.byteLength(httpEvilExpBody)}\r\n\r\n${httpEvilExpBody}`,
+    });
+    const httpEvilExpJson = httpEvilExp.data.includes('\r\n\r\n') ? JSON.parse(httpEvilExp.data.split('\r\n\r\n')[1]) : null;
+    check('remote TLS (stream + HTTP /rpc) rejects server-side file paths on profile.export/import, screenshot, and replay (-32602)', [
+      remExpOut.error && remExpOut.error.code,
+      remExpPath.error && remExpPath.error.code,
+      remImpPath.error && remImpPath.error.code,
+      remImpFile.error && remImpFile.error.code,
+      remShotOut.error && remShotOut.error.code,
+      remReplayStop.error && remReplayStop.error.code,
+      remReplayStart.error && remReplayStart.error.code,
+      httpEvilExpJson && httpEvilExpJson.error && httpEvilExpJson.error.code,
+      fs.existsSync(evilExpPath),
+      fs.existsSync(evilShotPath),
+      fs.existsSync(evilTapePath),
+    ], [-32602, -32602, -32602, -32602, -32602, -32602, -32602, -32602, false, false, false]);
 
     // ---- 9. ZERO PLAINTEXT SECRETS IN POD B VAULT OR ANY DAEMON LOG ----
     const diskFiles = [vaultA, `${vaultA}-wal`, vaultB, `${vaultB}-wal`, logA, logB].filter(f => fs.existsSync(f));
