@@ -54,12 +54,20 @@ priv struct VarInfo {
 
 priv struct Scope {
     vars: Vec<VarInfo>
-    /// Index into `Compiler.scope_maps`, or `NONE` for small scopes (<= 16 vars).
-    map_id: u32
     /// Case clauses can skip initializers, so readiness is never assumed.
     is_switch: bool
     /// The hidden variable holding a `with` statement's object, or 0.
     with_name: u32
+}
+
+/// Shadow-stack node for O(1) lexical/var resolution by interned string id.
+@derive(Copy)
+priv struct BindEntry {
+    fn_idx: u32
+    scope_idx: u32
+    var_idx: u32
+    name: u32
+    prev: u32
 }
 
 @derive(Copy, Eq)
@@ -120,8 +128,9 @@ priv struct Compiler {
     reserved: Vec<u32>
     /// Number of enclosing `with` scopes (0 in nearly all code, skipping scope scans).
     with_depth: u32
-    /// Side pool of lookup maps for large scopes (> 16 vars), keeping `Scope` compact.
-    scope_maps: Vec<Map<u32, u32>>
+    /// O(1) binding table indexed by interned string id -> top index in `bind_entries` (or `NONE`).
+    bind_head: Vec<u32>
+    bind_entries: Vec<BindEntry>
 }
 
 @derive(Copy)
@@ -140,7 +149,12 @@ const TOO_BIG: u64 = 1 << 23
 /// Compiles a script. `declare` lists nothing: top-level bindings go to the global environment.
 pub fn compile(move t: Ast) -> Unit fails { SyntaxError } {
     let out_cap: u64 = t.funcs.len()
-    let c: Compiler = Compiler { t, fns: Vec.with_capacity(8), out: Vec.with_capacity(out_cap), hint: 0, lost_private: 0, real_vars: false, reserved: [], with_depth: 0, scope_maps: [] }
+    let str_n: u64 = t.strs.len()
+    let c: Compiler = Compiler {
+        t, fns: Vec.with_capacity(8), out: Vec.with_capacity(out_cap), hint: 0, lost_private: 0,
+        real_vars: false, reserved: [], with_depth: 0,
+        bind_head: Vec.filled(str_n, NONE), bind_entries: Vec.with_capacity(256),
+    }
     let _ = c.function(0, 0, false)?
     if c.lost_private != 0 {
         let shown: str = std.text.from_utf8_lossy(c.t.strs[c.lost_private.to_u64()])
@@ -214,11 +228,20 @@ priv fn Compiler.fail_at<T>(_c: Compiler, message: str, pos: u32) -> T fails { S
 
 priv fn Compiler.push_scope(mut c: Compiler) {
     let f: u64 = c.fns.len() - 1
-    c.fns[f].scopes.push(Scope { vars: [], map_id: NONE, is_switch: false, with_name: 0 })
+    c.fns[f].scopes.push(Scope { vars: [], is_switch: false, with_name: 0 })
 }
 
 priv fn Compiler.pop_scope(mut c: Compiler) {
     let f: u64 = c.fns.len() - 1
+    let s: u32 = (c.fns[f].scopes.len() - 1).to_u32()
+    let fu: u32 = f.to_u32()
+    while c.bind_entries.len() > 0 {
+        let top: u64 = c.bind_entries.len() - 1
+        let e: BindEntry = c.bind_entries[top]
+        if e.fn_idx != fu || e.scope_idx != s { break }
+        c.bind_head[e.name.to_u64()] = e.prev
+        c.bind_entries.truncate(top)
+    }
     let _ = try c.fns[f].scopes.pop()
 }
 
@@ -228,41 +251,43 @@ priv fn Compiler.new_slot(mut c: Compiler) -> u32 {
     (c.fns[f].captured.len() - 1).to_u32()
 }
 
-priv fn Compiler.push_var(mut c: Compiler, f: u64, s: u64, v: VarInfo) {
-    let idx: u32 = c.fns[f].scopes[s].vars.len().to_u32()
-    c.fns[f].scopes[s].vars.push(v)
-    let mid: u32 = c.fns[f].scopes[s].map_id
-    if mid != NONE {
-        c.scope_maps[mid.to_u64()].insert(v.name, idx)
-    } else if c.fns[f].scopes[s].vars.len() > 16 {
-        let m: Map<u32, u32> = Map.new()
-        for i in 0..c.fns[f].scopes[s].vars.len() { m.insert(c.fns[f].scopes[s].vars[i].name, i.to_u32()) }
-        c.scope_maps.push(m)
-        c.fns[f].scopes[s].map_id = (c.scope_maps.len() - 1).to_u32()
-    }
+@inline(always)
+priv fn fast_name(c: Compiler, name: u32) -> bool {
+    name.to_u64() < c.bind_head.len() && name != W_ARGUMENTS && name != W_NEW && name != W_CLASS
 }
 
 priv fn Compiler.declare(mut c: Compiler, name: u32, kind: VarKind) -> u32 {
     let slot: u32 = c.new_slot()
     let f: u64 = c.fns.len() - 1
     let s: u64 = c.fns[f].scopes.len() - 1
-    c.push_var(f, s, VarInfo { name, slot, kind, ready: kind == VarKind.Var || kind == VarKind.SelfName })
+    let idx: u32 = c.fns[f].scopes[s].vars.len().to_u32()
+    c.fns[f].scopes[s].vars.push(VarInfo { name, slot, kind, ready: kind == VarKind.Var || kind == VarKind.SelfName })
+    if fast_name(c, name) {
+        let prev: u32 = c.bind_head[name.to_u64()]
+        let entry: u32 = c.bind_entries.len().to_u32()
+        c.bind_entries.push(BindEntry { fn_idx: f.to_u32(), scope_idx: s.to_u32(), var_idx: idx, name, prev })
+        c.bind_head[name.to_u64()] = entry
+    }
     slot
 }
 
 priv fn Compiler.set_ready(mut c: Compiler, name: u32) {
     let f: u64 = c.fns.len() - 1
+    if fast_name(c, name) {
+        let e: u32 = c.bind_head[name.to_u64()]
+        if e != NONE {
+            let b: BindEntry = c.bind_entries[e.to_u64()]
+            if b.fn_idx == f.to_u32() {
+                if !c.fns[f].scopes[b.scope_idx.to_u64()].is_switch {
+                    c.fns[f].scopes[b.scope_idx.to_u64()].vars[b.var_idx.to_u64()].ready = true
+                }
+            }
+        }
+        return
+    }
     let s: u64 = c.fns[f].scopes.len()
     while s > 0 {
         s -= 1
-        let mid: u32 = c.fns[f].scopes[s].map_id
-        if mid != NONE {
-            if c.scope_maps[mid.to_u64()].lookup(name) is .Some(idx) {
-                if !c.fns[f].scopes[s].is_switch { c.fns[f].scopes[s].vars[idx.to_u64()].ready = true }
-                return
-            }
-            continue
-        }
         for i in 0..c.fns[f].scopes[s].vars.len() {
             if c.fns[f].scopes[s].vars[i].name == name {
                 if !c.fns[f].scopes[s].is_switch { c.fns[f].scopes[s].vars[i].ready = true }
@@ -273,15 +298,21 @@ priv fn Compiler.set_ready(mut c: Compiler, name: u32) {
 }
 
 priv fn Compiler.find_local(c: Compiler, f: u64, name: u32) -> Option<VarInfo> {
+    if fast_name(c, name) {
+        let fu: u32 = f.to_u32()
+        let e: u32 = c.bind_head[name.to_u64()]
+        while e != NONE {
+            let b: BindEntry = c.bind_entries[e.to_u64()]
+            if b.fn_idx == fu { return .Some(c.fns[f].scopes[b.scope_idx.to_u64()].vars[b.var_idx.to_u64()]) }
+            if b.fn_idx < fu { return .None }
+            e = b.prev
+        }
+        return .None
+    }
     let s: u64 = c.fns[f].scopes.len()
     while s > 0 {
         s -= 1
-        let sc: view Scope = c.fns[f].scopes[s]
-        if sc.map_id != NONE {
-            if c.scope_maps[sc.map_id.to_u64()].lookup(name) is .Some(idx) { return .Some(sc.vars[idx.to_u64()]) }
-            continue
-        }
-        let vars: view Vec<VarInfo> = sc.vars
+        let vars: view Vec<VarInfo> = c.fns[f].scopes[s].vars
         let i: u64 = vars.len()
         while i > 0 {
             i -= 1
@@ -331,12 +362,23 @@ priv fn Compiler.implicit(mut c: Compiler, f: u64, name: u32) {
 priv fn Compiler.implicit_slot(mut c: Compiler, f: u64, name: u32) -> u32 {
     c.fns[f].captured.push(false)
     let slot: u32 = (c.fns[f].captured.len() - 1).to_u32()
-    c.push_var(f, 0, VarInfo { name, slot, kind: .Var, ready: true })
+    c.fns[f].scopes[0].vars.push(VarInfo { name, slot, kind: .Var, ready: true })
     slot
 }
 
 priv fn Compiler.resolve(mut c: Compiler, name: u32) -> Ref {
     let f: u64 = c.fns.len() - 1
+    if fast_name(c, name) {
+        let e: u32 = c.bind_head[name.to_u64()]
+        if e == NONE { return Ref { place: 0, index: 0, kind: .Var, ready: true } }
+        let b: BindEntry = c.bind_entries[e.to_u64()]
+        if b.fn_idx == f.to_u32() {
+            let v: VarInfo = c.fns[f].scopes[b.scope_idx.to_u64()].vars[b.var_idx.to_u64()]
+            return Ref { place: 1, index: v.slot, kind: v.kind, ready: v.ready }
+        }
+        if c.capture(f, name) is .Some(up) { return Ref { place: 2, index: up.0, kind: up.1, ready: false } }
+        return Ref { place: 0, index: 0, kind: .Var, ready: true }
+    }
     c.implicit(f, name)
     if c.find_local(f, name) is .Some(v) { return Ref { place: 1, index: v.slot, kind: v.kind, ready: v.ready } }
     if c.capture(f, name) is .Some(up) { return Ref { place: 2, index: up.0, kind: up.1, ready: false } }
@@ -724,11 +766,22 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
 }
 
 priv fn Compiler.find_scope(c: Compiler, s: u64, name: u32) -> bool {
-    let sc: view Scope = c.fns[c.top()].scopes[s]
-    if sc.map_id != NONE {
-        let .Some(idx) = c.scope_maps[sc.map_id.to_u64()].lookup(name) else { return false }
-        if sc.vars[idx.to_u64()].kind != VarKind.SelfName { return true }
+    let f: u64 = c.fns.len() - 1
+    if fast_name(c, name) {
+        let fu: u32 = f.to_u32()
+        let su: u32 = s.to_u32()
+        let e: u32 = c.bind_head[name.to_u64()]
+        while e != NONE {
+            let b: BindEntry = c.bind_entries[e.to_u64()]
+            if b.fn_idx < fu { return false }
+            if b.fn_idx == fu && b.scope_idx == su {
+                if c.fns[f].scopes[s].vars[b.var_idx.to_u64()].kind != VarKind.SelfName { return true }
+            }
+            e = b.prev
+        }
+        return false
     }
+    let sc: view Scope = c.fns[f].scopes[s]
     // A function expression's own name does not stop a parameter or variable from shadowing it.
     for v in sc.vars { if v.name == name && v.kind != VarKind.SelfName { return true } }
     false
@@ -741,7 +794,7 @@ priv fn Compiler.items(c: Compiler, x: Node) -> Vec<u32> {
 priv fn Compiler.open_function(mut c: Compiler, kind: FuncKind, is_async: bool, is_gen: bool, strict: bool) {
     c.fns.push(Fn {
         ops: Vec.with_capacity(32), lits: [], name_at: Vec.with_capacity(8), closures: [], lines: [],
-        scopes: [Scope { vars: [], map_id: NONE, is_switch: false, with_name: 0 }], exits: [],
+        scopes: [Scope { vars: [], is_switch: false, with_name: 0 }], exits: [],
         captured: Vec.with_capacity(8), has_captured: false, ups: [], up_info: [], kind, is_async, is_gen, strict, result: NONE,
         args_slot: NONE, target_slot: NONE, callee_slot: NONE,
     })
@@ -762,6 +815,14 @@ priv fn Compiler.open_function(mut c: Compiler, kind: FuncKind, is_async: bool, 
 
 /// Finalizes the innermost function: patches captured slots and implicit bindings.
 priv fn Compiler.close_function(mut c: Compiler, name: u32, length: u32, start: u32, end: u32) -> u32 {
+    let fu: u32 = (c.fns.len() - 1).to_u32()
+    while c.bind_entries.len() > 0 {
+        let top: u64 = c.bind_entries.len() - 1
+        let e: BindEntry = c.bind_entries[top]
+        if e.fn_idx != fu { break }
+        c.bind_head[e.name.to_u64()] = e.prev
+        c.bind_entries.truncate(top)
+    }
     let f: Fn = c.fns.pop() catch { _ => return 0 }
     // Implicit bindings fill the first run of NOPs, which only non-arrow functions have.
     if f.args_slot != NONE || f.target_slot != NONE || f.callee_slot != NONE {
@@ -1569,6 +1630,7 @@ priv fn Compiler.binary_op(mut c: Compiler, op: u8) {
         OP_SUB => c.emit(O_SUB, 0),
         OP_LT => c.emit(O_LT, 0),
         OP_SEQ => c.emit(O_SEQ, 0),
+        OP_SNE => c.emit(O_SEQ, 1),
         _ => c.emit(O_BIN, op.to_u32()),
     }
 }
