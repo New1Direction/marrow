@@ -1,4 +1,7 @@
-/// `marrow mcp`: a Model Context Protocol server over stdin and stdout.
+/// `marrow mcp`: a concurrent, multiplexed Model Context Protocol server over stdin and stdout.
+/// Reads incoming JSON-RPC requests without head-of-line blocking, dispatches them in flight by
+/// request id over a single persistent nonblocking connection to `marrowd`, and streams responses
+/// as they finish.
 namespace marrow.cli
 
 /// Tool name, daemon method, description, input schema.
@@ -16,93 +19,312 @@ priv fn tools() -> Vec<Tool> {
     [
         Tool { name: "profile_create", method: "profile.create", about: "Create isolated browser profiles. Each has its own cookies, storage and optional proxy.", schema: r##"{"type":"object","properties":{"count":{"type":"integer","minimum":1,"maximum":100000},"proxies":{"type":"array","items":{"type":"string"},"description":"Proxy URIs, assigned round-robin"}}}"## },
         Tool { name: "profile_get", method: "profile.get", about: "Show a profile's settings and how much state it holds, never cookie values.", schema: one.clone() },
-        Tool { name: "open", method: "open", about: "Open a URL in a profile. Returns a snapshot whose @eN refs are used with act.", schema: "{\"type\":\"object\",\"properties\":{$PROFILE,${r##""url":{"type":"string"},"tier":{"type":"string","enum":["auto","1","2","3"],"description":"1 fetches without running scripts; 2 runs the page"}},"required":["profile","url"]}"##}" },
+        Tool { name: "open", method: "open", about: "Open a URL in a profile. Returns a snapshot whose @eN refs are used with act.", schema: "{\"type\":\"object\",\"properties\":{$PROFILE,${r##""url":{"type":"string"},"tier":{"type":"string","enum":["auto","1","2","3"],"description":"1 fetches without running scripts; 2 runs the page"},"snapshot":{"type":"boolean","description":"Include a page snapshot (default true)"}},"required":["profile","url"]}"##}" },
         Tool { name: "snapshot", method: "snapshot", about: "Return the current page as a compact accessibility tree.", schema: one.clone() },
-        Tool { name: "act", method: "act", about: "Click, type into, select in, or submit an element by its @eN ref, or evaluate JavaScript. Returns a new snapshot.", schema: "{\"type\":\"object\",\"properties\":{$PROFILE,${r##""action":{"type":"string","enum":["click","type","select","submit","eval"]},"ref":{"type":"string","description":"An @eN ref, a CSS selector, or for eval the expression"},"value":{"type":"string"}},"required":["profile","action","ref"]}"##}" },
+        Tool { name: "act", method: "act", about: "Click, type into, select in, or submit an element by its @eN ref, or evaluate JavaScript. Returns a new snapshot unless snapshot is false.", schema: "{\"type\":\"object\",\"properties\":{$PROFILE,${r##""action":{"type":"string","enum":["click","type","select","submit","eval"]},"ref":{"type":"string","description":"An @eN ref, a CSS selector, or for eval the expression"},"value":{"type":"string"},"snapshot":{"type":"boolean","description":"Include a fresh snapshot (default true); pass false for compact {ok,url,changed,events}"}},"required":["profile","action","ref"]}"##}" },
         Tool { name: "fetch", method: "fetch", about: "Send one HTTP request with a profile's cookies and proxy, without loading a page.", schema: "{\"type\":\"object\",\"properties\":{$PROFILE,${r##""method":{"type":"string"},"url":{"type":"string"},"headers":{"type":"object","additionalProperties":{"type":"string"}},"body":{"type":"string"},"json":{}},"required":["profile","url"]}"##}" },
         Tool { name: "stats", method: "stats", about: "Memory, live workers, profile count and swap latency.", schema: r##"{"type":"object","properties":{}}"## },
     ]
 }
 
-priv fn answer(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
-
-/// Serves until stdin closes. The daemon connection is made on first use, and remade if it drops.
-pub fn mcp(socket: str) needs { std.sys.Stdio, marrow.net.Sys } {
-    let rpc: Option<Rpc> = .None
-    let inp: Vec<u8> = []
-    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
-    loop {
-        if inp.find_index({ b => b == 10 }) is .Some(end) {
-            let line: str = std.text.from_utf8_lossy(inp.slice(0, end))
-            inp.drop_front(end + 1)
-            if line.trim().is_empty() { continue }
-            let reply: Option<str> = serve(line, socket, mut rpc)
-            if reply is .Some(text) { std.sys.Stdio.write_out("$text\n") catch { _ => break } }
-            continue
-        }
-        chunk.clear()
-        let n: u64 = std.sys.Stdio.read_in(mut chunk) catch { _ => break }
-        if n == 0 { break }
-        for b in chunk.view_of() { inp.push(b) }
-    }
-    if rpc is .Some(r) {
-        let last: Rpc = r
-        last.close()
+/// Zero-allocation lookup from MCP tool name to daemon RPC method.
+priv fn tool_method(name: str) -> Option<str> {
+    match name {
+        "profile_create" => .Some("profile.create"),
+        "profile_get" => .Some("profile.get"),
+        "open" => .Some("open"),
+        "snapshot" => .Some("snapshot"),
+        "act" => .Some("act"),
+        "fetch" => .Some("fetch"),
+        "stats" => .Some("stats"),
+        _ => .None,
     }
 }
 
-priv fn serve(line: str, socket: str, mut rpc: Option<Rpc>) -> Option<str> needs { marrow.net.Sys } {
-    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 128) catch { _ => return .Some(marrow.daemon.error_text("null", marrow.daemon.Failure { code: -32700, message: "invalid JSON" }, false)) }
+priv fn push_answer(mut out: Vec<u8>, id: str, result: str) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"result\":")
+    out.push_str(result)
+    out.push_str("}\n")
+}
+
+priv fn push_tool_reply(mut out: Vec<u8>, id: str, res: Result<str, Fault>) {
+    let text: str = ""
+    let bad: bool = false
+    match res {
+        .Ok(t) => marrow.dom.json_str(mut text, t),
+        .Err(e) => {
+            bad = true
+            marrow.dom.json_str(mut text, e.message)
+        },
+    }
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if bad { "true" } else { "false" })
+    out.push_str("}}\n")
+}
+
+priv struct McpState {
+    socket: str
+    fd: i32
+    stdin_open: bool
+    stdin_buf: Vec<u8>
+    stdin_at: u64
+    sock_inp: Vec<u8>
+    sock_inp_at: u64
+    sock_out: Vec<u8>
+    sock_out_at: u64
+    stdout_buf: Vec<u8>
+    stdout_at: u64
+    /// Daemon request id -> original MCP client JSON id.
+    inflight: Map<u64, str>
+    /// Local replies deferred behind currently in-flight daemon requests so pipelined scripts see
+    /// deterministic ordering with respect to preceding calls.
+    deferred: Vec<str>
+    next_did: u64
+    read_buf: Vec<u8>
+}
+
+priv fn McpState.connect(mut s: McpState) -> Result<(), Fault> needs { marrow.net.Sys } {
+    if s.fd >= 0 { return .Ok(()) }
+    let fd: i32 = marrow.net.Sys.dial_unix(std.bytes.of_str(s.socket))
+    if fd < 0 {
+        return .Err(Fault { code: -1, message: "cannot reach marrowd at ${s.socket}; start it with: MARROW_MASTER_KEY=... marrowd" })
+    }
+    let _ = marrow.net.Sys.set_nonblock(fd)
+    s.fd = fd
+    s.sock_inp.clear()
+    s.sock_inp_at = 0
+    s.sock_out.clear()
+    s.sock_out_at = 0
+    .Ok(())
+}
+
+priv fn McpState.drop_conn(mut s: McpState, why: str) needs { marrow.net.Sys } {
+    if s.fd >= 0 { marrow.net.Sys.close(s.fd) }
+    s.fd = -1
+    s.sock_inp.clear()
+    s.sock_inp_at = 0
+    s.sock_out.clear()
+    s.sock_out_at = 0
+    let keys: Vec<u64> = s.inflight.keys_view().to_vec()
+    keys.sort()
+    for k in keys {
+        if s.inflight.remove(k) is .Some(cid) {
+            push_tool_reply(mut s.stdout_buf, cid, .Err(Fault { code: -1, message: why.clone() }))
+        }
+    }
+    s.flush_deferred()
+}
+
+priv fn McpState.flush_deferred(mut s: McpState) {
+    if !s.inflight.is_empty() || s.deferred.is_empty() { return }
+    for line in std.mem.take(mut s.deferred) {
+        s.stdout_buf.push_str(line)
+        s.stdout_buf.push('\n')
+    }
+}
+
+priv fn McpState.emit_local(mut s: McpState, line: str) {
+    if s.inflight.is_empty() {
+        s.stdout_buf.push_str(line)
+        s.stdout_buf.push('\n')
+    } else {
+        s.deferred.push(line.clone())
+    }
+}
+
+priv fn McpState.handle_line(mut s: McpState, line: str) needs { marrow.net.Sys } {
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 128) catch { _ => {
+        s.emit_local(marrow.daemon.error_text("null", marrow.daemon.Failure { code: -32700, message: "invalid JSON" }, false))
+        return
+    } }
     // Notifications have no id and get no reply.
-    let id: str = if v.get_view("id") is .Some(i) { i.encode() } else { return .None }
+    let id: str = if v.get_view("id") is .Some(i) { i.encode() } else { return }
     let method: str = marrow.daemon.text_param(v, "method")
-    let params: std.json.Value = marrow.daemon.child(v, "params")
     match method {
         "initialize" => {
-            let asked: str = marrow.daemon.text_param(params, "protocolVersion")
+            let asked: str = if v.get_view("params") is .Some(p) { marrow.daemon.text_param(p, "protocolVersion") } else { "" }
             let version: str = if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" { asked } else { "2025-06-18" }
-            .Some(answer(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow\",\"version\":\"0.1.0\"}}"))
+            s.emit_local("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"marrow\",\"version\":\"0.1.0\"}}}")
         },
-        "ping" => .Some(answer(id, "{}")),
+        "ping" => s.emit_local("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"),
         "tools/list" => {
             let rows: Vec<str> = tools().map { t => "{\"name\":\"${t.name}\",\"description\":\"${t.about}\",\"inputSchema\":${t.schema}}" }
-            .Some(answer(id, "{\"tools\":[${std.text.join(rows, ",")}]}"))
+            s.emit_local("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[${std.text.join(rows, ",")}]}}")
         },
         "tools/call" => {
-            let name: str = marrow.daemon.text_param(params, "name")
-            let list: Vec<Tool> = tools()
-            let .Some(i) = list.find_index({ t => t.name == name }) else { return .Some(marrow.daemon.error_text(id, marrow.daemon.Failure { code: -32602, message: "unknown tool: $name" }, false)) }
-            let args: std.json.Value = marrow.daemon.child(params, "arguments")
-            let sent: str = if args is .Object { .. } { args.encode() } else { "{}" }
-            let r: Result<str, Fault> = try forward(socket, mut rpc, list[i].method, sent)
-            // A tool that fails reports it as content, so the model can react to it.
-            let text: str = ""
-            let bad: bool = false
-            match r {
-                .Ok(t) => marrow.dom.json_str(mut text, t),
-                .Err(e) => {
-                    bad = true
-                    marrow.dom.json_str(mut text, e.message)
-                },
+            let name: str = if v.get_view("params") is .Some(p) { marrow.daemon.text_param(p, "name") } else { "" }
+            let .Some(daemon_method) = tool_method(name) else {
+                s.emit_local(marrow.daemon.error_text(id, marrow.daemon.Failure { code: -32602, message: "unknown tool: $name" }, false))
+                return
             }
-            .Some(answer(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":$bad}"))
+            let sent: str = "{}"
+            if v.get_view("params") is .Some(p) {
+                if p.get_view("arguments") is .Some(args) {
+                    if args is .Object { .. } { sent = args.encode() }
+                }
+            }
+            match s.connect() {
+                .Err(e) => {
+                    let tmp: Vec<u8> = []
+                    push_tool_reply(mut tmp, id, .Err(e))
+                    if tmp.len() > 0 && tmp[tmp.len() - 1] == 10 { tmp.truncate(tmp.len() - 1) }
+                    s.emit_local(std.text.from_utf8_lossy(tmp))
+                    return
+                },
+                .Ok(()) => {},
+            }
+            let did: u64 = s.next_did
+            s.next_did += 1
+            s.inflight.insert(did, id)
+            s.sock_out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            s.sock_out.push_u64(did)
+            s.sock_out.push_str(",\"method\":\"")
+            s.sock_out.push_str(daemon_method)
+            s.sock_out.push_str("\",\"params\":")
+            s.sock_out.push_str(sent)
+            s.sock_out.push_str("}\n")
         },
-        _ => .Some(marrow.daemon.error_text(id, marrow.daemon.Failure { code: -32601, message: "unknown method: $method" }, false)),
+        _ => s.emit_local(marrow.daemon.error_text(id, marrow.daemon.Failure { code: -32601, message: "unknown method: $method" }, false)),
     }
 }
 
-priv fn forward(socket: str, mut rpc: Option<Rpc>, method: str, params: str) -> str needs { marrow.net.Sys } fails { Fault } {
-    let r: Rpc = if std.mem.replace(mut rpc, .None) is .Some(have) { have } else { Rpc.connect(socket)? }
-    let out: Result<str, Fault> = try r.call(method, params)
-    match out {
-        .Ok(t) => {
-            rpc = .Some(r)
-            t
-        },
-        .Err(e) => {
-            // -1 marks a broken connection, which the next call replaces.
-            if e.code == -1 { r.close() } else { rpc = .Some(r) }
-            fail e
-        },
+priv fn McpState.drain_stdin_lines(mut s: McpState) needs { marrow.net.Sys } {
+    loop {
+        let .Some(end) = find_nl(s.stdin_buf, s.stdin_at) else { break }
+        let line: str = std.text.from_utf8_lossy(s.stdin_buf.view_of()[s.stdin_at..end])
+        s.stdin_at = end + 1
+        if !line.trim().is_empty() { s.handle_line(line) }
     }
+    if s.stdin_at == s.stdin_buf.len() {
+        s.stdin_buf.clear()
+        s.stdin_at = 0
+    } else if s.stdin_at >= 4096 {
+        s.stdin_buf.drop_front(s.stdin_at)
+        s.stdin_at = 0
+    }
+}
+
+priv fn McpState.flush_sock(mut s: McpState) needs { marrow.net.Sys } {
+    while s.fd >= 0 && s.sock_out_at < s.sock_out.len() {
+        let n: i64 = marrow.net.Sys.send(s.fd, s.sock_out.view_of()[s.sock_out_at..s.sock_out.len()])
+        if n > 0 {
+            s.sock_out_at += n.to_u64()
+            continue
+        }
+        if n == -11 || n == -4 { return }
+        s.drop_conn("lost the connection to marrowd")
+        return
+    }
+    if s.sock_out_at == s.sock_out.len() && s.sock_out.len() > 0 {
+        s.sock_out.clear()
+        s.sock_out_at = 0
+    }
+}
+
+priv fn McpState.read_sock(mut s: McpState) needs { marrow.net.Sys } {
+    if s.fd < 0 { return }
+    for _i in 0..16u32 {
+        let n: i64 = marrow.net.Sys.recv(s.fd, mut s.read_buf)
+        if n > 0 {
+            s.sock_inp.push_bytes(s.read_buf.view_of()[0..n.to_u64()])
+            continue
+        }
+        if n == -11 || n == -4 { break }
+        s.drop_conn("marrowd closed the connection")
+        return
+    }
+    loop {
+        let .Some(end) = find_nl(s.sock_inp, s.sock_inp_at) else { break }
+        let line: str = std.text.from_utf8_lossy(s.sock_inp.view_of()[s.sock_inp_at..end])
+        s.sock_inp_at = end + 1
+        let (rid, res) = parse_daemon_reply(line)
+        if rid is .Some(did) {
+            if s.inflight.remove(did) is .Some(cid) {
+                push_tool_reply(mut s.stdout_buf, cid, res)
+            }
+        }
+    }
+    if s.sock_inp_at == s.sock_inp.len() {
+        s.sock_inp.clear()
+        s.sock_inp_at = 0
+    } else if s.sock_inp_at >= 4096 {
+        s.sock_inp.drop_front(s.sock_inp_at)
+        s.sock_inp_at = 0
+    }
+    s.flush_deferred()
+}
+
+priv fn McpState.flush_stdout(mut s: McpState) -> bool needs { marrow.net.Sys } {
+    while s.stdout_at < s.stdout_buf.len() {
+        let n: i64 = marrow.net.Sys.fd_write(1, s.stdout_buf.view_of()[s.stdout_at..s.stdout_buf.len()])
+        if n > 0 {
+            s.stdout_at += n.to_u64()
+            continue
+        }
+        if n == -4 { continue }
+        if n == -11 { return true }
+        return false
+    }
+    if s.stdout_buf.len() > 0 {
+        s.stdout_buf.clear()
+        s.stdout_at = 0
+    }
+    true
+}
+
+/// Serves until stdin closes and all in-flight replies have been written to stdout.
+pub fn mcp(socket: str) needs { std.sys.Stdio, marrow.net.Sys } {
+    let s: McpState = McpState {
+        socket: socket.clone(), fd: -1, stdin_open: true,
+        stdin_buf: Vec.with_capacity(4096), stdin_at: 0,
+        sock_inp: Vec.with_capacity(16384), sock_inp_at: 0,
+        sock_out: Vec.with_capacity(4096), sock_out_at: 0,
+        stdout_buf: Vec.with_capacity(16384), stdout_at: 0,
+        inflight: Map.new(), deferred: [], next_did: 1,
+        read_buf: Vec.filled(16384, 0),
+    }
+    let fds: Vec<i32> = Vec.with_capacity(2)
+    let events: Vec<u8> = Vec.with_capacity(2)
+    loop {
+        s.drain_stdin_lines()
+        s.flush_sock()
+        if s.fd >= 0 { s.read_sock() }
+        if !s.flush_stdout() { break }
+        if !s.stdin_open && s.inflight.is_empty() && s.stdout_at == s.stdout_buf.len() { break }
+
+        fds.clear()
+        events.clear()
+        let stdin_idx: i32 = -1
+        let sock_idx: i32 = -1
+        if s.stdin_open {
+            stdin_idx = fds.len().to_i32()
+            fds.push(0)
+            events.push(1)
+        }
+        if s.fd >= 0 {
+            sock_idx = fds.len().to_i32()
+            fds.push(s.fd)
+            events.push(1 | (if s.sock_out_at < s.sock_out.len() { 2 } else { 0 }))
+        }
+        if fds.is_empty() { break }
+        let _ = marrow.net.Sys.poll(fds, mut events, -1)
+        if stdin_idx >= 0 && events[stdin_idx.to_u64()] != 0 {
+            let n: i64 = marrow.net.Sys.fd_read(0, mut s.read_buf)
+            if n > 0 { s.stdin_buf.push_bytes(s.read_buf.view_of()[0..n.to_u64()]) }
+            else if n == 0 { s.stdin_open = false }
+            else if n != -11 && n != -4 { s.stdin_open = false }
+        }
+        if sock_idx >= 0 && events[sock_idx.to_u64()] != 0 {
+            let ev: u8 = events[sock_idx.to_u64()]
+            if ev & 2 != 0 { s.flush_sock() }
+            if ev & 1 != 0 { s.read_sock() }
+        }
+    }
+    if s.fd >= 0 { marrow.net.Sys.close(s.fd) }
 }

@@ -52,6 +52,9 @@ int32_t  mw_accept(int32_t fd);
 int32_t  mw_sock_error(int32_t fd);
 int64_t  mw_send(int32_t fd, const uint8_t *p, size_t n);
 int64_t  mw_recv(int32_t fd, uint8_t *p, size_t n);
+int32_t  mw_set_nonblock(int32_t fd);
+int64_t  mw_fd_read(int32_t fd, uint8_t *p, size_t n);
+int64_t  mw_fd_write(int32_t fd, const uint8_t *p, size_t n);
 void     mw_close(int32_t fd);
 /* poll(2) over parallel arrays; events: 1 = read, 2 = write. Writes back what is ready. */
 int32_t  mw_poll(const int32_t *fds, size_t n, uint8_t *events, size_t en, int32_t timeout_ms);

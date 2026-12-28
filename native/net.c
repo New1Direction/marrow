@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <malloc.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -145,7 +146,10 @@ int32_t mw_port(int32_t fd) {
 
 int32_t mw_accept(int32_t fd) {
     int c = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-    return c < 0 ? -errno : c;
+    if (c < 0) return -errno;
+    int on = 1;
+    (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    return c;
 }
 
 int32_t mw_sock_error(int32_t fd) {
@@ -161,6 +165,22 @@ int64_t mw_send(int32_t fd, const uint8_t *p, size_t n) {
 
 int64_t mw_recv(int32_t fd, uint8_t *p, size_t n) {
     ssize_t r = recv(fd, p, n, 0);
+    return r < 0 ? -(int64_t)errno : r;
+}
+
+int32_t mw_set_nonblock(int32_t fd) {
+    int f = fcntl(fd, F_GETFL, 0);
+    if (f < 0) return -errno;
+    return fcntl(fd, F_SETFL, f | O_NONBLOCK) == 0 ? 0 : -errno;
+}
+
+int64_t mw_fd_read(int32_t fd, uint8_t *p, size_t n) {
+    ssize_t r = read(fd, p, n);
+    return r < 0 ? -(int64_t)errno : r;
+}
+
+int64_t mw_fd_write(int32_t fd, const uint8_t *p, size_t n) {
+    ssize_t r = write(fd, p, n);
     return r < 0 ? -(int64_t)errno : r;
 }
 
