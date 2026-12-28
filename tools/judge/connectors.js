@@ -10,6 +10,7 @@
 // usage: node tools/judge/connectors.js WORKDIR
 const { spawn, spawnSync } = require('child_process');
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -20,7 +21,15 @@ const sock = path.join(dir, 'm.sock');
 const vault = path.join(dir, 'v.db');
 const log = path.join(dir, 'marrowd.log');
 const KEY = 'connectors-gate-master-key-12345';
-const cdpPort = 26000 + Math.floor(Math.random() * 14000);
+let cdpPort = 0;
+const pickFreePort = () => new Promise((resolve, reject) => {
+  const probe = net.createServer();
+  probe.once('error', reject);
+  probe.listen(0, '127.0.0.1', () => {
+    const port = probe.address().port;
+    probe.close(() => resolve(port));
+  });
+});
 
 const nodeModPath = process.env.MARROW_CONNECTORS_NODE_PATH || '/tmp/pw-test/node_modules';
 const { chromium } = require(path.join(nodeModPath, 'playwright-core'));
@@ -215,6 +224,7 @@ const stopDaemon = async () => {
 };
 
 (async () => {
+  cdpPort = await pickFreePort();
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const site = `http://127.0.0.1:${server.address().port}`;
   await startDaemon();
@@ -255,12 +265,15 @@ const stopDaemon = async () => {
   const snapTool = tlRes.result.tools.find(t => t.name === 'snapshot');
   const actTool = tlRes.result.tools.find(t => t.name === 'act');
   const authMintTool = tlRes.result.tools.find(t => t.name === 'auth_mint');
-  check('mcp tools/list 21 tools with annotations', [
+  const leaseAcqTool = tlRes.result.tools.find(t => t.name === 'lease_acquire');
+  const leaseListTool = tlRes.result.tools.find(t => t.name === 'lease_list');
+  check('mcp tools/list 25 tools with annotations', [
     tlRes.result.tools.length,
     Boolean(snapTool && snapTool.annotations.readOnlyHint === true && snapTool.annotations.idempotentHint === true),
     Boolean(actTool && actTool.annotations.readOnlyHint === false && actTool.annotations.openWorldHint === true),
     Boolean(authMintTool && authMintTool.annotations.readOnlyHint === false && authMintTool.annotations.idempotentHint === false && authMintTool.annotations.openWorldHint === true),
-  ], [21, true, true, true]);
+    Boolean(leaseAcqTool && leaseAcqTool.annotations.readOnlyHint === false && leaseListTool && leaseListTool.annotations.readOnlyHint === true),
+  ], [25, true, true, true, true]);
 
   mcp.send({ jsonrpc: '2.0', id: 3, method: 'resources/list' });
   mcp.send({ jsonrpc: '2.0', id: 4, method: 'resources/templates/list' });
@@ -370,7 +383,7 @@ const stopDaemon = async () => {
     rcManifest && rcManifest.discovery.cdp_file,
     rcManifest && rcManifest.discovery.cdp_available,
     rcManifestRes.out.includes(cdpToken),
-  ], [0, 'marrow.recodeing.connector/v1', 21, sock, sock + '.cdp', true, false]);
+  ], [0, 'marrow.recodeing.connector/v1', 25, sock, sock + '.cdp', true, false]);
 
   // Verify exact safety annotations parity between binary --manifest and connectors/recodeing/manifest.json!
   const safetyMatch = rcManifest.tools.length === staticManifest.tools.length && rcManifest.tools.every((t, idx) => {

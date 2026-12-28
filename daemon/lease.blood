@@ -1,0 +1,480 @@
+/// Profile pools, atomic exclusive leases, monotonic TTL expiry, and fencing-token enforcement.
+/// Enables safe multi-agent swarm coordination over shared vaults with zero hot-path overhead
+/// when leases are unused (`Hub.lease_active == 0`).
+namespace marrow.daemon
+
+pub const LEASE_ERR_CODE: i64 = -32018
+pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000
+pub const MIN_LEASE_TTL_MS: u64 = 1_000
+pub const MAX_LEASE_TTL_MS: u64 = 3_600_000
+
+/// One active exclusive lease on a vaulted profile.
+/// `token` is a 128-bit cryptographic random fencing token and is NEVER included in
+/// `lease.list` or `-32018` contention errors.
+pub struct LeaseEntry {
+    pub profile: u64
+    pub pool: str
+    pub owner: str
+    pub token: str
+    pub ttl_ms: u64
+    pub acquired_mono_ms: i64
+    pub expires_mono_ms: i64
+}
+
+/// Public, token-free view of an active lease (safe to return in `lease.list`).
+pub struct LeasePublic {
+    pub profile: u64
+    pub pool: str
+    pub owner: str
+    pub ttl_ms: u64
+    pub expires_in_ms: i64
+}
+
+/// Daemon-wide atomic lease and pool registry.
+/// Completely idle (zero heap overhead beyond empty maps) when leases are not used.
+pub struct LeaseStore {
+    /// Active leases keyed by vaulted profile id.
+    pub active: Map<u64, LeaseEntry>
+    /// Pool assignment per vaulted profile id (sticky once placed into a pool).
+    pub profile_pool: Map<u64, str>
+    /// Ordered member profile ids per named pool.
+    pub pool_members: Map<str, Vec<u64>>
+    /// Round-robin cursor per pool for fair selection of released profiles.
+    pub pool_cursor: Map<str, u64>
+}
+
+pub fn LeaseStore.new() -> LeaseStore {
+    LeaseStore {
+        active: Map.new(),
+        profile_pool: Map.new(),
+        pool_members: Map.new(),
+        pool_cursor: Map.new(),
+    }
+}
+
+/// Constant-time comparison for 128-bit fencing tokens.
+pub fn same_lease_token(a: str, b: str) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}
+
+/// Generates a 128-bit cryptographic random lowercase hex fencing token.
+pub fn mint_lease_token() -> str needs { marrow.vault.Sys } {
+    let raw: Vec<u8> = Vec.filled(16, 0)
+    let _ = marrow.vault.Sys.random(mut raw)
+    let hex: Vec<u8> = Vec.with_capacity(32)
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+/// Validates a pool name (`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`). Defaults to `"default"`.
+pub fn parse_pool_name(params: std.json.Value) -> str fails { Failure } {
+    let raw: str = text_param(params, "pool").trim().clone()
+    if raw.is_empty() { return "default" }
+    if raw.len() > 64 { fail Failure { code: -32602, message: "pool name must be at most 64 bytes" } }
+    let b: [u8] = raw
+    let c0: u8 = b[0]
+    let ok0: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+    if !ok0 { fail Failure { code: -32602, message: "invalid pool name: $raw" } }
+    for ch in b {
+        let ok: bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
+        if !ok { fail Failure { code: -32602, message: "invalid pool name: $raw" } }
+    }
+    raw
+}
+
+/// Validates optional `owner` string (<= 128 printable ASCII/UTF-8 bytes, defaults to `"anonymous"`).
+pub fn parse_lease_owner(params: std.json.Value) -> str fails { Failure } {
+    let raw: str = text_param(params, "owner").trim().clone()
+    if raw.is_empty() { return "anonymous" }
+    if raw.len() > 128 { fail Failure { code: -32602, message: "owner must be at most 128 bytes" } }
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 0x20 || b == 0x7F {
+            fail Failure { code: -32602, message: "owner must contain only printable characters" }
+        }
+    }
+    raw
+}
+
+/// Validates optional `ttl_ms` within `[1000, 3600000]`.
+pub fn parse_lease_ttl(params: std.json.Value, default_ttl: u64) -> u64 fails { Failure } {
+    let .Some(v) = params.get_view("ttl_ms") else { return default_ttl }
+    if v is .Null { return default_ttl }
+    let .Some(ms) = v.as_u64() else {
+        fail Failure { code: -32602, message: "ttl_ms must be an integer between $MIN_LEASE_TTL_MS and $MAX_LEASE_TTL_MS" }
+    }
+    if ms < MIN_LEASE_TTL_MS || ms > MAX_LEASE_TTL_MS {
+        fail Failure { code: -32602, message: "ttl_ms must be between $MIN_LEASE_TTL_MS and $MAX_LEASE_TTL_MS" }
+    }
+    ms
+}
+
+/// Extracts `token` or `lease_token` for `lease.renew` / `lease.release`.
+pub fn extract_lease_token_arg(params: std.json.Value) -> str {
+    let t: str = text_param(params, "token")
+    if !t.is_empty() { return t }
+    text_param(params, "lease_token")
+}
+
+/// Builds a structured `-32018` (`profile_leased`) failure. NEVER exposes `lease_token`.
+pub fn profile_leased_failure(profile: u64, pool: str, owner: str, expires_in_ms: i64, pool_exhausted: bool) -> Failure {
+    let rem: i64 = std.num.max(expires_in_ms, 0)
+    let safe_owner: str = sanitize_diag(owner)
+    let msg: str = if pool_exhausted {
+        "profile_leased: pool '$pool' has no unleased profiles available (next expiry in ${rem}ms)"
+    } else {
+        "profile_leased: profile p$profile is leased by '$safe_owner' (${rem}ms remaining)"
+    }
+    let data: str = "{\"reason\":\"profile_leased\""
+    if profile > 0 { data.push(",\"profile\":\"p$profile\"") }
+    data.push(",\"pool\":${quoted(pool)},\"owner\":${quoted(safe_owner)},\"expires_in_ms\":$rem")
+    if pool_exhausted { data.push(",\"pool_exhausted\":true") }
+    data.push(",\"hint\":\"pass matching lease_token, wait for expiry, or acquire with --auto-create\"}")
+    Failure { code: LEASE_ERR_CODE, message: msg, data }
+}
+
+/// Builds a structured `-32018` failure when renewing or releasing an expired/missing lease.
+pub fn lease_not_held_failure(profile: u64) -> Failure {
+    let data: str = "{\"reason\":\"profile_leased\",\"profile\":\"p$profile\",\"expired\":true,\"expires_in_ms\":0,\"hint\":\"lease is missing or expired; acquire a fresh lease\"}"
+    Failure { code: LEASE_ERR_CODE, message: "profile_leased: no active lease for profile p$profile", data }
+}
+
+/// Formats the acquire reply JSON (includes `lease_token` for the acquiring caller ONLY).
+pub fn format_lease_acquired(e: LeaseEntry, now_mono: i64) -> str {
+    let rem: i64 = std.num.max(e.expires_mono_ms - now_mono, 0)
+    "{\"ok\":true,\"profile\":\"p${e.profile}\",\"pool\":${quoted(e.pool)},\"owner\":${quoted(e.owner)},\"lease_token\":${quoted(e.token)},\"ttl_ms\":${e.ttl_ms},\"expires_in_ms\":$rem}"
+}
+
+/// Formats the renew reply JSON (does not re-echo `lease_token`).
+pub fn format_lease_renewed(e: LeaseEntry, now_mono: i64) -> str {
+    let rem: i64 = std.num.max(e.expires_mono_ms - now_mono, 0)
+    "{\"ok\":true,\"profile\":\"p${e.profile}\",\"pool\":${quoted(e.pool)},\"owner\":${quoted(e.owner)},\"ttl_ms\":${e.ttl_ms},\"expires_in_ms\":$rem}"
+}
+
+/// Formats `lease.list` JSON (STRICTLY omits `lease_token`).
+pub fn format_lease_list(rows: Vec<LeasePublic>) -> str {
+    let out: str = "{\"ok\":true,\"leases\":["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let r: view LeasePublic = rows[i]
+        out.push("{\"profile\":\"p${r.profile}\",\"pool\":${quoted(r.pool)},\"owner\":${quoted(r.owner)},\"ttl_ms\":${r.ttl_ms},\"expires_in_ms\":${r.expires_in_ms}}")
+    }
+    out.push("],\"count\":${rows.len()}}")
+    out
+}
+
+/// Drops all expired leases relative to monotonic `now_mono` and returns remaining active count.
+pub fn LeaseStore.prune_expired(mut st: LeaseStore, now_mono: i64) -> u64 {
+    if st.active.is_empty() { return 0 }
+    let expired: Vec<u64> = []
+    for k in st.active.keys_view() {
+        if st.active.get_view(k) is .Some(e) {
+            if now_mono >= e.expires_mono_ms { expired.push(k) }
+        }
+    }
+    for k in expired { let _ = st.active.remove(k) }
+    st.active.len()
+}
+
+/// Records `pid` into `pool` if not already assigned to another pool.
+pub fn LeaseStore.assign_pool(mut st: LeaseStore, pid: u64, pool: str) -> str {
+    if st.profile_pool.lookup(pid) is .Some(existing) {
+        return existing
+    }
+    st.profile_pool.insert(pid, pool.clone())
+    let members: Vec<u64> = if st.pool_members.remove(pool) is .Some(v) { v } else { [] }
+    if !members.contains(pid) { members.push(pid) }
+    st.pool_members.insert(pool.clone(), members)
+    pool.clone()
+}
+
+/// Atomically acquires an exclusive lease on specific vaulted profile `pid`.
+pub fn LeaseStore.acquire_specific(
+    mut st: LeaseStore, pid: u64, req_pool: str, has_req_pool: bool,
+    owner: str, ttl_ms: u64, token: str, now_mono: i64,
+) -> Result<LeaseEntry, Failure> {
+    let _ = st.prune_expired(now_mono)
+    if st.active.get_view(pid) is .Some(cur) {
+        return .Err(profile_leased_failure(pid, cur.pool, cur.owner, cur.expires_mono_ms - now_mono, false))
+    }
+    let eff_pool: str = if has_req_pool {
+        // Explicit pool assignment if unassigned, else preserve existing pool or update if requested.
+        if st.profile_pool.lookup(pid) is .Some(old_p) {
+            if old_p != req_pool {
+                // Move unassigned/idle profile into requested pool cleanly.
+                if st.pool_members.remove(old_p) is .Some(list) {
+                    let kept: Vec<u64> = []
+                    for x in list { if x != pid { kept.push(x) } }
+                    if !kept.is_empty() { st.pool_members.insert(old_p, kept) }
+                }
+                st.profile_pool.insert(pid, req_pool.clone())
+                let members: Vec<u64> = if st.pool_members.remove(req_pool) is .Some(v) { v } else { [] }
+                if !members.contains(pid) { members.push(pid) }
+                st.pool_members.insert(req_pool.clone(), members)
+            }
+            req_pool.clone()
+        } else {
+            st.assign_pool(pid, req_pool)
+        }
+    } else {
+        st.assign_pool(pid, "default")
+    }
+    let entry: LeaseEntry = LeaseEntry {
+        profile: pid,
+        pool: eff_pool,
+        owner: owner.clone(),
+        token: token.clone(),
+        ttl_ms,
+        acquired_mono_ms: now_mono,
+        expires_mono_ms: now_mono + ttl_ms.to_i64(),
+    }
+    let ret: LeaseEntry = LeaseEntry {
+        profile: entry.profile, pool: entry.pool.clone(), owner: entry.owner.clone(),
+        token: entry.token.clone(), ttl_ms: entry.ttl_ms,
+        acquired_mono_ms: entry.acquired_mono_ms, expires_mono_ms: entry.expires_mono_ms,
+    }
+    st.active.insert(pid, entry)
+    .Ok(ret)
+}
+
+/// Picks the next unleased profile already belonging to `pool` (round-robin), if any.
+pub fn LeaseStore.acquire_from_pool_members(
+    mut st: LeaseStore, pool: str, owner: str, ttl_ms: u64, token: str, now_mono: i64,
+) -> Option<LeaseEntry> {
+    let _ = st.prune_expired(now_mono)
+    let .Some(members) = st.pool_members.get_view(pool) else { return .None }
+    let n: u64 = members.len()
+    if n == 0 { return .None }
+    let start: u64 = (st.pool_cursor.lookup(pool) ?? 0) % n
+    let chosen: u64 = 0
+    let chosen_idx: u64 = 0
+    for off in 0..n {
+        let idx: u64 = (start + off) % n
+        let pid: u64 = members[idx]
+        if !st.active.contains(pid) {
+            chosen = pid
+            chosen_idx = idx
+            break
+        }
+    }
+    if chosen == 0 { return .None }
+    st.pool_cursor.insert(pool.clone(), (chosen_idx + 1) % n)
+    let entry: LeaseEntry = LeaseEntry {
+        profile: chosen, pool: pool.clone(), owner: owner.clone(), token: token.clone(),
+        ttl_ms, acquired_mono_ms: now_mono, expires_mono_ms: now_mono + ttl_ms.to_i64(),
+    }
+    let ret: LeaseEntry = LeaseEntry {
+        profile: entry.profile, pool: entry.pool.clone(), owner: entry.owner.clone(),
+        token: entry.token.clone(), ttl_ms: entry.ttl_ms,
+        acquired_mono_ms: entry.acquired_mono_ms, expires_mono_ms: entry.expires_mono_ms,
+    }
+    st.active.insert(chosen, entry)
+    .Some(ret)
+}
+
+/// Claims an unassigned vaulted profile (from SQLite `reader`) into `pool` and acquires its lease.
+pub fn LeaseStore.acquire_unassigned_vaulted(
+    mut st: LeaseStore, reader: marrow.vault.Vault, pool: str, owner: str,
+    ttl_ms: u64, token: str, now_mono: i64,
+) -> Result<Option<LeaseEntry>, Failure> needs { marrow.vault.Sys } {
+    let after: u64 = 0
+    loop {
+        let next_opt: Option<u64> = reader.next_profile_id(after) catch { e => {
+            return .Err(Failure { code: -32001, message: vault_text(e) })
+        } }
+        let .Some(pid) = next_opt else { return .Ok(.None) }
+        after = pid
+        if st.active.contains(pid) { continue }
+        if st.profile_pool.get_view(pid) is .Some(assigned) {
+            if assigned != pool { continue }
+        }
+        let eff_pool: str = st.assign_pool(pid, pool)
+        let entry: LeaseEntry = LeaseEntry {
+            profile: pid, pool: eff_pool, owner: owner.clone(), token: token.clone(),
+            ttl_ms, acquired_mono_ms: now_mono, expires_mono_ms: now_mono + ttl_ms.to_i64(),
+        }
+        let ret: LeaseEntry = LeaseEntry {
+            profile: entry.profile, pool: entry.pool.clone(), owner: entry.owner.clone(),
+            token: entry.token.clone(), ttl_ms: entry.ttl_ms,
+            acquired_mono_ms: entry.acquired_mono_ms, expires_mono_ms: entry.expires_mono_ms,
+        }
+        st.active.insert(pid, entry)
+        return .Ok(.Some(ret))
+    }
+}
+
+/// Builds a `-32018` pool exhaustion error citing the soonest-expiring holder (never leaks token).
+pub fn LeaseStore.pool_exhausted_failure(st: LeaseStore, pool: str, now_mono: i64) -> Failure {
+    let best_pid: u64 = 0
+    let best_owner: str = "none"
+    let best_rem: i64 = 0
+    let found: bool = false
+    for k in st.active.keys_view() {
+        let .Some(e) = st.active.get_view(k) else { continue }
+        if e.pool != pool { continue }
+        let rem: i64 = std.num.max(e.expires_mono_ms - now_mono, 0)
+        if !found || rem < best_rem {
+            found = true
+            best_pid = e.profile
+            best_owner = e.owner.clone()
+            best_rem = rem
+        }
+    }
+    if !found {
+        for k in st.active.keys_view() {
+            let .Some(e) = st.active.get_view(k) else { continue }
+            let rem: i64 = std.num.max(e.expires_mono_ms - now_mono, 0)
+            if !found || rem < best_rem {
+                found = true
+                best_pid = e.profile
+                best_owner = e.owner.clone()
+                best_rem = rem
+            }
+        }
+    }
+    profile_leased_failure(best_pid, pool, best_owner, best_rem, true)
+}
+
+/// Renews an active lease if and only if `token` matches in constant time.
+pub fn LeaseStore.renew(
+    mut st: LeaseStore, pid: u64, token: str, new_ttl_opt: Option<u64>, now_mono: i64,
+) -> Result<LeaseEntry, Failure> {
+    let _ = st.prune_expired(now_mono)
+    let .Some(cur) = st.active.remove(pid) else {
+        return .Err(lease_not_held_failure(pid))
+    }
+    let e: LeaseEntry = cur
+    if !same_lease_token(token, e.token) {
+        let err: Failure = profile_leased_failure(pid, e.pool, e.owner, e.expires_mono_ms - now_mono, false)
+        st.active.insert(pid, e)
+        return .Err(err)
+    }
+    let ttl: u64 = new_ttl_opt ?? e.ttl_ms
+    e.ttl_ms = ttl
+    e.expires_mono_ms = now_mono + ttl.to_i64()
+    let ret: LeaseEntry = LeaseEntry {
+        profile: e.profile, pool: e.pool.clone(), owner: e.owner.clone(),
+        token: e.token.clone(), ttl_ms: e.ttl_ms,
+        acquired_mono_ms: e.acquired_mono_ms, expires_mono_ms: e.expires_mono_ms,
+    }
+    st.active.insert(pid, e)
+    .Ok(ret)
+}
+
+/// Releases an active lease if and only if `token` matches in constant time.
+/// Returns the pool name of the released lease.
+pub fn LeaseStore.release(mut st: LeaseStore, pid: u64, token: str, now_mono: i64) -> Result<str, Failure> {
+    let _ = st.prune_expired(now_mono)
+    let .Some(cur) = st.active.remove(pid) else {
+        return .Err(lease_not_held_failure(pid))
+    }
+    let e: LeaseEntry = cur
+    if !same_lease_token(token, e.token) {
+        let err: Failure = profile_leased_failure(pid, e.pool, e.owner, e.expires_mono_ms - now_mono, false)
+        st.active.insert(pid, e)
+        return .Err(err)
+    }
+    .Ok(e.pool)
+}
+
+/// Lists all active (non-expired) leases, optionally filtered by `pool`, sorted by profile id.
+/// NEVER exposes `lease_token`.
+pub fn LeaseStore.list(mut st: LeaseStore, pool_filter: str, now_mono: i64) -> Vec<LeasePublic> {
+    let _ = st.prune_expired(now_mono)
+    let out: Vec<LeasePublic> = []
+    for k in st.active.keys_view() {
+        let .Some(e) = st.active.get_view(k) else { continue }
+        if !pool_filter.is_empty() && e.pool != pool_filter { continue }
+        out.push(LeasePublic {
+            profile: e.profile,
+            pool: e.pool.clone(),
+            owner: e.owner.clone(),
+            ttl_ms: e.ttl_ms,
+            expires_in_ms: std.num.max(e.expires_mono_ms - now_mono, 0),
+        })
+    }
+    out.sort_by { a, b => a.profile.cmp(b.profile) }
+    out
+}
+
+/// Checks fencing token on `pid`. Unleased profiles pass immediately (100% backwards-compatible).
+pub fn LeaseStore.check_fencing(mut st: LeaseStore, pid: u64, presented_token: str, now_mono: i64) -> Result<(), Failure> {
+    let _ = st.prune_expired(now_mono)
+    let .Some(e) = st.active.get_view(pid) else { return .Ok(()) }
+    if same_lease_token(presented_token, e.token) { return .Ok(()) }
+    .Err(profile_leased_failure(pid, e.pool, e.owner, e.expires_mono_ms - now_mono, false))
+}
+
+/// Fast-path Hub fencing check: 1 relaxed/acquire atomic load (0 locks!) when no leases exist.
+pub fn Hub.check_lease(h: Hub, profile: u64, params: std.json.Value) needs { marrow.net.Sys } fails { Failure } {
+    if profile == 0 || is_spec_id(profile) { return }
+    if h.lease_active.with({ a => a.load(.Acquire) }) == 0 { return }
+    let tok: str = text_param(params, "lease_token")
+    let now_mono: i64 = marrow.net.Sys.now_ms()
+    let (res, count_after) = h.leases.with_mutex { mut st => {
+        let r: Result<(), Failure> = st.check_fencing(profile, tok, now_mono)
+        (r, st.active.len())
+    } }
+    h.lease_active.with { a => a.store(count_after, .Release) }
+    match res {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+// ---- Unit Tests ----
+
+test "LeaseStore enforces exclusivity, constant-time fencing, monotonic TTL expiry, and zero token leaks" {
+    let st: LeaseStore = LeaseStore.new()
+    // Unleased profile passes fencing without token.
+    assert st.check_fencing(1, "", 1000).is_ok()
+
+    // Acquire p1 at t=1000 with 5000ms TTL.
+    let e1: LeaseEntry = st.acquire_specific(1, "workers", true, "agent-A", 5000, "tok_secret_a1", 1000) catch { _ => { assert false; return } }
+    assert e1.profile == 1 && e1.pool == "workers" && e1.owner == "agent-A"
+
+    // Contention by agent-B fails -32018 and NEVER leaks tok_secret_a1.
+    match st.acquire_specific(1, "workers", true, "agent-B", 5000, "tok_secret_b2", 2000) {
+        .Err(f) => {
+            assert f.code == LEASE_ERR_CODE
+            assert f.data.contains("\"reason\":\"profile_leased\"")
+            assert f.data.contains("\"owner\":\"agent-A\"")
+            assert !f.message.contains("tok_secret_a1") && !f.data.contains("tok_secret_a1")
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Fencing rejects missing or wrong token, accepts exact token.
+    assert st.check_fencing(1, "", 2500).is_err()
+    assert st.check_fencing(1, "tok_secret_wrong", 2500).is_err()
+    assert st.check_fencing(1, "tok_secret_a1", 2500).is_ok()
+
+    // lease.list NEVER exposes token.
+    let list_json: str = format_lease_list(st.list("workers", 2500))
+    assert list_json.contains("\"profile\":\"p1\"") && list_json.contains("\"owner\":\"agent-A\"")
+    assert !list_json.contains("tok_secret_a1") && !list_json.contains("lease_token")
+
+    // Wrong token cannot renew or release.
+    assert st.renew(1, "wrong", .Some(10_000), 3000).is_err()
+    assert st.release(1, "wrong", 3000).is_err()
+
+    // Right token renews cleanly to t=3000+4000=7000.
+    let ren: LeaseEntry = st.renew(1, "tok_secret_a1", .Some(4000), 3000) catch { _ => { assert false; return } }
+    assert ren.expires_mono_ms == 7000
+    assert st.check_fencing(1, "tok_secret_a1", 6999).is_ok()
+
+    // At t=7000 monotonic expiry auto-releases -> agent-B can reclaim!
+    let e2: LeaseEntry = st.acquire_specific(1, "workers", true, "agent-B", 5000, "tok_secret_b2", 7000) catch { _ => { assert false; return } }
+    assert e2.owner == "agent-B"
+    assert st.check_fencing(1, "tok_secret_a1", 7100).is_err()
+    assert st.check_fencing(1, "tok_secret_b2", 7100).is_ok()
+
+    // Release frees p1 immediately; unleased profile passes zero-token fencing again.
+    let rel_pool: str = st.release(1, "tok_secret_b2", 7200) catch { _ => { assert false; return } }
+    assert rel_pool == "workers"
+    assert st.check_fencing(1, "", 7201).is_ok()
+    assert st.list("", 7201).is_empty()
+}
