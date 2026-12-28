@@ -939,7 +939,10 @@ priv fn Vm.module_closure(mut vm: Vm, code: u32, mcells: Vec<u32>) -> Val {
     for link in vm.codes[at].ups { cells.push(mcells[(link >> 1).to_u64()]) }
     vm.h.charge(48 + cells.len() * 4)
     let data: u32 = vm.h.closures.put(Closure { code, cells, this_val: UNDEF, home: NONE, fields: NONE, new_target: UNDEF })
-    let id: u32 = vm.h.obj(.Function, vm.r.function)
+    let proto: u32 = if vm.codes[at].is_gen {
+        if vm.codes[at].is_async { vm.r.async_gen_function } else { vm.r.gen_function }
+    } else if vm.codes[at].is_async { vm.r.async_function } else { vm.r.function }
+    let id: u32 = vm.h.obj(.Function, proto)
     vm.h.objs[id.to_u64()].data = data
     let kind: FuncKind = vm.codes[at].kind
     let plain: bool = kind == FuncKind.Normal && !vm.codes[at].is_async && !vm.codes[at].is_gen
@@ -972,8 +975,15 @@ priv fn Vm.graph_has_async(vm: Vm, root_id: u32) -> bool {
 
 /// Evaluates `root_id` (must already be linked). Returns `UNDEF` when synchronous evaluation
 /// completed, or a `Promise` when top-level `await` makes evaluation asynchronous.
+/// Implements ECMA-262 §16.2.1.5.2 Evaluate + InnerModuleEvaluation with SCC cycle tracking.
 pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails { Throw } {
-    let m0: u64 = root_id.to_u64()
+    let target_id: u32 = root_id
+    let st0: u8 = vm.modules[target_id.to_u64()].state
+    // Spec 16.2.1.5.2 step 2: if evaluating-async or evaluated, follow [[CycleRoot]].
+    if (st0 == MOD_EVALUATING_ASYNC || st0 == MOD_EVALUATED) && vm.modules[target_id.to_u64()].cycle_root != NONE {
+        target_id = vm.modules[target_id.to_u64()].cycle_root
+    }
+    let m0: u64 = target_id.to_u64()
     if vm.modules[m0].state == MOD_EVALUATED {
         if vm.modules[m0].has_error { fail vm.throw(vm.modules[m0].eval_error) }
         return UNDEF
@@ -995,17 +1005,18 @@ pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails 
         vm.modules[m0].eval_promise = p
         return p
     }
-    let async_mode: bool = vm.graph_has_async(root_id)
+    let async_mode: bool = vm.graph_has_async(target_id)
     let stack: Vec<u32> = []
     let idx: u32 = 0
     if !async_mode {
-        vm.inner_eval_sync(root_id, mut stack, mut idx) catch {
+        vm.inner_eval_sync(target_id, mut stack, mut idx) catch {
             e => {
                 if !e.fatal {
                     let err: Val = vm.exc
                     for sid in stack {
                         let s: u64 = sid.to_u64()
                         vm.modules[s].state = MOD_EVALUATED
+                        vm.modules[s].cycle_root = target_id
                         vm.modules[s].has_error = true
                         vm.modules[s].eval_error = err
                     }
@@ -1017,7 +1028,7 @@ pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails 
     }
     let ok: bool = true
     let failed_err: Val = UNDEF
-    vm.inner_eval_async(root_id, mut stack, mut idx) catch {
+    vm.inner_eval_async(target_id, mut stack, mut idx) catch {
         e => {
             if e.fatal { fail e }
             let err: Val = vm.exc
@@ -1026,6 +1037,7 @@ pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails 
             for sid in stack {
                 let s: u64 = sid.to_u64()
                 vm.modules[s].state = MOD_EVALUATED
+                vm.modules[s].cycle_root = target_id
                 vm.modules[s].has_error = true
                 vm.modules[s].eval_error = err
                 let ep: Val = vm.modules[s].eval_promise
@@ -1039,7 +1051,7 @@ pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails 
         vm.reject(rej, failed_err)
         return rej
     }
-    let root_final: u32 = if vm.modules[m0].cycle_root != NONE { vm.modules[m0].cycle_root } else { root_id }
+    let root_final: u32 = if vm.modules[m0].cycle_root != NONE { vm.modules[m0].cycle_root } else { target_id }
     let rf: u64 = root_final.to_u64()
     if vm.modules[rf].state == MOD_EVALUATED {
         let ep: Val = vm.modules[rf].eval_promise
@@ -1061,6 +1073,8 @@ pub fn Vm.evaluate_module(mut vm: Vm, root_id: u32) -> Val needs { Host } fails 
 priv fn Vm.inner_eval_sync(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut idx: u32) needs { Host } fails { Throw } {
     let m: u64 = mod_id.to_u64()
     if vm.modules[m].state == MOD_EVALUATED {
+        let r: u64 = if vm.modules[m].cycle_root != NONE { vm.modules[m].cycle_root.to_u64() } else { m }
+        if vm.modules[r].has_error { fail vm.throw(vm.modules[r].eval_error) }
         if vm.modules[m].has_error { fail vm.throw(vm.modules[m].eval_error) }
         return
     }
@@ -1079,10 +1093,15 @@ priv fn Vm.inner_eval_sync(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut idx
             let da: u32 = vm.modules[d].dfs_ancestor
             if da < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = da }
         } else if dst == MOD_EVALUATING {
-            let di: u32 = vm.modules[d].dfs_index
-            if di < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = di }
-        } else if dst == MOD_EVALUATED && vm.modules[d].has_error {
-            fail vm.throw(vm.modules[d].eval_error)
+            // Only treat as an SCC back-edge if `dep` belongs to the active evaluation stack.
+            if stack.contains(dep) {
+                let da: u32 = vm.modules[d].dfs_ancestor
+                if da < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = da }
+            }
+        } else if dst == MOD_EVALUATED {
+            let r: u64 = if vm.modules[d].cycle_root != NONE { vm.modules[d].cycle_root.to_u64() } else { d }
+            if vm.modules[r].has_error { fail vm.throw(vm.modules[r].eval_error) }
+            if vm.modules[d].has_error { fail vm.throw(vm.modules[d].eval_error) }
         }
     }
     let root_fn: Val = vm.modules[m].root_fn
@@ -1100,6 +1119,8 @@ priv fn Vm.inner_eval_sync(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut idx
 priv fn Vm.inner_eval_async(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut idx: u32) needs { Host } fails { Throw } {
     let m: u64 = mod_id.to_u64()
     if vm.modules[m].state == MOD_EVALUATED {
+        let r: u64 = if vm.modules[m].cycle_root != NONE { vm.modules[m].cycle_root.to_u64() } else { m }
+        if vm.modules[r].has_error { fail vm.throw(vm.modules[r].eval_error) }
         if vm.modules[m].has_error { fail vm.throw(vm.modules[m].eval_error) }
         return
     }
@@ -1118,11 +1139,13 @@ priv fn Vm.inner_eval_async(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut id
         }
         let dst: u8 = vm.modules[d].state
         if dst == MOD_EVALUATING {
-            let da: u32 = vm.modules[d].dfs_ancestor
-            if da < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = da }
-            if vm.modules[d].async_eval {
+            if stack.contains(dep) {
+                let da: u32 = vm.modules[d].dfs_ancestor
+                if da < vm.modules[m].dfs_ancestor { vm.modules[m].dfs_ancestor = da }
+            }
+            if vm.modules[d].async_eval && !vm.modules[d].async_parents.contains(mod_id) {
+                vm.modules[d].async_parents.push(mod_id)
                 vm.modules[m].pending_async_deps += 1
-                if !vm.modules[d].async_parents.contains(mod_id) { vm.modules[d].async_parents.push(mod_id) }
             }
         } else {
             let root_dep: u32 = if vm.modules[d].cycle_root != NONE { vm.modules[d].cycle_root } else { dep }
@@ -1130,9 +1153,9 @@ priv fn Vm.inner_eval_async(mut vm: Vm, mod_id: u32, mut stack: Vec<u32>, mut id
             if vm.modules[rd].state == MOD_EVALUATED && vm.modules[rd].has_error {
                 fail vm.throw(vm.modules[rd].eval_error)
             }
-            if vm.modules[rd].state == MOD_EVALUATING_ASYNC {
+            if vm.modules[rd].state == MOD_EVALUATING_ASYNC && !vm.modules[rd].async_parents.contains(mod_id) {
+                vm.modules[rd].async_parents.push(mod_id)
                 vm.modules[m].pending_async_deps += 1
-                if !vm.modules[rd].async_parents.contains(mod_id) { vm.modules[rd].async_parents.push(mod_id) }
             }
         }
     }

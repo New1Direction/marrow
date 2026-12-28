@@ -7,6 +7,38 @@ pub enum Lit {
     BigInt(u32)
 }
 
+/// One captured lexical/var/with/special binding at a direct `eval(...)` call site.
+@derive(Copy)
+pub struct EvalBind {
+    /// AST string id in Proto; remapped to heap atom id in Code (0 for special tags >= 2).
+    pub name: u32
+    /// 0 ident, 1 private name, 2 W_THIS, 3 W_NEW, 4 W_CLASS, 5 W_ARGUMENTS, 6 with obj, 7 eval_vars obj.
+    pub tag: u8
+    /// 1 local slot in caller frame, 2 upvalue index in caller closure.
+    pub place: u8
+    pub index: u32
+    pub kind: VarKind
+    /// Bit 0: in caller var scope; Bit 1: lexical conflict blocking sloppy eval var.
+    pub flags: u8
+}
+
+pub struct EvalSite {
+    pub strict: bool
+    pub in_func: bool
+    pub in_params: bool
+    pub forbid_args_var: bool
+    pub ctx_flags: u8
+    pub bindings: Vec<EvalBind>
+}
+
+pub fn EvalSite.clone_site(s: EvalSite) -> EvalSite {
+    EvalSite {
+        strict: s.strict, in_func: s.in_func, in_params: s.in_params,
+        forbid_args_var: s.forbid_args_var, ctx_flags: s.ctx_flags,
+        bindings: if s.bindings.is_empty() { [] } else { s.bindings.clone() },
+    }
+}
+
 /// Compiled but not yet bound to a heap: names are indices into `Unit.strs`.
 pub struct Proto {
     pub ops: Vec<u32>
@@ -29,6 +61,8 @@ pub struct Proto {
     pub ups: Vec<u32>
     /// Alternating pc and source position, for error locations.
     pub lines: Vec<u32>
+    /// Direct `eval(...)` call site descriptors (empty for 99.9% of functions).
+    pub eval_sites: Vec<EvalSite>
 }
 
 @derive(Copy)
@@ -71,7 +105,7 @@ pub struct Unit {
 }
 
 @derive(Copy, Eq)
-priv enum VarKind {
+pub enum VarKind {
     Var
     Let
     Const
@@ -94,6 +128,8 @@ priv struct Scope {
     vars: Vec<VarInfo>
     /// Case clauses can skip initializers, so readiness is never assumed.
     is_switch: bool
+    /// Annex B.3.5: simple `catch (e)` does not conflict with sloppy `eval("var e")`.
+    is_simple_catch: bool
     /// The hidden variable holding a `with` statement's object, or 0.
     with_name: u32
 }
@@ -109,7 +145,7 @@ priv struct BindEntry {
 }
 
 @derive(Copy, Eq)
-priv enum ExitKind { Loop, Switch, Label, Iter, Finally, Try, Discard }
+priv enum ExitKind { Loop, Switch, Label, Iter, IterDone, Finally, Try, Discard }
 
 /// Something a `break`, `continue` or `return` must unwind through.
 priv struct Exit {
@@ -151,6 +187,14 @@ priv struct Fn {
     args_slot: u32
     target_slot: u32
     callee_slot: u32
+    /// Static eval context flags copied from `Ast.Func`.
+    ctx_flags: u8
+    /// True while compiling formal parameter defaults of this function.
+    in_params: bool
+    /// Hidden name of this sloppy function's dynamic eval-var object, or 0.
+    ev_name: u32
+    /// Direct eval sites emitted in this function.
+    eval_sites: Vec<EvalSite>
 }
 
 priv struct Compiler {
@@ -171,6 +215,12 @@ priv struct Compiler {
     bind_head: Vec<u32>
     bind_entries: Vec<BindEntry>
     mod_meta: Option<ModuleMeta>
+    is_eval: bool
+    eval_is_direct: bool
+    eval_in_func: bool
+    eval_in_params: bool
+    eval_forbid_args: bool
+    eval_env: Vec<EvalBind>
 }
 
 @derive(Copy)
@@ -188,13 +238,24 @@ const TOO_BIG: u64 = 1 << 23
 
 /// Compiles a script. `declare` lists nothing: top-level bindings go to the global environment.
 pub fn compile(move t: Ast) -> Unit fails { SyntaxError } {
+    compile_inner(move t, false, false, false, false, false, [])?
+}
+
+pub fn compile_eval(move t: Ast, is_direct: bool, in_func: bool, in_params: bool, forbid_args: bool, move env: Vec<EvalBind>) -> Unit fails { SyntaxError } {
+    compile_inner(move t, true, is_direct, in_func, in_params, forbid_args, move env)?
+}
+
+priv fn compile_inner(move t: Ast, is_eval: bool, is_direct: bool, in_func: bool, in_params: bool, forbid_args: bool, move env: Vec<EvalBind>) -> Unit fails { SyntaxError } {
     let out_cap: u64 = t.funcs.len()
     let str_n: u64 = t.strs.len()
+    let has_env_with: bool = false
+    for b in env { if b.tag == 6 || b.tag == 7 { has_env_with = true } }
     let c: Compiler = Compiler {
         t, fns: Vec.with_capacity(8), out: Vec.with_capacity(out_cap), hint: 0, lost_private: 0,
-        real_vars: false, reserved: [], with_depth: 0,
+        real_vars: false, reserved: [], with_depth: if has_env_with { 1 } else { 0 },
         bind_head: Vec.filled(str_n, NONE), bind_entries: Vec.with_capacity(256),
-        mod_meta: .None,
+        mod_meta: .None, is_eval, eval_is_direct: is_direct, eval_in_func: in_func,
+        eval_in_params: in_params, eval_forbid_args: forbid_args, eval_env: env,
     }
     let _ = c.function(0, 0, false)?
     if c.lost_private != 0 {
@@ -279,7 +340,7 @@ priv fn Compiler.fail_at<T>(_c: Compiler, message: str, pos: u32) -> T fails { S
 
 priv fn Compiler.push_scope(mut c: Compiler) {
     let f: u64 = c.fns.len() - 1
-    c.fns[f].scopes.push(Scope { vars: [], is_switch: false, with_name: 0 })
+    c.fns[f].scopes.push(Scope { vars: [], is_switch: false, is_simple_catch: false, with_name: 0 })
 }
 
 priv fn Compiler.pop_scope(mut c: Compiler) {
@@ -378,7 +439,28 @@ priv fn Compiler.capture(mut c: Compiler, f: u64, name: u32) -> Option<(u32, Var
     for i in 0..c.fns[f].up_info.len() {
         if c.fns[f].up_info[i].name == name { return .Some((i.to_u32(), c.fns[f].up_info[i].kind)) }
     }
-    if f == 0 { return .None }
+    if f == 0 {
+        if !c.is_eval { return .None }
+        for ei in 0..c.eval_env.len() {
+            let b: EvalBind = c.eval_env[ei]
+            let matched: bool = match b.tag {
+                0 => b.name == name,
+                1 => (b.name | PRIV_NAME) == name,
+                2 => name == W_THIS,
+                3 => name == W_NEW,
+                4 => name == W_CLASS,
+                5 => name == W_ARGUMENTS,
+                6 | 7 => (0x5000_0000 | ei.to_u32()) == name,
+                _ => false,
+            }
+            if matched {
+                c.fns[0].ups.push(ei.to_u32() << 1)
+                c.fns[0].up_info.push(UpInfo { name, kind: b.kind })
+                return .Some(((c.fns[0].ups.len() - 1).to_u32(), b.kind))
+            }
+        }
+        return .None
+    }
     let link: u32 = 0
     let kind: VarKind = .Var
     c.implicit(f - 1, name)
@@ -421,7 +503,12 @@ priv fn Compiler.resolve(mut c: Compiler, name: u32) -> Ref {
     let f: u64 = c.fns.len() - 1
     if fast_name(c, name) {
         let e: u32 = c.bind_head[name.to_u64()]
-        if e == NONE { return Ref { place: 0, index: 0, kind: .Var, ready: true } }
+        if e == NONE {
+            if c.is_eval {
+                if c.capture(f, name) is .Some(up) { return Ref { place: 2, index: up.0, kind: up.1, ready: false } }
+            }
+            return Ref { place: 0, index: 0, kind: .Var, ready: true }
+        }
         let b: BindEntry = c.bind_entries[e.to_u64()]
         if b.fn_idx == f.to_u32() {
             let v: VarInfo = c.fns[f].scopes[b.scope_idx.to_u64()].vars[b.var_idx.to_u64()]
@@ -454,8 +541,74 @@ priv fn Compiler.withs(c: Compiler, name: u32) -> Vec<u32> {
             for v in c.fns[f].scopes[s].vars { if v.name == name { return out } }
             if c.fns[f].scopes[s].with_name != 0 { out.push(c.fns[f].scopes[s].with_name) }
         }
+        if name == W_ARGUMENTS && f > 0 && c.fns[f].kind != FuncKind.Arrow && c.fns[f].kind != FuncKind.Init { return out }
+    }
+    if c.is_eval {
+        for ei in 0..c.eval_env.len() {
+            let b: EvalBind = c.eval_env[ei]
+            if b.tag == 0 && b.name == name { return out }
+            if b.tag == 5 && name == W_ARGUMENTS { return out }
+            if b.tag == 6 || b.tag == 7 { out.push(0x5000_0000 | ei.to_u32()) }
+        }
     }
     out
+}
+
+/// Resolves `name` against enclosing `with` scopes once, leaving `[with_obj]` or `[EMPTY]`.
+priv fn Compiler.resolve_with(mut c: Compiler, name: u32) {
+    let found: Vec<u32> = []
+    for w in c.withs(name) {
+        c.load_plain(w)
+        c.emit_name(O_WITH_HAS, 0, name)
+        let no: u32 = c.jump(O_JF)
+        found.push(c.jump(O_JMP))
+        c.land(no)
+        c.emit(O_POP, 0)
+    }
+    c.emit(O_EMPTY, 0)
+    c.land_all(found)
+}
+
+/// `[base val] -> [val]`: stores into a previously resolved `with` object (or plain binding if EMPTY).
+priv fn Compiler.store_resolved(mut c: Compiler, name: u32) {
+    c.emit(O_SWAP, 0)
+    let plain: u32 = c.jump(O_JEMPTY)
+    c.emit(O_SWAP, 0)
+    c.emit_name(O_SET_WITH, if c.fns[c.top()].strict { 1 } else { 0 }, name)
+    let done: u32 = c.jump(O_JMP)
+    c.land(plain)
+    c.emit(O_DUP, 0)
+    c.store_plain(name)
+    c.land(done)
+}
+
+/// `[base] -> [base val]`: reads from a previously resolved `with` object (or plain binding if EMPTY).
+priv fn Compiler.load_resolved(mut c: Compiler, name: u32) {
+    c.emit(O_DUP, 0)
+    let plain: u32 = c.jump(O_JEMPTY)
+    c.emit_name(O_FIELD, c.alloc_ic(), name)
+    let done: u32 = c.jump(O_JMP)
+    c.land(plain)
+    c.load_plain(name)
+    c.land(done)
+}
+
+priv fn Compiler.load_soft(mut c: Compiler, name: u32) {
+    let ends: Vec<u32> = []
+    if c.with_depth > 0 {
+        for w in c.withs(name) {
+            c.load_plain(w)
+            c.emit_name(O_WITH_HAS, 0, name)
+            let no: u32 = c.jump(O_JF)
+            c.emit_name(O_FIELD, c.alloc_ic(), name)
+            ends.push(c.jump(O_JMP))
+            c.land(no)
+            c.emit(O_POP, 0)
+        }
+    }
+    let r: Ref = c.resolve(name)
+    if r.place == 0 && name != W_UNDEFINED { c.emit_name(O_GLOBAL_SOFT, 0, name) } else { c.load_plain(name) }
+    c.land_all(ends)
 }
 
 priv fn Compiler.load(mut c: Compiler, name: u32) {
@@ -716,6 +869,59 @@ priv fn Compiler.hoist_functions(mut c: Compiler, items: Vec<u32>, is_function_b
 
 // ---- Functions ----
 
+/// True if AST subtree `n` contains a direct `eval(...)` call outside nested function bodies.
+priv fn node_has_direct_eval(t: Ast, n: u32) -> bool {
+    if n == 0 { return false }
+    let x: Node = t.at(n)
+    match x.tag {
+        .Call => {
+            let cn: Node = t.at(x.c)
+            if cn.tag == Tag.Ident && cn.a == W_EVAL && cn.flag & PAREN == 0 && x.flag & 127 != OPTIONAL { return true }
+            if node_has_direct_eval(t, x.c) { return true }
+            for i in 0..x.b { if node_has_direct_eval(t, t.kid(x, i)) { return true } }
+            false
+        },
+        .Func | .FuncDecl => false,
+        .Class => {
+            if node_has_direct_eval(t, x.c) { return true }
+            for i in 0..x.b {
+                let p: Node = t.at(t.kid(x, i))
+                if p.flag & PF_COMPUTED != 0 && node_has_direct_eval(t, p.a) { return true }
+            }
+            false
+        },
+        .ClassDecl => node_has_direct_eval(t, x.a),
+        .Block | .Array | .Object | .Seq | .Var | .Switch => {
+            if x.tag == Tag.Switch && node_has_direct_eval(t, x.c) { return true }
+            for i in 0..x.b { if node_has_direct_eval(t, t.kid(x, i)) { return true } }
+            false
+        },
+        .Case => {
+            if node_has_direct_eval(t, x.c) { return true }
+            for i in 0..x.b { if node_has_direct_eval(t, t.kid(x, i)) { return true } }
+            false
+        },
+        .Template => {
+            for i in 1..x.b { if node_has_direct_eval(t, t.kid(x, i * 3 - 1)) { return true } }
+            false
+        },
+        .Tagged => node_has_direct_eval(t, x.a) || node_has_direct_eval(t, x.b),
+        .New => {
+            if node_has_direct_eval(t, x.c) { return true }
+            for i in 0..x.b { if node_has_direct_eval(t, t.kid(x, i)) { return true } }
+            false
+        },
+        .Unary | .Update | .Chain | .Spread | .Yield | .Await | .Import | .Expr | .Return | .Throw | .ExportDefault => node_has_direct_eval(t, x.a),
+        .Binary | .And | .Or | .Nullish | .Assign | .Index | .Prop | .Declarator | .While | .DoWhile | .With | .Labeled => {
+            node_has_direct_eval(t, x.a) || node_has_direct_eval(t, x.b)
+        },
+        .Member | .Private | .PrivateIn => node_has_direct_eval(t, x.a),
+        .Cond | .If | .ForIn | .ForOf => node_has_direct_eval(t, x.a) || node_has_direct_eval(t, x.b) || node_has_direct_eval(t, x.c),
+        .For | .Try => node_has_direct_eval(t, x.a) || node_has_direct_eval(t, x.b) || node_has_direct_eval(t, x.c) || node_has_direct_eval(t, x.d),
+        _ => false,
+    }
+}
+
 /// Compiles function `id` of the tree and returns its proto index.
 priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool) -> u32 fails { SyntaxError } {
     let info: view Func = c.t.funcs[id.to_u64()]
@@ -727,11 +933,13 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
     let expr_body: bool = info.expr_body
     let params_at: u32 = info.params_at
     let params_n: u32 = info.params_n
+    let ctx_flags: u8 = info.ctx_flags
     let start: u32 = info.start
     let end: u32 = info.end
     let simple: bool = info.simple_params
     let is_script: bool = c.fns.len() == 0
     c.open_function(kind, is_async, is_gen, strict)
+    c.fns[c.top()].ctx_flags = ctx_flags
     c.hint = 0
     let length: u32 = 0
     if is_script && c.t.is_module {
@@ -740,7 +948,7 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
     } else if is_script {
         let slot: u32 = c.new_slot()
         c.fns[0].result = slot
-        c.script_body(body)?
+        if c.is_eval { c.eval_body(body)? } else { c.script_body(body)? }
         c.emit(O_GET, slot)
         c.emit(O_RETURN, 0)
     } else {
@@ -753,6 +961,22 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
             // Placeholders, patched in `close_function` once the body shows what it uses.
             for _i in 0..6u32 { c.emit(O_NOP, 0) }
         }
+        let has_ev: bool = false
+        if c.t.has_eval && !strict {
+            let need_ev: bool = node_has_direct_eval(c.t, body)
+            if !need_ev {
+                for i in 0..params_n { if node_has_direct_eval(c.t, c.t.extra[(params_at + i).to_u64()]) { need_ev = true; break } }
+            }
+            if need_ev {
+                c.emit(O_NULL_OBJ, 0)
+                let ev_name: u32 = c.hidden_var()
+                let f_idx: u64 = c.top()
+                c.fns[f_idx].scopes[0].with_name = ev_name
+                c.fns[f_idx].ev_name = ev_name
+                c.with_depth += 1
+                has_ev = true
+            }
+        }
         let names: Vec<u32> = []
         for i in 0..params_n { bound_names(c.t, c.t.extra[(params_at + i).to_u64()], mut names) }
         for w in names {
@@ -760,6 +984,7 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
             let slot: u32 = c.declare(w, if simple { .Var } else { .Let })
             c.emit(if simple { O_FRESH_U } else { O_FRESH }, slot)
         }
+        c.fns[c.top()].in_params = true
         let counting: bool = true
         for i in 0..params_n {
             let p: u32 = c.t.extra[(params_at + i).to_u64()]
@@ -775,6 +1000,7 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
                 c.pattern(p, 1)?
             }
         }
+        c.fns[c.top()].in_params = false
         if is_gen { c.emit(O_GEN_START, 0) }
         if expr_body {
             c.expr(body)?
@@ -818,6 +1044,7 @@ priv fn Compiler.function(mut c: Compiler, id: u32, name: u32, self_named: bool)
             c.emit(O_UNDEF, 0)
             c.finish_return()
         }
+        if has_ev { c.with_depth -= 1 }
     }
     c.close_function(name, length, start, end)
 }
@@ -849,13 +1076,15 @@ priv fn Compiler.items(c: Compiler, x: Node) -> Vec<u32> {
 }
 
 priv fn Compiler.open_function(mut c: Compiler, kind: FuncKind, is_async: bool, is_gen: bool, strict: bool) {
+    let is_direct_eval_root: bool = c.fns.is_empty() && c.is_eval && c.eval_is_direct
     c.fns.push(Fn {
         ops: Vec.with_capacity(32), lits: [], name_at: Vec.with_capacity(8), closures: [], lines: [],
-        scopes: [Scope { vars: [], is_switch: false, with_name: 0 }], exits: [],
+        scopes: [Scope { vars: [], is_switch: false, is_simple_catch: false, with_name: 0 }], exits: [],
         captured: Vec.with_capacity(8), has_captured: false, ups: [], up_info: [], kind, is_async, is_gen, strict, ic_count: 0, result: NONE,
         args_slot: NONE, target_slot: NONE, callee_slot: NONE,
+        ctx_flags: 0, in_params: false, ev_name: 0, eval_sites: [],
     })
-    if kind != FuncKind.Arrow {
+    if kind != FuncKind.Arrow && !is_direct_eval_root {
         // Slot 0 is `this`. A derived constructor's is uninitialized until `super()` returns.
         let slot: u32 = c.declare(W_THIS, if kind == FuncKind.DerivedCtor { .Let } else { .Var })
         if kind == FuncKind.DerivedCtor { c.emit(O_FRESH, slot) } else {
@@ -908,6 +1137,7 @@ priv fn Compiler.close_function(mut c: Compiler, name: u32, length: u32, start: 
     c.out.push(Proto {
         ops: f.ops, lits: f.lits, name_at: f.name_at, closures: f.closures, locals: f.captured.len().to_u32(), length, name,
         kind: f.kind, is_async: f.is_async, is_gen: f.is_gen, strict: f.strict, ic_count: f.ic_count, start, end, ups: f.ups, lines: f.lines,
+        eval_sites: f.eval_sites,
     })
     (c.out.len() - 1).to_u32()
 }
@@ -942,6 +1172,127 @@ priv fn Compiler.script_body(mut c: Compiler, body: u32) fails { SyntaxError } {
         c.emit_name(O_DECLARE, 1, s.a)
     }
     for i in 0..b_count { c.statement(c.t.extra[(b_start + i).to_u64()])? }
+}
+
+priv fn Compiler.eval_body(mut c: Compiler, body: u32) fails { SyntaxError } {
+    let x: Node = c.t.at(body)
+    let b_start: u32 = x.a
+    let b_count: u32 = x.b
+    let strict: bool = c.fns[0].strict
+    let vars: Vec<u32> = []
+    for i in 0..b_count { c.var_names(c.t.extra[(b_start + i).to_u64()], false, mut vars) }
+    let funcs: Vec<(u32, u32, u32)> = []
+    let func_names: Vec<u32> = []
+    let lexical: Vec<(u32, VarKind, u32)> = []
+    let lex_names: Vec<u32> = []
+    for i in 0..b_count {
+        let n: u32 = c.t.extra[(b_start + i).to_u64()]
+        let s: Node = c.t.at(n)
+        if s.tag == Tag.FuncDecl {
+            funcs.push((s.a, s.b, s.pos))
+            if !func_names.contains(s.a) { func_names.push(s.a) }
+        } else if s.tag == Tag.Var && s.op != VAR_VAR {
+            let names: Vec<u32> = []
+            bound_names(c.t, n, mut names)
+            let vk: VarKind = if s.op == VAR_CONST { .Const } else { .Let }
+            for w in names {
+                if lex_names.contains(w) || vars.contains(w) { c.redeclared(w, s.pos)? }
+                lex_names.push(w)
+                lexical.push((w, vk, s.pos))
+            }
+        } else if s.tag == Tag.ClassDecl {
+            let cn: u32 = c.t.extra[(c.t.at(s.a).a + c.t.at(s.a).b).to_u64()]
+            if lex_names.contains(cn) || vars.contains(cn) { c.redeclared(cn, s.pos)? }
+            lex_names.push(cn)
+            lexical.push((cn, .Let, s.pos))
+        }
+    }
+    for fn_item in funcs {
+        if lex_names.contains(fn_item.0) { c.redeclared(fn_item.0, fn_item.2)? }
+    }
+    if strict {
+        // Strict eval has its own var AND lexical environments: nothing leaks outward.
+        let seen_var: Vec<u32> = []
+        for w in vars {
+            if seen_var.contains(w) { continue }
+            seen_var.push(w)
+            c.emit(O_FRESH_U, c.declare(w, .Var))
+        }
+        for fn_item in funcs {
+            if !seen_var.contains(fn_item.0) {
+                seen_var.push(fn_item.0)
+                c.emit(O_FRESH_U, c.declare(fn_item.0, .Var))
+            }
+        }
+        c.push_scope()
+        for lx in lexical { c.emit(O_FRESH, c.declare(lx.0, lx.1)) }
+        for fn_item in funcs {
+            let id: u32 = c.function(fn_item.1, fn_item.0, false)?
+            c.emit_closure(O_CLOSURE, id)
+            if c.find_local(0, fn_item.0) is .Some(v) { c.emit(O_INIT, v.slot) }
+        }
+        for i in 0..b_count { c.statement(c.t.extra[(b_start + i).to_u64()])? }
+        c.pop_scope()
+        return
+    }
+    // Non-strict eval: check EvalDeclarationInstantiation conflicts against enclosing lexical/param scopes.
+    let all_var_names: Vec<u32> = []
+    for w in vars { if !all_var_names.contains(w) { all_var_names.push(w) } }
+    for w in func_names { if !all_var_names.contains(w) { all_var_names.push(w) } }
+    for w in all_var_names {
+        if c.eval_forbid_args && w == W_ARGUMENTS { c.redeclared(w, 0)? }
+        for b in c.eval_env {
+            if b.tag == 0 && (b.flags & 2 != 0) && b.name == w { c.redeclared(w, 0)? }
+        }
+    }
+    if !c.eval_in_func {
+        // Global sloppy eval (indirect or direct at top-level): validate all BEFORE defining any.
+        for w in func_names { c.emit_name(O_DECLARE, 5, w) }
+        for w in vars { if !func_names.contains(w) { c.emit_name(O_DECLARE, 4, w) } }
+        // Eval's own lexical bindings live in a distinct local scope (never vm.lex).
+        c.push_scope()
+        for lx in lexical { c.emit(O_FRESH, c.declare(lx.0, lx.1)) }
+        for fn_item in funcs {
+            let id: u32 = c.function(fn_item.1, fn_item.0, false)?
+            c.emit_closure(O_CLOSURE, id)
+            c.emit_name(O_DECLARE, 7, fn_item.0)
+        }
+        for w in vars { if !func_names.contains(w) { c.emit_name(O_DECLARE, 6, w) } }
+        for i in 0..b_count { c.statement(c.t.extra[(b_start + i).to_u64()])? }
+        c.pop_scope()
+        return
+    }
+    // Sloppy direct eval inside a function: new var/function bindings go on caller's `_ev` object.
+    let ev_idx: u32 = NONE
+    for ei in 0..c.eval_env.len() {
+        if c.eval_env[ei].tag == 7 { ev_idx = ei.to_u32(); break }
+    }
+    c.push_scope()
+    for lx in lexical { c.emit(O_FRESH, c.declare(lx.0, lx.1)) }
+    for fn_item in funcs {
+        let id: u32 = c.function(fn_item.1, fn_item.0, false)?
+        let in_caller_var: bool = false
+        for b in c.eval_env { if b.tag == 0 && (b.flags & 1 != 0) && b.name == fn_item.0 { in_caller_var = true; break } }
+        if in_caller_var {
+            c.emit_closure(O_CLOSURE, id)
+            c.store_plain(fn_item.0)
+        } else if ev_idx != NONE {
+            c.load_plain(0x5000_0000 | ev_idx)
+            c.emit_closure(O_CLOSURE, id)
+            c.emit_name(O_EVAL_VAR_DEF, 1, fn_item.0)
+        }
+    }
+    for w in vars {
+        if func_names.contains(w) { continue }
+        let in_caller_var: bool = false
+        for b in c.eval_env { if b.tag == 0 && (b.flags & 1 != 0) && b.name == w { in_caller_var = true; break } }
+        if !in_caller_var && ev_idx != NONE {
+            c.load_plain(0x5000_0000 | ev_idx)
+            c.emit_name(O_EVAL_VAR_DEF, 0, w)
+        }
+    }
+    for i in 0..b_count { c.statement(c.t.extra[(b_start + i).to_u64()])? }
+    c.pop_scope()
 }
 
 priv fn Compiler.module_body(mut c: Compiler, body: u32) -> ModuleMeta fails { SyntaxError } {
@@ -1097,14 +1448,14 @@ priv fn Compiler.unwind(mut c: Compiler, keep: u64, has_value: bool) fails { Syn
         let e: Exit = c.pop_exit()
         match e.kind {
             .Try => c.emit(O_POP_TRY, 0),
-            .Iter => {
+            .Iter | .IterDone => {
                 c.emit(O_POP_TRY, 0)
                 // [iter next value?] -> [value?]
                 if has_value {
                     c.emit(O_PICK, 2)
                     c.emit(O_PICK, 2)
                 }
-                c.close_iter(e.is_async)
+                if e.kind == ExitKind.IterDone { c.emit(O_ITER_DONE, 0) } else { c.close_iter(e.is_async) }
                 if has_value {
                     c.emit(O_DROP, 1)
                     c.emit(O_DROP, 1)
@@ -1113,7 +1464,17 @@ priv fn Compiler.unwind(mut c: Compiler, keep: u64, has_value: bool) fails { Syn
             .Discard => c.emit(if has_value { O_DROP } else { O_POP }, if has_value { 1 } else { 0 }),
             .Finally => {
                 c.emit(O_POP_TRY, 0)
-                c.block(e.block)?
+                let res: u32 = c.fns[f].result
+                if res != NONE {
+                    let saved: u32 = c.new_slot()
+                    c.emit(O_GET, res)
+                    c.emit(O_SET, saved)
+                    c.block(e.block)?
+                    c.emit(O_GET, saved)
+                    c.emit(O_SET, res)
+                } else {
+                    c.block(e.block)?
+                }
             },
             _ => {},
         }
@@ -1168,6 +1529,14 @@ priv fn Compiler.body_of_loop(mut c: Compiler, body: u32) -> Exit fails { Syntax
     c.pop_exit()
 }
 
+priv fn Compiler.clear_result(mut c: Compiler) {
+    let r: u32 = c.fns[c.top()].result
+    if r != NONE {
+        c.emit(O_UNDEF, 0)
+        c.emit(O_SET, r)
+    }
+}
+
 priv fn Compiler.statement(mut c: Compiler, n: u32) fails { SyntaxError } {
     let x: Node = c.t.at(n)
     if c.here().to_u64() > TOO_BIG { return c.fail_at<()>("Function is too large", x.pos)? }
@@ -1214,17 +1583,25 @@ priv fn Compiler.statement(mut c: Compiler, n: u32) fails { SyntaxError } {
         .Block => c.block(n)?,
         .If => {
             let no: u32 = c.jump_if_false(x.a)?
+            c.clear_result()
             c.block(x.b)?
             if x.c != 0 {
                 let end: u32 = c.jump(O_JMP)
                 c.land(no)
+                c.clear_result()
                 c.block(x.c)?
+                c.land(end)
+            } else if c.fns[f].result != NONE {
+                let end: u32 = c.jump(O_JMP)
+                c.land(no)
+                c.clear_result()
                 c.land(end)
             } else {
                 c.land(no)
             }
         },
         .While => {
+            c.clear_result()
             let top: u32 = c.here()
             let out: u32 = c.jump_if_false(x.a)?
             let e: Exit = c.body_of_loop(x.b)?
@@ -1234,6 +1611,7 @@ priv fn Compiler.statement(mut c: Compiler, n: u32) fails { SyntaxError } {
             c.land_all(e.breaks)
         },
         .DoWhile => {
+            c.clear_result()
             let top: u32 = c.here()
             let e: Exit = c.body_of_loop(x.b)?
             c.land_all(e.continues)
@@ -1276,6 +1654,7 @@ priv fn Compiler.statement(mut c: Compiler, n: u32) fails { SyntaxError } {
             c.push_scope()
             c.fns[f].scopes[c.fns[f].scopes.len() - 1].with_name = hidden
             c.with_depth += 1
+            c.clear_result()
             c.block(x.b)?
             c.with_depth -= 1
             c.pop_scope()
@@ -1305,7 +1684,7 @@ priv fn Compiler.annex_b(mut c: Compiler, name: u32) {
     let .Some(inner) = c.find_local(f, name) else { return }
     if f == 0 {
         c.emit(O_GET, inner.slot)
-        c.emit_name(O_SET_GLOBAL, 0, name)
+        if c.is_eval && c.eval_in_func { c.store(name) } else { c.emit_name(O_SET_GLOBAL, 0, name) }
         return
     }
     for v in c.fns[f].scopes[0].vars.clone() {
@@ -1336,6 +1715,7 @@ priv fn Compiler.for_loop(mut c: Compiler, x: Node) fails { SyntaxError } {
         c.expr_discard(x.a)?
     }
     for s in slots { c.emit(O_RENEW, s) }
+    c.clear_result()
     let top: u32 = c.here()
     let out: u32 = NONE
     if x.b != 0 {
@@ -1400,6 +1780,7 @@ priv fn Compiler.for_of(mut c: Compiler, x: Node) fails { SyntaxError } {
     c.loop_source(x.a, x.b)?
     c.mark_line(c.t.at(x.b).pos)
     c.emit(O_ITER, if is_async { 1 } else { 0 })
+    c.clear_result()
     let top: u32 = c.here()
     let out: u32 = 0
     if is_async {
@@ -1454,6 +1835,7 @@ priv fn Compiler.for_in(mut c: Compiler, x: Node) fails { SyntaxError } {
     c.emit(O_FOR_IN, 0)
     c.push_exit(.Discard, 0)
     c.push_exit(.Discard, 0)
+    c.clear_result()
     let top: u32 = c.here()
     let out: u32 = c.jump(O_ITER_STEP)
     c.push_scope()
@@ -1482,6 +1864,7 @@ priv fn Compiler.try_statement(mut c: Compiler, x: Node) fails { SyntaxError } {
     if x.c != 0 {
         let handler: u32 = c.jump(O_TRY)
         c.push_exit(.Try, 0)
+        c.clear_result()
         c.block(x.a)?
         let _ = c.pop_exit()
         c.emit(O_POP_TRY, 0)
@@ -1491,22 +1874,35 @@ priv fn Compiler.try_statement(mut c: Compiler, x: Node) fails { SyntaxError } {
         if x.b != 0 {
             let names: Vec<u32> = []
             bound_names(c.t, x.b, mut names)
+            if c.t.at(x.b).tag == Tag.Ident { c.fns[f].scopes[c.fns[f].scopes.len() - 1].is_simple_catch = true }
             for w in names { c.emit(O_FRESH, c.declare(w, .Let)) }
             c.pattern(x.b, 1)?
             c.reserved = names
         } else {
             c.emit(O_POP, 0)
         }
+        c.clear_result()
         c.block(x.c)?
         c.pop_scope()
         c.land(end)
     } else {
+        c.clear_result()
         c.block(x.a)?
     }
     if !has_finally { return }
     let _ = c.pop_exit()
     c.emit(O_POP_TRY, 0)
-    c.block(x.d)?
+    let res: u32 = c.fns[f].result
+    if res != NONE {
+        let saved: u32 = c.new_slot()
+        c.emit(O_GET, res)
+        c.emit(O_SET, saved)
+        c.block(x.d)?
+        c.emit(O_GET, saved)
+        c.emit(O_SET, res)
+    } else {
+        c.block(x.d)?
+    }
     let done: u32 = c.jump(O_JMP)
     c.land(on_throw)
     // The pending exception stays on the stack while the finalizer runs.
@@ -1528,6 +1924,7 @@ priv fn Compiler.switch(mut c: Compiler, x: Node) fails { SyntaxError } {
         for j in 0..k.b { all.push(c.t.kid(k, j)) }
     }
     c.open_block(all, false)?
+    c.clear_result()
     let entries: Vec<u32> = []
     for i in 0..x.b {
         let k: Node = c.t.at(c.t.kid(x, i))
@@ -1592,18 +1989,32 @@ priv fn Compiler.pattern(mut c: Compiler, n: u32, mode: u8) fails { SyntaxError 
             c.mark_line(x.pos)
             c.emit(O_ITER, 0)
             let handler: u32 = c.jump(O_TRY)
+            c.push_exit(.IterDone, 0)
             for i in 0..x.b {
                 let k: u32 = c.t.kid(x, i)
                 let kid: Node = c.t.at(k)
                 if kid.tag == Tag.Spread {
-                    c.emit(O_ITER_REST, 0)
-                    c.pattern(kid.a, mode)?
+                    let st: Node = c.t.at(kid.a)
+                    if st.tag == Tag.Member || st.tag == Tag.Index || st.tag == Tag.Private {
+                        c.target_operands(st)?
+                        let tw: u32 = if st.tag == Tag.Member && !c.is_super(st) { 1 } else { 2 }
+                        for _k in 0..tw { c.push_exit(.Discard, 0) }
+                        c.emit(O_ITER_REST, tw)
+                        c.target_store(st)
+                        for _k in 0..tw { let _ = c.pop_exit() }
+                        c.emit(O_POP, 0)
+                    } else {
+                        c.emit(O_ITER_REST, 0)
+                        c.pattern(kid.a, mode)?
+                    }
                 } else {
                     let t: Node = if kid.tag == Tag.Assign { c.t.at(kid.a) } else { kid }
                     if t.tag == Tag.Member || t.tag == Tag.Index || t.tag == Tag.Private {
                         // The target's object and key are evaluated before the iterator advances.
                         c.target_operands(t)?
-                        c.emit(O_ITER_VAL, if t.tag == Tag.Member && !c.is_super(t) { 1 } else { 2 })
+                        let tw: u32 = if t.tag == Tag.Member && !c.is_super(t) { 1 } else { 2 }
+                        for _k in 0..tw { c.push_exit(.Discard, 0) }
+                        c.emit(O_ITER_VAL, tw)
                         if kid.tag == Tag.Assign {
                             let given: u32 = c.jump(O_JUNDEF)
                             let done: u32 = c.jump(O_JMP)
@@ -1612,6 +2023,7 @@ priv fn Compiler.pattern(mut c: Compiler, n: u32, mode: u8) fails { SyntaxError 
                             c.land(done)
                         }
                         c.target_store(t)
+                        for _k in 0..tw { let _ = c.pop_exit() }
                         c.emit(O_POP, 0)
                         continue
                     }
@@ -1619,6 +2031,7 @@ priv fn Compiler.pattern(mut c: Compiler, n: u32, mode: u8) fails { SyntaxError 
                     if kid.tag == Tag.Hole { c.emit(O_POP, 0) } else { c.pattern(k, mode)? }
                 }
             }
+            let _ = c.pop_exit()
             c.emit(O_POP_TRY, 0)
             c.emit(O_ITER_DONE, 0)
             let done: u32 = c.jump(O_JMP)
@@ -1722,7 +2135,7 @@ priv fn Compiler.expr_discard(mut c: Compiler, n: u32) fails { SyntaxError } {
                 return
             }
         }
-    } else if x.tag == Tag.Assign && x.op < OP_LAND {
+    } else if x.tag == Tag.Assign && x.op < OP_LAND && c.with_depth == 0 {
         let t: Node = c.t.at(x.a)
         if t.tag == Tag.Ident {
             if x.op == 0 {
@@ -1945,8 +2358,198 @@ priv fn Compiler.chain(mut c: Compiler, n: u32, _keep: bool, mut outs: Vec<u32>)
     }
 }
 
+/// Captures all visible lexical, var, private, `with`, `_ev`, and implicit bindings at a direct `eval(...)` site.
+priv fn Compiler.build_eval_site(mut c: Compiler) -> u32 {
+    let top: u64 = c.top()
+    let bindings: Vec<EvalBind> = []
+    let seen_norm: Vec<u32> = []
+    let seen_priv: Vec<u32> = []
+    let has_this: bool = false
+    let has_new: bool = false
+    let has_cls: bool = false
+    let has_args: bool = false
+    let cf: u8 = c.fns[top].ctx_flags
+    let fi: u64 = c.fns.len()
+    while fi > 0 {
+        fi -= 1
+        let si: u64 = c.fns[fi].scopes.len()
+        while si > 0 {
+            si -= 1
+            let is_simple_catch: bool = c.fns[fi].scopes[si].is_simple_catch
+            let vars_copy: Vec<VarInfo> = c.fns[fi].scopes[si].vars.clone()
+            let wi: u64 = vars_copy.len()
+            while wi > 0 {
+                wi -= 1
+                let v: VarInfo = vars_copy[wi]
+                if v.name & 0x4000_0000 != 0 { continue }
+                if v.name == W_THIS || v.name == W_NEW || v.name == W_CLASS { continue }
+                let is_priv: bool = v.name & PRIV_NAME != 0
+                let raw_name: u32 = v.name & 0x7FFF_FFFF
+                if is_priv {
+                    if seen_priv.contains(raw_name) { continue }
+                    seen_priv.push(raw_name)
+                } else {
+                    if seen_norm.contains(raw_name) { continue }
+                    seen_norm.push(raw_name)
+                    if raw_name == W_ARGUMENTS { has_args = true }
+                }
+                let r: Ref = c.resolve(v.name)
+                if r.place == 0 { continue }
+                if r.place == 1 {
+                    c.fns[top].captured[r.index.to_u64()] = true
+                    c.fns[top].has_captured = true
+                }
+                let fl: u8 = 0
+                if fi == top {
+                    if si == 0 && !c.fns[top].in_params { fl = fl | 1 }
+                    if (si > 0 && !is_simple_catch && v.kind != VarKind.Var) || (si == 0 && c.fns[top].in_params) { fl = fl | 2 }
+                }
+                bindings.push(EvalBind { name: raw_name, tag: if is_priv { 1 } else { 0 }, place: r.place, index: r.index, kind: v.kind, flags: fl })
+            }
+            let wn: u32 = c.fns[fi].scopes[si].with_name
+            if wn != 0 {
+                let r: Ref = c.resolve(wn)
+                if r.place != 0 {
+                    if r.place == 1 {
+                        c.fns[top].captured[r.index.to_u64()] = true
+                        c.fns[top].has_captured = true
+                    }
+                    let is_ev: bool = fi == top && si == 0 && wn == c.fns[top].ev_name
+                    bindings.push(EvalBind { name: 0, tag: if is_ev { 7 } else { 6 }, place: r.place, index: r.index, kind: .Var, flags: if is_ev { 1 } else { 0 } })
+                }
+            }
+        }
+        // Implicit `arguments` binding of an enclosing non-arrow, non-init function.
+        if !has_args && fi > 0 && c.fns[fi].kind != FuncKind.Arrow && c.fns[fi].kind != FuncKind.Init && (cf & CTX_NO_ARGS == 0) {
+            has_args = true
+            let r: Ref = c.resolve(W_ARGUMENTS)
+            if r.place != 0 {
+                if r.place == 1 {
+                    c.fns[top].captured[r.index.to_u64()] = true
+                    c.fns[top].has_captured = true
+                }
+                bindings.push(EvalBind { name: 0, tag: 5, place: r.place, index: r.index, kind: .Var, flags: if fi == top { 1 } else { 0 } })
+            }
+        }
+    }
+    // Forward outer eval_env bindings for nested direct `eval("eval(...)")`.
+    if c.is_eval {
+        let env_copy: Vec<EvalBind> = c.eval_env.clone()
+        for ei in 0..env_copy.len() {
+            let b: EvalBind = env_copy[ei]
+            let lookup: u32 = match b.tag {
+                0 => {
+                    if seen_norm.contains(b.name) { continue }
+                    seen_norm.push(b.name)
+                    b.name
+                },
+                1 => {
+                    if seen_priv.contains(b.name) { continue }
+                    seen_priv.push(b.name)
+                    b.name | PRIV_NAME
+                },
+                2 => {
+                    if has_this { continue }
+                    has_this = true
+                    W_THIS
+                },
+                3 => {
+                    if has_new { continue }
+                    has_new = true
+                    W_NEW
+                },
+                4 => {
+                    if has_cls { continue }
+                    has_cls = true
+                    W_CLASS
+                },
+                5 => {
+                    if has_args { continue }
+                    has_args = true
+                    W_ARGUMENTS
+                },
+                _ => 0x5000_0000 | ei.to_u32(),
+            }
+            let r: Ref = c.resolve(lookup)
+            if r.place == 0 { continue }
+            if r.place == 1 {
+                c.fns[top].captured[r.index.to_u64()] = true
+                c.fns[top].has_captured = true
+            }
+            let fwd_tag: u8 = if b.tag == 7 && top > 0 { 6 } else { b.tag }
+            let fwd_flags: u8 = if top == 0 { b.flags } else { 0 }
+            bindings.push(EvalBind { name: b.name, tag: fwd_tag, place: r.place, index: r.index, kind: b.kind, flags: fwd_flags })
+        }
+    }
+    if !has_this {
+        let r: Ref = c.resolve(W_THIS)
+        if r.place != 0 {
+            if r.place == 1 {
+                c.fns[top].captured[r.index.to_u64()] = true
+                c.fns[top].has_captured = true
+            }
+            bindings.push(EvalBind { name: 0, tag: 2, place: r.place, index: r.index, kind: r.kind, flags: 0 })
+        }
+    }
+    if !has_new && (cf & CTX_NEW_TARGET != 0) {
+        let r: Ref = c.resolve(W_NEW)
+        if r.place != 0 {
+            if r.place == 1 {
+                c.fns[top].captured[r.index.to_u64()] = true
+                c.fns[top].has_captured = true
+            }
+            bindings.push(EvalBind { name: 0, tag: 3, place: r.place, index: r.index, kind: .Var, flags: 0 })
+        }
+    }
+    if !has_cls && (cf & CTX_SUPER_CALL != 0) {
+        let r: Ref = c.resolve(W_CLASS)
+        if r.place != 0 {
+            if r.place == 1 {
+                c.fns[top].captured[r.index.to_u64()] = true
+                c.fns[top].has_captured = true
+            }
+            bindings.push(EvalBind { name: 0, tag: 4, place: r.place, index: r.index, kind: .Var, flags: 0 })
+        }
+    }
+    let site_in_func: bool = if top > 0 { true } else if c.is_eval { c.eval_in_func } else { false }
+    let site_in_params: bool = if top > 0 { c.fns[top].in_params } else if c.is_eval { c.eval_in_params } else { false }
+    let site_forbid_args: bool = if top > 0 { c.fns[top].in_params && c.fns[top].kind != FuncKind.Arrow } else if c.is_eval { c.eval_forbid_args } else { false }
+    let site_id: u32 = c.fns[top].eval_sites.len().to_u32()
+    c.fns[top].eval_sites.push(EvalSite {
+        strict: c.fns[top].strict, in_func: site_in_func, in_params: site_in_params,
+        forbid_args_var: site_forbid_args, ctx_flags: cf, bindings,
+    })
+    site_id
+}
+
 priv fn Compiler.call(mut c: Compiler, x: Node, mut outs: Vec<u32>) fails { SyntaxError } {
     let callee: Node = c.t.at(x.c)
+    if callee.tag == Tag.Ident && callee.a == W_EVAL && callee.flag & PAREN == 0 && x.flag & 127 != OPTIONAL {
+        let site_id: u32 = c.build_eval_site()
+        if c.with_depth > 0 && !c.withs(W_EVAL).is_empty() {
+            c.load_callee(W_EVAL)
+        } else {
+            c.load(W_EVAL)
+            c.emit(O_UNDEF, 0)
+        }
+        let any: bool = false
+        for i in 0..x.b { if c.t.at(c.t.kid(x, i)).tag == Tag.Spread { any = true } }
+        if any {
+            c.emit(O_ARRAY, std.num.min(x.b, 64))
+            for i in 0..x.b { c.array_item(c.t.kid(x, i))? }
+            c.mark_line(x.pos)
+            let f: u64 = c.top()
+            c.fns[f].ops.push(O_DIRECT_EVAL | (0xFF_FFFF << 8))
+            c.fns[f].ops.push(site_id)
+        } else {
+            for i in 0..x.b { c.expr(c.t.kid(x, i))? }
+            c.mark_line(x.pos)
+            let f: u64 = c.top()
+            c.fns[f].ops.push(O_DIRECT_EVAL | (x.b << 8))
+            c.fns[f].ops.push(site_id)
+        }
+        return
+    }
     if callee.tag == Tag.Super {
         c.load(W_CLASS)
         c.load(W_NEW)
@@ -2053,15 +2656,25 @@ priv fn Compiler.object(mut c: Compiler, x: Node) fails { SyntaxError } {
 priv fn Compiler.unary(mut c: Compiler, x: Node) fails { SyntaxError } {
     let t: Node = c.t.at(x.a)
     if x.op == OP_TYPEOF && t.tag == Tag.Ident {
-        let r: Ref = c.resolve(t.a)
-        if r.place == 0 && t.a != W_UNDEFINED && (c.with_depth == 0 || c.withs(t.a).is_empty()) { c.emit_name(O_GLOBAL_SOFT, 0, t.a) } else { c.load(t.a) }
+        c.load_soft(t.a)
         c.emit(O_UN, OP_TYPEOF.to_u32())
         return
     }
     if x.op == OP_DELETE {
         match t.tag {
             .Member | .Index => {
-                if c.t.at(t.a).tag == Tag.Super { return c.fail_at<()>("Unsupported reference to 'super'", x.pos)? }
+                if c.t.at(t.a).tag == Tag.Super {
+                    c.load(W_THIS)
+                    c.emit(O_POP, 0)
+                    if t.tag == Tag.Index {
+                        c.expr(t.b)?
+                        c.emit(O_TO_KEY, 0)
+                        c.emit(O_POP, 0)
+                    }
+                    c.emit(O_UNDEF, 0)
+                    c.emit(O_THROW_KIND, 3)
+                    return
+                }
                 c.expr(t.a)?
                 let strict: u32 = if c.fns[c.top()].strict { 1 } else { 0 }
                 if t.tag == Tag.Member { c.emit_name(O_DEL_FIELD, strict, t.b) } else {
@@ -2085,7 +2698,27 @@ priv fn Compiler.unary(mut c: Compiler, x: Node) fails { SyntaxError } {
                 c.emit(O_TRUE, 0)
                 c.land(end)
             },
-            .Ident => c.emit(O_FALSE, 0),
+            .Ident => {
+                let ends: Vec<u32> = []
+                if c.with_depth > 0 {
+                    for w in c.withs(t.a) {
+                        c.load_plain(w)
+                        c.emit_name(O_WITH_HAS, 0, t.a)
+                        let no: u32 = c.jump(O_JF)
+                        c.emit_name(O_DEL_FIELD, 0, t.a)
+                        ends.push(c.jump(O_JMP))
+                        c.land(no)
+                        c.emit(O_POP, 0)
+                    }
+                }
+                let r: Ref = c.resolve(t.a)
+                if r.place == 0 && !c.fns[c.top()].strict {
+                    c.emit_name(O_DEL_GLOBAL, 0, t.a)
+                } else {
+                    c.emit(O_FALSE, 0)
+                }
+                c.land_all(ends)
+            },
             _ => {
                 c.expr(x.a)?
                 c.emit(O_POP, 0)
@@ -2137,7 +2770,7 @@ priv fn Compiler.target_load(mut c: Compiler, t: Node) {
 /// [operands.. value] -> [value]
 priv fn Compiler.target_store(mut c: Compiler, t: Node) {
     c.mark_line(t.pos)
-    if c.is_super(t) { c.emit(O_SET_SUPER, 0) }
+    if c.is_super(t) { c.emit(O_SET_SUPER, if c.fns[c.top()].strict { 1 } else { 0 }) }
         else if t.tag == Tag.Member { c.emit_name(O_SET_FIELD, (c.alloc_ic() << 1) | (if c.fns[c.top()].strict { 1 } else { 0 }), t.b) }
         else { c.emit(if t.tag == Tag.Index { O_SET_ELEM } else { O_SET_PRIV }, if c.fns[c.top()].strict { 1 } else { 0 }) }
 }
@@ -2151,6 +2784,29 @@ priv fn Compiler.assign(mut c: Compiler, x: Node) fails { SyntaxError } {
         return c.pattern(x.a, 0)?
     }
     if t.tag == Tag.Ident {
+        if c.with_depth > 0 && !c.withs(t.a).is_empty() {
+            c.resolve_with(t.a)
+            if x.op == 0 {
+                c.named_expr(x.b, x.a)?
+                c.store_resolved(t.a)
+                return
+            }
+            c.load_resolved(t.a)
+            if short {
+                let skip: u32 = c.jump(if x.op == OP_LAND { O_JF_KEEP } else if x.op == OP_LOR { O_JT_KEEP } else { O_JNN_KEEP })
+                c.named_expr(x.b, x.a)?
+                c.store_resolved(t.a)
+                let end: u32 = c.jump(O_JMP)
+                c.land(skip)
+                c.emit(O_DROP, 1)
+                c.land(end)
+                return
+            }
+            c.expr(x.b)?
+            c.binary_op(x.op)
+            c.store_resolved(t.a)
+            return
+        }
         if x.op == 0 {
             c.named_expr(x.b, x.a)?
         } else if short {
@@ -2198,6 +2854,22 @@ priv fn Compiler.update(mut c: Compiler, x: Node) fails { SyntaxError } {
     let t: Node = c.t.at(x.a)
     let step: u32 = if x.op == OP_ADD { O_INC } else { O_DEC }
     if t.tag == Tag.Ident {
+        if c.with_depth > 0 && !c.withs(t.a).is_empty() {
+            c.resolve_with(t.a)
+            c.load_resolved(t.a)
+            if x.b == 1 {
+                c.emit(step, 0)
+                c.store_resolved(t.a)
+                return
+            }
+            c.emit(O_NUMERIC, 0)
+            c.emit(O_DUP, 0)
+            c.emit(O_ROT3, 0)
+            c.emit(step, 0)
+            c.store_resolved(t.a)
+            c.emit(O_POP, 0)
+            return
+        }
         c.load(t.a)
         if x.b == 0 {
             c.emit(O_NUMERIC, 0)
@@ -2390,6 +3062,7 @@ priv fn Compiler.member_key(mut c: Compiler, p: Node) fails { SyntaxError } {
 /// A function that defines fields and private methods on `this`, in order.
 priv fn Compiler.field_function(mut c: Compiler, parts: Vec<(u32, u32)>) -> u32 fails { SyntaxError } {
     c.open_function(.Init, false, false, true)
+    c.fns[c.top()].ctx_flags = CTX_SUPER_PROP | CTX_NEW_TARGET | CTX_NO_ARGS | CTX_IN_CLASS
     for _i in 0..6u32 { c.emit(O_NOP, 0) }
     // Private methods exist before any initializer runs.
     for pass in 0..2u32 {
@@ -2417,10 +3090,10 @@ priv fn Compiler.field_function(mut c: Compiler, parts: Vec<(u32, u32)>) -> u32 
                 else {
                     // The initializer's own function node is inlined: its body is one expression.
                     let v: u32 = c.t.funcs[c.t.at(p.b).a.to_u64()].body
-                    if c.t.at(p.a).tag == Tag.Str && p.flag & PF_COMPUTED == 0
+                    if c.t.at(p.a).tag == Tag.Str && p.flag & PF_COMPUTED == 0 && !is_private
                         && (c.t.at(v).tag == Tag.Func || c.t.at(v).tag == Tag.Class) { c.hint = c.t.at(p.a).a }
                     c.expr(v)?
-                    if p.flag & PF_COMPUTED != 0 { c.emit(O_NAME_FN, 0) }
+                    if p.flag & PF_COMPUTED != 0 || is_private { c.emit(O_NAME_FN, 0) }
                 }
             let how: u32 = match p.op { PROP_METHOD => 1, PROP_GET => 2, PROP_SET => 3, _ => 0 }
             c.emit(if is_private { O_DEF_PRIV } else { O_DEF_ELEM }, how)

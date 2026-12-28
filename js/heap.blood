@@ -22,6 +22,8 @@ pub enum Cls {
     Set
     WeakMap
     WeakSet
+    WeakRef
+    FinalizationRegistry
     Promise
     Generator
     Iterator
@@ -57,6 +59,8 @@ pub const F_HIDDEN: u8 = 5
 pub const O_FROZEN_EXT: u8 = 1
 pub const O_CTOR: u8 = 2
 pub const O_CLASS_CTOR: u8 = 4
+/// On `Cls.Array` only: `length` property has `[[Writable]] == false`.
+pub const O_LEN_FROZEN: u8 = 4
 /// Elements are frozen (8) or sealed (16).
 pub const O_ELEMS_FROZEN: u8 = 8
 pub const O_ELEMS_SEALED: u8 = 16
@@ -228,6 +232,23 @@ pub struct ModuleNsData {
     pub tag_val: Val
 }
 
+@derive(Copy)
+pub struct WeakRefData {
+    pub target: Val
+}
+
+@derive(Copy)
+pub struct FinCell {
+    pub target: Val
+    pub held: Val
+    pub token: Val
+}
+
+pub struct FinalizerData {
+    pub callback: Val
+    pub cells: Vec<FinCell>
+}
+
 pub struct Pool<T> {
     pub items: Vec<T>
     pub free: Vec<u32>
@@ -288,6 +309,10 @@ pub struct Heap {
     pub buffers: Pool<ArrayBuf>
     pub views: Pool<TypedView>
     pub mod_ns: Pool<ModuleNsData>
+    pub weak_refs: Pool<WeakRefData>
+    pub finalizers: Pool<FinalizerData>
+    /// `(callback, held_value)` cleanup pairs queued by `Heap.sweep()` when registered targets die.
+    pub pending_fin: Vec<(Val, Val)>
     /// Approximate live bytes, and the level that triggers the next collection.
     pub bytes: u64
     pub next_gc: u64
@@ -315,6 +340,7 @@ pub fn Heap.new(cap: u64) -> Heap {
         atoms: Vec.filled(256, NONE), atom_count: 0, closures: Pool.new(), bounds: Pool.new(),
         maps: Pool.new(), promises: Pool.new(), gens: Pool.new(), gen_marks: [], iters: Pool.new(),
         buffers: Pool.new(), views: Pool.new(), mod_ns: Pool.new(),
+        weak_refs: Pool.new(), finalizers: Pool.new(), pending_fin: [],
         bytes: 0, next_gc: std.num.min(cap / 2, 2 << 20), live: 0, cap, over: false, collections: 0,
         chars: Vec.filled(256, NONE), gray: [], dead_hosts: [], dead_wasm: [],
     }
@@ -328,6 +354,7 @@ pub fn Heap.empty(cap: u64) -> Heap {
         cache: [], atoms: [], atom_count: 0, closures: Pool.new(), bounds: Pool.new(),
         maps: Pool.new(), promises: Pool.new(), gens: Pool.new(), gen_marks: [], iters: Pool.new(),
         buffers: Pool.new(), views: Pool.new(), mod_ns: Pool.new(),
+        weak_refs: Pool.new(), finalizers: Pool.new(), pending_fin: [],
         bytes: 0, next_gc: std.num.min(cap / 2, 2 << 20), live: 0, cap, over: false, collections: 0,
         chars: [], gray: [], dead_hosts: [], dead_wasm: [],
     }
@@ -406,6 +433,7 @@ pub fn Heap.copy_from(src: Heap, cap: u64) -> Heap {
         buffers: Pool { items: ab_items, free: src.buffers.free.clone() },
         views: Pool { items: tv_items, free: src.views.free.clone() },
         mod_ns: Pool.new(),
+        weak_refs: Pool.new(), finalizers: Pool.new(), pending_fin: [],
         bytes: src.bytes,
         next_gc: std.num.min(std.num.max(live * 2, 3 << 20), live + (cap - std.num.min(live, cap)) / 2 + 1),
         live, cap, over: src.bytes > cap, collections: 0,
@@ -511,6 +539,14 @@ pub fn Heap.snapshot_full(src: Heap, cap: u64) -> Heap {
             tag_val: ns.tag_val,
         })
     }
+    let wr_items: Vec<WeakRefData> = if src.weak_refs.items.is_empty() { [] } else { src.weak_refs.items.clone() }
+    let fin_items: Vec<FinalizerData> = if src.finalizers.items.is_empty() { [] } else { Vec.with_capacity(src.finalizers.items.len()) }
+    for fd in src.finalizers.items {
+        fin_items.push(FinalizerData {
+            callback: fd.callback,
+            cells: if fd.cells.is_empty() { [] } else { fd.cells.clone() },
+        })
+    }
     let live: u64 = src.live
     Heap {
         objs, obj_free: src.obj_free.clone(), strs, str_free: src.str_free.clone(),
@@ -533,6 +569,9 @@ pub fn Heap.snapshot_full(src: Heap, cap: u64) -> Heap {
         buffers: Pool { items: ab_items, free: src.buffers.free.clone() },
         views: Pool { items: tv_items, free: src.views.free.clone() },
         mod_ns: Pool { items: ns_items, free: if src.mod_ns.free.is_empty() { [] } else { src.mod_ns.free.clone() } },
+        weak_refs: Pool { items: wr_items, free: if src.weak_refs.free.is_empty() { [] } else { src.weak_refs.free.clone() } },
+        finalizers: Pool { items: fin_items, free: if src.finalizers.free.is_empty() { [] } else { src.finalizers.free.clone() } },
+        pending_fin: if src.pending_fin.is_empty() { [] } else { src.pending_fin.clone() },
         bytes: src.bytes,
         next_gc: std.num.min(std.num.max(live * 2, 3 << 20), live + (cap - std.num.min(live, cap)) / 2 + 1),
         live, cap, over: src.bytes > cap, collections: 0,
@@ -548,6 +587,8 @@ pub fn Heap.snapshot_bytes(h: Heap) -> u64 {
         + h.closures.items.len() * 48 + h.bounds.items.len() * 32 + h.maps.items.len() * 64
         + h.promises.items.len() * 48 + h.gens.items.len() * 128 + h.iters.items.len() * 32
         + h.buffers.items.len() * 32 + h.views.items.len() * 24 + h.mod_ns.items.len() * 48
+        + h.weak_refs.items.len() * 16 + h.finalizers.items.len() * 32 + h.pending_fin.len() * 16
+    for fd in h.finalizers.items { n += fd.cells.len() * 24 }
     for o in h.objs { n += (o.slots.len() + o.elems.len()) * 8 }
     for s in h.strs { n += s.data.len() }
     for b in h.bigints { n += b.limbs.len() * 4 }
@@ -1059,18 +1100,20 @@ pub fn Heap.add(mut h: Heap, obj: u32, key: u32, v: Val, flags: u8) {
     let shape: u32 = h.objs[obj.to_u64()].shape
     if shape & DICT_BIT == 0 {
         let sh: Shape = h.shapes[shape.to_u64()]
-        if sh.next_shape != NONE && sh.next_key == key && sh.next_flags == flags {
-            h.objs[obj.to_u64()].shape = sh.next_shape
-            h.objs[obj.to_u64()].slots.push(v)
-            return
+        if sh.next_shape != NONE {
+            if sh.next_key == key && sh.next_flags == flags {
+                h.objs[obj.to_u64()].shape = sh.next_shape
+                h.objs[obj.to_u64()].slots.push(v)
+                return
+            }
+            let edge: u64 = (shape.to_u64() << 35) | (key.to_u64() << 3).rotate_left(0) ^ (flags.to_u64() << 60)
+            if h.moves.lookup(edge) is .Some(next) {
+                h.objs[obj.to_u64()].shape = next
+                h.objs[obj.to_u64()].slots.push(v)
+                return
+            }
         }
         let count: u32 = sh.count
-        let edge: u64 = (shape.to_u64() << 35) | (key.to_u64() << 3).rotate_left(0) ^ (flags.to_u64() << 60)
-        if h.moves.lookup(edge) is .Some(next) {
-            h.objs[obj.to_u64()].shape = next
-            h.objs[obj.to_u64()].slots.push(v)
-            return
-        }
         if count < DICT_AT && h.shapes.len() < MAX_SHAPES && shape < (1 << 25) && !(key & 0x7FFF_FFFF >= (1 << 28)) {
             h.shapes.push(Shape { parent: shape, key, count: count + 1, flags, next_flags: 0, next_key: NONE, next_shape: NONE })
             let next: u32 = (h.shapes.len() - 1).to_u32()
@@ -1078,9 +1121,11 @@ pub fn Heap.add(mut h: Heap, obj: u32, key: u32, v: Val, flags: u8) {
                 h.shapes[shape.to_u64()].next_key = key
                 h.shapes[shape.to_u64()].next_flags = flags
                 h.shapes[shape.to_u64()].next_shape = next
+            } else {
+                let edge: u64 = (shape.to_u64() << 35) | (key.to_u64() << 3).rotate_left(0) ^ (flags.to_u64() << 60)
+                h.moves.insert(edge, next)
             }
             h.charge(48)
-            h.moves.insert(edge, next)
             h.objs[obj.to_u64()].shape = next
             h.objs[obj.to_u64()].slots.push(v)
             return
@@ -1289,14 +1334,60 @@ pub fn Heap.trace(mut h: Heap) {
                     h.mark_cell(h.mod_ns.items[data].cells[i])
                 }
             },
+            .WeakRef => {
+                // Weak target is NOT marked strongly; cleared in `Heap.sweep()` if unmarked.
+            },
+            .FinalizationRegistry => {
+                h.mark(h.finalizers.items[data].callback)
+                for i in 0..h.finalizers.items[data].cells.len() {
+                    // Target and unregisterToken are weak; heldValue is strongly held while registered.
+                    h.mark(h.finalizers.items[data].cells[i].held)
+                }
+            },
             _ => {},
         }
     }
 }
 
+priv fn is_weak_target_alive(h: Heap, v: Val) -> bool {
+    if v.is_obj() {
+        let id: u64 = v.id().to_u64()
+        return id < h.objs.len() && h.objs[id].mark
+    }
+    v.is_sym()
+}
+
 /// Frees everything unmarked. Roots must already be marked and traced.
 pub fn Heap.sweep(mut h: Heap) {
     h.dead_hosts.clear()
+    // Process weak references & finalization registries BEFORE object mark bits are cleared!
+    if !h.weak_refs.items.is_empty() || !h.finalizers.items.is_empty() {
+        for i in 0..h.objs.len() {
+            if !h.objs[i].mark || h.objs[i].data == NONE { continue }
+            let cls: Cls = h.objs[i].cls
+            if cls == Cls.WeakRef {
+                let d: u64 = h.objs[i].data.to_u64()
+                let t: Val = h.weak_refs.items[d].target
+                if !t.is_undef() && !is_weak_target_alive(h, t) {
+                    h.weak_refs.items[d].target = UNDEF
+                }
+            } else if cls == Cls.FinalizationRegistry {
+                let d: u64 = h.objs[i].data.to_u64()
+                let cb: Val = h.finalizers.items[d].callback
+                let old_cells: Vec<FinCell> = std.mem.take(mut h.finalizers.items[d].cells)
+                let kept: Vec<FinCell> = []
+                for cell in old_cells {
+                    if is_weak_target_alive(h, cell.target) {
+                        let tok: Val = if !cell.token.is_undef() && !is_weak_target_alive(h, cell.token) { UNDEF } else { cell.token }
+                        kept.push(FinCell { target: cell.target, held: cell.held, token: tok })
+                    } else {
+                        h.pending_fin.push((cb, cell.held))
+                    }
+                }
+                h.finalizers.items[d].cells = kept
+            }
+        }
+    }
     for i in 1..h.shapes.len() { h.mark_key(h.shapes[i].key) }
     for i in 0..h.syms.len() {
         h.mark(h.syms[i].desc)
@@ -1318,6 +1409,8 @@ pub fn Heap.sweep(mut h: Heap) {
                 .ArrayBuffer => live += 32 + h.buffers.items[o.data.to_u64()].bytes.len(),
                 .Typed | .DataView => live += 32,
                 .ModuleNs => live += 48 + h.mod_ns.items[o.data.to_u64()].keys.len() * 8,
+                .WeakRef => live += 16,
+                .FinalizationRegistry => live += 32 + h.finalizers.items[o.data.to_u64()].cells.len() * 24,
                 _ => {},
             }
         } else if h.objs[i].cls != Cls.Free {
@@ -1409,6 +1502,14 @@ priv fn Heap.free_obj(mut h: Heap, i: u64) {
             .ModuleNs => {
                 h.mod_ns.items[at] = ModuleNsData { keys: [], cells: [], tag_val: UNDEF }
                 h.mod_ns.free.push(data)
+            },
+            .WeakRef => {
+                h.weak_refs.items[at].target = UNDEF
+                h.weak_refs.free.push(data)
+            },
+            .FinalizationRegistry => {
+                h.finalizers.items[at] = FinalizerData { callback: UNDEF, cells: [] }
+                h.finalizers.free.push(data)
             },
             .Host => h.dead_hosts.push(data),
             .WasmModule => h.dead_wasm.push((1, data)),
