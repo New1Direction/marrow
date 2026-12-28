@@ -738,7 +738,11 @@ uint64_t mw_heavy_spawn(const uint8_t *bin, size_t bin_len,
             snprintf(arg_proxy, sizeof(arg_proxy), "--proxy-server=%s", proxy_clean);
             argv[argc++] = arg_proxy;
         }
-        if (geteuid() == 0) argv[argc++] = "--no-sandbox";
+        const char *no_sb = getenv("MARROW_TIER3_NO_SANDBOX");
+        if (geteuid() == 0 ||
+            (no_sb != NULL && (strcmp(no_sb, "1") == 0 || strcmp(no_sb, "true") == 0))) {
+            argv[argc++] = "--no-sandbox";
+        }
         argv[argc++] = "about:blank";
         argv[argc] = NULL;
 

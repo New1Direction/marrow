@@ -1,0 +1,521 @@
+/// Automatic Policy-Driven Tier-2 Wall Detection Engine & Escalation Helpers.
+///
+/// Inspects a rendered Tier-2 page with zero false positives on normal HTML, React, and SPA
+/// sites and detects concrete Tier-2 walls with structured reason codes:
+/// - `domain_rule`: explicit operator rule (`--escalate-domains` / `MARROW_ESCALATE_DOMAINS`)
+/// - `binary_viewer`: `application/pdf` response or embedded `<object>` / `<embed>` viewer
+/// - `canvas_ui`: large interactive `<canvas>` (>= 300x200 with minimal DOM + context/event usage)
+///   or WebGL context attempt
+/// - `tier2_script_wall`: fatal unrecoverable Tier-2 script error leaving an empty root (`#root`/`#app`/`body`)
+/// - `visual_required`: `screenshot` called on Tier 2 or explicit `--require-visual` / `"require_visual": true`
+namespace marrow.daemon
+
+pub const REASON_CANVAS_UI: str = "canvas_ui"
+pub const REASON_BINARY_VIEWER: str = "binary_viewer"
+pub const REASON_VISUAL_REQUIRED: str = "visual_required"
+pub const REASON_SCRIPT_WALL: str = "tier2_script_wall"
+pub const REASON_DOMAIN_RULE: str = "domain_rule"
+
+@derive(Eq, Show)
+pub struct WallDetection {
+    pub reason: str
+    pub detail: str
+}
+
+/// Parses a comma-separated list of escalation domain rules (e.g. `figma.com,*.miro.com,127.0.0.1:9000`).
+pub fn parse_escalate_domains(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    for part in raw.split(",") {
+        let s: str = marrow.vault.ascii_lower(part.trim())
+        if s.is_empty() { continue }
+        if s.starts_with("https://") { s = s[8..].clone() }
+        else if s.starts_with("http://") { s = s[7..].clone() }
+        if (try s.find("/")).ok() is .Some(slash) { s = s[0..slash].clone() }
+        let clean: str = s.trim().clone()
+        if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+
+/// Appends parsed domain rules into `dst` without duplicates.
+pub fn append_escalate_domains(mut dst: Vec<str>, raw: str) {
+    for r in parse_escalate_domains(raw) {
+        if !dst.contains(r) { dst.push(r.clone()) }
+    }
+}
+
+/// Returns true when `url`'s host (or `host:port`) matches any configured escalation domain rule.
+/// Zero-cost O(1) fast path when `rules` is empty.
+pub fn matches_escalate_domains(rules: Vec<str>, url: str) -> bool {
+    if rules.is_empty() || url.is_empty() { return false }
+    let full: str = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
+        url.clone()
+    } else {
+        "https://$url"
+    }
+    let .Some(u) = (try std.url.parse(full)).ok() else { return false }
+    let host: str = marrow.vault.ascii_lower(u.host)
+    if host.is_empty() { return false }
+    let host_port: str = if u.port is .Some(p) { "$host:$p" } else { "" }
+    for rule in rules {
+        if rule.is_empty() { continue }
+        if rule.starts_with("*.") {
+            let suffix: str = rule[1..].clone()
+            if host.len() > suffix.len() && host.ends_with(suffix) { return true }
+            if !host_port.is_empty() && host_port.len() > suffix.len() && host_port.ends_with(suffix) { return true }
+            continue
+        }
+        if rule.starts_with(".") {
+            let bare: str = rule[1..].clone()
+            if host == bare || (host.len() > rule.len() && host.ends_with(rule)) { return true }
+            continue
+        }
+        if host == rule || (!host_port.is_empty() && host_port == rule) { return true }
+    }
+    false
+}
+
+/// True when `mime` represents a binary document/viewer format requiring Tier-3 visual rendering.
+pub fn is_binary_viewer_mime(mime: str) -> bool {
+    let ct: str = marrow.vault.ascii_lower(mime.trim())
+    if ct == "application/pdf" || ct == "application/x-pdf" || ct == "application/postscript"
+        || ct == "application/x-shockwave-flash" || ct == "application/msword"
+        || ct == "application/vnd.ms-excel" || ct == "application/vnd.ms-powerpoint" {
+        return true
+    }
+    ct.starts_with("application/vnd.openxmlformats-officedocument.")
+}
+
+priv fn esc_self_visible(d: marrow.dom.Dom, id: u32) -> bool {
+    let x: view marrow.dom.Node = d.at(id)
+    if x.kind != marrow.dom.ELEMENT { return true }
+    if x.ns == marrow.dom.NS_HTML && (match x.name {
+        "head" | "script" | "style" | "template" | "noscript" | "title" | "meta" | "link" => true,
+        _ => false,
+    }) { return false }
+    for a in x.attrs {
+        if a.name == "hidden" { return false }
+        if a.name == "style" {
+            let s: str = marrow.vault.ascii_lower(a.value).replace(" ", "")
+            if s.contains("display:none") || s.contains("visibility:hidden") || s.contains("visibility:collapse") {
+                return false
+            }
+        }
+        if a.name == "type" && x.name == "input" && std.text.eq_ignore_ascii_case(a.value, "hidden") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn esc_is_control_elem(d: marrow.dom.Dom, id: u32) -> bool {
+    let n: view marrow.dom.Node = d.at(id)
+    for a in n.attrs {
+        if a.name == "role" {
+            let r: str = marrow.vault.ascii_lower(a.value[0..(a.value.find(" ") ?? a.value.len())])
+            return match r {
+                "link" | "button" | "checkbox" | "radio" | "slider" | "spinbutton" | "searchbox" | "file"
+                | "textbox" | "listbox" | "combobox" | "menuitem" | "menuitemcheckbox" | "menuitemradio"
+                | "tab" | "switch" | "treeitem" => true,
+                _ => false,
+            }
+        }
+    }
+    if n.ns != marrow.dom.NS_HTML { return false }
+    match n.name {
+        "a" => d.has_attr(id, "href"),
+        "button" | "summary" | "textarea" | "select" => true,
+        "input" => !std.text.eq_ignore_ascii_case(d.attr(id, "type") ?? "text", "hidden"),
+        _ => d.has_attr(id, "contenteditable") && !d.attr_eq(id, "contenteditable", "false"),
+    }
+}
+
+priv fn count_non_ws(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let ch: u8 = b[i]
+        if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != 0x0C { n += 1 }
+    }
+    n
+}
+
+priv fn url_ends_with_pdf(raw: str) -> bool {
+    let cut_q: u64 = raw.find("?") ?? raw.len()
+    let cut_h: u64 = raw.find("#") ?? raw.len()
+    let end: u64 = std.num.min(cut_q, cut_h)
+    let path: str = marrow.vault.ascii_lower(raw[0..end].trim())
+    path.ends_with(".pdf")
+}
+
+priv fn is_explicit_binary_embed(d: marrow.dom.Dom, id: u32) -> bool {
+    let typ: str = marrow.vault.ascii_lower(d.attr(id, "type") ?? "").trim().clone()
+    if !typ.is_empty() {
+        if typ.contains("pdf") || typ.contains("shockwave") || typ.contains("postscript")
+            || is_binary_viewer_mime(typ) {
+            return true
+        }
+    }
+    let src: str = d.attr(id, "src") ?? d.attr(id, "data") ?? ""
+    !src.is_empty() && url_ends_with_pdf(src)
+}
+
+priv fn is_generic_binary_embed(d: marrow.dom.Dom, id: u32) -> bool {
+    let typ: str = marrow.vault.ascii_lower(d.attr(id, "type") ?? "").trim().clone()
+    if !typ.is_empty() && (typ.starts_with("image/") || typ.starts_with("text/html") || typ.starts_with("audio/") || typ.starts_with("video/")) {
+        return false
+    }
+    let src: str = d.attr(id, "src") ?? d.attr(id, "data") ?? ""
+    !src.is_empty() || !typ.is_empty()
+}
+
+priv fn has_canvas_event_attr(d: marrow.dom.Dom, id: u32) -> bool {
+    for a in d.at(id).attrs {
+        match a.name {
+            "onclick" | "ondblclick" | "oncontextmenu" | "onmousedown" | "onmouseup" | "onmousemove"
+            | "onpointerdown" | "onpointerup" | "onpointermove" | "ontouchstart" | "ontouchmove"
+            | "onwheel" | "onkeydown" | "onkeyup" => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn is_app_root_elem(d: marrow.dom.Dom, id: u32) -> bool {
+    if d.has_attr(id, "data-reactroot") { return true }
+    let id_val: str = marrow.vault.ascii_lower(d.attr(id, "id") ?? "")
+    match id_val {
+        "root" | "app" | "__next" | "__nuxt" | "svelte" | "mount" => true,
+        _ => false,
+    }
+}
+
+priv fn subtree_has_content(d: marrow.dom.Dom, root: u32) -> bool {
+    let n: u32 = d.following(root, root)
+    while n != marrow.dom.NIL {
+        let x: view marrow.dom.Node = d.at(n)
+        if x.kind == marrow.dom.ELEMENT {
+            if !esc_self_visible(d, n) {
+                n = d.skip(n, root)
+                continue
+            }
+            if esc_is_control_elem(d, n) { return true }
+            if x.ns == marrow.dom.NS_HTML && (x.name == "canvas" || x.name == "object" || x.name == "embed") {
+                n = d.skip(n, root)
+                continue
+            }
+        } else if x.kind == marrow.dom.TEXT {
+            if count_non_ws(x.text) > 0 { return true }
+        }
+        n = d.following(n, root)
+    }
+    false
+}
+
+priv fn first_script_error(tab: marrow.dom.Tab) -> Option<str> {
+    for line in tab.vm.log {
+        if marrow.dom.is_script_error_line(line) { return .Some(sanitize_diag(line)) }
+    }
+    if tab.halted { return .Some("page scripts halted") }
+    .None
+}
+
+/// Inspects a settled Tier-2 `Tab` and returns a concrete `WallDetection` if escalation to Tier 3
+/// is warranted, or `.None` for normal HTML/React/SPA pages.
+pub fn detect_tier2_wall(mut tab: marrow.dom.Tab, escalate_domains: Vec<str>) -> Option<WallDetection> {
+    // 1. Domain rule (also catches HTTP/JS redirects into an operator-escalated host).
+    if !escalate_domains.is_empty() && matches_escalate_domains(escalate_domains, tab.vm.page.url) {
+        return .Some(WallDetection { reason: REASON_DOMAIN_RULE, detail: "matched escalate_domains rule" })
+    }
+
+    // 2. Binary viewer HTTP MIME type (e.g. application/pdf).
+    if is_binary_viewer_mime(tab.vm.page.content_type) {
+        return .Some(WallDetection { reason: REASON_BINARY_VIEWER, detail: "content-type ${tab.vm.page.content_type}" })
+    }
+
+    // 3. Single-pass DOM walk over visible body content.
+    let body: u32 = tab.vm.page.dom.find_body()
+    let root: u32 = if body != marrow.dom.NIL { body } else { 0 }
+
+    let visible_controls: u64 = 0
+    let visible_text_len: u64 = 0
+    let canvases: Vec<u32> = []
+    let canvas_attr_event: bool = false
+    let explicit_binary_embed: bool = false
+    let generic_binary_embed: bool = false
+    let app_roots: Vec<u32> = []
+
+    let n: u32 = tab.vm.page.dom.following(root, root)
+    while n != marrow.dom.NIL {
+        let kind: u8 = tab.vm.page.dom.at(n).kind
+        if kind == marrow.dom.ELEMENT {
+            if !esc_self_visible(tab.vm.page.dom, n) {
+                n = tab.vm.page.dom.skip(n, root)
+                continue
+            }
+            let ns: u8 = tab.vm.page.dom.at(n).ns
+            let tag: str = tab.vm.page.dom.at(n).name.clone()
+            if ns == marrow.dom.NS_HTML {
+                if tag == "canvas" {
+                    canvases.push(n)
+                    if !canvas_attr_event && has_canvas_event_attr(tab.vm.page.dom, n) {
+                        canvas_attr_event = true
+                    }
+                    // Skip fallback content inside <canvas>...</canvas>.
+                    n = tab.vm.page.dom.skip(n, root)
+                    continue
+                }
+                if tag == "object" || tag == "embed" {
+                    if is_explicit_binary_embed(tab.vm.page.dom, n) {
+                        explicit_binary_embed = true
+                    } else if is_generic_binary_embed(tab.vm.page.dom, n) {
+                        generic_binary_embed = true
+                    }
+                    n = tab.vm.page.dom.skip(n, root)
+                    continue
+                }
+            }
+            if is_app_root_elem(tab.vm.page.dom, n) {
+                app_roots.push(n)
+            }
+            if esc_is_control_elem(tab.vm.page.dom, n) {
+                visible_controls += 1
+            }
+        } else if kind == marrow.dom.TEXT {
+            visible_text_len += count_non_ws(tab.vm.page.dom.at(n).text)
+        }
+        n = tab.vm.page.dom.following(n, root)
+    }
+
+    // 4. Embedded binary viewer (<object>/<embed> PDF or primary viewer).
+    if explicit_binary_embed {
+        return .Some(WallDetection { reason: REASON_BINARY_VIEWER, detail: "embedded PDF/binary viewer" })
+    }
+    if generic_binary_embed && visible_controls <= 2 && visible_text_len < 160 {
+        return .Some(WallDetection { reason: REASON_BINARY_VIEWER, detail: "primary embedded object/embed viewer" })
+    }
+
+    // 5. Canvas / WebGL UI detection.
+    // Only invoke Marrow's CSS box layout engine when at least one visible <canvas> exists.
+    let flags: u8 = tab.vm.page.canvas_flags
+    let used_webgl: bool = (flags & marrow.dom.CANVAS_WEBGL) != 0
+    let used_webgl_mounted: bool = (flags & marrow.dom.CANVAS_WEBGL_MOUNTED) != 0
+    let used_2d: bool = (flags & marrow.dom.CANVAS_CTX_2D) != 0
+    let used_event: bool = (flags & marrow.dom.CANVAS_EVENT) != 0 || canvas_attr_event
+    let has_large_canvas: bool = false
+    let has_medium_canvas: bool = false
+    if !canvases.is_empty() {
+        for cid in canvases {
+            let vis: str = tab.vm.page.computed_style(cid, "visibility")
+            if vis == "hidden" || vis == "collapse" { continue }
+            if tab.vm.page.layout_rect(cid) is .Some(rect) {
+                let w: f64 = rect.2
+                let h: f64 = rect.3
+                if w >= 300.0 && h >= 200.0 { has_large_canvas = true }
+                if w >= 100.0 && h >= 100.0 { has_medium_canvas = true }
+            }
+        }
+    }
+    if used_webgl_mounted && has_medium_canvas {
+        return .Some(WallDetection { reason: REASON_CANVAS_UI, detail: "WebGL context requested on mounted canvas" })
+    }
+    if used_webgl && (has_large_canvas || (visible_controls <= 2 && visible_text_len < 160)) {
+        return .Some(WallDetection { reason: REASON_CANVAS_UI, detail: "WebGL context attempt" })
+    }
+    if has_large_canvas && (used_2d || used_event) && visible_controls <= 2 && visible_text_len < 200 {
+        return .Some(WallDetection { reason: REASON_CANVAS_UI, detail: "primary interactive canvas surface" })
+    }
+
+    // 6. Fatal Tier-2 script wall leaving an empty root (#root/#app/body).
+    if first_script_error(tab) is .Some(err_line) {
+        if visible_controls == 0 && visible_text_len == 0 {
+            return .Some(WallDetection { reason: REASON_SCRIPT_WALL, detail: err_line })
+        }
+        if !app_roots.is_empty() && visible_controls == 0 && visible_text_len <= 32 {
+            let any_root_has_content: bool = false
+            for rid in app_roots {
+                if subtree_has_content(tab.vm.page.dom, rid) {
+                    any_root_has_content = true
+                    break
+                }
+            }
+            if !any_root_has_content {
+                return .Some(WallDetection { reason: REASON_SCRIPT_WALL, detail: err_line })
+            }
+        }
+    }
+
+    .None
+}
+
+// ---- JSON Response Enrichment Helpers ----
+
+priv fn esc_json_q(s: str) -> str {
+    let out: str = ""
+    marrow.dom.json_str(mut out, s)
+    out
+}
+
+/// Injects raw comma-separated JSON key-value fields before the closing `}` of a JSON object.
+pub fn inject_json_fields(base_json: str, extra_fields: str) -> str {
+    if extra_fields.is_empty() || !base_json.ends_with("}") { return base_json.clone() }
+    if base_json == "{}" { return "{$extra_fields}" }
+    "${base_json[0..base_json.len() - 1]},$extra_fields}"
+}
+
+/// Enriches a Tier-3 reply with `"escalated":true,"escalation_reason":"..."` (and `"tier":3` if needed).
+pub fn format_escalated_json(base_json: str, reason: str, ensure_tier3: bool) -> str {
+    let extra: str = "${if ensure_tier3 { "\"tier\":3," } else { "" }}\"escalated\":true,\"escalation_reason\":${esc_json_q(reason)}"
+    inject_json_fields(base_json, extra)
+}
+
+/// Enriches a Tier-2 reply when Tier 3 is not configured with `"escalation_suggested":true,"escalation_reason":"..."`.
+pub fn format_suggested_json(base_json: str, reason: str) -> str {
+    let extra: str = "\"escalation_suggested\":true,\"escalation_reason\":${esc_json_q(reason)}"
+    inject_json_fields(base_json, extra)
+}
+
+/// Enriches a Tier-2 reply after auto-demotion from Tier 3 with `"demoted":true`.
+pub fn format_demoted_json(base_json: str) -> str {
+    inject_json_fields(base_json, "\"demoted\":true")
+}
+
+// ---- Unit Tests ----
+
+test "parse_escalate_domains and matches_escalate_domains enforce exact, port, and wildcard boundaries" {
+    let rules: Vec<str> = parse_escalate_domains(" Figma.COM , *.miro.com, 127.0.0.1:9000, https://canvas.app/path ")
+    assert rules.len() == 4
+    assert matches_escalate_domains(rules, "https://figma.com/file/123")
+    assert matches_escalate_domains(rules, "http://FIGMA.COM:8080/x")
+    assert !matches_escalate_domains(rules, "https://evilfigma.com/")
+    assert matches_escalate_domains(rules, "https://app.miro.com/board")
+    assert matches_escalate_domains(rules, "https://sub.app.miro.com/board")
+    assert !matches_escalate_domains(rules, "https://miro.com/board")
+    assert !matches_escalate_domains(rules, "https://notmiro.com/board")
+    assert matches_escalate_domains(rules, "http://127.0.0.1:9000/test")
+    assert !matches_escalate_domains(rules, "http://127.0.0.1:9001/test")
+    assert matches_escalate_domains(rules, "https://canvas.app/editor")
+    assert !matches_escalate_domains([], "https://figma.com/")
+}
+
+test "detect_tier2_wall has ZERO false positives on normal HTML, React SPA, chart canvas, stray errors, and WebGL probes" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let prelude: marrow.dom.BootSnap = marrow.dom.prelude_boot()
+        provide { marrow.dom.PageHost(prelude) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            let t: marrow.dom.Tab = marrow.dom.Tab.new(p, marrow.dom.Limits { settle_ms: 50 })?
+
+            // 1. Standard HTML page with links, form, and prose.
+            t.commit("https://normal.test/", "", 200, "<!doctype html><html><body><h1>News</h1><p>Welcome to the daily digest with articles.</p><a href='/a'>Read</a><button>Subscribe</button></body></html>")
+            assert detect_tier2_wall(mut t, []).is_none()
+
+            // 2. React-style SPA that renders real controls into #root, PLUS has a dashboard chart <canvas> and a stray analytics error.
+            t.commit("https://spa.test/", "", 200, r##"<!doctype html><html><body><div id="root"></div><script>
+              const root = document.getElementById('root');
+              root.innerHTML = '<nav><a href="/home">Home</a><a href="/settings">Settings</a></nav><main><h1>Dashboard</h1><p>Quarterly revenue and user engagement metrics are up across all regions this month.</p><button id="refresh">Refresh</button><button id="export">Export</button><canvas id="chart" width="600" height="300"></canvas></main>';
+              document.getElementById('chart').getContext('2d');
+              setTimeout(() => { throw new Error('analytics beacon failed'); }, 0);
+            </script></body></html>"##)
+            assert detect_tier2_wall(mut t, []).is_none()
+
+            // 3. Normal content site running a detached WebGL fingerprinting probe must NOT false-trigger.
+            t.commit("https://shop.test/", "", 200, r##"<!doctype html><html><body><h1>Store</h1><p>Browse our full catalog of hand-crafted mechanical keyboards, switches, and desk accessories.</p><a href="/cart">Cart</a><button>Add</button><button>Buy</button><script>
+              const fp = document.createElement('canvas');
+              fp.getContext('webgl');
+            </script></body></html>"##)
+            assert detect_tier2_wall(mut t, []).is_none()
+
+            // 4. Empty page with NO script error must NOT false-trigger tier2_script_wall.
+            t.commit("https://blank.test/", "", 200, "<!doctype html><html><body><div id='root'></div></body></html>")
+            assert detect_tier2_wall(mut t, []).is_none()
+
+            // 5. Hidden large canvas (display:none) must NOT false-trigger canvas_ui.
+            t.commit("https://hidden-canvas.test/", "", 200, r##"<!doctype html><html><body><canvas id="c" width="800" height="600" style="display:none"></canvas><script>document.getElementById('c').getContext('2d');</script></body></html>"##)
+            assert detect_tier2_wall(mut t, []).is_none()
+
+            t.close()
+        }
+    }
+}
+
+test "detect_tier2_wall detects canvas_ui, WebGL, binary_viewer, tier2_script_wall, and domain_rule" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let prelude: marrow.dom.BootSnap = marrow.dom.prelude_boot()
+        provide { marrow.dom.PageHost(prelude) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            let t: marrow.dom.Tab = marrow.dom.Tab.new(p, marrow.dom.Limits { settle_ms: 50 })?
+
+            // 1. Large interactive 2D canvas app (HTML attrs + getContext + pointer listener).
+            t.commit("https://draw.test/", "", 200, r##"<!doctype html><html><body><canvas id="stage" width="800" height="600">Canvas fallback text</canvas><script>
+              const c = document.getElementById('stage');
+              c.addEventListener('pointerdown', () => {});
+              const ctx = c.getContext('2d');
+              if (ctx) ctx.fillRect(0, 0, 10, 10);
+            </script></body></html>"##)
+            let w1: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w1 is .Some(d1) && d1.reason == REASON_CANVAS_UI
+
+            // 2. Canvas resized via JS `canvas.width = 640; canvas.height = 480` + CSS sizing.
+            t.commit("https://js-canvas.test/", "", 200, r##"<!doctype html><html><body><canvas id="c"></canvas><script>
+              const c = document.getElementById('c');
+              c.width = 640; c.height = 480;
+              c.getContext('2d');
+            </script></body></html>"##)
+            let w2: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w2 is .Some(d2) && d2.reason == REASON_CANVAS_UI
+
+            // 3. WebGL context attempt on mounted canvas.
+            t.commit("https://gl.test/", "", 200, r##"<!doctype html><html><body><h1>3D Viewer</h1><button>Reset</button><button>Wireframe</button><button>Help</button><canvas id="gl" width="400" height="300"></canvas><script>
+              document.getElementById('gl').getContext('webgl2');
+            </script></body></html>"##)
+            let w3: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w3 is .Some(d3) && d3.reason == REASON_CANVAS_UI
+
+            // 4. application/pdf HTTP content_type.
+            t.commit_with_type("https://docs.test/spec.pdf", "", 200, "<html><body><pre>[application/pdf]</pre></body></html>", "application/pdf")
+            let w4: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w4 is .Some(d4) && d4.reason == REASON_BINARY_VIEWER
+
+            // 5. Embedded <object type="application/pdf"> and <embed src="/file.pdf">.
+            t.commit("https://embed.test/", "", 200, r##"<!doctype html><html><body><object type="application/pdf" data="/manual.pdf" width="800" height="600">No PDF</object></body></html>"##)
+            let w5: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w5 is .Some(d5) && d5.reason == REASON_BINARY_VIEWER
+
+            t.commit("https://embed2.test/", "", 200, r##"<!doctype html><html><body><embed src="/invoice.pdf?v=2" width="600" height="400"></body></html>"##)
+            let w5b: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w5b is .Some(d5b) && d5b.reason == REASON_BINARY_VIEWER
+
+            // 6. Fatal Tier-2 script wall leaving empty #root.
+            t.commit("https://broken.test/", "", 200, r##"<!doctype html><html><body><div id="root"></div><script>
+              window.unsupportedBrowserEngine.mount('#root');
+            </script></body></html>"##)
+            let w6: Option<WallDetection> = detect_tier2_wall(mut t, [])
+            assert w6 is .Some(d6) && d6.reason == REASON_SCRIPT_WALL
+
+            // 7. Domain rule match on normal page.
+            t.commit("https://board.figma.com/file/1", "", 200, "<!doctype html><html><body><h1>Normal</h1><button>Go</button></body></html>")
+            let w7: Option<WallDetection> = detect_tier2_wall(mut t, parse_escalate_domains("*.figma.com"))
+            assert w7 is .Some(d7) && d7.reason == REASON_DOMAIN_RULE
+
+            t.close()
+        }
+    }
+}
+
+test "escalation JSON enrichment helpers produce valid JSON" {
+    let e1: str = format_escalated_json("{\"url\":\"http://a\",\"tier\":3}", REASON_CANVAS_UI, false)
+    let p1: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(e1), 32)?
+    assert if p1.get_view("tier") is .Some(v) { (v.as_u64() ?? 0) == 3 } else { false }
+    assert if p1.get_view("escalated") is .Some(v) { v.as_bool() ?? false } else { false }
+    assert text_param(p1, "escalation_reason") == "canvas_ui"
+
+    let s1: str = format_suggested_json("{\"url\":\"http://a\",\"tier\":2}", REASON_BINARY_VIEWER)
+    let p2: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(s1), 32)?
+    assert if p2.get_view("escalation_suggested") is .Some(v) { v.as_bool() ?? false } else { false }
+    assert text_param(p2, "escalation_reason") == "binary_viewer"
+
+    let d1: str = format_demoted_json("{\"url\":\"http://b\",\"tier\":2}")
+    let p3: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(d1), 32)?
+    assert if p3.get_view("demoted") is .Some(v) { v.as_bool() ?? false } else { false }
+}
