@@ -1,0 +1,699 @@
+/// Non-blocking WHATWG EventSource (Server-Sent Events) client reusing Marrow's TCP,
+/// SOCKS5/HTTP proxy, BoringSSL TLS, CORS, cookie, and offline replay stack.
+namespace marrow.net
+
+pub enum SseEvent {
+    Open { set_cookies: Vec<str> }
+    Message { event_type: str, data: str, last_event_id: str, origin: str }
+    Error { permanent: bool, message: str }
+}
+
+@derive(Copy, Eq)
+priv enum SsePhase {
+    Dial
+    SocksHello
+    SocksAuth
+    SocksReply
+    HttpConnect
+    Tls
+    Head
+    Streaming
+    ReconnectWait
+    Closed
+}
+
+@derive(Copy, Eq)
+priv enum SseBodyMode {
+    UntilClose
+    ChunkSize
+    ChunkData
+    ChunkEnd
+    Trailers
+}
+
+const SSE_MAX_HEAD: u64 = 65_536
+const SSE_MAX_LINE: u64 = 1_048_576
+
+pub struct SseClient {
+    pub id: u64
+    pub url: str
+    pub final_url: str
+    priv page_url: str
+    priv page_origin: str
+    pub with_credentials: bool
+    priv who: Identity
+    priv phase: SsePhase
+    priv body_mode: SseBodyMode
+    priv chunk_left: u64
+    priv fd: i32
+    priv tls: u64
+    priv secure: bool
+    priv host: str
+    priv port: u32
+    priv authority: str
+    priv target: str
+    priv proxy: Option<Proxy>
+    priv crossed: bool
+    priv hops: u32
+    priv out: Vec<u8>
+    priv out_at: u64
+    priv inp: Vec<u8>
+    priv want: u8
+    pub deadline: i64
+    pub reconnect_at: i64
+    pub retry_ms: i64
+    priv last_event_id: str
+    priv cur_id: str
+    priv cur_event: str
+    priv data_buf: str
+    priv line_buf: Vec<u8>
+    priv bom_checked: bool
+    priv pending_cr: bool
+    priv events: Vec<SseEvent>
+    priv rec_raw: Vec<u8>
+    priv record_mode: bool
+}
+
+priv fn sse_allowed_cors(headers: Vec<(str, str)>, own: str, creds: bool) -> bool {
+    let to: str = header(headers, "access-control-allow-origin") ?? ""
+    if creds {
+        to == own && header(headers, "access-control-allow-credentials") == .Some("true")
+    } else {
+        to == "*" || to == own
+    }
+}
+
+priv fn sse_is_event_stream(ct: str) -> bool {
+    let cut: u64 = ct.find(";") ?? ct.len()
+    let mime: str = marrow.vault.ascii_lower(ct[0..cut]).trim().clone()
+    mime == "text/event-stream"
+}
+
+/// Starts a non-blocking EventSource connection.
+pub fn SseClient.connect(
+    id: u64, url: str, page_url: str, page_origin: str, with_credentials: bool,
+    who: Identity, jar: marrow.vault.Jar, now_s: i64, timeout_ms: i64,
+) -> SseClient needs { Sys } {
+    let det: i32 = Sys.det_mode()
+    let sse: SseClient = SseClient {
+        id, url: url.clone(), final_url: url.clone(), page_url: page_url.clone(), page_origin: page_origin.clone(),
+        with_credentials, who: who.clone(), phase: .Closed, body_mode: .UntilClose, chunk_left: 0,
+        fd: -1, tls: 0, secure: false, host: "", port: 80, authority: "", target: "/", proxy: who.proxy.clone(),
+        crossed: false, hops: 0, out: [], out_at: 0, inp: [], want: 0,
+        deadline: Sys.now_ms() + timeout_ms, reconnect_at: 0, retry_ms: 3000,
+        last_event_id: "", cur_id: "", cur_event: "", data_buf: "", line_buf: [],
+        bom_checked: false, pending_cr: false, events: [], rec_raw: [], record_mode: det == 1,
+    }
+    if det == 2 {
+        sse.try_replay()
+        return sse
+    }
+    sse.start_request(url, jar, now_s, timeout_ms)
+    sse
+}
+
+priv fn SseClient.try_replay(mut sse: SseClient) needs { Sys } {
+    let k1: str = "SSE ${sse.url}"
+    let k2: str = "GET ${sse.url}"
+    let hit: i64 = Sys.tape_rpl_match(std.bytes.of_str(k1), std.bytes.of_str(k2))
+    if hit < 0 {
+        sse.fail_permanent("replay: unrecorded EventSource ${sse.url}")
+        return
+    }
+    let idx: u64 = hit.to_u64()
+    let n: u64 = Sys.tape_rpl_len(idx)
+    if n == 0 {
+        sse.fail_permanent("replay: empty EventSource fixture")
+        return
+    }
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    let got: u64 = Sys.tape_rpl_copy(idx, mut buf)
+    let v: std.json.Value = std.json.decode_value_bytes(buf.view_of()[0..got], 64) catch { _ => {
+        sse.fail_permanent("replay: corrupt EventSource fixture")
+        return
+    } }
+    let status: u32 = if v.get_view("status") is .Some(st) { (st.as_u64() ?? 200).to_u32() } else { 200 }
+    if status != 200 {
+        sse.fail_permanent("replay: EventSource status $status")
+        return
+    }
+    let b64: str = if v.get_view("body_b64") is .Some(b) { b.as_str() ?? "" } else { "" }
+    let raw: Vec<u8> = base64_decode(b64) ?? []
+    sse.events.push(.Open { set_cookies: [] })
+    sse.feed_bytes(raw)
+    // Flush trailing line if stream ended without final newline.
+    if !sse.line_buf.is_empty() { sse.process_line() }
+    sse.phase = .Closed
+}
+
+priv fn SseClient.flush_record(mut sse: SseClient) needs { Sys } {
+    if !sse.record_mode { return }
+    sse.record_mode = false
+    let out: str = "{\"kind\":\"http\",\"seq\":${Sys.tape_rec_count() + 1},\"method\":\"SSE\",\"url\":"
+    replay_json_str(mut out, sse.url)
+    out.push(",\"req_body_sha256\":\"\",\"status\":200,\"final_url\":")
+    replay_json_str(mut out, sse.final_url)
+    out.push(",\"http2\":false,\"headers\":[[\"content-type\",\"text/event-stream\"]],\"body_b64\":")
+    replay_json_str(mut out, base64(sse.rec_raw))
+    out.push("}")
+    let _ = Sys.tape_rec_push(std.bytes.of_str(out))
+    sse.rec_raw.clear()
+}
+
+priv fn SseClient.start_request(mut sse: SseClient, req_url: str, jar: marrow.vault.Jar, now_s: i64, timeout_ms: i64) needs { Sys } {
+    sse.close_fd()
+    sse.inp.clear()
+    sse.out.clear()
+    sse.out_at = 0
+    sse.body_mode = .UntilClose
+    sse.chunk_left = 0
+    sse.bom_checked = false
+    sse.pending_cr = false
+    sse.line_buf.clear()
+    sse.data_buf = ""
+    sse.cur_event = ""
+    sse.cur_id = sse.last_event_id.clone()
+    sse.deadline = Sys.now_ms() + timeout_ms
+
+    let .Some(u) = (try std.url.parse(req_url)).ok() else {
+        sse.fail_permanent("invalid EventSource URL")
+        return
+    }
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() {
+        sse.fail_permanent("unsupported EventSource scheme")
+        return
+    }
+    // Mixed-content check: https page may not open plain http EventSource.
+    if sse.page_url.starts_with("https:") && !req_url.starts_with("https:") {
+        sse.fail_permanent("mixed-content EventSource blocked")
+        return
+    }
+    sse.final_url = req_url.clone()
+    sse.secure = u.scheme == "https"
+    sse.port = if u.port is .Some(p) { p.to_u32() } else if sse.secure { 443 } else { 80 }
+    sse.host = u.host.replace("[", "").replace("]", "")
+    sse.authority = marrow.js.url_host(u)
+    sse.target = if u.query is .Some(q) { "${u.path}?$q" } else { u.path.clone() }
+    if sse.target.is_empty() { sse.target = "/" }
+    let req_origin: str = marrow.js.url_origin(u)
+    sse.crossed = sse.crossed || (req_origin != sse.page_origin)
+
+    // Pre-build HTTP request headers (used once transport connects).
+    let absolute: bool = !sse.secure && (if sse.proxy is .Some(p) { p.kind is .Http } else { false })
+    let line: str = if absolute { "http://${sse.authority}${sse.target}" } else { sse.target.clone() }
+    let ua: str = if !sse.who.user_agent.is_empty() { sse.who.user_agent.clone() } else { marrow.vault.USER_AGENT.clone() }
+    let head: str = "GET $line HTTP/1.1\r\nHost: ${sse.authority}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nUser-Agent: $ua\r\nAccept-Language: ${sse.who.accept_language}\r\n"
+    if absolute {
+        if sse.proxy is .Some(p) { if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
+    }
+    if sse.crossed && !sse.page_origin.is_empty() && sse.page_origin != "null" {
+        head.push("Origin: ${sse.page_origin}\r\n")
+    }
+    if !sse.last_event_id.is_empty() {
+        head.push("Last-Event-ID: ${sse.last_event_id}\r\n")
+    }
+    let send_creds: bool = !sse.crossed || sse.with_credentials
+    if send_creds {
+        let site: marrow.vault.Site = if !sse.crossed { .Same } else { .CrossResource }
+        let tgt: marrow.vault.Target = marrow.vault.Target { host: sse.host.clone(), path: u.path.clone(), secure: sse.secure }
+        let cookies: str = jar.header_for(tgt, now_s, false, site)
+        if !cookies.is_empty() { head.push("Cookie: $cookies\r\n") }
+    }
+    head.push("\r\n")
+    sse.out = std.bytes.of_str(head)
+    sse.out_at = 0
+
+    let dial_host: str = if sse.proxy is .Some(p) { p.host.clone() } else { sse.host.clone() }
+    let dial_port: u32 = if sse.proxy is .Some(p) { p.port } else { sse.port }
+    let ip_buf: Vec<u8> = Vec.filled(64, 0)
+    let n: i64 = Sys.resolve(std.bytes.of_str(dial_host), mut ip_buf)
+    if n <= 0 {
+        sse.fail_permanent("cannot resolve $dial_host")
+        return
+    }
+    let ip: str = std.text.from_utf8_lossy(ip_buf.view_of()[0..n.to_u64()])
+    let fd: i32 = Sys.dial(std.bytes.of_str(ip), dial_port)
+    if fd < 0 {
+        sse.schedule_reconnect("cannot connect to $dial_host:$dial_port")
+        return
+    }
+    sse.fd = fd
+    sse.phase = .Dial
+    sse.want = 2
+}
+
+priv fn SseClient.close_fd(mut sse: SseClient) needs { Sys } {
+    if sse.tls != 0 { Sys.tls_free(sse.tls) }
+    if sse.fd >= 0 { Sys.close(sse.fd) }
+    sse.tls = 0
+    sse.fd = -1
+    sse.want = 0
+}
+
+pub fn SseClient.close_now(mut sse: SseClient) needs { Sys } {
+    sse.flush_record()
+    sse.close_fd()
+    sse.phase = .Closed
+}
+
+priv fn SseClient.fail_permanent(mut sse: SseClient, msg: str) needs { Sys } {
+    sse.flush_record()
+    sse.close_fd()
+    sse.phase = .Closed
+    sse.events.push(.Error { permanent: true, message: msg.clone() })
+}
+
+priv fn SseClient.schedule_reconnect(mut sse: SseClient, msg: str) needs { Sys } {
+    sse.close_fd()
+    if sse.phase == SsePhase.Closed { return }
+    sse.phase = .ReconnectWait
+    sse.reconnect_at = Sys.now_ms() + sse.retry_ms
+    sse.events.push(.Error { permanent: false, message: msg.clone() })
+}
+
+pub fn SseClient.is_closed(sse: SseClient) -> bool { sse.phase == SsePhase.Closed }
+pub fn SseClient.is_connecting(sse: SseClient) -> bool {
+    sse.phase != SsePhase.Streaming && sse.phase != SsePhase.ReconnectWait && sse.phase != SsePhase.Closed
+}
+pub fn SseClient.is_waiting_reconnect(sse: SseClient) -> bool { sse.phase == SsePhase.ReconnectWait }
+pub fn SseClient.needs_poll(sse: SseClient) -> bool { sse.fd >= 0 && sse.phase != SsePhase.Closed && sse.phase != SsePhase.ReconnectWait }
+pub fn SseClient.poll_fd(sse: SseClient) -> (i32, u8) { (sse.fd, sse.want) }
+pub fn SseClient.has_events(sse: SseClient) -> bool { !sse.events.is_empty() }
+pub fn SseClient.take_events(mut sse: SseClient) -> Vec<SseEvent> { std.mem.take(mut sse.events) }
+
+/// Advances connection, redirects, headers, streaming SSE parsing, and scheduled reconnects.
+pub fn SseClient.step(mut sse: SseClient, mut rbuf: Vec<u8>, jar: marrow.vault.Jar, now_s: i64, timeout_ms: i64) needs { Sys } {
+    if sse.phase == SsePhase.ReconnectWait {
+        if Sys.now_ms() >= sse.reconnect_at {
+            sse.hops = 0
+            sse.crossed = false
+            let u: str = sse.url.clone()
+            sse.start_request(u, jar, now_s, timeout_ms)
+        }
+        return
+    }
+    let guard: u32 = 0
+    while sse.phase != SsePhase.Closed && sse.phase != SsePhase.ReconnectWait && guard < 128 {
+        guard += 1
+        match sse.phase {
+            .Dial => {
+                let e: i32 = Sys.sock_error(sse.fd)
+                if e < 0 { return sse.schedule_reconnect("EventSource connect failed") }
+                sse.after_dial()
+            },
+            .Tls => {
+                let r: i32 = Sys.tls_step(sse.tls)
+                if r == 1 || r == 2 {
+                    sse.want = r.to_u8()
+                    return
+                }
+                if r < 0 {
+                    let buf: Vec<u8> = Vec.filled(200, 0)
+                    let n: u64 = Sys.tls_error(sse.tls, mut buf)
+                    return sse.fail_permanent("EventSource TLS error: ${std.text.from_utf8_lossy(buf.view_of()[0..n])}")
+                }
+                sse.phase = .Head
+                sse.want = 3
+            },
+            _ => {
+                if sse.out_at < sse.out.len() {
+                    if !sse.flush() { return }
+                }
+                if !sse.fill(mut rbuf) { return }
+                sse.consume(jar, now_s, timeout_ms)
+                if sse.phase == SsePhase.Dial { return }
+            },
+        }
+    }
+}
+
+pub fn SseClient.check_timeout(mut sse: SseClient, now: i64) needs { Sys } {
+    if sse.is_connecting() && now >= sse.deadline {
+        sse.schedule_reconnect("EventSource connection timed out")
+    }
+}
+
+priv fn SseClient.after_dial(mut sse: SseClient) needs { Sys } {
+    let .Some(p) = sse.proxy.clone() else { return sse.secure_or_head() }
+    match p.kind {
+        .Socks5 => {
+            let saved: Vec<u8> = std.mem.take(mut sse.out)
+            let _ = saved
+            sse.out = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+            sse.out_at = 0
+            sse.phase = .SocksHello
+            sse.want = 2
+        },
+        .Http => {
+            if !sse.secure {
+                sse.phase = .Head
+                sse.want = 3
+                return
+            }
+            let at: str = if sse.host.contains(":") { "[${sse.host}]:${sse.port}" } else { "${sse.host}:${sse.port}" }
+            let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+            if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") }
+            head.push("\r\n")
+            sse.out = std.bytes.of_str(head)
+            sse.out_at = 0
+            sse.phase = .HttpConnect
+            sse.want = 2
+        },
+    }
+}
+
+priv fn SseClient.rebuild_http_req(mut sse: SseClient, jar: marrow.vault.Jar, now_s: i64) {
+    let absolute: bool = !sse.secure && (if sse.proxy is .Some(p) { p.kind is .Http } else { false })
+    let line: str = if absolute { "http://${sse.authority}${sse.target}" } else { sse.target.clone() }
+    let ua: str = if !sse.who.user_agent.is_empty() { sse.who.user_agent.clone() } else { marrow.vault.USER_AGENT.clone() }
+    let head: str = "GET $line HTTP/1.1\r\nHost: ${sse.authority}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nUser-Agent: $ua\r\nAccept-Language: ${sse.who.accept_language}\r\n"
+    if absolute {
+        if sse.proxy is .Some(p) { if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
+    }
+    if sse.crossed && !sse.page_origin.is_empty() && sse.page_origin != "null" {
+        head.push("Origin: ${sse.page_origin}\r\n")
+    }
+    if !sse.last_event_id.is_empty() {
+        head.push("Last-Event-ID: ${sse.last_event_id}\r\n")
+    }
+    let send_creds: bool = !sse.crossed || sse.with_credentials
+    if send_creds {
+        let site: marrow.vault.Site = if !sse.crossed { .Same } else { .CrossResource }
+        if (try std.url.parse(sse.final_url)).ok() is .Some(u) {
+            let tgt: marrow.vault.Target = marrow.vault.Target { host: sse.host.clone(), path: u.path.clone(), secure: sse.secure }
+            let cookies: str = jar.header_for(tgt, now_s, false, site)
+            if !cookies.is_empty() { head.push("Cookie: $cookies\r\n") }
+        }
+    }
+    head.push("\r\n")
+    sse.out = std.bytes.of_str(head)
+    sse.out_at = 0
+}
+
+priv fn SseClient.secure_or_head(mut sse: SseClient) needs { Sys } {
+    if !sse.secure {
+        sse.phase = .Head
+        sse.want = 3
+        return
+    }
+    sse.tls = Sys.tls_new(sse.fd, std.bytes.of_str(sse.host), 0)
+    if sse.tls == 0 { return sse.fail_permanent("cannot start TLS for EventSource") }
+    sse.phase = .Tls
+    sse.want = 2
+}
+
+priv fn SseClient.flush(mut sse: SseClient) -> bool needs { Sys } {
+    let use_tls: bool = sse.tls != 0 && (sse.phase == SsePhase.Head || sse.phase == SsePhase.Streaming)
+    while sse.out_at < sse.out.len() {
+        let rest: [u8] = sse.out.view_of()[sse.out_at..std.num.min(sse.out_at + 65536, sse.out.len())]
+        let n: i64 = if use_tls { Sys.tls_write(sse.tls, rest) } else { Sys.send(sse.fd, rest) }
+        if n > 0 {
+            sse.out_at += n.to_u64()
+            continue
+        }
+        if (use_tls && n == -2) || (!use_tls && (n == -11 || n == -4)) {
+            sse.want = 3
+            return false
+        }
+        if use_tls && n == -1 {
+            sse.want = 1
+            return false
+        }
+        sse.schedule_reconnect("EventSource write failed")
+        return false
+    }
+    sse.out.clear()
+    sse.out_at = 0
+    sse.want = 1
+    true
+}
+
+priv fn SseClient.fill(mut sse: SseClient, mut buf: Vec<u8>) -> bool needs { Sys } {
+    let use_tls: bool = sse.tls != 0 && (sse.phase == SsePhase.Head || sse.phase == SsePhase.Streaming)
+    let n: i64 = if use_tls { Sys.tls_read(sse.tls, mut buf) } else { Sys.recv(sse.fd, mut buf) }
+    if n > 0 {
+        sse.inp.push_bytes(buf.view_of()[0..n.to_u64()])
+        return true
+    }
+    if (use_tls && n == -1) || (!use_tls && (n == -11 || n == -4)) {
+        sse.want = if sse.out_at < sse.out.len() { 3 } else { 1 }
+        return false
+    }
+    if use_tls && n == -2 {
+        sse.want = 2
+        return false
+    }
+    // Stream EOF: reconnect per WHATWG SSE spec.
+    if sse.phase == SsePhase.Streaming && !sse.line_buf.is_empty() { sse.process_line() }
+    sse.schedule_reconnect("EventSource stream ended")
+    false
+}
+
+priv fn sse_head_end(b: Vec<u8>) -> Option<u64> {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn SseClient.socks_connect(mut sse: SseClient) needs { Sys } {
+    if sse.host.len() > 255 { return sse.fail_permanent("host too long") }
+    sse.out = [5, 1, 0, 3, sse.host.len().to_u8()]
+    sse.out.push_str(sse.host)
+    sse.out.push_u16_be(sse.port.to_u16())
+    sse.out_at = 0
+    sse.phase = .SocksReply
+    sse.want = 2
+}
+
+priv fn SseClient.consume(mut sse: SseClient, jar: marrow.vault.Jar, now_s: i64, timeout_ms: i64) needs { Sys } {
+    match sse.phase {
+        .SocksHello => {
+            if sse.inp.len() < 2 { return }
+            let method: u8 = sse.inp[1]
+            if sse.inp[0] != 5 || method == 0xFF { return sse.fail_permanent("SOCKS5 proxy accepted no auth method") }
+            sse.inp.drop_front(2)
+            if method == 2 {
+                let .Some(p) = sse.proxy.clone() else { return }
+                sse.out = [1, p.user.len().to_u8()]
+                sse.out.push_str(p.user)
+                sse.out.push(p.pass.len().to_u8())
+                sse.out.push_str(p.pass)
+                sse.out_at = 0
+                sse.phase = .SocksAuth
+                sse.want = 2
+            } else { sse.socks_connect() }
+        },
+        .SocksAuth => {
+            if sse.inp.len() < 2 { return }
+            if sse.inp[1] != 0 { return sse.fail_permanent("SOCKS5 proxy rejected credentials") }
+            sse.inp.drop_front(2)
+            sse.socks_connect()
+        },
+        .SocksReply => {
+            if sse.inp.len() < 5 { return }
+            if sse.inp[1] != 0 { return sse.fail_permanent("SOCKS5 connect failed") }
+            let n: u64 = match sse.inp[3] { 1 => 10, 4 => 22, _ => 7 + sse.inp[4].to_u64() }
+            if sse.inp.len() < n { return }
+            sse.inp.drop_front(n)
+            sse.rebuild_http_req(jar, now_s)
+            sse.secure_or_head()
+        },
+        .HttpConnect => {
+            let .Some(end) = sse_head_end(sse.inp) else {
+                if sse.inp.len() > SSE_MAX_HEAD { sse.fail_permanent("oversized proxy reply") }
+                return
+            }
+            let line: str = latin1(sse.inp.view_of()[0..std.num.min(end, 80)])
+            let parts: Vec<str> = line.split(" ")
+            if parts.len() < 2 || !parts[1].starts_with("2") { return sse.fail_permanent("proxy rejected CONNECT") }
+            sse.inp.drop_front(end)
+            sse.rebuild_http_req(jar, now_s)
+            sse.secure_or_head()
+        },
+        .Head => {
+            let .Some(end) = sse_head_end(sse.inp) else {
+                if sse.inp.len() > SSE_MAX_HEAD { sse.fail_permanent("EventSource response headers too large") }
+                return
+            }
+            let head: str = latin1(sse.inp.view_of()[0..end])
+            sse.inp.drop_front(end)
+            let lines: Vec<str> = head.split("\r\n")
+            let first: str = lines[0].clone()
+            if first.len() < 12 || !first.starts_with("HTTP/1.") { return sse.fail_permanent("malformed HTTP response") }
+            let status: u32 = (std.num.parse_u64(first[9..12]) ?? 0).to_u32()
+            let hdrs: Vec<(str, str)> = []
+            let set_cookies: Vec<str> = []
+            for i in 1..lines.len() {
+                let cut: u64 = lines[i].find(":") ?? continue
+                let k: str = marrow.vault.ascii_lower(lines[i][0..cut])
+                let v: str = lines[i][cut + 1..].trim().clone()
+                if k == "set-cookie" { set_cookies.push(v.clone()) }
+                hdrs.push((k, v))
+            }
+            // Enforce CORS on cross-origin responses (including redirects).
+            if sse.crossed && !sse_allowed_cors(hdrs, sse.page_origin, sse.with_credentials) {
+                return sse.fail_permanent("EventSource blocked by CORS")
+            }
+            if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+                if sse.hops >= 20 { return sse.fail_permanent("too many EventSource redirects") }
+                let .Some(loc) = header(hdrs, "location") else { return sse.fail_permanent("redirect without Location") }
+                let .Some(next) = (try std.url.resolve(sse.final_url, loc)).ok() else { return sse.fail_permanent("invalid redirect URL") }
+                sse.hops += 1
+                sse.start_request(next.text, jar, now_s, timeout_ms)
+                return
+            }
+            if status == 204 { return sse.fail_permanent("EventSource received 204 No Content") }
+            if status != 200 { return sse.fail_permanent("EventSource HTTP status $status") }
+            let ct: str = header(hdrs, "content-type") ?? ""
+            if !sse_is_event_stream(ct) { return sse.fail_permanent("EventSource wrong Content-Type: $ct") }
+            let te: str = marrow.vault.ascii_lower(header(hdrs, "transfer-encoding") ?? "")
+            sse.body_mode = if te.contains("chunked") { .ChunkSize } else { .UntilClose }
+            sse.phase = .Streaming
+            sse.events.push(.Open { set_cookies })
+            if !sse.inp.is_empty() { sse.parse_stream() }
+        },
+        .Streaming => sse.parse_stream(),
+        _ => {},
+    }
+}
+
+priv fn SseClient.parse_stream(mut sse: SseClient) needs { Sys } {
+    loop {
+        match sse.body_mode {
+            .UntilClose => {
+                if sse.inp.is_empty() { return }
+                let chunk: Vec<u8> = std.mem.take(mut sse.inp)
+                sse.feed_bytes(chunk)
+                return
+            },
+            .ChunkSize => {
+                let .Some(at) = sse.inp.find_index({ c => c == 10 }) else { return }
+                let line: str = latin1(sse.inp.view_of()[0..at]).trim().clone()
+                sse.inp.drop_front(at + 1)
+                let hex: str = line[0..(line.find(";") ?? line.len())].trim().clone()
+                if hex.is_empty() || hex.len() > 8 { return sse.schedule_reconnect("bad SSE chunk size") }
+                let sz: u64 = 0
+                for i in 0..hex.len() {
+                    let .Some(d) = marrow.js.hex_value(hex.byte(i)) else { return sse.schedule_reconnect("bad SSE chunk hex") }
+                    sz = sz * 16 + d.to_u64()
+                }
+                sse.chunk_left = sz
+                sse.body_mode = if sz == 0 { .Trailers } else { .ChunkData }
+            },
+            .ChunkData => {
+                if sse.inp.is_empty() { return }
+                let n: u64 = std.num.min(sse.chunk_left, sse.inp.len())
+                let part: Vec<u8> = if n == sse.inp.len() { std.mem.take(mut sse.inp) } else {
+                    let s: Vec<u8> = sse.inp.slice(0, n)
+                    sse.inp.drop_front(n)
+                    s
+                }
+                sse.chunk_left -= n
+                sse.feed_bytes(part)
+                if sse.chunk_left == 0 { sse.body_mode = .ChunkEnd }
+            },
+            .ChunkEnd => {
+                let .Some(at) = sse.inp.find_index({ c => c == 10 }) else { return }
+                sse.inp.drop_front(at + 1)
+                sse.body_mode = .ChunkSize
+            },
+            .Trailers => {
+                let .Some(at) = sse.inp.find_index({ c => c == 10 }) else { return }
+                let line: str = latin1(sse.inp.view_of()[0..at]).trim().clone()
+                sse.inp.drop_front(at + 1)
+                if line.is_empty() {
+                    sse.schedule_reconnect("EventSource chunked stream completed")
+                    return
+                }
+            },
+        }
+    }
+}
+
+priv fn SseClient.feed_bytes(mut sse: SseClient, data: Vec<u8>) {
+    if sse.record_mode && sse.rec_raw.len() + data.len() <= 4_194_304 {
+        sse.rec_raw.append_copy(data)
+    }
+    let start: u64 = 0
+    if !sse.bom_checked {
+        if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+            start = 3
+        }
+        if !data.is_empty() { sse.bom_checked = true }
+    }
+    for i in start..data.len() {
+        let b: u8 = data[i]
+        if sse.pending_cr {
+            sse.pending_cr = false
+            if b == 10 { continue }
+        }
+        if b == 13 {
+            sse.pending_cr = true
+            sse.process_line()
+        } else if b == 10 {
+            sse.process_line()
+        } else if sse.line_buf.len() < SSE_MAX_LINE {
+            sse.line_buf.push(b)
+        }
+    }
+}
+
+priv fn SseClient.process_line(mut sse: SseClient) {
+    let raw: Vec<u8> = std.mem.take(mut sse.line_buf)
+    if raw.is_empty() {
+        // Dispatch event per WHATWG HTML §9.2.6.
+        sse.last_event_id = sse.cur_id.clone()
+        if sse.data_buf.is_empty() {
+            sse.cur_event = ""
+            return
+        }
+        let d: str = if sse.data_buf.ends_with("\n") { sse.data_buf[0..sse.data_buf.len() - 1].clone() } else { sse.data_buf.clone() }
+        let ev_type: str = if sse.cur_event.is_empty() { "message" } else { sse.cur_event.clone() }
+        let origin: str = if (try std.url.parse(sse.final_url)).ok() is .Some(u) { marrow.js.url_origin(u) } else { "" }
+        sse.events.push(.Message { event_type: ev_type, data: d, last_event_id: sse.last_event_id.clone(), origin })
+        sse.data_buf = ""
+        sse.cur_event = ""
+        return
+    }
+    if raw[0] == ':' { return }
+    let line: str = std.text.from_utf8_lossy(raw)
+    let field: str = ""
+    let value: str = ""
+    if (try line.find(":")).ok() is .Some(colon) {
+        field = line[0..colon].clone()
+        let rest: str = line[colon + 1..].clone()
+        value = if rest.starts_with(" ") { rest[1..].clone() } else { rest }
+    } else {
+        field = line
+    }
+    match field {
+        "event" => { sse.cur_event = value },
+        "data" => {
+            sse.data_buf.push(value)
+            sse.data_buf.push("\n")
+        },
+        "id" => {
+            // Per spec: ignore id field if value contains U+0000 NULL.
+            let has_nul: bool = false
+            let vb: [u8] = value
+            for b in vb { if b == 0 { has_nul = true; break } }
+            if !has_nul { sse.cur_id = value }
+        },
+        "retry" => {
+            if !value.is_empty() {
+                let digits_only: bool = true
+                let vb: [u8] = value
+                for b in vb { if b < '0' || b > '9' { digits_only = false; break } }
+                if digits_only {
+                    if (try std.num.parse_u64(value)).ok() is .Some(ms) {
+                        sse.retry_ms = std.num.clamp(ms.to_i64(), 50, 60_000)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
