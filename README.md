@@ -6,7 +6,7 @@
 
 <p align="center">
   A headless browser for AI agents, written in <a href="https://github.com/anomalyco/blood">Blood</a> &amp; C11.<br/>
-  10,000 encrypted profiles at rest. Own HTML parser, DOM (iframes, Shadow DOM slots/events, encrypted IndexedDB, WebSocket &amp; SSE), CSS box layout, zero-JIT PIC bytecode VM + ES modules + BigInt + WebAssembly, prompt-injection sanitizer &amp; declarative session policy engine with speculative dry-run preview, policy-driven Tier-2 &lt;-&gt; Tier-3 auto-escalation/demotion with full Tier-3 parity &amp; honest human-interactive <code>auth mint</code> ("Mint Once, Vault Forever"), profile pools &amp; atomic fencing leases, 1-to-N speculative fan-out, AES-256-GCM durable checkpoints &amp; durable idempotency across restarts, semantic locators, Markdown/table read modes, time-travel <code>.marrowtrace</code> flight recorder, 40-task reproducible agent eval bundle, streaming JSONL batch, loopback Prometheus <code>/metrics</code>, zero-dep native TypeScript/JS (<code>@marrow/sdk</code>) &amp; Python (<code>marrow-browser</code>) SDKs, progressive 25-tool MCP (<code>--profile core|standard|full</code>) / Recodeing / Playwright / Puppeteer connectors, and full WebSocket CDP.
+  10,000 encrypted profiles at rest. Own HTML parser, DOM (depth-4 nested &amp; module iframes, Shadow DOM slots/events, <code>&lt;dialog&gt;</code> &amp; Popover API, cooperative per-lane Web Workers, encrypted IndexedDB, WebSocket &amp; SSE), CSS box layout, zero-JIT PIC bytecode VM + ES modules + BigInt + WebAssembly (+ SIMD128), prompt-injection sanitizer &amp; declarative session policy engine with speculative dry-run preview, policy-driven Tier-2 &lt;-&gt; Tier-3 auto-escalation/demotion with full Tier-3 parity &amp; honest human-interactive <code>auth mint</code> ("Mint Once, Vault Forever"), fail-closed BoringSSL TLS/mTLS + Bearer network RPC &amp; AES-256-GCM portable <code>.marrowprofile</code> export/import, profile pools &amp; atomic fencing leases, 1-to-N speculative fan-out, AES-256-GCM durable checkpoints &amp; durable idempotency across restarts, semantic locators, Markdown/table read modes, time-travel <code>.marrowtrace</code> flight recorder, 40-task eval bundle &amp; 3-engine WebArena benchmark, 5 verified framework starters, minimal multi-arch distroless OCI container (<code>ghcr.io/new1direction/marrow</code>), streaming JSONL batch, loopback Prometheus <code>/metrics</code>, zero-dep native TypeScript/JS (<code>@marrow/sdk</code>) &amp; Python (<code>marrow-browser</code>) SDKs, progressive 27-tool MCP (<code>--profile core|standard|full</code>) / Recodeing / Playwright / Puppeteer connectors, and full WebSocket CDP.
 </p>
 
 ---
@@ -15,19 +15,21 @@ Marrow keeps 10,000 isolated browser profiles in a single encrypted vault and mo
 memory only while an agent uses it. Tier 1 and Tier 2 contain zero Chromium.
 
 - `marrowd` is the daemon. It listens on a private Unix socket (`0600`) and shards profiles across
-  CPU-pinned worker lanes, with optional loopback CDP (`--cdp-port`), Prometheus telemetry
-  (`--metrics-port`), declarative session policies (`--policy`), atomic profile leases, and opt-in
-  Tier-3 fallback.
-- `marrow` is the CLI client, read-only diagnostics probe (`marrow doctor --json`), streaming JSONL
-  batch runner (`marrow batch`), time-travel flight recorder (`marrow trace`), and unified connector
-  entrypoint (`marrow connect mcp|recodeing|cdp`, with `marrow mcp --profile core|standard|full`).
+  CPU-pinned worker lanes, with optional fail-closed BoringSSL TLS/mTLS + Bearer network RPC
+  (`--listen`), loopback CDP (`--cdp-port`), Prometheus telemetry (`--metrics-port`), declarative
+  session policies (`--policy`), atomic profile leases, and opt-in Tier-3 fallback.
+- `marrow` is the CLI client (local `--socket` or remote `--remote` TLS/mTLS + Bearer), read-only
+  diagnostics probe (`marrow doctor --json`), streaming JSONL batch runner (`marrow batch`),
+  time-travel flight recorder (`marrow trace`), and unified connector entrypoint
+  (`marrow connect mcp|recodeing|cdp`, with `marrow mcp --profile core|standard|full`).
 - Zero-dependency native SDKs live in [`sdk/js/`](sdk/js/README.md) (`@marrow/sdk`) and
   [`sdk/python/`](sdk/python/README.md) (`marrow-browser`, sync + async) with lazy startup,
-  persistent multiplexed sockets, and OpenAI / Anthropic / Vercel AI tool adapters.
+  persistent multiplexed local/remote TLS sockets, and OpenAI / Anthropic / Vercel AI tool adapters;
+  copy-paste verified starter templates live in [`examples/`](examples/README.md).
 - [`skills/marrow/SKILL.md`](skills/marrow/SKILL.md) (plus [`docs/llms.txt`](docs/llms.txt) and
   [`docs/llms-full.txt`](docs/llms-full.txt)) teaches coding and autonomous agents Marrow's
   low-token CLI, semantic locator, Markdown/tables, policy/preview, `auth mint`, leasing,
-  checkpointing, trace, SDK, and progressive 25-tool MCP workflows.
+  checkpointing, remote TLS/portable profiles, trace, SDK, and progressive 27-tool MCP workflows.
 
 ## Install
 
@@ -38,8 +40,20 @@ verification and an automatic read-only `marrow doctor` probe:
 curl -fsSL https://new1direction.github.io/marrow/install.sh | bash
 ```
 
-See [`docs/install.sh`](docs/install.sh) for `--dry-run`, `--version TAG`, `--install-dir DIR`, and
-`MARROW_BASE_URL` overrides.
+Or run the minimal non-root distroless multi-arch OCI container (~17 MiB compressed, `linux/amd64` +
+`linux/arm64`, zero shell/apt, `--read-only` rootfs compatible):
+
+```sh
+docker run -d --name marrowd --read-only \
+  --tmpfs /run/marrow:uid=10001,gid=10001,mode=0700 \
+  -v marrow-vault:/var/lib/marrow \
+  -e MARROW_MASTER_KEY="replace-with-strong-random-key-32-chars" \
+  ghcr.io/new1direction/marrow:latest
+```
+
+See [`docs/install.sh`](docs/install.sh) for installer flags and
+[`docs/platforms.md`](docs/platforms.md) for multi-arch Linux (`x86_64` / `arm64`), macOS guidance,
+container security hardening, and automated release pipelines (`.github/workflows/release.yml`).
 
 ## Build
 
@@ -58,6 +72,9 @@ export MARROW_MASTER_KEY='at least 16 characters, kept somewhere safe'
 build/marrowd [--policy policy.json] [--sanitize-default] [--metrics-port 9464] &
 build/marrow doctor --json
 build/marrow profile create --count 10000 --proxies proxies.txt
+build/marrow profile show p1
+build/marrow profile export p1 --out p1.marrowprofile --include-checkpoints --no-proxy
+build/marrow profile import p1.marrowprofile --as p2 --overwrite
 build/marrow lease acquire --pool workers --owner agent-1 --ttl-ms 60000
 build/marrow open p1 https://example.com --format markdown --main-only
 build/marrow open p1 https://example.com -i --sanitize --untrusted-boundaries --effects
@@ -82,6 +99,8 @@ There is no way to recover a vault without its key.
 | `doctor [--json] [--human] [--strict] [--socket P] [--vault P] [--cdp-file P]` | Strictly read-only environment & daemon self-diagnostics (`0600` permission checks, RSS/uptime, Tier 3, Wasm, MCP profile; zero secret leaks) |
 | `profile create --count N [--proxies FILE]` | Creates profiles. Proxies are assigned round-robin |
 | `profile show P` | Settings and state counts (never prints cookie values or proxy secrets) |
+| `profile export P --out FILE [--passphrase-env VAR] [--include-checkpoints] [--no-proxy] [--lease-token TOK]` | Exports an isolated profile (cookies, storage, IndexedDB, optional durable checkpoints) to a mode-`0600` AES-256-GCM `.marrowprofile` bundle encrypted under an independent PBKDF2-HMAC-SHA256 passphrase |
+| `profile import FILE [--as P] [--passphrase-env VAR] [--overwrite] [--lease-token TOK]` | Verifies header AAD + GCM tag and imports a `.marrowprofile` bundle into this daemon's vault (re-encrypted under the local `MARROW_MASTER_KEY`) |
 | `lease acquire\|renew\|release\|list` | Atomic exclusive profile pools & monotonic-TTL fencing leases (`--pool`, `--profile`, `--owner`, `--ttl-ms`, `--auto-create`, `--evict`; `-32018` fencing across all profile ops) |
 | `open P URL [--tier auto\|auto-escalate\|1\|2\|3] [--auto-escalate] [--require-visual] [-i] [--diff] [--format a11y\|markdown\|tables] [--main-only] [--sanitize] [--untrusted-boundaries] [--no-snapshot] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK]` | Opens a page and returns an a11y, interactive, delta, Markdown, or structured tables snapshot (with optional sanitization, fencing, and auto-escalation) |
 | `snapshot P [-i] [--diff] [--format a11y\|markdown\|tables] [--main-only] [--scope TARGET] [--sanitize] [--untrusted-boundaries] [--lease-token TOK]` | Returns the page tree, interactive controls (`-i`), delta (`--diff`), zero-JS CommonMark (`markdown`), structured JSON tables (`tables`), or subtree (`--scope`) |
@@ -97,24 +116,83 @@ There is no way to recover a vault without its key.
 | `checkpoint create\|list\|restore\|delete\|fork\|promote\|discard\|discard-all` | Captures live or `--durable` AES-256-GCM vault checkpoints, atomically fans out 1..32 speculative branches (`--count N --policy readonly\|offline`), promotes winners, or discards all branches |
 | `batch` / `jsonl [--input F] [--output F] [--max-inflight N] [--ordered] [--stop-on-error] [--timeout-ms MS] [--record T] [--replay T]` | High-throughput streaming JSONL batch executor with bounded backpressure, cancellation, and offline deterministic replay |
 | `trace record\|inspect\|replay\|fork` | Self-contained mode-`0600` `.marrowtrace` flight recorder: offline zero-daemon inspection, tamper-evident hashes, byte-identical step replay (0 sockets), and step-level speculative forking |
-| `mcp [--profile core\|standard\|full]`, `connect mcp\|recodeing\|cdp` | Progressive MCP 2025-06-18 (`core` 5 tools / -88.8% payload, `standard` 11, `full` 25 + `marrow://tools/catalog`), Recodeing (25 tools), and loopback CDP discovery |
+| `mcp [--profile core\|standard\|full]`, `connect mcp\|recodeing\|cdp` | Progressive MCP 2025-06-18 (`core` 5 tools / -89.7% payload, `standard` 11 / -51.3%, `full` 27 + `marrow://tools/catalog`), Recodeing (27 tools), and loopback CDP discovery (supports `--remote` TLS/mTLS + Bearer) |
 | `evict P [--effects] [--idempotency-key K] [--lease-token TOK]`, `console P`, `stats`, `--version` | Unmount profile, console log, live stats, version |
 
 Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
 
 ## Capabilities
 
+### Multi-Arch Distribution, Cluster Networking, Open-Web Expansion & Ecosystem Starters
+
+- **Minimal Multi-Arch OCI Container & Automated Release Pipeline ([`docs/platforms.md`](docs/platforms.md)).**
+  Root [`Dockerfile`](Dockerfile) builds hardened non-root (`UID 10001:10001`, zero shell/apt,
+  `--read-only` rootfs compatible, `0700` data/runtime dirs, `tini` PID 1, exec-form `HEALTHCHECK`
+  via `marrow doctor --strict`) distroless images for both `linux/arm64` (**17.09 MiB** compressed)
+  and `linux/amd64` (**16.69 MiB** compressed, including native ARM64->x86_64 cross-compilation via
+  Debian Trixie multiarch + `clang`/`lld`). [`.github/workflows/release.yml`](.github/workflows/release.yml)
+  builds native `x86_64` + `arm64` Linux tarballs + unified `SHA256SUMS`, publishes multi-arch
+  `ghcr.io/new1direction/marrow`, and guards optional npm (`@marrow/sdk`, `@marrow/connectors`) and
+  PyPI (`marrow-browser`) publishes.
+- **Fail-Closed BoringSSL TLS/mTLS + Bearer Network RPC & Portable Encrypted Profiles.**
+  - `marrowd --listen HOST:PORT --tls-cert FILE --tls-key FILE [--tls-client-ca FILE] (--auth-token-file FILE | MARROW_AUTH_TOKEN=...)`
+    runs non-blocking inside `marrowd`'s single `epoll` reactor (`0` extra threads; `0` open TCP
+    ports when `--listen` is omitted). Strictly fail-closed: refuses plaintext or unauthenticated
+    startup, requires a `>= 24`-char token (`0600`/`0400` file check), enforces constant-time
+    SHA-256 + `CRYPTO_memcmp` verification (`-32019` / HTTP `401`), supports both persistent
+    multiplexed TLS JSON-RPC streams (`auth.bearer`) and hardened HTTP/1.1 `POST /rpc`
+    (`Authorization: Bearer`, rejecting `Transfer-Encoding`/duplicate headers/`obs-fold`), optional
+    strict mTLS (`SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`), remote server-path isolation
+    (`-32602`), and 0 token logging across CLI (`--remote`), `@marrow/sdk` (`node:tls`), and
+    `marrow-browser` (`ssl`).
+  - `marrow profile export` / `import` (`.marrowprofile`) seals a profile's cookies (`HttpOnly`/
+    `SameSite`), `localStorage`, `sessionStorage`, `IndexedDB`, proxy (`--no-proxy`), and optional
+    durable checkpoints into a mode-`0600` (`O_NOFOLLOW`) AES-256-GCM bundle with a 32-byte
+    authenticated header AAD, random 16-byte salt + 12-byte nonce, and PBKDF2-HMAC-SHA256
+    (`100,000` iters) from an independent caller passphrase (`>= 16` chars, never the vault master
+    key), enabling zero-shared-key profile mobility across pods with completely different
+    `MARROW_MASTER_KEY`s while enforcing lease fencing (`-32018`) and speculative guards (`-32015`).
+- **Real-World Open-Web Compatibility Burn-Down ([`docs/web_audit.md`](docs/web_audit.md)).**
+  - **50-site honest-UA live audit (`tools/web_audit.mjs`):** strict default `Marrow/0.1` UA (zero
+    stealth/Turnstile bypasses) lifted clean 2xx zero-error sites from `32 -> 35` (+3) and cut total
+    JS console errors across 50 public sites from `85 -> 67` (**-21.2%**), eliminating all targeted
+    missing-API buckets (`removeAttributeNode` + live `NamedNodeMap`, `escape`/`unescape`,
+    `BroadcastChannel`, `document.adoptedStyleSheets`, `\p{Cased}`, `Iterator.prototype` helpers,
+    `Date.prototype.toGMTString`, `window.event`, `MessageChannel`/`MessagePort`,
+    `DOMTokenList.supports`).
+  - **Pure C11 Wasm SIMD128 (`native/wasm.c`):** full Fixed-Width SIMD128 (`v128`/`0x7B`, all
+    `0xFD` opcodes, 64-bit overflow-safe bounds checks, fuel accounting, JS-boundary `TypeError`,
+    0 warnings under `-Wall -Wextra -Werror -pedantic`).
+  - **Cooperative Per-Lane Web Workers (`dom/worker_api.blood`):** classic, module, and `blob:`
+    URL `new Worker(...)` running cooperatively inside the profile's lane (`0` extra OS threads,
+    `MAX_WORKERS=8`, bounded heap & fuel, deterministic teardown, same-origin + proxy/SSRF/
+    Guardian/replay/speculative `NetPolicy` firewalls).
+  - **Native Tier-2 Depth-4 Nested & Same-Origin Module Iframes + `<dialog>` / Popover API:**
+    same-origin nested iframes up to depth 4 (`MAX_FRAME_DEPTH=4`, `MAX_SUB_DOMS=64`) and child
+    `<script type="module">` execute natively in Tier 2 (`nested_iframe` escalates only past depth 4
+    or in cross-origin frames; `module_iframe` only for cross-origin/opaque-sandbox module frames),
+    alongside native `<dialog>` (`show`/`showModal`/`close`/`requestClose`, `<form method="dialog">`,
+    modal top-layer inertness) and HTML Popover API (`auto`/`manual`, `popovertarget`,
+    `beforetoggle`/`toggle`, light-dismiss).
+- **5 Verified Copy-Paste Framework Starters ([`examples/`](examples/README.md)).** Runnable,
+  CI-verified starter kits (`tools/ecosystem_gate.sh`, 5/5 PASS with zero paid API keys) for
+  [Claude Code MCP (`--profile core`)](examples/claude-code-mcp/README.md),
+  [Vercel AI SDK (`asTools` + `preview()` guardrail)](examples/vercel-ai-sdk/README.md),
+  [OpenAI Agents (Python + JS lease-isolated fan-out)](examples/openai-agents/README.md),
+  [LangGraph (`SIGKILL` durable checkpoint recovery)](examples/langgraph/README.md), and
+  [Vercel Labs `fx` / Unix Coding Agents](examples/fx-agent/README.md).
+
 ### Swarm Ops, Native SDKs, Onboarding & Endurance
 
 - **3-Second Install, `marrow doctor --json` & Progressive MCP Profiles.** [`docs/install.sh`](docs/install.sh)
   downloads Linux `x86_64`/`aarch64` tarballs + `SHA256SUMS` and fails closed on checksum mismatch
   or missing entries before extracting. `marrow doctor --json` (`cli/doctor.blood`) performs a 100%
-  read-only probe of socket/vault/`.cdp` permissions (`0600`), daemon RSS & uptime, master-key
-  presence (never value), Tier-3 binaries (redacting CDP URL tokens), Wasm, and MCP profile.
-  `marrow mcp --profile core|standard|full` (or `MARROW_MCP_PROFILE`) trims `tools/list` from 25
-  tools (`23,418 B`) to 11 tools (`12,373 B`, **-47.2%**) or 5 essential tools (`2,625 B`,
-  **-88.8%**) while exposing read-only `marrow://tools/catalog` and allowing on-demand `tools/call`
-  on all 25 canonical tools.
+  read-only probe of socket/remote TLS, vault/`.cdp` permissions (`0600`), daemon RSS & uptime,
+  master-key presence (never value), Tier-3 binaries (redacting CDP URL tokens), Wasm, and MCP
+  profile. `marrow mcp --profile core|standard|full` (or `MARROW_MCP_PROFILE`) trims `tools/list`
+  from 27 tools (`25,382 B`) to 11 tools (`12,373 B`, **-51.3%**) or 5 essential tools (`2,625 B`,
+  **-89.7%**) while exposing read-only `marrow://tools/catalog` and allowing on-demand `tools/call`
+  on all 27 canonical tools.
 - **Profile Pools, Atomic Fencing Leases, 1-to-N Speculative Fan-Out & Durable Vault State.**
   - `marrow lease acquire|renew|release|list` (`daemon/lease.blood`) coordinates multi-agent swarms
     over named profile pools with atomic acquisition, monotonic-TTL expiry, optional `--auto-create`,
@@ -272,16 +350,17 @@ Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
   (`0` `AF_INET`/`AF_INET6` syscalls) and SQLite vault isolation.
 - **Unified Connectors (MCP 2025-06-18, Recodeing, Playwright, Puppeteer).** `marrow connect mcp`
   (alias `marrow mcp --profile core|standard|full`), `marrow connect recodeing`, and
-  `marrow connect cdp` share one Blood connector core (`cli/connector.blood`) exposing 25 canonical
-  tools (`profile_create`, `profile_get`, `open`, `snapshot`, `act`, `preview`, `wait`, `fetch`,
-  `screenshot`, `auth_mint`, `policy_set`, `policy_get`, `policy_clear`, `checkpoint_create`,
-  `checkpoint_list`, `checkpoint_restore`, `checkpoint_delete`, `checkpoint_fork`,
-  `checkpoint_promote`, `checkpoint_discard`, `lease_acquire`, `lease_renew`, `lease_release`,
-  `lease_list`, `stats`) with safety annotations, secret redaction, progressive tool profiles
-  (`core` 5 / `standard` 11 / `full` 25), and non-blocking multiplexed I/O. MCP 2025-06-18 adds
-  read-only resources (`marrow://stats`, `marrow://tools/catalog`, `marrow://profile/{id}/snapshot`,
-  `marrow://profile/{id}/console`) and `notifications/cancelled`. Drop-in `playwright-core` and
-  `puppeteer-core` adapters live in [`connectors/README.md`](connectors/README.md).
+  `marrow connect cdp` share one Blood connector core (`cli/connector.blood`) exposing 27 canonical
+  tools (`profile_create`, `profile_get`, `profile_export`, `profile_import`, `open`, `snapshot`,
+  `act`, `preview`, `wait`, `fetch`, `screenshot`, `auth_mint`, `policy_set`, `policy_get`,
+  `policy_clear`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore`, `checkpoint_delete`,
+  `checkpoint_fork`, `checkpoint_promote`, `checkpoint_discard`, `lease_acquire`, `lease_renew`,
+  `lease_release`, `lease_list`, `stats`) with safety annotations, secret redaction, progressive
+  tool profiles (`core` 5 / `standard` 11 / `full` 27), remote TLS/mTLS support, and non-blocking
+  multiplexed I/O. MCP 2025-06-18 adds read-only resources (`marrow://stats`,
+  `marrow://tools/catalog`, `marrow://profile/{id}/snapshot`, `marrow://profile/{id}/console`) and
+  `notifications/cancelled`. Drop-in `playwright-core` and `puppeteer-core` adapters live in
+  [`connectors/README.md`](connectors/README.md).
 - **Live State Checkpointing & Speculative Exploration.** `marrow checkpoint` captures and restores
   complete live tab state — DOM tree, `@eN` refs, JS heap (closures, `Map`/`Set`, `TypedArray`,
   `BigInt`, generators, ES module live bindings), IndexedDB, relative `setTimeout` timers, cookies,
@@ -292,14 +371,15 @@ Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
   SpeculativeBlocked`; `offline` blocks all network including `EventSource`; `live` allows all) and
   never writes to SQLite until explicitly promoted via `checkpoint promote` (or discarded cleanly
   via `checkpoint discard`).
-- **Optional Zero-Idle-Overhead WebAssembly Runtime.** Pure C11 + Blood WebAssembly runtime
-  (`native/wasm.c`, `js/wasm.blood`) implementing Core 1.0 + sign-extension, non-trapping
-  float-to-int, bulk memory, multi-value, reference types, shared `ArrayBuffer` linear memory, and
-  JS/Streaming APIs (`WebAssembly.validate`, `compile`, `instantiate`, `compileStreaming`,
-  `instantiateStreaming`, `Module`, `Instance`, `Memory`, `Table`, `Global`). Lazily initialized on
-  first access (`0` idle overhead on non-Wasm pages), resource-bounded (memory pages, table size,
-  call depth, cooperative fuel + cancel), isolated across checkpoints/forks with zero C11 handle
-  leaks, and disableable via `--no-wasm` or `MARROW_NO_WASM=1`. Full compatibility matrix and gaps:
+- **Optional Zero-Idle-Overhead WebAssembly Runtime (+ SIMD128).** Pure C11 + Blood WebAssembly
+  runtime (`native/wasm.c`, `js/wasm.blood`) implementing Core 1.0 + sign-extension, non-trapping
+  float-to-int, bulk memory, multi-value, reference types, Fixed-Width SIMD128 (`v128` / all `0xFD`
+  opcodes), shared `ArrayBuffer` linear memory, and JS/Streaming APIs (`WebAssembly.validate`,
+  `compile`, `instantiate`, `compileStreaming`, `instantiateStreaming`, `Module`, `Instance`,
+  `Memory`, `Table`, `Global`). Lazily initialized on first access (`0` idle overhead on non-Wasm
+  pages), resource-bounded (memory pages, table size, call depth, 64-bit overflow-safe bounds
+  checks, cooperative fuel + cancel), isolated across checkpoints/forks with zero C11 handle leaks,
+  and disableable via `--no-wasm` or `MARROW_NO_WASM=1`. Full compatibility matrix and gaps:
   [`docs/wasm.md`](docs/wasm.md).
 
 **Tiers.** Tier 1 is HTTP only. Tier 2 runs the page natively in Marrow with zero Chromium. `auto`
@@ -441,15 +521,36 @@ comparing Marrow (`aae1395`), Lightpanda `1.0.11`, and Headless Chromium
   [`eval/agent-eval/EVAL_REPORT.md`](eval/agent-eval/EVAL_REPORT.md) (head-to-head engine
   benchmarks: [`bench/compare/RESULTS.md`](bench/compare/RESULTS.md)).
 
+### Multi-Engine WebArena-Style Cost, Token, Latency & RAM Benchmark (15 Workflows)
+
+Reproducible 3-round interleaved agent workflow benchmark (`bash tools/compare_eval.sh`, full data
+and per-task breakdown in [`eval/agent-eval/COMPARE_REPORT.md`](eval/agent-eval/COMPARE_REPORT.md))
+running 15 multi-step WebArena/Mind2Web workflows across 5 domains against integrated `main`
+(`1603979`), Lightpanda `1.0.11`, and Headless Chromium `161.0.8219.4` on an idle 8-vCPU Linux
+ARM64 VM (apples-to-apples 14-task common-passing subset; Lightpanda 1.0.11 fails `T15` same-origin
+iframe because `contentDocument === null`):
+
+| Engine / Mode | Verified Pass Rate | 14-Task Wall (ms, med) | Active PSS / RSS (MiB) | Procs | Common 14-Task Payload | Est. Tokens | vs. Marrow | Cost / 1k Suite Runs ($3/1M) | Cost / 100k Tasks ($3/1M) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Marrow** (`-i --diff` / `markdown` / `tables`) | **15/15 (100%)** | **47.71** | **20.56 / 25.41** | 2 | 59,099 B | **14,779** | 1.0x | **$44.34** | **$316.80** |
+| Lightpanda 1.0.11 (CDP DOM) | 14/15 (93.3%) | 102.60 | 31.52 / 33.04 | 1 | 125,138 B | 31,290 | 2.1x | $93.87 | $670.50 |
+| Lightpanda 1.0.11 (CDP AX) | 14/15 (93.3%) | 100.48 | 31.86 / 33.37 | 1 | 739,640 B | 184,915 | 12.5x | $554.75 | $3,962.40 |
+| Headless Chromium 161 (CDP DOM) | **15/15 (100%)** | 397.90 | 169.96 / 399.42 | 6 | 124,536 B | 31,140 | 2.1x | $93.42 | $667.20 |
+| Headless Chromium 161 (CDP AX) | **15/15 (100%)** | 424.17 | 171.12 / 399.76 | 6 | 1,454,312 B | 363,584 | **24.6x** | $1,090.75 | $7,791.00 |
+
+Full 15/15 Marrow vs. Chromium totals (including embedded iframe checkout): Marrow **52.22 ms** /
+**15,402 tok** (**$46.21** / 1k runs) vs. Chromium DOM **431.84 ms** / 31,925 tok ($95.78) and
+Chromium AX **457.79 ms** / 368,378 tok ($1,105.13).
+
 ## Checks
 
-All 33 gates verified green on integrated `main`:
+All 37 gates verified green on integrated `main`:
 
 | # | Gate | Command | Last result |
 |---|---|---|---|
-| 1 | Build & C11 strict | `tools/build.sh` + `cc -std=c11 -Wall -Wextra -Werror` | PASS (0 warnings across all 4 `native/*.c`) |
-| 2 | Unit tests | `blood test` | 164 of 164 (incl. `doctor`, progressive MCP, `LeaseStore`, durable checkpoints, 0-creep `eval` GC) |
-| 3 | Vault | `build/vault_gate 10000` | 10,000 profiles; read p50 13 µs / p95 20 µs, write p50 22 µs / p95 26 µs; mode `0600` |
+| 1 | Build & C11 strict | `tools/build.sh` + `cc -std=c11 -Wall -Wextra -Werror` (`-pedantic` on `wasm.c`) | PASS (0 warnings across all 4 `native/*.c`) |
+| 2 | Unit tests | `blood test` | 173 of 173 (incl. SIMD128, Web Workers, nested/module iframes, `<dialog>`/Popover, portable bundles, remote TLS framing) |
+| 3 | Vault | `build/vault_gate 10000` | 10,000 profiles; read p50 13 µs / p95 23 µs, write p50 26 µs / p95 37 µs; mode `0600` |
 | 4 | Transport | `tools/net_gate.sh` | 19 of 19 (HTTP/1.1, pooled HTTP/2 mux, TLS, SOCKS5 & HTTP proxies) |
 | 5 | DOM and SPA | `tools/dom_gate.sh` | 42 of 42 |
 | 6 | Daemon, CLI, MCP | `tools/control_gate.sh` | 75 of 75 (`-i`/`--diff` snapshots, cooperative `wait`, diagnostics) |
@@ -459,27 +560,31 @@ All 33 gates verified green on integrated `main`:
 | 10 | Full CDP | `tools/cdp_gate.sh` | 80 of 80 (HTTP discovery, RFC 6455 WS, Target/Session lifecycle, push events, domains) |
 | 11 | Opt-in Tier-3 | `tools/tier3_gate.sh` | 61 of 61 (subprocess supervisor, WS client, vault sync, `@eN` masking, `0600` screenshot) |
 | 12 | State Effects & Idempotency | `tools/effects_gate.sh` | 49 of 49 (effects ledger, accurate `changed`, idempotency dedup & `-32009` conflict) |
-| 13 | Streaming JSONL & Replay | `tools/jsonl_gate.sh` | 21 of 21 (23,077 cmds/s, 4.8 MiB backpressure RSS, byte-identical replay, 0 `AF_INET`/`AF_INET6`) |
-| 14 | Unified Connectors | `tools/connectors_gate.sh` | 61 of 61 (25-tool MCP 2025-06-18, Recodeing manifest parity, real `playwright-core` & `puppeteer-core`) |
-| 15 | Checkpointing & Speculative | `tools/checkpoint_gate.sh` | 71 of 71 (live restore incl. IDB, 4-lane parallel fork `287 ms`, `21 MB` RSS, mutation firewall, vault isolation) |
-| 16 | WebAssembly | `tools/wasm_gate.sh` | 56 of 56 (`idle_rss_mb: 16.01`, `gc_rss_delta_mb: 0.30`, OOB/fuel/depth bounds, `--no-wasm`) |
-| 17 | Scale | `tools/scale_gate.sh` | 254.2 MB peak RSS (255.2 MB sampled `< 260 MB`), 20.0 MB idle, `-5,262 KB` delta, 10,129 clicks, 0 errors |
-| 18 | JavaScript (Test262 core) | `tools/t262_core.sh TEST262_DIR` | 95.96%: 32,867 of 34,250 run (incl. `BigInt`; verified live on integrated `main`, 0 regressions, 0 crashes) |
-| 19 | HTML parsing (html5lib) | `build/htmltests OUT FILES` | 3,531 of 3,549 (99.49%, html5lib tree-construction @ `9329e64`; `dom/parse.blood` & `dom/token.blood` unchanged) |
+| 13 | Streaming JSONL & Replay | `tools/jsonl_gate.sh` | 21 of 21 (pipelined batch, bounded backpressure RSS, byte-identical replay, 0 `AF_INET`/`AF_INET6`) |
+| 14 | Unified Connectors | `tools/connectors_gate.sh` | 61 of 61 (27-tool MCP 2025-06-18, Recodeing manifest parity, real `playwright-core` & `puppeteer-core`) |
+| 15 | Checkpointing & Speculative | `tools/checkpoint_gate.sh` | 71 of 71 (live restore incl. IDB, 4-lane parallel fork `293 ms`, `22 MB` RSS, mutation firewall, vault isolation) |
+| 16 | WebAssembly (+ SIMD128) | `tools/wasm_gate.sh` | 56 of 56 (`idle_rss_mb: 16.13`, `gc_rss_delta_mb: 0.32`, OOB/fuel/depth bounds, `--no-wasm`) |
+| 17 | Scale | `tools/scale_gate.sh` | 258.3 MB peak RSS (259.2 MB sampled `< 260 MB`), 20.4 MB idle, `-5,520 KB` delta, 11 threads, 0 errors |
+| 18 | JavaScript (Test262 core) | `tools/t262_core.sh TEST262_DIR` | 95.96%: 32,867 of 34,250 run (incl. `BigInt`; verified live on integrated `main` @ `3bdf15a6`, 0 regressions, 0 crashes) |
+| 19 | HTML parsing (html5lib) | `build/htmltests OUT FILES` | 3,531 of 3,549 (99.49%, verified live against html5lib tree-construction @ `9329e64`) |
 | 20 | 50-agent MCP & CDP stress | `bash tools/compare_bench.sh` (`N=50`, 4 rounds) | 2,400 of 2,400 verified per engine, React PSS 224.0 MiB MCP / 203.7 MiB CDP (`< 250 MiB`), 8/8 compat PASS |
-| 21 | Zero-JIT VM Opt & PICs | `tools/vmopt_gate.sh` | PASS (116/116 `marrow.js`, mono 1M `27 ms`, poly4 1M `23 ms`, typed 512k `14 ms`, bigint 250k `15 ms`, `snap_clone: 239 µs`) |
+| 21 | Zero-JIT VM Opt & PICs | `tools/vmopt_gate.sh` | PASS (116/116 `marrow.js`, mono/poly4/typed/bigint PICs + `snap_clone`) |
 | 22 | Web Compatibility | `tools/webcompat_gate.sh` | 117 of 117 (iframes, Shadow DOM slots/events, in-page WS & SSE, encrypted IndexedDB, offline corpus) |
 | 23 | Guardian Security & Dry-Run | `tools/guardian_gate.sh` | 36 of 36 (prompt-injection sanitizer, declarative policy `-32016`/`-32017` + SSRF DNS, `--dry-run`/`preview`) |
 | 24 | Auto-Escalation & Demotion | `tools/escalate_gate.sh` | 52 of 52 (`real_chromium: true`, WebGL/canvas/PDF/challenge/visual escalation, auto-demotion, policy/speculative guards) |
 | 25 | Agent Ergonomics & Ops | `tools/agentops_gate.sh` | 34 of 34 (semantic locators, Markdown/tables, `.marrowtrace` offline replay/fork, loopback `/metrics` + `/healthz`, `release.sh`) |
-| 26 | Tier-3 Security & Parity | `tools/t3parity_gate.sh` | 57 of 57 (`real_chromium: true`, 18-vector Tier-3 `--sanitize`, semantic locators, Markdown/tables, cross-tier `--diff`, `nested_iframe` & `module_iframe` auto-escalation) |
+| 26 | Tier-3 Security & Parity | `tools/t3parity_gate.sh` | 57 of 57 (`real_chromium: true`, 18-vector Tier-3 `--sanitize`, semantic locators, Markdown/tables, cross-tier `--diff`, depth>4 `nested_iframe` & opaque `module_iframe` escalation) |
 | 27 | Honest Auth Mint | `tools/authmint_gate.sh` | 36 of 36 (`real_chromium: true`, attach `--cdp` & managed `--bin`/`--headed`/`--user-data-dir`, 4-store origin-scoped vault import, Tier-2 demotion, restart survival, 0 leaks) |
 | 28 | 40-Task Eval Bundle (Offline) | `tools/eval_bundle.sh --verify-offline` | 282 of 282 (40/40 live PASS in [`EVAL_REPORT.md`](eval/agent-eval/EVAL_REPORT.md), 40/40 offline `trace inspect` valid, 40/40 zero-network `trace replay` OK, 869.7 KB, 0 secret leaks) |
-| 29 | Onboarding & Progressive MCP | `tools/onboarding_gate.sh` | 27 of 27 (`marrow doctor` read-only/0 leaks/`mode_ok`, MCP `core` -88.79% / `standard` -47.16% + `marrow://tools/catalog`, `docs/install.sh` live tarball + fail-closed SHA-256 tamper) |
-| 30 | Swarm Ops & Durable State | `tools/swarmops_gate.sh` | 29 of 29 (16-way atomic lease race & `-32018` fencing, 1-to-10 auth fan-out `10 ms` / 0 escaped POSTs / `discard-all`, `SIGKILL` durable AES-256-GCM checkpoints & idempotency, 0 plaintext secrets) |
+| 29 | Onboarding & Progressive MCP | `tools/onboarding_gate.sh` | 27 of 27 (`marrow doctor` read-only/0 leaks/`mode_ok`, MCP `core` -89.66% / `standard` -51.25% + `marrow://tools/catalog`, `docs/install.sh` live tarball + fail-closed SHA-256 tamper) |
+| 30 | Swarm Ops & Durable State | `tools/swarmops_gate.sh` | 29 of 29 (16-way atomic lease race & `-32018` fencing, 1-to-10 auth fan-out `8 ms` / 0 escaped POSTs / `discard-all`, `SIGKILL` durable AES-256-GCM checkpoints & idempotency, 0 plaintext secrets) |
 | 31 | Native SDKs (JS & Python) | `tools/sdk_gate.sh` | 115 of 115 (`@marrow/sdk` 54/54 + `marrow-browser` sync+async 61/61, 0 skipped, 0 runtime deps, 16-way 1-socket mux, live `doctor`/leases/fan-out/durable restart, OpenAI/Anthropic/Vercel tools) |
-| 32 | 1,000-Step Marathon | `tools/marathon_gate.sh` | 1,000 of 1,000 verified (`2,469 steps/s`, `+0.04 MiB` PSS drift, `16.55 MiB` peak PSS, `0` FD/thread leaks, `0` errors) |
-| 33 | 64×10 Swarm Capacity & Budgets | `tools/swarm_capacity_gate.sh` + `tools/budget_gate.sh` | 640 of 640 (`64/64` barrier × 10 waves, `0` cross-profile leaks, `111.17 MiB` peak PSS, `0` FD/thread leaks) + cold boot `14.90 ms`, `doctor` `1.41 ms`, idle `12.87 MiB`, stripped `3.32`/`7.44 MiB`, `snap_clone` `220 µs` |
+| 32 | 1,000-Step Marathon | `tools/marathon_gate.sh` | 1,000 of 1,000 verified (`2,638.5 steps/s`, `+0.11 MiB` PSS drift, `17.63 MiB` peak PSS, `0` FD/thread leaks, `0` errors) |
+| 33 | 64×10 Swarm Capacity & Budgets | `tools/swarm_capacity_gate.sh` + `tools/budget_gate.sh` | 640 of 640 (`64/64` barrier × 10 waves, `0` cross-profile leaks, `114.04 MiB` peak PSS, `0` FD/thread leaks) + cold boot `14.65 ms`, `doctor` `1.59 ms`, idle `13.08 MiB`, stripped `3.32`/`7.75 MiB`, `snap_clone` `226 µs` |
+| 34 | Open-Web Expansion & SIMD128 | `tools/openweb_gate.sh` | 20 of 20 (Wasm SIMD128, cooperative Web Workers + firewalls, depth-4 nested & module iframes, `<dialog>` + Popover API, real-audit Web APIs; see [`docs/web_audit.md`](docs/web_audit.md)) |
+| 35 | Cluster TLS/mTLS & Portable Profiles | `tools/cluster_gate.sh` | 31 of 31 (fail-closed BoringSSL TLS/mTLS + constant-time Bearer, HTTP/1.1 `/rpc` framing, CLI/JS/Python remote mux, Pod A -> Pod B cross-master-key AES-256-GCM `.marrowprofile` hydration, tamper/symlink/env-oracle fail-closed, 0 leaks) |
+| 36 | Multi-Arch Distro & OCI Container | `tools/distro_gate.sh` | 10 of 10 (`release.yml` 6 jobs & 25 pinned refs, `@marrow/sdk` & `@marrow/connectors` `npm pack`, `marrow-browser` PEP 639 sdist, live non-root `--read-only` distroless OCI container 17.09 MiB arm64 / 16.69 MiB amd64 + TLS cross-check) |
+| 37 | Ecosystem Starters & 3-Engine Eval | `tools/ecosystem_gate.sh` + `tools/compare_eval.sh` | 5 of 5 framework starters PASS (Claude Code MCP, Vercel AI SDK, OpenAI Agents Py+JS, LangGraph `SIGKILL` recovery, `fx` CLI) + 15/15 WebArena benchmark ([`COMPARE_REPORT.md`](eval/agent-eval/COMPARE_REPORT.md)) |
 
 `test262` percentages leave out tests for features Marrow does not have. The list is `UNSUPPORTED` in
 `bench/test262.blood`.
@@ -492,9 +597,10 @@ All 33 gates verified green on integrated `main`:
   PDFium for top-level `application/pdf` responses (full Chrome/Chromium renders inline; embedded
   `<object>`/`<embed>` PDFs work in `chrome-headless-shell`). On Ubuntu 24.04 AppArmor hosts, set
   `MARROW_TIER3_NO_SANDBOX=1` if Chromium's user-namespace sandbox is blocked by the host kernel.
-- **Iframes, WebSocket, Tier-3 & Auth Mint edges.** Tier-2 iframes natively support direct
-  top-level-owned frames up to `MAX_FRAMES=32` (`MAX_SUB_DOMS=64`) with classic `<script>`
-  execution; nested iframes-in-iframes and `<script type="module">` inside child frames now
+- **Iframes, WebSocket, Tier-3 & Auth Mint edges.** Tier-2 iframes natively support recursive
+  same-origin nested frames up to `MAX_FRAME_DEPTH=4` (`MAX_FRAMES=64`, `MAX_SUB_DOMS=64`) and
+  same-origin child `<script type="module">` execution; nesting deeper than 4, nested frames inside
+  cross-origin frames, and cross-origin/opaque-sandbox `<script type="module">` iframes
   auto-escalate cleanly to Tier 3 (`nested_iframe` / `module_iframe`) when configured (or emit
   `escalation_suggested` when unconfigured). Tier-3 CDP-side traversal pierces open `ShadowRoot`s
   and recursive same-origin `<iframe>`s, while respecting browser Same-Origin Policy and closed
@@ -507,16 +613,20 @@ All 33 gates verified green on integrated `main`:
   for `block_private_ips` apply to direct connections (`socks5h://` proxies resolve hostnames on the
   proxy side by design).
 - **WebAssembly post-MVP proposals.** Marrow's optional Wasm runtime implements Core 1.0 +
-  sign-extension, non-trapping float-to-int, bulk memory, multi-value, reference types, and the JS /
-  Streaming APIs under fuel/memory/depth bounds, and intentionally omits SIMD128, threads/atomics,
-  WasmGC, exception handling, tail calls, memory64, and JIT compilation. See [`docs/wasm.md`](docs/wasm.md).
+  sign-extension, non-trapping float-to-int, bulk memory, multi-value, reference types, Fixed-Width
+  SIMD128 (`v128` / `0xFD`), and the JS / Streaming APIs under fuel/memory/depth bounds, and
+  intentionally omits threads/atomics, WasmGC, exception handling, tail calls, memory64, and JIT
+  compilation. See [`docs/wasm.md`](docs/wasm.md).
 - **Zero-JIT bytecode VM trade-off.** Marrow's zero-JIT Blood/C11 VM with 2-tier PICs outperforms
   V8-based engines on all 8 web/agent benchmark workloads at much lower memory footprint, while
   heavy pure-CPU JS compute loops (tens of millions of tight arithmetic iterations) still favor
   native JIT compilers.
-- **Engine & parser edges.** Test262 core passes 95.96% (1,383 remaining edge failures); html5lib
-  tree-construction passes 99.49% (18 remaining edge failures). No Web Workers in Tier 2, and direct
-  `eval` cannot read caller local variables.
+- **Engine, parser & platform edges.** Test262 core passes 95.96% (1,383 remaining edge failures);
+  html5lib tree-construction passes 99.49% (18 remaining edge failures). Cooperative Tier-2 Web
+  Workers run per-lane (`MAX_WORKERS=8`, no `SharedWorker`/`ServiceWorker`), and direct `eval`
+  cannot read caller local variables. Native macOS (`darwin/arm64`) support is not yet implemented;
+  use the `linux/arm64` OCI container or Colima/OrbStack/Lima VM (see
+  [`docs/platforms.md`](docs/platforms.md)).
 - **Checkpoint boundaries.** Checkpoints capture resting tabs at safe points; live OS sockets
   (including active `WebSocket`/`EventSource` connections) and in-flight network requests are
   intentionally not serialized across checkpoints (and are cancelled cleanly on restore).
@@ -529,25 +639,30 @@ All 33 gates verified green on integrated `main`:
 
 ## Layout
 
-`assets/` logo · `skills/marrow/SKILL.md` agent skill · `vault/` encrypted profiles, cookies,
-IndexedDB, durable checkpoints, and durable idempotency · `net/` HTTP/1.1, multiplexed HTTP/2, TLS,
-proxies, WebSocket (`ws.blood`), EventSource (`sse.blood`), and offline replay tape · `js/` zero-JIT
-PIC bytecode VM (`ic.blood`), `BigInt`, ES modules, and WebAssembly bridge · `dom/` HTML parser,
-DOM, iframes (`iframe.blood`), Shadow DOM, IndexedDB (`idb.js`), lazy CSS layout, prompt-injection
-sanitizer (`sanitize.blood`), semantic locators (`locator.blood`), Markdown/tables
-(`markdown.blood`), state effects, live & durable checkpointing, and snapshots · `daemon/` sharded
-`marrowd`, atomic profile leases (`lease.blood`), session policy engine (`policy.blood`),
-auto-escalation (`escalate.blood`), loopback Prometheus metrics (`metrics.blood`), full CDP, opt-in
-Tier-3 adapter (`heavy.blood`, `heavy_parity.blood`), and human-interactive `auth mint`
-(`auth.blood`) · `cli/` CLI client, read-only `doctor.blood`, streaming JSONL batch, `.marrowtrace`
-flight recorder (`trace.blood`), and 25-tool unified progressive connector core (MCP, Recodeing,
-CDP) · `connectors/` Recodeing manifest and Playwright/Puppeteer drop-in adapters · `sdk/js/`
-zero-dep `@marrow/sdk` (TypeScript/JS) · `sdk/python/` zero-dep `marrow-browser` (Python sync +
-async) · `native/` C11 bindings, Wasm interpreter (`wasm.c`), and Tier-3 supervisor · `docs/`
-`install.sh`, `llms.txt`, `llms-full.txt`, `wasm.md`, and landing page · `.github/workflows/ci.yml`
-GitHub Actions CI · `eval/agent-eval/` 40-task reproducible live + `.marrowtrace` eval bundle
-(`EVAL_REPORT.md`) · `bench/` & `bench/compare/` reproducible benchmarks (`RESULTS.md`) · `tools/`
-33 verification gates & `release.sh`.
+`assets/` logo · `Dockerfile` multi-arch distroless OCI container · `skills/marrow/SKILL.md` agent
+skill · `examples/` 5 verified framework starter kits (`README.md`) · `vault/` encrypted profiles,
+cookies, IndexedDB, durable checkpoints, durable idempotency, and AES-256-GCM portable bundles
+(`portable.blood`) · `net/` HTTP/1.1, multiplexed HTTP/2, TLS, proxies, WebSocket (`ws.blood`),
+EventSource (`sse.blood`), and offline replay tape · `js/` zero-JIT PIC bytecode VM (`ic.blood`),
+`BigInt`, ES modules, and WebAssembly (+ SIMD128) bridge · `dom/` HTML parser, DOM, depth-4 nested
+& module iframes (`iframe.blood`), cooperative per-lane Web Workers (`worker_api.blood`), Shadow
+DOM, `<dialog>` & Popover API, IndexedDB (`idb.js`), lazy CSS layout, prompt-injection sanitizer
+(`sanitize.blood`), semantic locators (`locator.blood`), Markdown/tables (`markdown.blood`), state
+effects, live & durable checkpointing, and snapshots · `daemon/` sharded `marrowd`, fail-closed
+TLS/mTLS + Bearer RPC reactor (`reactor.blood`), atomic profile leases (`lease.blood`), session
+policy engine (`policy.blood`), auto-escalation (`escalate.blood`), loopback Prometheus metrics
+(`metrics.blood`), full CDP, opt-in Tier-3 adapter (`heavy.blood`, `heavy_parity.blood`), and
+human-interactive `auth mint` (`auth.blood`) · `cli/` CLI client (Unix + remote TLS), read-only
+`doctor.blood`, streaming JSONL batch, `.marrowtrace` flight recorder (`trace.blood`), and 27-tool
+unified progressive connector core (MCP, Recodeing, CDP) · `connectors/` Recodeing manifest and
+Playwright/Puppeteer drop-in adapters · `sdk/js/` zero-dep `@marrow/sdk` (TypeScript/JS) ·
+`sdk/python/` zero-dep `marrow-browser` (Python sync + async) · `native/` C11 bindings, Wasm +
+SIMD128 interpreter (`wasm.c`), BoringSSL TLS/mTLS (`net.c`), and Tier-3 supervisor · `docs/`
+`install.sh`, `llms.txt`, `llms-full.txt`, `wasm.md`, `platforms.md`, `web_audit.md`, and landing
+page · `.github/workflows/` `ci.yml` & multi-arch `release.yml` · `eval/agent-eval/` 40-task
+reproducible live + `.marrowtrace` eval bundle (`EVAL_REPORT.md`) & 3-engine WebArena benchmark
+(`COMPARE_REPORT.md`) · `bench/` & `bench/compare/` reproducible benchmarks (`RESULTS.md`) ·
+`tools/` 37 verification gates, `web_audit.mjs`, `compare_eval.sh` & `release.sh`.
 `js/lib_*.blood` and `dom/bridge.blood` are generated from `tools/gen/*.spec`, and
 `dom/prelude.blood` / `dom/intl.blood` / `dom/extras.blood` / `dom/idb.blood` from `dom/*.js` via
 `tools/embed.sh`.

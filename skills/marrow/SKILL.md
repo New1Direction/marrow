@@ -1,6 +1,6 @@
 ---
 name: marrow
-description: Drive Marrow (`marrow` CLI, `marrow doctor`, `marrow lease`, `marrow auth mint`, `marrow batch`, `marrow checkpoint`, `marrow policy`, `marrow preview`, `marrow trace`, `marrow connect`, `marrow mcp --profile core|standard|full`, plus zero-dep `@marrow/sdk` and `marrow-browser` SDKs), a headless agent browser with isolated AES-256-GCM encrypted profiles (cookies, storage, IndexedDB, durable checkpoints, durable idempotency), atomic profile pools & fencing leases, 1-to-N speculative fan-out, semantic locators across Shadow DOM & iframes on both Tier 2 and Tier 3, Markdown/table/interactive/diff accessibility snapshots, prompt-injection sanitizer, declarative session policies & dry-run preview, policy-driven Tier-2 <-> Tier-3 auto-escalation/demotion (incl. nested/module iframes), honest human-interactive "Mint Once, Vault Forever" auth handoff, state effects ledger, streaming JSONL batch & `.marrowtrace` time-travel flight recorder, cooperative `wait`, Tier 1 `fetch`, loopback Prometheus `/metrics`, and actionable error diagnostics. Use when automating web tasks, inspecting pages, minting authenticated sessions, managing multi-profile swarms and leases, enforcing security policies, running speculative branches, or calling Marrow MCP/SDK/connector tools.
+description: Drive Marrow (`marrow` CLI over local Unix socket or fail-closed `--remote` TLS/mTLS + Bearer, `marrow doctor`, `marrow profile export|import`, `marrow lease`, `marrow auth mint`, `marrow batch`, `marrow checkpoint`, `marrow policy`, `marrow preview`, `marrow trace`, `marrow connect`, `marrow mcp --profile core|standard|full`, plus zero-dep `@marrow/sdk` and `marrow-browser` SDKs), a headless agent browser with isolated AES-256-GCM encrypted profiles (cookies, storage, IndexedDB, durable checkpoints, durable idempotency, portable `.marrowprofile` bundles), Wasm SIMD128, cooperative per-lane Web Workers, depth-4 nested & module iframes, `<dialog>` + Popover API, atomic profile pools & fencing leases, 1-to-N speculative fan-out, semantic locators across Shadow DOM & iframes on both Tier 2 and Tier 3, Markdown/table/interactive/diff accessibility snapshots, prompt-injection sanitizer, declarative session policies & dry-run preview, policy-driven Tier-2 <-> Tier-3 auto-escalation/demotion, honest human-interactive "Mint Once, Vault Forever" auth handoff, state effects ledger, streaming JSONL batch & `.marrowtrace` time-travel flight recorder, cooperative `wait`, Tier 1 `fetch`, loopback Prometheus `/metrics`, and actionable error diagnostics. Use when automating web tasks, inspecting pages, minting or migrating authenticated sessions, managing multi-profile swarms and leases, enforcing security policies, running speculative branches, or calling Marrow MCP/SDK/connector tools.
 ---
 
 # Marrow
@@ -20,6 +20,7 @@ marrow doctor --json [--strict] [--human] [--socket PATH] [--vault PATH] [--cdp-
 
 export MARROW_MASTER_KEY='at-least-16-chars-stored-safely'
 marrowd --socket /tmp/marrowd.sock --vault ~/.marrow/vault.db \
+  [--listen HOST:PORT --tls-cert server.crt --tls-key server.key [--tls-client-ca ca.crt] (--auth-token-file tok.txt | MARROW_AUTH_TOKEN=...)] \
   [--cdp-port 9222] [--metrics-port 9464] \
   [--policy policy.json] [--sanitize-default] \
   [--max-checkpoints 64] [--max-checkpoint-mb 128] [--max-speculative 64] \
@@ -27,7 +28,7 @@ marrowd --socket /tmp/marrowd.sock --vault ~/.marrow/vault.db \
   [--no-wasm] [--record TAPE.jsonl | --replay TAPE.jsonl] &
 ```
 
-There is no key recovery. Pass `--socket PATH` (or `MARROW_SOCKET`) to `marrow` when using a non-default socket. On Ubuntu 24.04 AppArmor hosts, set `MARROW_TIER3_NO_SANDBOX=1` when using `--tier3-bin`.
+There is no key recovery. Pass `--socket PATH` (`MARROW_SOCKET`) for local Unix sockets, or `--remote HOST:PORT` (`MARROW_REMOTE`) with `--tls-ca` (`MARROW_TLS_CA`), optional mTLS `--tls-client-cert`/`--tls-client-key`, and `--auth-token-file` (`MARROW_AUTH_TOKEN`) for remote TLS clusters. Or run the multi-arch distroless OCI container `ghcr.io/new1direction/marrow:latest` (see `docs/platforms.md`). On Ubuntu 24.04 AppArmor hosts, set `MARROW_TIER3_NO_SANDBOX=1` when using `--tier3-bin`.
 
 ## Recommended Low-Token Agent Loop
 
@@ -37,8 +38,11 @@ Minimize tokens and avoid polling loops by combining semantic locators, `--forma
    ```sh
    marrow profile create --count 10 [--proxies proxies.txt]
    marrow profile show p1
+   # Migrate an authenticated profile across pods with different MARROW_MASTER_KEYs (AES-256-GCM .marrowprofile):
+   MARROW_BUNDLE_KEY='independent-bundle-passphrase-16+' marrow profile export p1 --out p1.marrowprofile --include-checkpoints --no-proxy
+   MARROW_BUNDLE_KEY='independent-bundle-passphrase-16+' marrow profile import p1.marrowprofile --as p2 [--overwrite]
    ```
-   Profiles (`p1`, `p2`, ...) have isolated cookies, `localStorage`, `sessionStorage`, `IndexedDB`, and optional proxy. `profile show` reports counts and settings only—never cookie values or proxy credentials.
+   Profiles (`p1`, `p2`, ...) have isolated cookies, `localStorage`, `sessionStorage`, `IndexedDB`, and optional proxy. `profile show` reports counts and settings only—never cookie values or proxy credentials. Portable `.marrowprofile` bundles are written mode `0600` (`O_NOFOLLOW`), encrypted with PBKDF2-HMAC-SHA256 + AES-256-GCM header AAD using an independent passphrase (never `MARROW_MASTER_KEY`), and enforce lease (`-32018`) and speculative (`-32015`) guards.
 
 2. **Open a page:**
    - Reading articles/docs at lowest token cost (56–58% smaller than HTML/a11y):
@@ -111,7 +115,7 @@ Minimize tokens and avoid polling loops by combining semantic locators, `--forma
    marrow open p1 https://example.com --require-visual --format markdown --main-only
    marrow screenshot p1 --out /tmp/page.png [--full-page] [--auto-escalate]
    ```
-   - Auto-escalation triggers on WebGL/canvas-heavy pages (`canvas_ui`), nested iframes (`nested_iframe`), `<script type="module">` inside child iframes (`module_iframe`), `application/pdf`, `challenge: true` bot checks, `--require-visual`, configured `--escalate-domains`, or `screenshot --auto-escalate`, while respecting Guardian session policies and speculative network policies.
+   - Auto-escalation triggers on WebGL/canvas-heavy pages (`canvas_ui`), nested iframes exceeding Tier-2's depth-4 cap or inside cross-origin frames (`nested_iframe`), cross-origin/opaque `<script type="module">` child iframes (`module_iframe`), `application/pdf`, `challenge: true` bot checks, `--require-visual`, configured `--escalate-domains`, or `screenshot --auto-escalate`, while respecting Guardian session policies and speculative network policies. Same-origin nested iframes up to depth 4, same-origin child `<script type="module">`, `<dialog>` / Popover API, cooperative Web Workers, and Wasm SIMD128 run natively in Tier 2 with zero Chromium.
    - Escalated Tier-3 tabs support full Tier-2 parity: `--sanitize` / `--untrusted-boundaries` / `--sanitize-default`, semantic locators (`role=`, `label=`, `placeholder=`, `text=`, `testid=` across open ShadowRoots & recursive same-origin iframes), `--format markdown|tables` (`--main-only`, password `"•••"` masking), `-i`, and `--diff` (including cross-tier Tier-2 -> Tier-3 diff).
    - Subsequent ordinary navigations automatically demote back to Tier 2 (`--auto-demote`, default on) and tear down the Tier-3 process to reclaim RAM.
    - Writes a mode-`0600` PNG file (or returns base64 when `--out` is omitted) while syncing cookies/storage with Marrow's encrypted vault.
@@ -214,30 +218,33 @@ marrow trace fork run.marrowtrace --step 4 --profile p1 --into debug-a --specula
 - Input JSONL lines support `id`, `method`, `params`, optional `timeout_ms`, and `depends_on: ["id1", ...]` (failed dependencies cascade-skip downstream jobs without hitting the network).
 - Inline control lines (`{"op":"cancel","id":"..."}` and `{"op":"cancel_all"}`) cooperatively cancel in-flight JS execution and HTTP requests; `SIGTERM`/`SIGINT` triggers a clean drain and flushes valid JSONL.
 
-## Native SDKs & Progressive Connectors (`@marrow/sdk`, `marrow-browser`, `marrow connect`, `marrow mcp`)
+## Native SDKs, Starter Kits & Progressive Connectors (`@marrow/sdk`, `marrow-browser`, `examples/`, `marrow connect`, `marrow mcp`)
 
-- **Zero-dependency native SDKs:**
-  - TypeScript/JavaScript (`sdk/js/`, `@marrow/sdk`): `createMarrow()` with lazy startup, persistent multiplexed Unix socket, `AbortSignal` -> `cancel` RPC, `acquireLease()` / `Symbol.asyncDispose`, `fork({ count })` / `discardAllBranches()`, `batch`/`batchStream`, and `asTools({ profile: 'core' | 'standard' | 'full' })` for OpenAI, Anthropic, and Vercel AI SDK.
-  - Python (`sdk/python/`, `marrow-browser`): sync `Marrow` + async `AsyncMarrow` with lazy startup, 1-socket thread/asyncio multiplexing, `asyncio.Task.cancel()` -> `cancel` RPC, context-managed `acquire_lease()`, `as_openai_tools()` / `as_anthropic_tools()`, and `execute_tool()`.
+- **Zero-dependency native SDKs (local Unix + remote TLS/mTLS + Bearer):**
+  - TypeScript/JavaScript (`sdk/js/`, `@marrow/sdk`): `createMarrow({ remote?, tlsCa?, tlsClientCert?, tlsClientKey?, authToken? })` with lazy startup, persistent multiplexed Unix or `node:tls` socket, `exportProfile`/`importProfile`, `AbortSignal` -> `cancel` RPC, `acquireLease()` / `Symbol.asyncDispose`, `fork({ count })` / `discardAllBranches()`, `batch`/`batchStream`, and `asTools({ profile: 'core' | 'standard' | 'full' })` for OpenAI, Anthropic, and Vercel AI SDK.
+  - Python (`sdk/python/`, `marrow-browser`): sync `Marrow` + async `AsyncMarrow` with lazy startup, 1-socket thread/asyncio local or `ssl` TLS/mTLS multiplexing, `export_profile`/`import_profile`, `asyncio.Task.cancel()` -> `cancel` RPC, context-managed `acquire_lease()`, `as_openai_tools()` / `as_anthropic_tools()`, and `execute_tool()`.
+- **Copy-paste verified starter templates (`examples/`):** Claude Code MCP (`examples/claude-code-mcp/`), Vercel AI SDK (`examples/vercel-ai-sdk/`), OpenAI Agents Python + JS (`examples/openai-agents/`), LangGraph with `SIGKILL` durable checkpoint recovery (`examples/langgraph/`), and Vercel Labs `fx` / Unix CLI agent (`examples/fx-agent/`).
 
-All native connectors share one canonical Blood interface (`cli/connector.blood`) with **25 tools**, progressive MCP profiles, safety annotations, secret redaction, and non-blocking multiplexed I/O:
+All native connectors share one canonical Blood interface (`cli/connector.blood`) with **27 tools**, progressive MCP profiles, safety annotations, secret redaction, remote TLS/mTLS support, and non-blocking multiplexed I/O:
 
 ```sh
-marrow mcp --profile core                                         # 5 essential tools (-88.8% payload) + marrow://tools/catalog
-marrow mcp --profile standard                                     # 11 tools (-47.2% payload)
-marrow connect mcp [--socket PATH] [--profile core|standard|full] # default: full (25 tools) or MARROW_MCP_PROFILE
-marrow connect recodeing [--socket PATH] [--manifest]             # Recodeing native connector / 25-tool manifest
+marrow mcp --profile core                                         # 5 essential tools (-89.7% payload) + marrow://tools/catalog
+marrow mcp --profile standard                                     # 11 tools (-51.3% payload)
+marrow connect mcp [--socket PATH] [--profile core|standard|full] # default: full (27 tools) or MARROW_MCP_PROFILE
+marrow connect recodeing [--socket PATH] [--manifest]             # Recodeing native connector / 27-tool manifest
 marrow connect cdp --print-url [--http] [--json]                  # Loopback CDP discovery from mode-0600 <socket>.cdp
 ```
 
-Under `--profile core` or `standard`, agents can still discover every tool via read-only `marrow://tools/catalog` and invoke any of the 25 canonical tools on demand via `tools/call`. Drop-in `playwright-core` and `puppeteer-core` adapters (`connectMarrow` / `launchMarrow`) are documented in `connectors/README.md`.
+Under `--profile core` or `standard`, agents can still discover every tool via read-only `marrow://tools/catalog` and invoke any of the 27 canonical tools on demand via `tools/call`. Drop-in `playwright-core` and `puppeteer-core` adapters (`connectMarrow` / `launchMarrow`) are documented in `connectors/README.md`.
 
-### Canonical 25 MCP Tools
+### Canonical 27 MCP Tools
 
 | Tool | Key Arguments |
 |---|---|
 | `profile_create` | `count`, `proxies?` |
 | `profile_get` | `profile` |
+| `profile_export` | `profile`, `out?`, `passphrase_env?`, `include_checkpoints?`, `no_proxy?`, `lease_token?` |
+| `profile_import` | `path` (or `bundle_b64` over remote TLS), `as?`, `passphrase_env?`, `overwrite?`, `lease_token?` |
 | `open` *(core)* | `profile`, `url`, `tier?`, `auto_escalate?`, `require_visual?`, `snapshot?`, `interactive?`, `diff?`, `format?` (`a11y`\|`markdown`\|`tables`), `main_only?`, `sanitize?`, `untrusted_boundaries?`, `effects?`, `idempotency_key?`, `approval_token?`, `lease_token?` |
 | `snapshot` *(core)* | `profile`, `interactive?`, `diff?`, `format?`, `main_only?`, `scope?`, `sanitize?`, `untrusted_boundaries?`, `lease_token?` |
 | `act` *(core)* | `profile`, `action` (`click`\|`type`\|`select`\|`submit`\|`eval`), `ref` (`@eN`, semantic locator, or CSS), `value?`, `snapshot?`, `interactive?`, `diff?`, `sanitize?`, `untrusted_boundaries?`, `dry_run?`, `effects?`, `idempotency_key?`, `approval_token?`, `lease_token?` |
@@ -280,13 +287,15 @@ Failed calls return structured diagnostics (in `error.data` on CLI/RPC, or JSON 
 - `reason: "policy_blocked"` (`-32016`): blocked by active session policy (`rule`, `method`, `url`). Adjust policy or stay within allowed domains/methods.
 - `reason: "approval_required"` (`-32017`): requires explicit human/coordinator approval; obtain consent and retry once with `--approval-token` (`approval_token` from `error.data`).
 - `reason: "profile_leased"` (`-32018`): profile holds an active exclusive lease (or named pool is exhausted); pass the matching `--lease-token`, wait `expires_in_ms`, or acquire with `--auto-create`.
+- `reason: "unauthorized"` (`-32019` / HTTP `401`): remote TLS endpoint rejected missing or invalid Bearer token; pass `--auth-token-file` / `MARROW_AUTH_TOKEN` (and client cert/key if mTLS is enabled).
 - `-32022` (`auth_mint_timeout`): `auth mint` exceeded `--timeout-ms` waiting for `pending` criteria; zero partial state was written to the vault.
 - `-32009`: `--idempotency-key` reused with different parameters (including across restarts); mint a fresh key for the new operation.
 
 ## Verification & Eval Bundles
 
 - Run `bash tools/eval_bundle.sh --verify-offline` to verify all 40 committed `.marrowtrace` agent evaluation workflows (`eval/agent-eval/EVAL_REPORT.md`) 100% offline with zero network and zero Chromium.
-- Head-to-head engine benchmarks live in `bench/compare/RESULTS.md`.
+- Run `bash tools/ecosystem_gate.sh` to verify all 5 framework starter kits in `examples/`.
+- Multi-engine WebArena cost/token/latency/RAM proof (`Marrow` vs. `Lightpanda 1.0.11` vs. `Headless Chromium 161`) lives in `eval/agent-eval/COMPARE_REPORT.md`; 50-site honest-UA live open-web audit lives in `docs/web_audit.md`; head-to-head stress benchmarks live in `bench/compare/RESULTS.md`.
 
 ## Tiers, Identity & Security
 
