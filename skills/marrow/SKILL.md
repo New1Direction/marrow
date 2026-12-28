@@ -1,6 +1,6 @@
 ---
 name: marrow
-description: Drive Marrow (`marrow` CLI, `marrow batch`, `marrow checkpoint`, `marrow policy`, `marrow preview`, `marrow trace`, `marrow connect`, and `marrow mcp`), a headless agent browser with isolated AES-256-GCM encrypted profiles (cookies, storage, IndexedDB), semantic locators across Shadow DOM & iframes, Markdown/table/interactive/diff accessibility snapshots, prompt-injection sanitizer, declarative session policies & dry-run preview, policy-driven Tier-2 <-> Tier-3 auto-escalation/demotion, state effects ledger, idempotency keys, live state checkpointing & speculative exploration, streaming JSONL batch & `.marrowtrace` time-travel flight recorder, cooperative `wait`, Tier 1 `fetch`, loopback Prometheus `/metrics`, and actionable error diagnostics. Use when automating web tasks, inspecting pages, managing multi-profile sessions, enforcing security policies, running speculative branches, or calling Marrow MCP/connector tools.
+description: Drive Marrow (`marrow` CLI, `marrow auth mint`, `marrow batch`, `marrow checkpoint`, `marrow policy`, `marrow preview`, `marrow trace`, `marrow connect`, and `marrow mcp`), a headless agent browser with isolated AES-256-GCM encrypted profiles (cookies, storage, IndexedDB), semantic locators across Shadow DOM & iframes on both Tier 2 and Tier 3, Markdown/table/interactive/diff accessibility snapshots, prompt-injection sanitizer, declarative session policies & dry-run preview, policy-driven Tier-2 <-> Tier-3 auto-escalation/demotion (incl. nested/module iframes), honest human-interactive "Mint Once, Vault Forever" auth handoff, state effects ledger, idempotency keys, live state checkpointing & speculative exploration, streaming JSONL batch & `.marrowtrace` time-travel flight recorder, cooperative `wait`, Tier 1 `fetch`, loopback Prometheus `/metrics`, and actionable error diagnostics. Use when automating web tasks, inspecting pages, minting authenticated sessions, managing multi-profile sessions, enforcing security policies, running speculative branches, or calling Marrow MCP/connector tools.
 ---
 
 # Marrow
@@ -17,7 +17,7 @@ marrowd --socket /tmp/marrowd.sock --vault ~/.marrow/vault.db \
   [--cdp-port 9222] [--metrics-port 9464] \
   [--policy policy.json] [--sanitize-default] \
   [--max-checkpoints 64] [--max-checkpoint-mb 128] [--max-speculative 64] \
-  [--tier3-bin PATH | --tier3-cdp WS_URL] [--auto-escalate] [--no-auto-demote] [--escalate-domains a.com,b.com] \
+  [--tier3-bin PATH | --tier3-cdp WS_OR_HTTP_URL] [--auto-escalate] [--no-auto-demote] [--escalate-domains a.com,b.com] \
   [--no-wasm] [--record TAPE.jsonl | --replay TAPE.jsonl] &
 ```
 
@@ -98,18 +98,37 @@ Minimize tokens and avoid polling loops by combining semantic locators, `--forma
    ```
    Uses the profile's cookies, proxy, and active session policy directly without mounting a DOM or JS engine. Response headers omit `set-cookie` and `authorization`.
 
-7. **Tier 3 visual fallback, policy-driven auto-escalation & screenshots:**
+7. **Tier 3 visual fallback, full Tier-3 parity, policy-driven auto-escalation & screenshots:**
    When `marrowd` is configured with `--tier3-bin` (`MARROW_TIER3_BIN`) or `--tier3-cdp` (`MARROW_TIER3_CDP`):
    ```sh
-   marrow open p1 https://example.com --tier auto-escalate -i
-   marrow open p1 https://example.com --require-visual
+   marrow open p1 https://example.com --tier auto-escalate -i --sanitize
+   marrow open p1 https://example.com --require-visual --format markdown --main-only
    marrow screenshot p1 --out /tmp/page.png [--full-page] [--auto-escalate]
    ```
-   - Auto-escalation triggers on WebGL/canvas-heavy pages, `application/pdf`, `challenge: true` bot checks, `--require-visual`, configured `--escalate-domains`, or `screenshot --auto-escalate`, while respecting Guardian session policies and speculative network policies.
+   - Auto-escalation triggers on WebGL/canvas-heavy pages (`canvas_ui`), nested iframes (`nested_iframe`), `<script type="module">` inside child iframes (`module_iframe`), `application/pdf`, `challenge: true` bot checks, `--require-visual`, configured `--escalate-domains`, or `screenshot --auto-escalate`, while respecting Guardian session policies and speculative network policies.
+   - Escalated Tier-3 tabs support full Tier-2 parity: `--sanitize` / `--untrusted-boundaries` / `--sanitize-default`, semantic locators (`role=`, `label=`, `placeholder=`, `text=`, `testid=` across open ShadowRoots & recursive same-origin iframes), `--format markdown|tables` (`--main-only`, password `"•••"` masking), `-i`, and `--diff` (including cross-tier Tier-2 -> Tier-3 diff).
    - Subsequent ordinary navigations automatically demote back to Tier 2 (`--auto-demote`, default on) and tear down the Tier-3 process to reclaim RAM.
    - Writes a mode-`0600` PNG file (or returns base64 when `--out` is omitted) while syncing cookies/storage with Marrow's encrypted vault.
 
-8. **Lifecycle & observability:**
+8. **Honest human-interactive Auth Mint ("Mint Once, Vault Forever"):**
+   When a site requires interactive SSO, MFA, passkey, or human verification, mint the authenticated session once into Marrow's encrypted vault and run all subsequent requests in zero-Chromium Tier 2 / Tier 1:
+   ```sh
+   # Attach mode: opens ONE tab in user's running Chrome (never kills user's browser; closes only Marrow's tab)
+   marrow auth mint p1 https://app.example.com/login \
+     --cdp http://127.0.0.1:9222 \
+     --wait-url /dashboard --wait-cookie session_id --wait-selector '#app-ready' --timeout-ms 120000
+
+   # Managed mode: launches user-supplied binary (--headed omits --headless=new; --user-data-dir is never deleted)
+   marrow auth mint p1 https://app.example.com/login \
+     --bin /usr/bin/chromium --headed --user-data-dir ~/.chrome-auth \
+     --origins https://app.example.com,https://sso.example.com \
+     --wait-url /dashboard --effects
+   ```
+   - Strictly origin-scoped: imports ONLY cookies (incl. `HttpOnly`/`Secure`/`SameSite`), `localStorage`, `sessionStorage`, and full `IndexedDB` databases/stores/indexes/records belonging to `--origins` (or `[initial_origin, final_origin]`) into the AES-256-GCM `mode 0600` vault and immediately demotes to Tier 2.
+   - Cooperative and non-blocking (sibling profiles continue running while waiting); respects Guardian policies (`-32016`/`-32017`) on initial, explicit, and post-redirect URLs and speculative `-32015`; times out cleanly with `-32022` and zero partial vault writes; returns secret-free metadata with scrubbed `origin + path` `final_url`.
+   - Strictly human-in-the-loop: zero stealth flags, zero fingerprint spoofing, zero automated CAPTCHA bypass.
+
+9. **Lifecycle & observability:**
    - `marrow console p1` — inspect page console and script error lines.
    - `marrow evict p1 [--effects]` — flush dirty state to the encrypted vault and unmount the live tab to free memory.
    - `marrow stats` — live RSS/heap, mounted workers, evictions, escalations/demotions, and swap latency.
@@ -117,7 +136,7 @@ Minimize tokens and avoid polling loops by combining semantic locators, `--forma
 
 ## Guardian: Prompt-Injection Sanitizer, Session Policy & Dry-Run Preview
 
-- **Sanitizer (`--sanitize`, `--untrusted-boundaries`, or daemon `--sanitize-default`):** strips CSS/layout-hidden, `opacity:0`, `font-size:0`, zero-box clipped, off-screen, color-camouflaged, and bidi/zero-width spoofed text across light DOM, Shadow DOM, and iframes without echoing stripped payloads.
+- **Sanitizer (`--sanitize`, `--untrusted-boundaries`, or daemon `--sanitize-default`):** strips CSS/layout-hidden, `opacity:0`, `font-size:0`, zero-box clipped, off-screen, color-camouflaged, and bidi/zero-width spoofed text across light DOM, Shadow DOM, and iframes on both Tier 2 and Tier 3 without echoing stripped payloads.
 - **Declarative session policy (`marrow policy` or daemon `--policy FILE`):**
   ```sh
   marrow policy set [--profile p1] --json '{"allow_domains":["*.example.com"],"block_private_ips":true,"max_requests_per_action":8,"require_approval":[{"name":"charge","methods":["POST"],"url_pattern":"*/pay*"}]}'
@@ -172,7 +191,7 @@ marrow trace fork run.marrowtrace --step 4 --profile p1 --into debug-a --specula
 
 ## Connectors (`marrow connect` & `marrow mcp`)
 
-All native connectors share one canonical Blood interface (`cli/connector.blood`) with 20 tools, safety annotations, secret redaction, and non-blocking multiplexed I/O:
+All native connectors share one canonical Blood interface (`cli/connector.blood`) with 21 tools, safety annotations, secret redaction, and non-blocking multiplexed I/O:
 
 ```sh
 marrow connect mcp [--socket PATH]                        # MCP 2025-06-18 over stdio (alias: marrow mcp)
@@ -182,7 +201,7 @@ marrow connect cdp --print-url [--http] [--json]          # Loopback CDP discove
 
 Drop-in `playwright-core` and `puppeteer-core` adapters (`connectMarrow` / `launchMarrow`) are documented in `connectors/README.md`.
 
-### Canonical 20 MCP Tools
+### Canonical 21 MCP Tools
 
 | Tool | Key Arguments |
 |---|---|
@@ -195,6 +214,7 @@ Drop-in `playwright-core` and `puppeteer-core` adapters (`connectMarrow` / `laun
 | `wait` | `profile`, `selector?`, `text?`, `url?`, `idle?`, `timeout_ms?`, `snapshot?`, `interactive?`, `diff?`, `sanitize?`, `untrusted_boundaries?`, `effects?`, `idempotency_key?`, `approval_token?` |
 | `fetch` | `profile`, `url`, `method?`, `headers?`, `body?`, `json?`, `effects?`, `idempotency_key?`, `approval_token?` |
 | `screenshot` | `profile`, `out?`, `full_page?`, `auto_escalate?`, `require_visual?`, `effects?` |
+| `auth_mint` | `profile`, `url`, `cdp?`, `bin?`, `user_data_dir?`, `headed?`, `origins?`, `wait_url?`, `wait_selector?`, `wait_cookie?`, `timeout_ms?`, `effects?`, `approval_token?` |
 | `policy_set` | `policy`, `profile?` |
 | `policy_get` | `profile?` |
 | `policy_clear` | `profile?`, `all?` |
@@ -223,7 +243,13 @@ Failed calls return structured diagnostics (in `error.data` on CLI/RPC, or JSON 
 - `reason: "speculative_blocked"` (`-32015`): speculative branch tried an external mutation, WebSocket, or Tier-3 escalation disallowed by its `net_policy`; promote the branch or fork with `--net-policy live`.
 - `reason: "policy_blocked"` (`-32016`): blocked by active session policy (`rule`, `method`, `url`). Adjust policy or stay within allowed domains/methods.
 - `reason: "approval_required"` (`-32017`): requires explicit human/coordinator approval; obtain consent and retry once with `--approval-token` (`approval_token` from `error.data`).
+- `-32022` (`auth_mint_timeout`): `auth mint` exceeded `--timeout-ms` waiting for `pending` criteria; zero partial state was written to the vault.
 - `-32009`: `--idempotency-key` reused with different parameters; mint a fresh key for the new operation.
+
+## Verification & Eval Bundles
+
+- Run `bash tools/eval_bundle.sh --verify-offline` to verify all 40 committed `.marrowtrace` agent evaluation workflows (`eval/agent-eval/EVAL_REPORT.md`) 100% offline with zero network and zero Chromium.
+- Head-to-head engine benchmarks live in `bench/compare/RESULTS.md`.
 
 ## Tiers, Identity & Security
 
