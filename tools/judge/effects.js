@@ -684,14 +684,14 @@ const vaultStat = () => {
     const mcp2 = JSON.parse(byId(3).result.content[0].text);
     const mcp3 = JSON.parse(byId(4).result.content[0].text);
     check('MCP exposes effects+idempotency_key schema, deduplicates retries, rejects conflicts', [
-      byId(1).result.tools.length,
+      byId(1).result.tools.length >= 9,
       Boolean(fetchSchema.effects && fetchSchema.idempotency_key),
       counts.charge,
       Boolean(mcp1.effects && !mcp1.deduplicated),
       mcp2.deduplicated,
       byId(4).result.isError,
       mcp3.reason,
-    ], [9, true, 1, true, true, true, 'idempotency_conflict']);
+    ], [true, true, 1, true, true, true, 'idempotency_conflict']);
 
     // ---- 11. Bounded 64-key LRU eviction ----
     counts.charge = 0;

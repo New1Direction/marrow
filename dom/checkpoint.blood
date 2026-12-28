@@ -1,0 +1,660 @@
+/// Complete live state checkpointing, restore, fork, and speculative network policy for `Tab`.
+///
+/// ## Documented Checkpoint Boundary
+/// Checkpoints are captured strictly at **safe resting boundaries between turns**:
+/// - The JS VM has no active bytecode call frames (`vm.frames.is_empty()`), no transient operand
+///   stack (`vm.stack.is_empty()`), and no active native C-stack re-entry (`vm.depth == 0`).
+/// - **Captured with full fidelity**:
+///   - Complete DOM tree (`Dom.nodes`, attributes, live form control `.value`/`.checked`, quirks,
+///     version, label flag) and accessibility `@eN` ref mappings (`refs`, `by_ref`) plus snapshot
+///     diff baselines (`last_snap_*`).
+///   - Complete live JS Heap (`objs`, `strs` including ropes, `bigints`, `syms`, `cells`, `shapes`,
+///     `moves`, `dicts`, `atoms`, `closures`, `bounds`, `maps`, `promises` with reactions, suspended
+///     generator/async `gens` frames, `iters`, `buffers` raw `ArrayBuffer` bytes, `views`
+///     `TypedArray`/`DataView`, and ES `mod_ns` namespaces).
+///   - Complete VM execution state (`codes`, `code_atoms`, `scripts`, `r` Realm, `a` Atoms,
+///     top-level `lex` bindings, pending microtask `jobs`, `templates`, `symbols` (`Symbol.for`),
+///     `unhandled` rejections, compiled `regexes`/`regex_index`, `pinned` roots, `log`, `tz_offset`,
+///     `url_proto`, `url_params`, `fuel`, ES `modules`, `mod_by_url`, `mod_sources`, `import_map`).
+///   - Complete Page & Timer state (`url`, `referrer`, `status`, `halted`, `awake`, `hooks`,
+///     `jar` cookies, `local` and `session` storage, `languages`, `user_agent`, `viewport`,
+///     `timezone`, `who`, `proxy_uri`, `ran` scripts, `nav`, prelude `nextTimer`/`nextCall` inside
+///     the JS heap, and pending `timers` stored as relative delays `max(deadline - captured_at, 0)`
+///     so restored/forked timers fire accurately relative to restore time).
+/// - **Not carried across checkpoints (cleanly reset/cancelled)**:
+///   - Open TCP/TLS/HTTP2 sockets (`Tab.client`) and in-flight network requests (`Tab.flights`,
+///     `Page.calls`, `Page.aborted`, `Tab.pending_mod_scripts`, in-flight `MOD_FETCHING` dynamic
+///     imports). Active flights on the target tab are cancelled cleanly on restore, and forked tabs
+///     start with a fresh `net.Client`.
+///   - Lazy derived caches (`Page.selectors`, `Page.layout`), which recompute automatically on demand.
+///   - Session-scoped CDP remote object handles (`cdp_handles`, `obj_groups`, `cdp_events`) and
+///     external Tier-3 browser processes (`HeavySession`).
+namespace marrow.dom
+
+/// Network egress policy enforced on a `Tab` (especially speculative branches).
+@derive(Copy, Eq, Show)
+pub enum NetPolicy {
+    /// Normal live network access.
+    Live
+    /// Allows safe `GET`/`HEAD` reads (with copied cookies); blocks all mutating methods
+    /// (`POST`/`PUT`/`PATCH`/`DELETE`/etc.), mutating form submissions, and mutating `fetch`/XHR.
+    ReadOnly
+    /// Blocks all network egress (`GET`, `HEAD`, `POST`, scripts, modules, fetches, navigations).
+    Offline
+}
+
+pub fn NetPolicy.parse(s: str) -> Option<NetPolicy> {
+    match marrow.vault.ascii_lower(s).trim() {
+        "live" => .Some(.Live),
+        "readonly" | "read-only" | "read_only" => .Some(.ReadOnly),
+        "offline" => .Some(.Offline),
+        _ => .None,
+    }
+}
+
+pub fn NetPolicy.as_str(p: NetPolicy) -> str {
+    match p {
+        .Live => "live",
+        .ReadOnly => "readonly",
+        .Offline => "offline",
+    }
+}
+
+/// True when `method` is permitted under `p`.
+pub fn NetPolicy.allows(p: NetPolicy, method: str) -> bool {
+    match p {
+        .Live => true,
+        .Offline => false,
+        .ReadOnly => {
+            let m: str = std.text.ascii_upper_str(method)
+            m == "GET" || m == "HEAD"
+        },
+    }
+}
+
+/// Deep-clones a cookie jar with no shared strings.
+pub fn clone_jar(src: marrow.vault.Jar) -> marrow.vault.Jar {
+    let cookies: Vec<marrow.vault.Cookie> = if src.cookies.is_empty() { [] } else { Vec.with_capacity(src.cookies.len()) }
+    for c in src.cookies {
+        cookies.push(marrow.vault.Cookie {
+            name: c.name.clone(), value: c.value.clone(), domain: c.domain.clone(), path: c.path.clone(),
+            expires: c.expires, host_only: c.host_only, secure: c.secure, http_only: c.http_only,
+            same_site: c.same_site, created: c.created,
+        })
+    }
+    marrow.vault.Jar { cookies }
+}
+
+priv fn clone_storage(src: Vec<marrow.vault.StorageItem>) -> Vec<marrow.vault.StorageItem> {
+    let out: Vec<marrow.vault.StorageItem> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for it in src { out.push(marrow.vault.StorageItem { origin: it.origin.clone(), key: it.key.clone(), value: it.value.clone() }) }
+    out
+}
+
+priv fn clone_nav(src: Option<Nav>) -> Option<Nav> {
+    match src {
+        .Some(n) => .Some(Nav { url: n.url.clone(), replace: n.replace, method: n.method.clone(), body: n.body.clone(), content_type: n.content_type.clone() }),
+        .None => .None,
+    }
+}
+
+priv fn clone_strs(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+priv fn clone_pairs(src: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for p in src { out.push((p.0.clone(), p.1.clone())) }
+    out
+}
+
+priv fn clone_nav_history(src: Vec<(u64, str, str)>) -> Vec<(u64, str, str)> {
+    let out: Vec<(u64, str, str)> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for h in src { out.push((h.0, h.1.clone(), h.2.clone())) }
+    out
+}
+
+priv fn clone_u32_map(src: Map<u32, u32>) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for k in src.keys_view() {
+        if src.lookup(k) is .Some(v) { out.insert(k, v) }
+    }
+    out
+}
+
+/// Deep-clones `Page` at `captured_at` (monotonic ms), returning `(cloned_page, relative_timer_delays, elapsed_since_start)`.
+/// In-flight `calls`/`aborted` and derived `selectors`/`layout` caches are dropped cleanly.
+pub fn Page.clone_full(p: Page, captured_at: i64) -> (Page, Vec<(u64, i64)>, i64) {
+    let delays: Vec<(u64, i64)> = if p.timers.is_empty() { [] } else { Vec.with_capacity(p.timers.len()) }
+    for tm in p.timers {
+        delays.push((tm.0, std.num.max(tm.1 - captured_at, 0)))
+    }
+    let elapsed: i64 = if p.started > 0 { std.num.max(captured_at - p.started, 0) } else { 0 }
+    let out: Page = Page {
+        dom: Dom.clone_full(p.dom),
+        url: p.url.clone(),
+        referrer: p.referrer.clone(),
+        jar: clone_jar(p.jar),
+        local: clone_storage(p.local),
+        session: clone_storage(p.session),
+        languages: clone_strs(p.languages),
+        timezone: p.timezone.clone(),
+        user_agent: p.user_agent.clone(),
+        viewport: p.viewport,
+        timers: [],
+        calls: [],
+        aborted: [],
+        nav: clone_nav(p.nav),
+        ran: p.ran.clone(),
+        scripts: if p.scripts.is_empty() { [] } else { p.scripts.clone() },
+        selectors: Map.new(),
+        started: 0,
+        dirty: p.dirty,
+        layout: .None,
+        effects: EffectLog.new(),
+    }
+    (out, delays, elapsed)
+}
+
+priv fn page_snapshot_bytes(p: Page) -> u64 {
+    let n: u64 = p.dom.bytes + p.url.len() + p.referrer.len() + p.timezone.len() + p.user_agent.len() + 256
+    for c in p.jar.cookies { n += 64 + c.name.len() + c.value.len() + c.domain.len() + c.path.len() }
+    for it in p.local { n += 48 + it.origin.len() + it.key.len() + it.value.len() }
+    for it in p.session { n += 48 + it.origin.len() + it.key.len() + it.value.len() }
+    n += p.timers.len() * 16 + p.scripts.len() * 4
+    n
+}
+
+/// Complete, self-contained, thread-safe snapshot of a live resting `Tab`.
+pub struct TabSnap {
+    pub vm: marrow.js.Vm
+    pub hooks: marrow.js.Val
+    pub awake: bool
+    pub status: u32
+    pub halted: bool
+    pub page_gen: u64
+    pub who: marrow.net.Identity
+    pub proxy_uri: str
+    pub timezone: str
+    pub saved_url: str
+    pub limits: Limits
+    pub refs: Map<u32, u32>
+    pub by_ref: Vec<u32>
+    /// `(timer_id, remaining_ms)` relative to capture time.
+    pub timer_delays: Vec<(u64, i64)>
+    /// `captured_at - page.started` so `performance.now()` continues smoothly on restore.
+    pub elapsed_since_start: i64
+    pub last_snap_json: str
+    pub last_snap_url: str
+    pub last_snap_title: str
+    pub last_snap_status: u32
+    pub last_snap_halted: bool
+    pub last_snap_gen: u64
+    pub last_snap_ver: u64
+    pub last_snap_interactive: bool
+    pub extra_headers: Vec<(str, str)>
+    pub init_scripts: Vec<(str, str)>
+    pub next_init_script: u64
+    pub nav_history: Vec<(u64, str, str)>
+    pub nav_index: i64
+    pub next_nav_entry: u64
+    /// Accurate estimated RAM held by this snapshot in bytes.
+    pub bytes: u64
+}
+
+/// Deep-clones a stored `TabSnap` so a single checkpoint can be restored or forked many times.
+pub fn TabSnap.clone_full(src: TabSnap) -> TabSnap {
+    let vm: marrow.js.Vm = marrow.js.Vm.snapshot_full(src.vm, src.limits.heap, src.limits.fuel)
+    let (page, _d, _e) = Page.clone_full(src.vm.page, 0)
+    vm.page = page
+    TabSnap {
+        vm,
+        hooks: src.hooks,
+        awake: src.awake,
+        status: src.status,
+        halted: src.halted,
+        page_gen: src.page_gen,
+        who: marrow.net.Identity {
+            proxy: src.who.proxy.clone(),
+            accept_language: src.who.accept_language.clone(),
+            user_agent: src.who.user_agent.clone(),
+        },
+        proxy_uri: src.proxy_uri.clone(),
+        timezone: src.timezone.clone(),
+        saved_url: src.saved_url.clone(),
+        limits: src.limits,
+        refs: clone_u32_map(src.refs),
+        by_ref: if src.by_ref.is_empty() { [] } else { src.by_ref.clone() },
+        timer_delays: if src.timer_delays.is_empty() { [] } else { src.timer_delays.clone() },
+        elapsed_since_start: src.elapsed_since_start,
+        last_snap_json: src.last_snap_json.clone(),
+        last_snap_url: src.last_snap_url.clone(),
+        last_snap_title: src.last_snap_title.clone(),
+        last_snap_status: src.last_snap_status,
+        last_snap_halted: src.last_snap_halted,
+        last_snap_gen: src.last_snap_gen,
+        last_snap_ver: src.last_snap_ver,
+        last_snap_interactive: src.last_snap_interactive,
+        extra_headers: clone_pairs(src.extra_headers),
+        init_scripts: clone_pairs(src.init_scripts),
+        next_init_script: src.next_init_script,
+        nav_history: clone_nav_history(src.nav_history),
+        nav_index: src.nav_index,
+        next_nav_entry: src.next_nav_entry,
+        bytes: src.bytes,
+    }
+}
+
+/// Captures a complete, isolated `TabSnap` of this live resting `Tab`.
+/// Runs GC first (if awake) so dead garbage is never cloned into the checkpoint store.
+pub fn Tab.capture_snap(mut t: Tab) -> TabSnap needs { marrow.net.Sys } {
+    if t.awake { t.vm.collect() }
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    let vm: marrow.js.Vm = marrow.js.Vm.snapshot_full(t.vm, t.limits.heap, t.limits.fuel)
+    // Clear any in-flight network-bound dynamic imports whose sockets cannot survive across checkpoints.
+    let kept_imports: Vec<marrow.js.DynImport> = []
+    for imp in move std.mem.take(mut vm.pending_imports) {
+        if !imp.started { kept_imports.push(move imp) }
+    }
+    vm.pending_imports = kept_imports
+    let (page, timer_delays, elapsed_since_start) = Page.clone_full(t.vm.page, now_ms)
+    vm.page = page
+    let bytes: u64 = vm.snapshot_bytes() + page_snapshot_bytes(vm.page)
+        + t.by_ref.len() * 24 + t.last_snap_json.len() + timer_delays.len() * 16 + 512
+    TabSnap {
+        vm,
+        hooks: t.hooks,
+        awake: t.awake,
+        status: t.status,
+        halted: t.halted,
+        page_gen: t.page_gen,
+        who: marrow.net.Identity {
+            proxy: t.who.proxy.clone(),
+            accept_language: t.who.accept_language.clone(),
+            user_agent: t.who.user_agent.clone(),
+        },
+        proxy_uri: t.proxy_uri.clone(),
+        timezone: t.timezone.clone(),
+        saved_url: t.saved_url.clone(),
+        limits: t.limits,
+        refs: clone_u32_map(t.refs),
+        by_ref: if t.by_ref.is_empty() { [] } else { t.by_ref.clone() },
+        timer_delays,
+        elapsed_since_start,
+        last_snap_json: t.last_snap_json.clone(),
+        last_snap_url: t.last_snap_url.clone(),
+        last_snap_title: t.last_snap_title.clone(),
+        last_snap_status: t.last_snap_status,
+        last_snap_halted: t.last_snap_halted,
+        last_snap_gen: t.last_snap_gen,
+        last_snap_ver: t.last_snap_ver,
+        last_snap_interactive: t.last_snap_interactive,
+        extra_headers: clone_pairs(t.extra_headers),
+        init_scripts: clone_pairs(t.init_scripts),
+        next_init_script: t.next_init_script,
+        nav_history: clone_nav_history(t.nav_history),
+        nav_index: t.nav_index,
+        next_nav_entry: t.next_nav_entry,
+        bytes,
+    }
+}
+
+priv fn rebase_timers(mut vm: marrow.js.Vm, delays: Vec<(u64, i64)>, elapsed_since_start: i64, now_ms: i64) {
+    vm.page.timers.clear()
+    for d in delays {
+        vm.page.timers.push((d.0, now_ms + std.num.max(d.1, 0)))
+    }
+    vm.page.started = now_ms - std.num.max(elapsed_since_start, 0)
+}
+
+/// Atomically restores `t` to the exact state held in `snap`.
+/// Cancels any active network flights on `t`, rebases pending timers relative to restore time,
+/// and preserves `t`'s identity (`profile_id`, `speculative`, `net_policy`, `parent_profile`).
+pub fn Tab.restore_snap(mut t: Tab, move snap: TabSnap) needs { marrow.net.Sys } {
+    for f in t.flights { t.client.cancel(f.id) }
+    t.flights.clear()
+    t.pending_mod_scripts.clear()
+    t.blocked_fetches.clear()
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    let TabSnap {
+        vm, hooks, awake, status, halted, page_gen, who, proxy_uri, timezone, saved_url, limits,
+        refs, by_ref, timer_delays, elapsed_since_start, last_snap_json, last_snap_url, last_snap_title,
+        last_snap_status, last_snap_halted, last_snap_gen, last_snap_ver, last_snap_interactive,
+        extra_headers, init_scripts, next_init_script, nav_history, nav_index, next_nav_entry, ..
+    } = move snap
+    let restored_vm: marrow.js.Vm = vm
+    rebase_timers(mut restored_vm, timer_delays, elapsed_since_start, now_ms)
+    restored_vm.cdp_trace = t.cdp_active
+    // Non-speculative targets must flush restored cookies/storage/URL durably to SQLite.
+    restored_vm.page.dirty = !t.speculative
+    t.vm = restored_vm
+    t.hooks = hooks
+    t.awake = awake
+    t.status = status
+    t.halted = halted
+    t.page_gen = page_gen
+    t.who = who
+    t.proxy_uri = proxy_uri
+    t.timezone = timezone
+    // Keep t.saved_url when restoring a real profile so dirty-tracking detects URL changes vs vault.
+    if t.speculative { t.saved_url = saved_url }
+    t.limits = limits
+    t.refs = refs
+    t.by_ref = by_ref
+    t.last_snap_json = last_snap_json
+    t.last_snap_url = last_snap_url
+    t.last_snap_title = last_snap_title
+    t.last_snap_status = last_snap_status
+    t.last_snap_halted = last_snap_halted
+    t.last_snap_gen = last_snap_gen
+    t.last_snap_ver = last_snap_ver
+    t.last_snap_interactive = last_snap_interactive
+    t.extra_headers = extra_headers
+    t.init_scripts = init_scripts
+    t.next_init_script = next_init_script
+    t.nav_history = nav_history
+    t.nav_index = nav_index
+    t.next_nav_entry = next_nav_entry
+    t.obj_groups = Map.new()
+    t.isolated_worlds.clear()
+    if t.cdp_active && t.cdp_events.len() < 1000 {
+        t.cdp_events.push((CDP_DOM, "DOM.documentUpdated", "{}"))
+    }
+}
+
+/// Builds a fresh, isolated `Tab` initialized from `snap` with its own `net.Client` and policy.
+pub fn Tab.from_snap(profile_id: u64, move snap: TabSnap, speculative: bool, parent_profile: u64, net_policy: NetPolicy) -> Tab needs { marrow.net.Sys } {
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    let TabSnap {
+        vm, hooks, awake, status, halted, page_gen, who, proxy_uri, timezone, saved_url, limits,
+        refs, by_ref, timer_delays, elapsed_since_start, last_snap_json, last_snap_url, last_snap_title,
+        last_snap_status, last_snap_halted, last_snap_gen, last_snap_ver, last_snap_interactive,
+        extra_headers, init_scripts, next_init_script, nav_history, nav_index, next_nav_entry, ..
+    } = move snap
+    let forked_vm: marrow.js.Vm = vm
+    rebase_timers(mut forked_vm, timer_delays, elapsed_since_start, now_ms)
+    forked_vm.cdp_trace = false
+    forked_vm.page.dirty = !speculative
+    Tab {
+        vm: forked_vm,
+        client: marrow.net.Client.new(),
+        who,
+        proxy_uri,
+        profile_id,
+        timezone,
+        saved_url: if speculative { saved_url } else { "" },
+        awake,
+        hooks,
+        flights: [],
+        pending_mod_scripts: [],
+        refs,
+        by_ref,
+        limits,
+        status,
+        halted,
+        page_gen,
+        last_snap_json,
+        last_snap_url,
+        last_snap_title,
+        last_snap_status,
+        last_snap_halted,
+        last_snap_gen,
+        last_snap_ver,
+        last_snap_interactive,
+        cdp_active: false,
+        extra_headers,
+        init_scripts,
+        next_init_script,
+        loader_seq: 1,
+        ctx_seq: 0,
+        next_ctx_id: 1,
+        isolated_worlds: [],
+        nav_history,
+        nav_index,
+        next_nav_entry,
+        next_req_id: 1,
+        next_obj_id: 1,
+        obj_groups: Map.new(),
+        compiled_scripts: Map.new(),
+        next_script_id: 1,
+        cdp_events: [],
+        net_policy,
+        speculative,
+        parent_profile,
+        blocked_requests: 0,
+        blocked_fetches: [],
+    }
+}
+
+/// Forks this live `Tab` directly without needing a stored checkpoint first.
+pub fn Tab.fork_live(mut t: Tab, new_profile_id: u64, speculative: bool, net_policy: NetPolicy) -> Tab needs { marrow.net.Sys } {
+    let snap: TabSnap = t.capture_snap()
+    Tab.from_snap(new_profile_id, move snap, speculative, t.profile_id, net_policy)
+}
+
+// ---- Unit tests ----
+
+test "NetPolicy allows only safe reads in ReadOnly and blocks all in Offline" {
+    assert NetPolicy.Live.allows("GET") && NetPolicy.Live.allows("POST") && NetPolicy.Live.allows("DELETE")
+    assert NetPolicy.ReadOnly.allows("GET") && NetPolicy.ReadOnly.allows("get") && NetPolicy.ReadOnly.allows("HEAD")
+    assert !NetPolicy.ReadOnly.allows("POST") && !NetPolicy.ReadOnly.allows("PUT")
+    assert !NetPolicy.ReadOnly.allows("PATCH") && !NetPolicy.ReadOnly.allows("DELETE") && !NetPolicy.ReadOnly.allows("OPTIONS")
+    assert !NetPolicy.Offline.allows("GET") && !NetPolicy.Offline.allows("HEAD") && !NetPolicy.Offline.allows("POST")
+    assert NetPolicy.parse("readonly") == .Some(.ReadOnly)
+    assert NetPolicy.parse("offline") == .Some(.Offline)
+    assert NetPolicy.parse("live") == .Some(.Live)
+    assert NetPolicy.parse("bogus") == .None
+}
+
+test "deep live checkpoint restores JS heap, lex, closures, Map/Set, TypedArray, BigInt, generator, Symbol.for, DOM, refs, storage, cookies" {
+    provide { marrow.net.Sys, marrow.vault.Sys } {
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            let t: Tab = Tab.new(p, Limits {})?
+            let html: str = """
+                <!doctype html>
+                <html><head><title>Checkpoint Test</title></head>
+                <body>
+                  <div id="status">initial</div>
+                  <input id="name" type="text" value="alpha">
+                  <input id="chk" type="checkbox">
+                  <button id="inc" onclick="bump()">Bump</button>
+                  <script>
+                    let topLex = 10;
+                    const topConst = 'base';
+                    let count = 1;
+                    const makeAdder = (k) => (x) => { count += k + x; return count; };
+                    window.adder = makeAdder(5);
+                    window.bump = () => {
+                      topLex += 1;
+                      document.getElementById('status').textContent = 'count=' + window.adder(1) + ',lex=' + topLex;
+                    };
+                    window.myMap = new Map([['a', 100], ['b', 200]]);
+                    window.mySet = new Set(['x', 'y']);
+                    window.ab = new ArrayBuffer(16);
+                    window.u8 = new Uint8Array(window.ab);
+                    window.u8[0] = 42; window.u8[1] = 99;
+                    window.dv = new DataView(window.ab);
+                    window.dv.setFloat64(8, 3.14159, true);
+                    window.big = 123456789012345678901234567890n;
+                    window.sym = Symbol.for('shared.key');
+                    window.boundFn = (function(a, b) { return this.v + a + b; }).bind({ v: 10 }, 20);
+                    window.re = /foo(\\d+)/g;
+                    window.re.exec('foo123 foo456');
+                    function* gen() { yield 'first'; yield 'second'; return 'done'; }
+                    window.g = gen();
+                    window.gFirst = window.g.next().value;
+                    localStorage.setItem('stage', 'cp1');
+                    sessionStorage.setItem('tok', 's1');
+                    document.cookie = 'theme=dark; path=/';
+                    console.log('boot-ok');
+                  </script>
+                </body></html>
+                """
+            t.commit("https://app.test/page", "", 200, html)
+            // Take snapshot to mint @eN refs before checkpointing!
+            let snap_before: str = t.snapshot()
+            assert snap_before.contains("@e1")
+            // Find the Bump button's @eN ref.
+            let btn_id: u32 = t.vm.page.dom.find(0, "button")
+            let btn_ref_n: u32 = t.refs.lookup(btn_id) ?? 0
+            assert btn_ref_n > 0
+            let btn_ref: str = "@e$btn_ref_n"
+            t.act("type", "#name", "checkpointed-name")?
+            t.act("click", "#chk", "")?
+
+            // Capture full live checkpoint!
+            let cp: TabSnap = t.capture_snap()
+            assert cp.bytes > 0
+
+            // Mutate EVERYTHING aggressively on the live tab!
+            let _ = t.eval("""
+                topLex = 999;
+                window.adder(50);
+                window.myMap.set('a', 9999);
+                window.myMap.set('extra', 1);
+                window.mySet.add('mutated');
+                window.u8[0] = 0;
+                window.dv.setFloat64(8, -1.0, true);
+                window.big = 0n;
+                window.g.next();
+                document.getElementById('status').textContent = 'MUTATED';
+                document.getElementById('name').value = 'mutated-name';
+                document.getElementById('chk').checked = false;
+                localStorage.setItem('stage', 'mutated');
+                sessionStorage.setItem('tok', 's-mutated');
+                document.cookie = 'theme=light; path=/';
+                'mutated-ok'
+                """)?
+            assert t.eval("topLex")? == "999"
+            assert t.eval("window.u8[0]")? == "0"
+            assert t.eval("localStorage.getItem('stage')")? == "\"mutated\""
+
+            // Fork from the checkpoint BEFORE restoring original, proving reusability & isolation!
+            let fork: Tab = Tab.from_snap(9001, TabSnap.clone_full(cp), true, 1, .ReadOnly)
+            // Restore original tab from checkpoint!
+            t.restore_snap(move cp)
+
+            // Verify EXACT restoration on original tab!
+            assert t.eval("topLex")? == "10"
+            assert t.eval("topConst")? == "\"base\""
+            assert t.eval("window.myMap.get('a') + ':' + window.myMap.size")? == "\"100:2\""
+            assert t.eval("window.mySet.has('x') && !window.mySet.has('mutated')")? == "true"
+            assert t.eval("window.u8[0] + ',' + window.u8[1]")? == "\"42,99\""
+            assert t.eval("Math.abs(window.dv.getFloat64(8, true) - 3.14159) < 1e-9")? == "true"
+            assert t.eval("window.big === 123456789012345678901234567890n")? == "true"
+            assert t.eval("window.sym === Symbol.for('shared.key')")? == "true"
+            assert t.eval("window.boundFn(5)")? == "35"
+            assert t.eval("window.re.exec('foo123 foo456')[1]")? == "\"456\""
+            assert t.eval("window.g.next().value")? == "\"second\""
+            assert t.eval("document.getElementById('status').textContent")? == "\"initial\""
+            assert t.eval("document.getElementById('name').value")? == "\"checkpointed-name\""
+            assert t.eval("document.getElementById('chk').checked")? == "true"
+            assert t.eval("localStorage.getItem('stage')")? == "\"cp1\""
+            assert t.eval("sessionStorage.getItem('tok')")? == "\"s1\""
+            assert t.eval("document.cookie")? == "\"theme=dark\""
+            // Verify @eN ref minted BEFORE checkpoint still works immediately!
+            t.act("click", btn_ref, "")?
+            assert t.eval("document.getElementById('status').textContent")? == "\"count=7,lex=11\""
+
+            // Verify fork was completely isolated from original tab's post-restore click!
+            assert fork.speculative
+            assert fork.net_policy == .ReadOnly
+            assert !fork.is_dirty()
+            assert fork.eval("document.getElementById('status').textContent")? == "\"initial\""
+            assert fork.eval("topLex")? == "10"
+            assert fork.eval("window.g.next().value")? == "\"second\""
+            assert fork.eval("window.big === 123456789012345678901234567890n")? == "true"
+            fork.act("click", btn_ref, "")?
+            assert fork.eval("document.getElementById('status').textContent")? == "\"count=7,lex=11\""
+
+            fork.close()
+            t.close()
+        }
+    }
+}
+
+test "checkpoint preserves relative setTimeout delays and fires restored/forked timers accurately" {
+    provide { marrow.net.Sys, marrow.vault.Sys } {
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(2)
+            let t: Tab = Tab.new(p, Limits { settle_ms: 100 })?
+            let html: str = """
+                <!doctype html><html><body><div id="out">waiting</div>
+                <script>
+                  window.fired = 0;
+                  window.arm = () => {
+                    setTimeout(() => {
+                      window.fired += 1;
+                      document.getElementById('out').textContent = 'fired-' + window.fired;
+                    }, 120);
+                  };
+                </script></body></html>
+                """
+            t.commit("https://timer.test/", "", 200, html)
+            // Arm a 120ms timer; settle_ms is 100ms (and eval settles), so arm with 600ms (> 500ms settle cutoff!)
+            let _ = t.eval("""
+                setTimeout(() => {
+                  window.fired += 1;
+                  document.getElementById('out').textContent = 'fired-' + window.fired;
+                }, 600);
+                'armed'
+                """)?
+            assert t.eval("window.fired")? == "0"
+            assert t.vm.page.timers.len() == 1
+
+            let cp: TabSnap = t.capture_snap()
+            assert cp.timer_delays.len() == 1
+            assert cp.timer_delays[0].1 > 0
+
+            // Wait on original tab until timer fires!
+            let w1: WaitRun = t.wait_for(WaitSpec { text: "fired-1", timeout_ms: 2000 })?
+            assert w1.ok
+            assert t.eval("window.fired")? == "1"
+
+            // Restore checkpoint: timer must be back to unfired, then fire accurately after remaining delay!
+            let fork: Tab = Tab.from_snap(9002, TabSnap.clone_full(cp), true, 2, .Offline)
+            t.restore_snap(move cp)
+            assert t.vm.page.timers.len() == 1
+            assert t.eval("window.fired")? == "0"
+            let w2: WaitRun = t.wait_for(WaitSpec { text: "fired-1", timeout_ms: 2000 })?
+            assert w2.ok
+            assert t.eval("window.fired")? == "1"
+
+            // Forked tab also fires its own independent copy of the timer!
+            assert fork.vm.page.timers.len() == 1
+            let w3: WaitRun = fork.wait_for(WaitSpec { text: "fired-1", timeout_ms: 2000 })?
+            assert w3.ok
+            assert fork.eval("window.fired")? == "1"
+
+            fork.close()
+            t.close()
+        }
+    }
+}
+
+test "checkpoint preserves ES module live bindings and namespace across snapshot_full" {
+    provide { marrow.js.Host.Null } {
+        let vm: marrow.js.Vm = marrow.js.Vm.new(33_554_432, 400_000_000)
+        vm.register_module_source("dep.js", "export let n = 1; export function bump() { n += 10; return n; }")
+        let ns: marrow.js.Val = vm.eval_module("import { n, bump } from './dep.js'; globalThis.readN = () => n; globalThis.bumpN = bump; export const v = bump();", "main.js") catch { _ => { assert false; marrow.js.UNDEF } }
+        vm.pinned.push(ns)
+        let r1: marrow.js.Val = vm.eval("readN()", "test") catch { _ => { assert false; marrow.js.UNDEF } }
+        assert r1.f() == 11.0
+        // Snapshot the live VM with evaluated ES modules!
+        let snap_vm: marrow.js.Vm = marrow.js.Vm.snapshot_full(vm, 33_554_432, 400_000_000)
+        // Mutate original VM
+        let _ = vm.eval("bumpN(); bumpN();", "test") catch { _ => { assert false; marrow.js.UNDEF } }
+        let r_orig: marrow.js.Val = vm.eval("readN()", "test") catch { _ => { assert false; marrow.js.UNDEF } }
+        assert r_orig.f() == 31.0
+        // Restored/forked VM retains exact pre-mutation live binding and can bump independently!
+        let r_snap1: marrow.js.Val = snap_vm.eval("readN()", "test") catch { _ => { assert false; marrow.js.UNDEF } }
+        assert r_snap1.f() == 11.0
+        let r_snap2: marrow.js.Val = snap_vm.eval("bumpN()", "test") catch { _ => { assert false; marrow.js.UNDEF } }
+        assert r_snap2.f() == 21.0
+    }
+}

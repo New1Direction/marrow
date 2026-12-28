@@ -73,6 +73,7 @@ priv fn tab_failure(e: marrow.dom.TabError) -> Failure {
         .NotInteractable(m) => Failure { code: -32012, message: m.clone() },
         .Script(m) => Failure { code: -32013, message: "script: $m" },
         .BadAction(m) => Failure { code: -32602, message: m.clone() },
+        .SpeculativeBlocked(pol, m, url) => speculative_blocked_failure(pol, m, url),
     }
 }
 
@@ -221,6 +222,11 @@ priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.T
         },
         .Script(m) => {
             let clean_m: str = sanitize_diag(m)
+            if clean_m.contains("SpeculativeBlocked:") {
+                let pol: str = t.net_policy.as_str()
+                let data: str = "{\"reason\":\"speculative_blocked\",\"speculative_blocked\":true,\"policy\":${quoted(pol)},\"url\":${quoted(url)},\"detail\":${quoted(clean_m)},\"hint\":\"speculative branch uses $pol net_policy; promote the branch or fork with --net-policy live to permit mutations\"}"
+                return Failure { code: -32015, message: clean_m, data }
+            }
             let errs: Vec<str> = recent_page_errors(t.vm.log, before_log)
             if errs.is_empty() { errs = recent_page_errors(t.vm.log, 0) }
             if errs.is_empty() { errs.push(clean_m.clone()) }
@@ -237,6 +243,7 @@ priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.T
             data.push(",\"hint\":\"$hint\"}")
             Failure { code: -32013, message: "script: $clean_m", data }
         },
+        .SpeculativeBlocked(pol, m, req_url) => speculative_blocked_failure(pol, m, req_url),
         .BadAction(m) => {
             let reason: str = if m.contains("valid selector") { "invalid_selector" } else { "bad_action" }
             let data: str = "{\"reason\":\"$reason\",\"stale_ref\":false,\"url\":"
@@ -481,6 +488,7 @@ priv struct LaneSlot {
     used: u64
     last_wal_seq: u64
     waiting: std.VecDeque<Job>
+    pending_installs: Vec<InstallTab>
     evict_when_idle: bool
 }
 
@@ -488,6 +496,8 @@ priv struct Lane {
     id: u64
     reader: marrow.vault.Vault
     slots: Map<u64, LaneSlot>
+    /// Pipelined jobs waiting for an in-flight cross-lane speculative fork install to arrive.
+    pending_spec_jobs: Map<u64, std.VecDeque<Job>>
     /// Optional per-profile Tier-3 CDP sessions; remains empty (0 overhead) for Tier 1 & 2.
     heavy: Map<u64, HeavySession>
     active: Vec<ActiveJob>
@@ -508,16 +518,18 @@ priv fn host_lane(id: u64, hub: Hub, cfg: Config, boot: marrow.dom.BootSnap) nee
 
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), heavy: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0 }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
-        let (new_jobs, evicts, evict_any, cookies, stopping) = hub.lanes[id].with_mutex { mut box => {
+        let (new_jobs, installs, failed_specs, evicts, evict_any, cookies, stopping) = hub.lanes[id].with_mutex { mut box => {
             let j: std.VecDeque<Job> = std.mem.replace(mut box.jobs, std.VecDeque.new())
+            let ins: Vec<InstallTab> = std.mem.take(mut box.installs)
+            let fs: Vec<u64> = std.mem.take(mut box.failed_specs)
             let ep: Vec<u64> = std.mem.take(mut box.evict_profiles)
             let ea: u64 = box.evict_any
             box.evict_any = 0
             let mc: Vec<(u64, Vec<(str, marrow.vault.Target)>)> = std.mem.take(mut box.merge_cookies)
-            (j, ep, ea, mc, box.stopping)
+            (j, ins, fs, ep, ea, mc, box.stopping)
         } }
         // Merge any Tier 1 cookies into live tabs in this lane.
         if cookies.len() > 0 {
@@ -527,6 +539,22 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                     let s: LaneSlot = found
                     for c in entry.1 { if marrow.vault.parse_set_cookie(c.0, c.1, now_s) is .Some(k) { s.tab.vm.page.jar.store(k.clone(), now_s) } }
                     lane.slots.insert(entry.0, s)
+                }
+            }
+        }
+        // Apply cross-lane fork/promote installs before dispatching new jobs.
+        for inst in move installs {
+            lane.apply_install(move inst, hub, cfg)
+        }
+        for fid in failed_specs {
+            if lane.pending_spec_jobs.remove(fid) is .Some(q) {
+                let pending: std.VecDeque<Job> = q
+                while pending.pop_front() is .Some(pj) {
+                    let err: Failure = Failure { code: -32001, message: "speculative fork failed before target was ready" }
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    hub.idem_finish_err(cfg, pj.profile, pj.idem_key, err)
+                    let msg: str = reply_error(pj, err)
+                    hub.reply(cfg, pj.conn, move msg)
                 }
             }
         }
@@ -566,7 +594,7 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         if trimmed { marrow.net.Sys.trim() }
         if stopping && lane.active.is_empty() {
             // Check once more if anything arrived before exiting.
-            let empty: bool = hub.lanes[id].with_mutex { mut box => box.jobs.is_empty() }
+            let empty: bool = hub.lanes[id].with_mutex { mut box => box.jobs.is_empty() && box.installs.is_empty() }
             if empty { break }
             continue
         }
@@ -622,6 +650,13 @@ priv fn Lane.close_heavy(mut lane: Lane, id: u64) needs { HeavySys } {
 }
 
 priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, conn: u64, move reply: str, last_seq: u64, cdp: bool) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
+    // Persistence firewall: speculative branches NEVER write to SQLite!
+    if t.speculative || is_spec_id(id) {
+        if conn != 0 && !reply.is_empty() {
+            if cdp { hub.cdp_send(cfg, conn, 0, move reply) } else { hub.reply(cfg, conn, move reply) }
+        }
+        return last_seq
+    }
     if t.is_dirty() {
         let p: marrow.vault.Profile = t.to_profile()
         let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
@@ -696,6 +731,28 @@ priv fn cdp_skips_resume(method: str) -> bool {
     }
 }
 
+priv fn unregister_spec(hub: Hub, id: u64) {
+    if !is_spec_id(id) { return }
+    let removed: bool = hub.checkpoints.with_mutex { mut st => {
+        if st.spec_by_id.remove(id) is .Some(se) {
+            let _ = st.spec_by_name.remove(se.name)
+            true
+        } else { false }
+    } }
+    if removed { hub.spec_count.with { a => { let _ = a.fetch_sub(1, .Relaxed) } } }
+}
+
+priv fn rollback_failed_fork(job: Job, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
+    if job.method != "checkpoint.fork_live" { return }
+    if !bool_param(job.params, "speculative", false) { return }
+    let target_id: u64 = if job.params.get_view("target_id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    if !is_spec_id(target_id) { return }
+    unregister_spec(hub, target_id)
+    let target_lane: u64 = lane_for(target_id, cfg.threads)
+    hub.lanes[target_lane].with_mutex { mut box => box.failed_specs.push(target_id) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[target_lane])
+}
+
 /// Evicts a specific profile from this lane if idle (or marks it `evict_when_idle` if busy).
 /// When `force` is true (shutdown), closes unconditionally.
 priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force: bool) -> bool needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
@@ -710,6 +767,7 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
     let _ = lane.flush_if_dirty(id, mut s.tab, hub, cfg, 0, move "", s.last_wal_seq, false)
     lane.close_heavy(id)
     s.tab.close()
+    unregister_spec(hub, id)
     let dt: u64 = std.perf.now_ns() - t0
     if !force {
         hub.meta.with_mutex { mut m => {
@@ -721,17 +779,172 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
     true
 }
 
-/// Evicts the least recently used idle profile in this lane.
+/// Evicts the least recently used idle vaulted profile in this lane (never silently drops speculative branches).
 priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
     let oldest: Option<(u64, u64)> = .None
     for k in lane.slots.keys_view() {
         let .Some(x) = lane.slots.get_view(k) else { continue }
-        if x.busy { continue }
+        if x.busy || x.tab.speculative || is_spec_id(k) { continue }
         if oldest is .Some(o) { if o.1 <= x.used { continue } }
         oldest = .Some((k, x.used))
     }
     let .Some(o) = oldest else { return false }
     lane.evict_profile(o.0, hub, cfg, false)
+}
+
+/// Runs a direct HTTP fetch inside a speculative tab's owning lane using its in-memory jar & identity,
+/// strictly enforcing `tab.net_policy` on every hop and NEVER touching SQLite.
+priv fn spec_fetch_sync(mut t: marrow.dom.Tab, p: std.json.Value) -> Result<str, Failure> needs { marrow.net.Sys } {
+    let url: str = text_param(p, "url")
+    if url.is_empty() { return .Err(Failure { code: -32602, message: "url is required" }) }
+    let raw_m: str = text_param(p, "method")
+    let method: str = if raw_m.is_empty() { "GET" } else { std.text.ascii_upper_str(raw_m) }
+    if !t.net_policy.allows(method) {
+        let pol: str = t.net_policy.as_str()
+        t.blocked_requests += 1
+        t.vm.log.push("SpeculativeBlocked: $pol policy blocked $method $url")
+        return .Err(speculative_blocked_failure(pol, method, url))
+    }
+    let headers: Vec<(str, str)> = []
+    if p.get_view("headers") is .Some(h) {
+        if h is .Object { keys, .. } { for i in 0..keys.len() { headers.push((keys[i].clone(), text_param(h, keys[i]))) } }
+    }
+    let body: str = text_param(p, "body")
+    if p.get_view("json") is .Some(j) {
+        body = j.encode()
+        headers.push(("Content-Type", "application/json"))
+    }
+    let timeout_ms: i64 = if p.get_view("timeout_ms") is .Some(v) { std.num.clamp(v.as_u64() ?? 30_000, 1, 300_000).to_i64() } else { 30_000 }
+    let want_body: bool = bool_param(p, "body_text", true)
+    let req: marrow.net.Request = marrow.net.Request { method, url, headers, body: std.bytes.of_str(body) }
+    let c: marrow.net.Client = marrow.net.Client.new()
+    defer c.close()
+    let until: i64 = marrow.net.Sys.now_ms() + timeout_ms
+    for _hop in 0..20u32 {
+        if !t.net_policy.allows(req.method) {
+            let pol: str = t.net_policy.as_str()
+            t.blocked_requests += 1
+            t.vm.log.push("SpeculativeBlocked: $pol policy blocked ${req.method} ${req.url}")
+            return .Err(speculative_blocked_failure(pol, req.method, req.url))
+        }
+        let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+        marrow.net.dress(mut req, t.who, t.vm.page.jar, now_s)
+        let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
+        let rid: u64 = c.send(req.clone(), t.who.proxy, left) catch { e => return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }) }
+        while !c.ready().contains(rid) { c.pump(500, -1) }
+        let r: marrow.net.Response = c.take(rid) catch { e => {
+            t.vm.page.effects.record_net(req.method, req.url, 0, true)
+            return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" })
+        } }
+        t.vm.page.effects.record_net(req.method, req.url, r.status, false)
+        // In-memory jar update ONLY (never written to SQLite!).
+        let ck_set: Vec<(str, str)> = []
+        let ck_rem: Vec<(str, str)> = []
+        let _ = marrow.net.absorb_tracked(mut t.vm.page.jar, r, now_s, mut ck_set, mut ck_rem)
+        for pair in ck_set { t.vm.page.effects.record_cookie_set(pair.0, pair.1) }
+        for pair in ck_rem { t.vm.page.effects.record_cookie_removed(pair.0, pair.1) }
+        if marrow.net.redirect(r, req) is .Some(next) {
+            req = next.clone()
+            continue
+        }
+        marrow.net.decompress(mut r) catch { e => return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }) }
+        let out: str = "{\"status\":${r.status},\"url\":${quoted(r.url)},\"http2\":${r.http2},\"headers\":{"
+        let first: bool = true
+        for h in r.headers {
+            if h.0 == "set-cookie" || h.0 == "authorization" { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("${quoted(h.0)}:${quoted(h.1)}")
+        }
+        let text: str = std.text.from_utf8_lossy(r.body)
+        out.push("},\"bytes\":${r.body.len()}")
+        if challenge(r.status, r.headers, text) { out.push(",\"challenge\":true") }
+        if want_body { out.push(",\"body\":${quoted(text)}") }
+        out.push("}")
+        return .Ok(out)
+    }
+    .Err(Failure { code: -32010, message: "network: too many redirects" })
+}
+
+/// Installs a forked or promoted `TabSnap` into `inst.target_id` on this lane (deferring if busy).
+priv fn Lane.apply_install(mut lane: Lane, move inst0: InstallTab, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let inst: InstallTab = inst0
+    let tid: u64 = inst.target_id
+    lane.local_tick += 1
+    let ltick: u64 = lane.local_tick
+    if lane.slots.remove(tid) is .Some(found) {
+        let s: LaneSlot = found
+        if s.busy {
+            s.pending_installs.push(move inst)
+            lane.slots.insert(tid, s)
+            return
+        }
+        lane.close_heavy(tid)
+        s.tab.speculative = inst.speculative
+        s.tab.net_policy = inst.net_policy
+        s.tab.parent_profile = inst.parent_id
+        s.tab.restore_snap(move inst.snap)
+        let cur_url: str = s.tab.vm.page.url.clone()
+        let ck_n: u64 = s.tab.vm.page.jar.cookies.len()
+        let ls_n: u64 = s.tab.vm.page.local.len()
+        let body: str = if inst.is_promote {
+            "{\"promoted\":true,\"source\":${quoted(inst.source_name)},\"profile\":${quoted(inst.target_name)},\"url\":${quoted(cur_url)},\"cookies\":$ck_n,\"local_storage\":$ls_n,\"discarded_source\":${if inst.discarded_source { "true" } else { "false" }}}"
+        } else {
+            "{\"forked\":true,\"source\":${quoted(inst.source_name)},\"profile\":${quoted(inst.target_name)},\"speculative\":${if inst.speculative { "true" } else { "false" }},\"net_policy\":${quoted(inst.net_policy.as_str())},\"lane\":${lane.id},\"url\":${quoted(cur_url)}${if !inst.checkpoint_id.is_empty() { ",\"checkpoint_id\":${quoted(inst.checkpoint_id)}" } else { "" }}}"
+        }
+        let reply: str = if inst.conn == 0 { "" } else { "{\"jsonrpc\":\"2.0\",\"id\":${inst.id},\"result\":$body}" }
+        s.last_wal_seq = lane.flush_if_dirty(tid, mut s.tab, hub, cfg, inst.conn, move reply, s.last_wal_seq, false)
+        s.used = ltick
+        lane.slots.insert(tid, s)
+        hub.meta.with_mutex { mut m => {
+            m.tick += 1
+            m.live.insert(tid, LiveEntry { lane: lane.id, used: m.tick, url: cur_url.clone() })
+        } }
+        if inst.speculative {
+            hub.checkpoints.with_mutex { mut st => {
+                if st.spec_by_id.remove(tid) is .Some(se) {
+                    let e: SpecEntry = se
+                    e.pending = false
+                    st.spec_by_id.insert(tid, e)
+                }
+            } }
+        }
+        return
+    }
+    let tab: marrow.dom.Tab = marrow.dom.Tab.from_snap(tid, move inst.snap, inst.speculative, inst.parent_id, inst.net_policy)
+    let cur_url: str = tab.vm.page.url.clone()
+    let ck_n: u64 = tab.vm.page.jar.cookies.len()
+    let ls_n: u64 = tab.vm.page.local.len()
+    let body: str = if inst.is_promote {
+        "{\"promoted\":true,\"source\":${quoted(inst.source_name)},\"profile\":${quoted(inst.target_name)},\"url\":${quoted(cur_url)},\"cookies\":$ck_n,\"local_storage\":$ls_n,\"discarded_source\":${if inst.discarded_source { "true" } else { "false" }}}"
+    } else {
+        "{\"forked\":true,\"source\":${quoted(inst.source_name)},\"profile\":${quoted(inst.target_name)},\"speculative\":${if inst.speculative { "true" } else { "false" }},\"net_policy\":${quoted(inst.net_policy.as_str())},\"lane\":${lane.id},\"url\":${quoted(cur_url)}${if !inst.checkpoint_id.is_empty() { ",\"checkpoint_id\":${quoted(inst.checkpoint_id)}" } else { "" }}}"
+    }
+    let reply: str = if inst.conn == 0 { "" } else { "{\"jsonrpc\":\"2.0\",\"id\":${inst.id},\"result\":$body}" }
+    let wal_seq: u64 = lane.flush_if_dirty(tid, mut tab, hub, cfg, inst.conn, move reply, 0, false)
+    hub.meta.with_mutex { mut m => {
+        m.tick += 1
+        m.live.insert(tid, LiveEntry { lane: lane.id, used: m.tick, url: cur_url.clone() })
+        m.mounts += 1
+    } }
+    if inst.speculative {
+        hub.checkpoints.with_mutex { mut st => {
+            if st.spec_by_id.remove(tid) is .Some(se) {
+                let e: SpecEntry = se
+                e.pending = false
+                st.spec_by_id.insert(tid, e)
+            }
+        } }
+    }
+    lane.slots.insert(tid, LaneSlot {
+        tab, busy: false, used: ltick, last_wal_seq: wal_seq,
+        waiting: std.VecDeque.new(), pending_installs: [], evict_when_idle: false,
+    })
+    // Drain any pipelined jobs that arrived while this speculative branch was being installed.
+    if lane.pending_spec_jobs.remove(tid) is .Some(q) {
+        let pending: std.VecDeque<Job> = q
+        while pending.pop_front() is .Some(pj) { lane.dispatch(move pj, hub, cfg) }
+    }
 }
 
 /// Starts or queues a job for its profile in this lane.
@@ -753,8 +966,33 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         lane.start_job(move job, "", hub, cfg)
         return
     }
+    // Fork from stored checkpoint directly onto target lane (zero SQLite read!).
+    if job.method == "checkpoint.install_from_cp" {
+        let cid: str = text_param(job.params, "checkpoint_id")
+        let src_name: str = text_param(job.params, "source")
+        let target_name: str = text_param(job.params, "target_name")
+        let parent_id: u64 = if job.params.get_view("parent_id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let speculative: bool = bool_param(job.params, "speculative", false)
+        let pol: marrow.dom.NetPolicy = marrow.dom.NetPolicy.parse(text_param(job.params, "net_policy")) ?? (if speculative { .ReadOnly } else { .Live })
+        let cloned: Option<(CheckpointMeta, marrow.dom.TabSnap)> = hub.checkpoints.with_mutex { mut st => st.clone_snap(cid) }
+        let .Some((_meta, snap)) = cloned else {
+            unregister_spec(hub, pid)
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            let msg: str = reply_error(job, Failure { code: -32001, message: "no such checkpoint: $cid" })
+            hub.reply(cfg, job.conn, move msg)
+            return
+        }
+        hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        lane.apply_install(InstallTab {
+            conn: job.conn, id: job.id.clone(), target_id: pid, target_name, source_name: src_name,
+            checkpoint_id: cid, parent_id, speculative, net_policy: pol,
+            is_promote: false, discarded_source: false, snap,
+        }, hub, cfg)
+        return
+    }
     // Not mounted in this lane.
     if job.method == "evict" {
+        unregister_spec(hub, pid)
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("", "", 0)
         let res_json: str = format_result_with_effects("{\"evicted\":false}", eff, false, false, 0, true)
@@ -763,9 +1001,36 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         hub.reply(cfg, job.conn, move msg)
         return
     }
+    if job.method == "checkpoint.discard" {
+        unregister_spec(hub, pid)
+        hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        let nm: str = text_param(job.params, "name")
+        let msg: str = reply_ok(job, "{\"discarded\":true,\"profile\":${quoted(nm)}}")
+        hub.reply(cfg, job.conn, move msg)
+        return
+    }
+    // Speculative profiles never live in SQLite: either wait for in-flight live-fork install or fail cleanly.
+    if is_spec_id(pid) {
+        let pending: bool = hub.checkpoints.with_mutex { mut st => {
+            if st.spec_by_id.get_view(pid) is .Some(se) { se.pending } else { false }
+        } }
+        if pending {
+            let q: std.VecDeque<Job> = if lane.pending_spec_jobs.remove(pid) is .Some(old) { old } else { std.VecDeque.new() }
+            q.push_back(move job)
+            lane.pending_spec_jobs.insert(pid, q)
+            return
+        }
+        let err: Failure = Failure { code: -32001, message: "no such speculative profile" }
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.idem_finish_err(cfg, pid, job.idem_key, err)
+        let msg: str = reply_error(job, err)
+        hub.reply(cfg, job.conn, move msg)
+        return
+    }
     // Cold mount: read profile from thread-local WAL reader (zero contention!).
     let t0: u64 = std.perf.now_ns()
     let profile: marrow.vault.Profile = lane.reader.load(pid) catch { e => {
+        rollback_failed_fork(job, hub, cfg)
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         let err: Failure = Failure { code: -32001, message: vault_text(e) }
         hub.idem_finish_err(cfg, pid, job.idem_key, err)
@@ -775,6 +1040,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     } }
     let last_url: str = profile.last_url.clone()
     let tab: marrow.dom.Tab = marrow.dom.Tab.new(profile, cfg.limits) catch { e => {
+        rollback_failed_fork(job, hub, cfg)
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         let err: Failure = tab_failure(e)
         hub.idem_finish_err(cfg, pid, job.idem_key, err)
@@ -791,14 +1057,15 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         let t: u64 = m.tick
         let out: Option<(u64, u64)> = .None
         if m.live.len() >= cfg.max_workers {
-            // Prefer evicting locally if this lane is at/above its share; else pick global LRU.
+            // Prefer evicting locally if this lane is at/above its share; else pick global LRU (never speculative).
             let local_cnt: u64 = 0
-            for k in m.live.keys_view() { if m.live.get_view(k) is .Some(x) { if x.lane == my_lane { local_cnt += 1 } } }
+            for k in m.live.keys_view() { if !is_spec_id(k) { if m.live.get_view(k) is .Some(x) { if x.lane == my_lane { local_cnt += 1 } } } }
             if local_cnt >= local_cap || cfg.threads == 1 {
                 need_global_evict = true
             } else {
                 let oldest: Option<(u64, u64, u64)> = .None
                 for k in m.live.keys_view() {
+                    if is_spec_id(k) { continue }
                     let .Some(x) = m.live.get_view(k) else { continue }
                     if oldest is .Some(o) { if o.1 <= x.used { continue } }
                     oldest = .Some((k, x.used, x.lane))
@@ -822,7 +1089,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         hub.lanes[ev.1].with_mutex { mut box => box.evict_profiles.push(ev.0) }
         marrow.net.Sys.event_set(cfg.lane_wakes[ev.1])
     }
-    lane.slots.insert(pid, LaneSlot { tab, busy: true, used: ltick, last_wal_seq: 0, waiting: std.VecDeque.new(), evict_when_idle: false })
+    lane.slots.insert(pid, LaneSlot { tab, busy: true, used: ltick, last_wal_seq: 0, waiting: std.VecDeque.new(), pending_installs: [], evict_when_idle: false })
     hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
     lane.start_job(move job, last_url, hub, cfg)
 }
@@ -834,49 +1101,57 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     let s: LaneSlot = found
     let p: view std.json.Value = job.params
 
-    // Evict is instant (and waits for any Tier-3 subprocess teardown before replying).
-    if job.method == "evict" {
+    // Evict or discard speculative branch: instant teardown (never writes speculative state to SQLite).
+    if job.method == "evict" || job.method == "checkpoint.discard" {
         let t0: u64 = std.perf.now_ns()
+        let is_disc: bool = job.method == "checkpoint.discard"
+        let nm: str = text_param(p, "name")
         lane.close_heavy(pid)
-        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
-        let eff: marrow.dom.EffectDelta = s.tab.finish_effects(eff_base)
-        let dirty_before: bool = s.tab.is_dirty()
-        if dirty_before {
-            let prof: marrow.vault.Profile = s.tab.to_profile()
-            let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
-            let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
-            match sealed_res {
-                .Ok(sealed) => {
-                    s.tab.mark_clean()
-                    let w: WalWrite = WalWrite {
-                        id: pid, accept_language: s.tab.who.accept_language.clone(), timezone: s.tab.timezone.clone(),
-                        viewport_w: s.tab.vm.page.viewport.0, viewport_h: s.tab.vm.page.viewport.1, now: now_s, sealed,
-                    }
-                    let (head, tail) = format_result_with_effects_split("{\"evicted\":true}", eff, true, true, true)
-                    let err_wire: str = reply_error(job, Failure { code: -32001, message: "vault persistence failed" })
-                    let (seq, final_res) = hub.enqueue_wal_split(cfg, .Some(w), job.conn, job.id, job.cdp, job.cdp_session, head, tail, err_wire, pid, job.idem_key)
-                    hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, seq)
-                },
-                .Err(_) => {
-                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                    let final_res: str = format_result_with_effects("{\"evicted\":true}", eff, true, false, s.last_wal_seq, true)
-                    let wire: str = reply_ok(job, final_res)
-                    if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
-                    hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
-                },
-            }
+        if is_disc {
+            let reply: str = reply_ok(job, "{\"discarded\":true,\"profile\":${quoted(nm)}}")
+            let _ = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move reply, s.last_wal_seq, job.cdp)
         } else {
-            let final_res: str = format_result_with_effects("{\"evicted\":true}", eff, false, false, s.last_wal_seq, true)
-            let wire: str = reply_ok(job, final_res)
-            let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
-            if s.last_wal_seq > done && job.conn != 0 {
-                let _ = hub.enqueue_wal_ex(cfg, .None, job.conn, move wire, job.cdp)
-            } else if job.conn != 0 {
-                if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+            let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+            let eff: marrow.dom.EffectDelta = s.tab.finish_effects(eff_base)
+            let dirty_before: bool = !s.tab.speculative && !is_spec_id(pid) && s.tab.is_dirty()
+            if dirty_before {
+                let prof: marrow.vault.Profile = s.tab.to_profile()
+                let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+                let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+                match sealed_res {
+                    .Ok(sealed) => {
+                        s.tab.mark_clean()
+                        let w: WalWrite = WalWrite {
+                            id: pid, accept_language: s.tab.who.accept_language.clone(), timezone: s.tab.timezone.clone(),
+                            viewport_w: s.tab.vm.page.viewport.0, viewport_h: s.tab.vm.page.viewport.1, now: now_s, sealed,
+                        }
+                        let (head, tail) = format_result_with_effects_split("{\"evicted\":true}", eff, true, true, true)
+                        let err_wire: str = reply_error(job, Failure { code: -32001, message: "vault persistence failed" })
+                        let (seq, final_res) = hub.enqueue_wal_split(cfg, .Some(w), job.conn, job.id, job.cdp, job.cdp_session, head, tail, err_wire, pid, job.idem_key)
+                        hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, seq)
+                    },
+                    .Err(_) => {
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        let final_res: str = format_result_with_effects("{\"evicted\":true}", eff, true, false, s.last_wal_seq, true)
+                        let wire: str = reply_ok(job, final_res)
+                        if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                        hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
+                    },
+                }
+            } else {
+                let final_res: str = format_result_with_effects("{\"evicted\":true}", eff, false, false, s.last_wal_seq, true)
+                let wire: str = reply_ok(job, final_res)
+                let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+                if s.last_wal_seq > done && job.conn != 0 {
+                    let _ = hub.enqueue_wal_ex(cfg, .None, job.conn, move wire, job.cdp)
+                } else if job.conn != 0 {
+                    if job.cdp { hub.cdp_send(cfg, job.conn, 0, move wire) } else { hub.reply(cfg, job.conn, move wire) }
+                }
+                hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
             }
-            hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
         }
         s.tab.close()
+        unregister_spec(hub, pid)
         let dt: u64 = std.perf.now_ns() - t0
         hub.meta.with_mutex { mut m => {
             let _ = m.live.remove(pid)
@@ -886,9 +1161,93 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         marrow.net.Sys.trim()
-        // Any jobs that queued behind evict get dispatched fresh (will remount).
+        // Any jobs that queued behind evict get dispatched fresh (will remount or fail cleanly if speculative).
         while s.waiting.pop_front() is .Some(next_j) { lane.dispatch(move next_j, hub, cfg) }
         return
+    }
+
+    // Install from stored checkpoint onto an already-mounted target profile (skips last_url resume!).
+    if job.method == "checkpoint.install_from_cp" {
+        let cid: str = text_param(p, "checkpoint_id")
+        let src_name: str = text_param(p, "source")
+        let target_name: str = text_param(p, "target_name")
+        let parent_id: u64 = if p.get_view("parent_id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let speculative: bool = bool_param(p, "speculative", false)
+        let pol: marrow.dom.NetPolicy = marrow.dom.NetPolicy.parse(text_param(p, "net_policy")) ?? (if speculative { .ReadOnly } else { .Live })
+        let cloned: Option<(CheckpointMeta, marrow.dom.TabSnap)> = hub.checkpoints.with_mutex { mut st => st.clone_snap(cid) }
+        let .Some((_meta, snap)) = cloned else {
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(Failure { code: -32001, message: "no such checkpoint: $cid" }), hub, cfg)
+        }
+        lane.close_heavy(pid)
+        s.tab.speculative = speculative
+        s.tab.net_policy = pol
+        s.tab.parent_profile = parent_id
+        s.tab.restore_snap(move snap)
+        let cur_url: str = s.tab.vm.page.url.clone()
+        lane.slots.insert(pid, s)
+        let body: str = "{\"forked\":true,\"source\":${quoted(src_name)},\"profile\":${quoted(target_name)},\"speculative\":${if speculative { "true" } else { "false" }},\"net_policy\":${quoted(pol.as_str())},\"lane\":${lane.id},\"url\":${quoted(cur_url)},\"checkpoint_id\":${quoted(cid)}}"
+        return lane.complete_job(job, .Ok(body), hub, cfg)
+    }
+
+    // Restore from stored checkpoint (skips last_url resume!).
+    if job.method == "checkpoint.restore" {
+        let cid: str = text_param(p, "checkpoint_id")
+        let pname: str = text_param(p, "profile")
+        let cloned: Option<(CheckpointMeta, marrow.dom.TabSnap)> = hub.checkpoints.with_mutex { mut st => st.clone_snap(cid) }
+        let .Some((_meta, snap)) = cloned else {
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(Failure { code: -32001, message: "no such checkpoint: $cid" }), hub, cfg)
+        }
+        let timer_cnt: u64 = snap.timer_delays.len()
+        lane.close_heavy(pid)
+        s.tab.restore_snap(move snap)
+        let cur_url: str = s.tab.vm.page.url.clone()
+        lane.slots.insert(pid, s)
+        let body: str = "{\"restored\":true,\"profile\":${quoted(pname)},\"checkpoint_id\":${quoted(cid)},\"url\":${quoted(cur_url)},\"timers\":$timer_cnt}"
+        return lane.complete_job(job, .Ok(body), hub, cfg)
+    }
+
+    // Promote winning speculative branch into its parent vaulted profile and discard the speculative branch.
+    if job.method == "checkpoint.promote_src" {
+        let parent_id: u64 = if p.get_view("parent_id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let src_name: str = text_param(p, "source")
+        let snap: marrow.dom.TabSnap = s.tab.capture_snap()
+        lane.close_heavy(pid)
+        s.tab.close()
+        unregister_spec(hub, pid)
+        hub.meta.with_mutex { mut m => { let _ = m.live.remove(pid) } }
+        hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        marrow.net.Sys.trim()
+        while s.waiting.pop_front() is .Some(next_j) {
+            let err: Failure = Failure { code: -32001, message: "speculative profile '$src_name' was promoted and discarded" }
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.idem_finish_err(cfg, pid, next_j.idem_key, err)
+            let msg: str = reply_error(next_j, err)
+            hub.reply(cfg, next_j.conn, move msg)
+        }
+        let inst: InstallTab = InstallTab {
+            conn: job.conn, id: job.id.clone(), target_id: parent_id, target_name: "p$parent_id",
+            source_name: src_name, checkpoint_id: "", parent_id: 0, speculative: false,
+            net_policy: .Live, is_promote: true, discarded_source: true, snap,
+        }
+        let target_lane: u64 = lane_for(parent_id, cfg.threads)
+        if target_lane == lane.id {
+            lane.apply_install(move inst, hub, cfg)
+        } else {
+            hub.lanes[target_lane].with_mutex { mut box => box.installs.push(move inst) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[target_lane])
+        }
+        return
+    }
+
+    // Direct Tier-1 fetch inside a speculative profile's lane (in-memory jar + firewall, zero SQLite).
+    if job.method == "spec_fetch" {
+        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+        let res: Result<str, Failure> = spec_fetch_sync(mut s.tab, job.params)
+        lane.slots.insert(pid, s)
+        return lane.complete_job_ex(job, res, .Some(eff_base), true, false, hub, cfg)
     }
 
     // Screenshot requires a profile currently mounted on Tier 3.
@@ -920,6 +1279,11 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
         if tier == "3" {
+            if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+                let pol: str = s.tab.net_policy.as_str()
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(speculative_blocked_failure(pol, "TIER3", url)), hub, cfg)
+            }
             if tier3_configured(cfg) {
                 let res: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, url, want_snap, want_interactive, want_diff)
                 lane.slots.insert(pid, s)
@@ -1258,6 +1622,44 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 },
             }
         },
+        "checkpoint.create" => {
+            let pname: str = text_param(p, "profile")
+            let label: str = text_param(p, "label")
+            let snap: marrow.dom.TabSnap = s.tab.capture_snap()
+            let now_ms: i64 = marrow.net.Sys.unix_ms()
+            let put_res: Result<CheckpointMeta, str> = hub.checkpoints.with_mutex { mut st => {
+                st.put(pid, pname, label, now_ms, move snap)
+            } }
+            lane.slots.insert(pid, s)
+            match put_res {
+                .Ok(meta) => lane.complete_job(job, .Ok(checkpoint_meta_json(meta)), hub, cfg),
+                .Err(msg) => lane.complete_job(job, .Err(Failure { code: -32014, message: msg }), hub, cfg),
+            }
+        },
+        "checkpoint.fork_live" => {
+            let target_id: u64 = if p.get_view("target_id") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let target_name: str = text_param(p, "target_name")
+            let src_name: str = text_param(p, "source")
+            let speculative: bool = bool_param(p, "speculative", false)
+            let pol: marrow.dom.NetPolicy = marrow.dom.NetPolicy.parse(text_param(p, "net_policy")) ?? (if speculative { .ReadOnly } else { .Live })
+            let snap: marrow.dom.TabSnap = s.tab.capture_snap()
+            let inst: InstallTab = InstallTab {
+                conn: job.conn, id: job.id.clone(), target_id, target_name, source_name: src_name,
+                checkpoint_id: "", parent_id: pid, speculative, net_policy: pol,
+                is_promote: false, discarded_source: false, snap,
+            }
+            // Complete source slot cleanly without replying here (target lane replies once installed!).
+            let done_job: Job = Job { conn: 0, id: "", method: job.method.clone(), profile: pid, params: std.json.Value.Null, cdp: false }
+            lane.slots.insert(pid, s)
+            lane.complete_job(done_job, .Ok("{}"), hub, cfg)
+            let target_lane: u64 = lane_for(target_id, cfg.threads)
+            if target_lane == lane.id {
+                lane.apply_install(move inst, hub, cfg)
+            } else {
+                hub.lanes[target_lane].with_mutex { mut box => box.installs.push(move inst) }
+                marrow.net.Sys.event_set(cfg.lane_wakes[target_lane])
+            }
+        },
         _ => {
             lane.slots.insert(pid, s)
             lane.complete_job(job, .Err(Failure { code: -32601, message: "unknown method: ${job.method}" }), hub, cfg)
@@ -1428,6 +1830,7 @@ priv fn Lane.complete_job_ex(
                 }
             },
             .Err(e) => {
+                rollback_failed_fork(job, hub, cfg)
                 hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                 hub.idem_finish_err(cfg, pid, job.idem_key, e)
                 if job.conn != 0 {
@@ -1440,12 +1843,13 @@ priv fn Lane.complete_job_ex(
     }
     let s: LaneSlot = found
     s.tab.rest()
-    let dirty_before: bool = s.tab.is_dirty()
+    let dirty_before: bool = !s.tab.speculative && !is_spec_id(pid) && s.tab.is_dirty()
     let cur_url: str = if cfg.cdp_port != 0 && (dirty_before || job.cdp) { s.tab.vm.page.url.clone() } else { "" }
     let cur_title: str = if cfg.cdp_port != 0 && (dirty_before || job.cdp) { s.tab.page_title() } else { "" }
 
     match r {
         .Err(e) => {
+            rollback_failed_fork(job, hub, cfg)
             hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             hub.idem_finish_err(cfg, pid, job.idem_key, e)
             let wire: str = if job.conn == 0 { "" } else { reply_error(job, e) }
@@ -1526,11 +1930,12 @@ priv fn Lane.complete_job_ex(
             } }
         }
     }
-    if (s.evict_when_idle || lane.evict_deficit > 0) && s.waiting.is_empty() {
+    if (s.evict_when_idle || (lane.evict_deficit > 0 && !s.tab.speculative && !is_spec_id(pid))) && s.waiting.is_empty() && s.pending_installs.is_empty() {
         if !s.evict_when_idle && lane.evict_deficit > 0 { lane.evict_deficit -= 1 }
         let t0: u64 = std.perf.now_ns()
         lane.close_heavy(pid)
         s.tab.close()
+        unregister_spec(hub, pid)
         let dt: u64 = std.perf.now_ns() - t0
         hub.meta.with_mutex { mut m => {
             let _ = m.live.remove(pid)
@@ -1538,6 +1943,26 @@ priv fn Lane.complete_job_ex(
             m.swapped(dt)
         } }
         marrow.net.Sys.trim()
+        return
+    }
+    if !s.pending_installs.is_empty() {
+        let deferred: Vec<InstallTab> = std.mem.take(mut s.pending_installs)
+        s.busy = false
+        lane.slots.insert(pid, s)
+        for inst in move deferred { lane.apply_install(move inst, hub, cfg) }
+        if lane.slots.remove(pid) is .Some(after) {
+            let s2: LaneSlot = after
+            if !s2.busy && s2.waiting.pop_front() is .Some(next_j) {
+                lane.local_tick += 1
+                s2.used = lane.local_tick
+                s2.busy = true
+                lane.slots.insert(pid, s2)
+                hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                lane.start_job(move next_j, "", hub, cfg)
+                return
+            }
+            lane.slots.insert(pid, s2)
+        }
         return
     }
     if s.waiting.pop_front() is .Some(next_j) {

@@ -33,9 +33,146 @@ pub struct Fetch {
     pub want_effects: bool = false
 }
 
+/// Internal profile ID base for isolated speculative profiles (never overlaps vaulted SQLite IDs).
+pub const SPEC_BASE: u64 = 0x8000_0000_0000_0000
+
+pub fn is_spec_id(id: u64) -> bool { id >= SPEC_BASE }
+
+/// Cross-lane lock-free tab handoff for `checkpoint.fork` (live) and `checkpoint.promote`.
+pub struct InstallTab {
+    pub conn: u64
+    pub id: str
+    pub target_id: u64
+    pub target_name: str
+    pub source_name: str
+    pub checkpoint_id: str
+    pub parent_id: u64
+    pub speculative: bool
+    pub net_policy: marrow.dom.NetPolicy
+    pub is_promote: bool
+    pub discarded_source: bool
+    pub snap: marrow.dom.TabSnap
+}
+
+/// Public metadata for one stored checkpoint (never exposes cookies, storage, or proxy credentials).
+pub struct CheckpointMeta {
+    pub checkpoint_id: str
+    pub profile_id: u64
+    pub profile: str
+    pub label: str
+    pub url: str
+    pub bytes: u64
+    pub created_ms: i64
+}
+
+pub struct CheckpointEntry {
+    pub meta: CheckpointMeta
+    pub last_used: u64
+    pub snap: marrow.dom.TabSnap
+}
+
+/// Metadata for an active in-memory speculative profile branch.
+pub struct SpecEntry {
+    pub id: u64
+    pub name: str
+    pub parent_id: u64
+    pub parent_name: str
+    pub lane: u64
+    pub net_policy: marrow.dom.NetPolicy
+    pub created_ms: i64
+    pub pending: bool
+}
+
+/// Bounded daemon-wide checkpoint store and speculative profile registry.
+/// Completely idle (zero allocation beyond empty maps) when checkpoints are unused.
+pub struct CheckpointStore {
+    pub entries: Map<str, CheckpointEntry>
+    pub next_cp_id: u64
+    pub tick: u64
+    pub total_bytes: u64
+    pub max_checkpoints: u64
+    pub max_bytes: u64
+    pub spec_by_name: Map<str, u64>
+    pub spec_by_id: Map<u64, SpecEntry>
+    pub next_spec_seq: u64
+    pub max_speculative: u64
+}
+
+pub fn CheckpointStore.new(max_checkpoints: u64, max_bytes: u64, max_speculative: u64) -> CheckpointStore {
+    CheckpointStore {
+        entries: Map.new(), next_cp_id: 1, tick: 0, total_bytes: 0,
+        max_checkpoints, max_bytes,
+        spec_by_name: Map.new(), spec_by_id: Map.new(), next_spec_seq: 1, max_speculative,
+    }
+}
+
+/// Stores a captured checkpoint, evicting LRU checkpoints to stay within `max_checkpoints` and `max_bytes`.
+/// Returns `.Err(msg)` if the single checkpoint exceeds `max_bytes`.
+pub fn CheckpointStore.put(mut s: CheckpointStore, profile_id: u64, profile_name: str, label: str, created_ms: i64, move snap: marrow.dom.TabSnap) -> Result<CheckpointMeta, str> {
+    let bytes: u64 = snap.bytes
+    if bytes > s.max_bytes {
+        return .Err("checkpoint size ($bytes bytes) exceeds max checkpoint memory budget (${s.max_bytes} bytes)")
+    }
+    while !s.entries.is_empty() && (s.entries.len() >= s.max_checkpoints || s.total_bytes + bytes > s.max_bytes) {
+        let oldest_id: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        for k in s.entries.keys_view() {
+            let .Some(e) = s.entries.get_view(k) else { continue }
+            if e.last_used < oldest_tick {
+                oldest_tick = e.last_used
+                oldest_id = k.clone()
+            }
+        }
+        if oldest_id.is_empty() { break }
+        if s.entries.remove(oldest_id) is .Some(evicted) {
+            if s.total_bytes >= evicted.meta.bytes { s.total_bytes -= evicted.meta.bytes } else { s.total_bytes = 0 }
+        }
+    }
+    let cid_n: u64 = s.next_cp_id
+    s.next_cp_id += 1
+    s.tick += 1
+    let cid: str = "cp$cid_n"
+    let url: str = snap.vm.page.url.clone()
+    let meta: CheckpointMeta = CheckpointMeta {
+        checkpoint_id: cid.clone(), profile_id, profile: profile_name.clone(),
+        label: label.clone(), url, bytes, created_ms,
+    }
+    let ret: CheckpointMeta = CheckpointMeta {
+        checkpoint_id: meta.checkpoint_id.clone(), profile_id: meta.profile_id, profile: meta.profile.clone(),
+        label: meta.label.clone(), url: meta.url.clone(), bytes: meta.bytes, created_ms: meta.created_ms,
+    }
+    s.entries.insert(cid, CheckpointEntry { meta, last_used: s.tick, snap })
+    s.total_bytes += bytes
+    .Ok(ret)
+}
+
+/// Clones the `TabSnap` of checkpoint `cid`, bumping its LRU tick so the checkpoint remains reusable.
+pub fn CheckpointStore.clone_snap(mut s: CheckpointStore, cid: str) -> Option<(CheckpointMeta, marrow.dom.TabSnap)> {
+    let .Some(entry) = s.entries.remove(cid) else { return .None }
+    let e: CheckpointEntry = entry
+    s.tick += 1
+    e.last_used = s.tick
+    let meta: CheckpointMeta = CheckpointMeta {
+        checkpoint_id: e.meta.checkpoint_id.clone(), profile_id: e.meta.profile_id, profile: e.meta.profile.clone(),
+        label: e.meta.label.clone(), url: e.meta.url.clone(), bytes: e.meta.bytes, created_ms: e.meta.created_ms,
+    }
+    let cloned: marrow.dom.TabSnap = marrow.dom.TabSnap.clone_full(e.snap)
+    s.entries.insert(cid.clone(), e)
+    .Some((meta, cloned))
+}
+
+pub fn CheckpointStore.delete(mut s: CheckpointStore, cid: str) -> Option<u64> {
+    let .Some(e) = s.entries.remove(cid) else { return .None }
+    let b: u64 = e.meta.bytes
+    if s.total_bytes >= b { s.total_bytes -= b } else { s.total_bytes = 0 }
+    .Some(b)
+}
+
 /// Per-lane incoming work and control messages. Only locked briefly on dispatch or cross-lane eviction.
 pub struct LaneInbox {
     pub jobs: std.VecDeque<Job>
+    pub installs: Vec<InstallTab>
+    pub failed_specs: Vec<u64>
     pub evict_profiles: Vec<u64>
     pub evict_any: u64
     pub merge_cookies: Vec<(u64, Vec<(str, marrow.vault.Target)>)>
@@ -43,7 +180,7 @@ pub struct LaneInbox {
 }
 
 pub fn LaneInbox.new() -> LaneInbox {
-    LaneInbox { jobs: std.VecDeque.new(), evict_profiles: [], evict_any: 0, merge_cookies: [], stopping: false }
+    LaneInbox { jobs: std.VecDeque.new(), installs: [], failed_specs: [], evict_profiles: [], evict_any: 0, merge_cookies: [], stopping: false }
 }
 
 /// A pre-encrypted profile blob ready for the batched WAL writer.
@@ -250,6 +387,10 @@ pub struct Config {
     pub tier3_bin: str = ""
     /// Optional Tier-3 CDP WebSocket URL (`--tier3-cdp` / `MARROW_TIER3_CDP`). Empty = disabled.
     pub tier3_cdp: str = ""
+    /// Bounded checkpoint & speculative branch caps.
+    pub max_checkpoints: u64 = 64
+    pub max_checkpoint_bytes: u64 = 134_217_728
+    pub max_speculative: u64 = 64
 }
 
 /// Shared handles passed to every daemon thread.
@@ -261,6 +402,7 @@ pub linear struct Hub {
     pub fetches: Shared<Mutex<FetchInbox>>
     pub cdp: Shared<Mutex<CdpState>>
     pub idem: Shared<Mutex<IdemStore>>
+    pub checkpoints: Shared<Mutex<CheckpointStore>>
     pub wal_done: Shared<std.sync.Atomic<u64>>
     pub active: Shared<std.sync.Atomic<u64>>
     pub queued: Shared<std.sync.Atomic<u64>>
@@ -268,9 +410,10 @@ pub linear struct Hub {
     pub tier1: Shared<std.sync.Atomic<u64>>
     pub tier2: Shared<std.sync.Atomic<u64>>
     pub errors: Shared<std.sync.Atomic<u64>>
+    pub spec_count: Shared<std.sync.Atomic<u64>>
 }
 
-pub fn Hub.new(n_lanes: u64, vaulted: u64) -> Hub {
+pub fn Hub.new(n_lanes: u64, vaulted: u64, max_checkpoints: u64, max_checkpoint_bytes: u64, max_speculative: u64) -> Hub {
     let lanes: Vec<Shared<Mutex<LaneInbox>>> = Vec.new_linear()
     for _i in 0..n_lanes { lanes.push_linear(Shared.new_mutex(LaneInbox.new())) }
     Hub {
@@ -281,6 +424,7 @@ pub fn Hub.new(n_lanes: u64, vaulted: u64) -> Hub {
         fetches: Shared.new_mutex(FetchInbox.new()),
         cdp: Shared.new_mutex(CdpState.new()),
         idem: Shared.new_mutex(IdemStore.new()),
+        checkpoints: Shared.new_mutex(CheckpointStore.new(max_checkpoints, max_checkpoint_bytes, max_speculative)),
         wal_done: Shared.new_atomic(0u64),
         active: Shared.new_atomic(0u64),
         queued: Shared.new_atomic(0u64),
@@ -288,6 +432,7 @@ pub fn Hub.new(n_lanes: u64, vaulted: u64) -> Hub {
         tier1: Shared.new_atomic(0u64),
         tier2: Shared.new_atomic(0u64),
         errors: Shared.new_atomic(0u64),
+        spec_count: Shared.new_atomic(0u64),
     }
 }
 
@@ -302,6 +447,7 @@ pub fn Hub.share(h: Hub) -> Hub {
         fetches: h.fetches.share(),
         cdp: h.cdp.share(),
         idem: h.idem.share(),
+        checkpoints: h.checkpoints.share(),
         wal_done: h.wal_done.share(),
         active: h.active.share(),
         queued: h.queued.share(),
@@ -309,11 +455,12 @@ pub fn Hub.share(h: Hub) -> Hub {
         tier1: h.tier1.share(),
         tier2: h.tier2.share(),
         errors: h.errors.share(),
+        spec_count: h.spec_count.share(),
     }
 }
 
 pub fn Hub.release(move h: Hub) {
-    let Hub { lanes, wal, outbox, meta, fetches, cdp, idem, wal_done, active, queued, in_flight, tier1, tier2, errors } = move h
+    let Hub { lanes, wal, outbox, meta, fetches, cdp, idem, checkpoints, wal_done, active, queued, in_flight, tier1, tier2, errors, spec_count } = move h
     Vec.drain_with(move lanes) { move l => Shared.release_mutex(move l) }
     Shared.release_mutex(move wal)
     Shared.release_mutex(move outbox)
@@ -321,6 +468,7 @@ pub fn Hub.release(move h: Hub) {
     Shared.release_mutex(move fetches)
     Shared.release_mutex(move cdp)
     Shared.release_mutex(move idem)
+    Shared.release_mutex(move checkpoints)
     Shared.release_atomic(move wal_done)
     Shared.release_atomic(move active)
     Shared.release_atomic(move queued)
@@ -328,6 +476,7 @@ pub fn Hub.release(move h: Hub) {
     Shared.release_atomic(move tier1)
     Shared.release_atomic(move tier2)
     Shared.release_atomic(move errors)
+    Shared.release_atomic(move spec_count)
 }
 
 pub fn lane_for(profile: u64, n_lanes: u64) -> u64 { profile % n_lanes }
@@ -448,6 +597,7 @@ pub fn Hub.snapshot_targets(h: Hub) -> Vec<(u64, str)> {
     let rows: Vec<(u64, str)> = []
     h.meta.with_mutex { mut m => {
         for k in m.live.keys_view() {
+            if is_spec_id(k) { continue }
             if m.live.get_view(k) is .Some(x) {
                 let _ = seen.insert(k)
                 rows.push((k, x.url.clone()))
@@ -599,13 +749,16 @@ pub fn Hub.stats(h: Hub, cfg: Config) -> str needs { marrow.vault.Sys } {
         (m.live.len(), m.mounts, m.evictions, m.vaulted, s)
     } }
     sorted.sort()
+    let (cp_n, cp_bytes, spec_n) = h.checkpoints.with_mutex { mut st => {
+        (st.entries.len(), st.total_bytes, st.spec_by_id.len())
+    } }
     let busy: u64 = h.active.with { a => a.load(.Relaxed) }
     let in_flight: u64 = h.in_flight.with { a => a.load(.Relaxed) }
     let tier1: u64 = h.tier1.with { a => a.load(.Relaxed) }
     let tier2: u64 = h.tier2.with { a => a.load(.Relaxed) }
     let errors: u64 = h.errors.with { a => a.load(.Relaxed) }
     let queued: u64 = h.queued.with { a => a.load(.Relaxed) }
-    "{\"rss_bytes\":${marrow.vault.Sys.rss_bytes()},\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"active_workers\":$busy,\"live_workers\":$live_n,\"max_workers\":${cfg.max_workers},\"vaulted_profiles\":$vaulted,\"tier1_in_flight\":$in_flight,\"tier1_total\":$tier1,\"tier2_total\":$tier2,\"mounts\":$mounts,\"evictions\":$evictions,\"errors\":$errors,\"queued\":$queued,\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
+    "{\"rss_bytes\":${marrow.vault.Sys.rss_bytes()},\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"active_workers\":$busy,\"live_workers\":$live_n,\"max_workers\":${cfg.max_workers},\"vaulted_profiles\":$vaulted,\"checkpoints\":$cp_n,\"checkpoint_bytes\":$cp_bytes,\"speculative_profiles\":$spec_n,\"tier1_in_flight\":$in_flight,\"tier1_total\":$tier1,\"tier2_total\":$tier2,\"mounts\":$mounts,\"evictions\":$evictions,\"errors\":$errors,\"queued\":$queued,\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
 }
 
 /// HTTP `/json` and `/json/list` descriptor array.
