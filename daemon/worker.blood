@@ -1,18 +1,26 @@
-/// Tab threads: each takes one job at a time and has its profile to itself while it runs.
+/// Sharded worker lanes and dedicated group-commit WAL writer.
+/// Each profile is pinned to lane `profile % N` so its `Tab`, JS heap, and DOM stay thread-local
+/// with zero cross-lane lock contention. Clean jobs never encrypt or touch SQLite.
 namespace marrow.daemon
 
-pub struct WorkerArg {
-    pub state: Shared<Mutex<State>>
+pub linear struct LaneArg {
+    pub lane: u64
+    pub hub: Hub
     pub cfg: Config
     /// The compiled prelude every page starts from.
     pub prelude: Shared<marrow.js.Unit>
 }
 
-/// Releases a thread's shares of what it was given.
-pub fn WorkerArg.release(move w: WorkerArg) {
-    let WorkerArg { state, prelude, .. } = move w
-    Shared.release_mutex(move state)
+pub fn LaneArg.release(move w: LaneArg) {
+    let LaneArg { hub, prelude, .. } = move w
+    Hub.release(move hub)
     Shared.release(move prelude)
+}
+
+pub linear struct WalArg {
+    pub vault: marrow.vault.Vault
+    pub hub: Hub
+    pub cfg: Config
 }
 
 /// A failed job: a stable code for programs, a message for people.
@@ -23,73 +31,6 @@ pub struct Failure {
 
 pub fn text_param(p: std.json.Value, name: str) -> str { if p.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
 
-/// Runs until the daemon stops.
-pub fn work(move w: WorkerArg) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
-    w.prelude.with { unit => host(w.state, w.cfg, unit) }
-    w.release()
-}
-
-priv fn host(state: Shared<Mutex<State>>, cfg: Config, unit: marrow.js.Unit) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } { provide { marrow.dom.PageHost(unit) } { serve(state, cfg) } }
-
-priv fn serve(state: Shared<Mutex<State>>, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
-    loop {
-        marrow.net.Sys.sem_wait(cfg.sem)
-        let taken: Option<(Job, Option<marrow.dom.Tab>, Option<marrow.vault.Profile>, Option<marrow.dom.Tab>)> = state.with_mutex { mut s => claim(mut s, cfg) }
-        let .Some(got) = taken else {
-            let done: bool = state.with_mutex { mut s => s.stopping }
-            if done { break }
-            continue
-        }
-        let (job, live, profile, evicted) = got
-        if evicted is .Some(old) {
-            let gone: marrow.dom.Tab = old
-            gone.close()
-        }
-        let tab: Option<marrow.dom.Tab> = live
-        let r: Result<str, Failure> = try run_job(job, mut tab, profile, cfg)
-        let shed: Vec<marrow.dom.Tab> = state.with_mutex { mut s => finish(mut s, job, tab, r, cfg) }
-        for t in mut shed { t.close() }
-        let many: bool = shed.len() > 0
-        shed.clear()
-        if many { marrow.net.Sys.trim() }
-        marrow.net.Sys.event_set(cfg.wake)
-    }
-}
-
-/// Picks the next runnable job, with its tab, or its profile when one must be mounted, and any
-/// tab evicted to make room.
-priv fn claim(mut s: State, cfg: Config) -> Option<(Job, Option<marrow.dom.Tab>, Option<marrow.vault.Profile>, Option<marrow.dom.Tab>)> needs { marrow.net.Sys, marrow.vault.Sys } {
-    let .Some(job) = s.jobs.pop_front() else { return .None }
-    s.tick += 1
-    let tick: u64 = s.tick
-    if s.slots.contains(job.profile) {
-        let .Some(slot) = s.slots.remove(job.profile) else { return .None }
-        let id: u64 = job.profile
-        if slot.busy {
-            slot.waiting.push(job)
-            s.slots.insert(id, slot)
-            return .None
-        }
-        slot.busy = true
-        slot.used = tick
-        let tab: Option<marrow.dom.Tab> = std.mem.replace(mut slot.tab, .None)
-        s.slots.insert(id, slot)
-        return .Some((job, tab, .None, .None))
-    }
-    let evicted: Option<marrow.dom.Tab> = if s.slots.len() >= cfg.max_workers { s.evict_one() } else { .None }
-    let t0: u64 = std.perf.now_ns()
-    let profile: marrow.vault.Profile = s.vault.load(job.profile) catch { e => {
-        s.errors += 1
-        s.out.push((job.conn, reply_error(job, Failure { code: -32001, message: vault_text(e) })))
-        marrow.net.Sys.event_set(cfg.wake)
-        return .None
-    } }
-    s.mounts += 1
-    s.swapped(std.perf.now_ns() - t0)
-    s.slots.insert(job.profile, Slot { tab: .None, busy: true, used: tick, waiting: [], cookies: [] })
-    .Some((job, .None, .Some(profile), evicted))
-}
-
 pub fn vault_text(e: marrow.vault.VaultError) -> str {
     match e {
         .NoProfile(id) => "no such profile: $id",
@@ -98,47 +39,6 @@ pub fn vault_text(e: marrow.vault.VaultError) -> str {
         .WeakKey => "MARROW_MASTER_KEY must be at least 16 characters",
         .Sqlite(m) => "vault error: $m",
     }
-}
-
-/// Returns a tab to its slot, saves it, queues the reply, and sheds idle tabs if memory is high.
-priv fn finish(mut s: State, job: Job, move tab: Option<marrow.dom.Tab>, r: Result<str, Failure>, cfg: Config) -> Vec<marrow.dom.Tab> needs { marrow.net.Sys, marrow.vault.Sys } {
-    let shed: Vec<marrow.dom.Tab> = []
-    if s.slots.remove(job.profile) is .Some(found) {
-        let slot: Slot = found
-        for j in move std.mem.take(mut slot.waiting) {
-            s.jobs.push_front(j)
-            marrow.net.Sys.sem_post(cfg.sem)
-        }
-        if tab is .Some(back) {
-            let t: marrow.dom.Tab = back
-            let now: i64 = marrow.net.Sys.unix_ms() / 1000
-            for c in slot.cookies { if marrow.vault.parse_set_cookie(c.0, c.1, now) is .Some(k) { t.vm.page.jar.store(k.clone(), now) } }
-            slot.cookies.clear()
-            // Durable after every job, so a crash costs at most the job that was running.
-            s.flush(job.profile, t) catch { _ => s.errors += 1 }
-            if job.method == "evict" {
-                s.evictions += 1
-                shed.push(t)
-            } else {
-                slot.tab = .Some(t)
-                slot.busy = false
-                s.slots.insert(job.profile, slot)
-            }
-        }
-    }
-    s.tier2 += 1
-    match r {
-        .Ok(text) => s.out.push((job.conn, reply_ok(job, text))),
-        .Err(e) => {
-            s.errors += 1
-            s.out.push((job.conn, reply_error(job, e)))
-        },
-    }
-    if marrow.vault.Sys.rss_bytes().to_u64() > cfg.max_rss {
-        // Heavy pages: give memory back a few idle tabs at a time.
-        for _i in 0..4u32 { if s.evict_one() is .Some(t) { shed.push(t) } }
-    }
-    shed
 }
 
 pub fn reply_ok(job: Job, text: str) -> str { if job.cdp { "{\"id\":${job.id},\"result\":$text}" } else { "{\"jsonrpc\":\"2.0\",\"id\":${job.id},\"result\":$text}" } }
@@ -171,73 +71,637 @@ pub fn net_text(e: marrow.net.NetError) -> str {
     }
 }
 
-/// Carries out one job on its tab, mounting it first when needed.
-priv fn run_job(job: Job, mut tab: Option<marrow.dom.Tab>, profile: Option<marrow.vault.Profile>, cfg: Config) -> str needs { marrow.js.Host, marrow.net.Sys, HeavyBrowserAdapter } fails { Failure } {
-    let last: str = ""
-    let t: marrow.dom.Tab = if std.mem.replace(mut tab, .None) is .Some(have) { have } else {
-        let .Some(p) = profile else { fail Failure { code: -32603, message: "the profile could not be mounted" } }
-        last = p.last_url.clone()
-        marrow.dom.Tab.new(p, cfg.limits) catch { e => fail tab_failure(e) }
-    }
-    let r: Result<str, Failure> = try perform(job, mut t, last)
-    t.rest()
-    tab = .Some(t)
-    match r { .Ok(v) => v, .Err(e) => fail e }
-}
+// ---- Dedicated Group-Commit WAL Writer ----
 
-priv fn perform(job: Job, mut t: marrow.dom.Tab, last: str) -> str needs { marrow.js.Host, marrow.net.Sys, HeavyBrowserAdapter } fails { Failure } {
-    let p: view std.json.Value = job.params
-    if job.method == "evict" { return "{\"evicted\":true}" }
-    if job.method == "open" {
-        let url: str = text_param(p, "url")
-        if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
-        let tier: str = text_param(p, "tier")
-        if tier == "3" { return heavy(mut t, url)? }
-        // `auto` runs a JavaScript engine only for pages that have something to run.
-        t.open(url) catch { e => fail tab_failure(e) }
-        if tier == "2" { t.wake() }
-        return summary(mut t, if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true })
-    }
-    // A profile that was evicted resumes at its last page. Its old refs no longer exist.
-    if t.vm.page.url == "about:blank" && !last.is_empty() {
-        t.open(last) catch { e => fail tab_failure(e) }
-        if job.method == "act" && text_param(p, "ref").starts_with("@e") {
-            fail Failure { code: -32011, message: "this profile had been swapped out and its page was reloaded; take a new snapshot" }
+/// Owns the sole writable SQLite handle. Drains all queued dirty blobs and commits them in one
+/// WAL transaction, then emits the batch's replies so every acknowledged dirty write is crash-durable.
+pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
+    let WalArg { vault, hub, cfg } = move arg
+    loop {
+        let (creates, items, stopping) = hub.wal.with_mutex { mut w => {
+            let c: Vec<CreateReq> = std.mem.take(mut w.creates)
+            let it: Vec<WalItem> = std.mem.take(mut w.items)
+            (c, it, w.stopping)
+        } }
+        if creates.is_empty() && items.is_empty() {
+            if stopping { break }
+            let ev: Vec<u8> = [1]
+            let _ = marrow.net.Sys.poll([cfg.wal_wake], mut ev, 1000)
+            marrow.net.Sys.event_clear(cfg.wal_wake)
+            continue
+        }
+        let replies: Vec<(u64, str)> = []
+        for req in creates {
+            let res: Result<u64, marrow.vault.VaultError> = try vault.create(req.count, req.proxies, req.now)
+            match res {
+                .Ok(first) => {
+                    let count: u64 = req.count
+                    hub.meta.with_mutex { mut m => m.vaulted += count }
+                    let body: str = "{\"first\":\"p$first\",\"last\":\"p${first + count - 1}\",\"count\":$count}"
+                    replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
+                },
+                .Err(e) => {
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: vault_text(e) }, false)))
+                },
+            }
+        }
+        let max_seq: u64 = 0
+        // Coalesce duplicate profile writes in the same batch, keeping the newest blob per profile.
+        let latest: Map<u64, u64> = Map.new()
+        let write_count: u64 = 0
+        for i in 0..items.len() {
+            if items[i].seq > max_seq { max_seq = items[i].seq }
+            if items[i].write is .Some(w) {
+                latest.insert(w.id, i)
+                write_count += 1
+            }
+        }
+        if write_count > 0 {
+            let ok: bool = true
+            vault.begin() catch { _ => ok = false }
+            if ok {
+                for idx in latest.values_view() {
+                    if items[idx].write is .Some(w) {
+                        vault.save_sealed(w.id, w.accept_language, w.timezone, w.viewport_w, w.viewport_h, w.now, w.sealed) catch { _ => { ok = false } }
+                        if !ok { break }
+                    }
+                }
+                if ok {
+                    vault.commit() catch { _ => {
+                        vault.rollback()
+                        ok = false
+                    } }
+                } else {
+                    vault.rollback()
+                }
+            }
+            if !ok { hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } } }
+        }
+        if max_seq > 0 { hub.wal_done.with { a => a.store(max_seq, .Release) } }
+        for item in move items {
+            if item.conn != 0 && !item.reply.is_empty() { replies.push((item.conn, move item.reply)) }
+        }
+        if replies.len() > 0 {
+            hub.outbox.with_mutex { mut out => for x in move replies { out.push(move x) } }
+            marrow.net.Sys.event_set(cfg.wake)
         }
     }
+    marrow.vault.Vault.close(move vault)
+    Hub.release(move hub)
+}
+
+// ---- Per-Lane Sharded Worker ----
+
+/// What phase an in-flight async job on a tab is in.
+/// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run.
+priv struct ActiveJob {
+    job: Job
+    kind: u8
+    run: marrow.dom.AsyncRun
+    tier: str
+    want_snap: bool
+    eval_keep: u64
+    eval_val: marrow.js.Val
+}
+
+/// Thread-local state for one mounted profile inside its owning lane.
+priv struct LaneSlot {
+    tab: marrow.dom.Tab
+    busy: bool
+    used: u64
+    last_wal_seq: u64
+    waiting: std.VecDeque<Job>
+    evict_when_idle: bool
+}
+
+priv struct Lane {
+    id: u64
+    reader: marrow.vault.Vault
+    slots: Map<u64, LaneSlot>
+    active: Vec<ActiveJob>
+    local_tick: u64
+    last_rss_ms: i64
+    evict_deficit: u64
+}
+
+/// Runs one worker lane until shutdown.
+pub fn work_lane(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    w.prelude.with { unit => host_lane(w.lane, w.hub, w.cfg, unit) }
+    w.release()
+}
+
+priv fn host_lane(id: u64, hub: Hub, cfg: Config, unit: marrow.js.Unit) needs { marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    provide { marrow.dom.PageHost(unit) } { serve_lane(id, hub, cfg) }
+}
+
+priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0 }
+    let wake_fd: i32 = cfg.lane_wakes[id]
+    loop {
+        let (new_jobs, evicts, evict_any, cookies, stopping) = hub.lanes[id].with_mutex { mut box => {
+            let j: std.VecDeque<Job> = std.mem.replace(mut box.jobs, std.VecDeque.new())
+            let ep: Vec<u64> = std.mem.take(mut box.evict_profiles)
+            let ea: u64 = box.evict_any
+            box.evict_any = 0
+            let mc: Vec<(u64, Vec<(str, marrow.vault.Target)>)> = std.mem.take(mut box.merge_cookies)
+            (j, ep, ea, mc, box.stopping)
+        } }
+        // Merge any Tier 1 cookies into live tabs in this lane.
+        if cookies.len() > 0 {
+            let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+            for entry in cookies {
+                if lane.slots.remove(entry.0) is .Some(found) {
+                    let s: LaneSlot = found
+                    for c in entry.1 { if marrow.vault.parse_set_cookie(c.0, c.1, now_s) is .Some(k) { s.tab.vm.page.jar.store(k.clone(), now_s) } }
+                    lane.slots.insert(entry.0, s)
+                }
+            }
+        }
+        // Handle requested evictions (from other lanes or RSS pressure).
+        let trimmed: bool = false
+        for p in evicts {
+            if lane.evict_profile(p, hub, cfg, false) { trimmed = true }
+        }
+        for _i in 0..evict_any {
+            if lane.evict_lru_local(hub, cfg) { trimmed = true }
+        }
+        // Dispatch newly arrived jobs.
+        while new_jobs.pop_front() is .Some(job) {
+            hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+            lane.dispatch(move job, hub, cfg)
+        }
+        // Advance all active async jobs; any that finish may immediately start queued waiting jobs on that profile.
+        let i: u64 = 0
+        while i < lane.active.len() {
+            let aj: ActiveJob = lane.active.remove(i) catch { _ => break }
+            let keep_waiting: Option<ActiveJob> = lane.step_active(aj, hub, cfg)
+            if keep_waiting is .Some(still) {
+                lane.active.insert(i, still) catch { _ => {} }
+                i += 1
+            } else {
+                // Finished (and already started next waiting job if any).
+            }
+        }
+        // Periodically shed idle tabs if RSS exceeds max_rss (at most once every 50 ms, never per-RPC).
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        if now_ms - lane.last_rss_ms >= 50 && lane.slots.len() > 0 {
+            lane.last_rss_ms = now_ms
+            if marrow.vault.Sys.rss_bytes().to_u64() > cfg.max_rss {
+                for _k in 0..2u32 { if lane.evict_lru_local(hub, cfg) { trimmed = true } }
+            }
+        }
+        if trimmed { marrow.net.Sys.trim() }
+        if stopping && lane.active.is_empty() {
+            // Check once more if anything arrived before exiting.
+            let empty: bool = hub.lanes[id].with_mutex { mut box => box.jobs.is_empty() }
+            if empty { break }
+            continue
+        }
+        // Poll wake_fd + every active tab's HTTP sockets together!
+        let fds: Vec<i32> = [wake_fd]
+        let events: Vec<u8> = [1]
+        let slices: Vec<(u64, u64, Vec<u64>)> = []
+        let wait: i64 = if lane.active.is_empty() { 60_000 } else { 250 }
+        let poll_now: i64 = marrow.net.Sys.now_ms()
+        for k in 0..lane.active.len() {
+            let pid: u64 = lane.active[k].job.profile
+            let from: u64 = fds.len()
+            let who: Vec<u64> = []
+            if lane.slots.get_view(pid) is .Some(slot) {
+                wait = slot.tab.client.collect_poll(mut fds, mut events, mut who, poll_now, wait)
+                // Also account for due JS timers on this tab.
+                for tm in slot.tab.vm.page.timers {
+                    wait = std.num.min(wait, std.num.max(tm.1 - poll_now, 0))
+                }
+            }
+            if who.len() > 0 { slices.push((pid, from, who)) }
+        }
+        let _ = marrow.net.Sys.poll(fds, mut events, wait.to_i32())
+        if events[0] != 0 { marrow.net.Sys.event_clear(wake_fd) }
+        let after: i64 = marrow.net.Sys.now_ms()
+        for sl in slices {
+            if lane.slots.remove(sl.0) is .Some(found) {
+                let s: LaneSlot = found
+                s.tab.client.apply_poll(events, sl.1, sl.2, after)
+                lane.slots.insert(sl.0, s)
+            }
+        }
+    }
+    // Clean shutdown: flush any remaining dirty mounted tabs and close all tabs.
+    let keys: Vec<u64> = lane.slots.keys_view().to_vec()
+    for k in keys {
+        let _ = lane.evict_profile(k, hub, cfg, true)
+    }
+    marrow.vault.Vault.close(move lane.reader)
+}
+
+priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, conn: u64, move reply: str, last_seq: u64) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
+    if t.is_dirty() {
+        let p: marrow.vault.Profile = t.to_profile()
+        let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+        let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, p)
+        match sealed_res {
+            .Ok(sealed) => {
+                t.mark_clean()
+                let w: WalWrite = WalWrite {
+                    id, accept_language: t.who.accept_language.clone(), timezone: t.timezone.clone(),
+                    viewport_w: t.vm.page.viewport.0, viewport_h: t.vm.page.viewport.1, now: now_s, sealed,
+                }
+                return hub.enqueue_wal(cfg, .Some(w), conn, move reply)
+            },
+            .Err(_) => {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                hub.reply(cfg, conn, move reply)
+                return last_seq
+            },
+        }
+    }
+    // Clean job! Zero crypto, zero SQLite. Only order behind WAL if an earlier dirty write for this profile hasn't committed yet.
+    let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+    if last_seq > done && conn != 0 && !reply.is_empty() {
+        return hub.enqueue_wal(cfg, .None, conn, move reply)
+    }
+    if conn != 0 && !reply.is_empty() { hub.reply(cfg, conn, move reply) }
+    last_seq
+}
+
+/// Evicts a specific profile from this lane if idle (or marks it `evict_when_idle` if busy).
+/// When `force` is true (shutdown), closes unconditionally.
+priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force: bool) -> bool needs { marrow.net.Sys, marrow.vault.Sys } {
+    let .Some(found) = lane.slots.remove(id) else { return false }
+    let s: LaneSlot = found
+    if s.busy && !force {
+        s.evict_when_idle = true
+        lane.slots.insert(id, s)
+        return false
+    }
+    let t0: u64 = std.perf.now_ns()
+    let _ = lane.flush_if_dirty(id, mut s.tab, hub, cfg, 0, move "", s.last_wal_seq)
+    s.tab.close()
+    let dt: u64 = std.perf.now_ns() - t0
+    if !force {
+        hub.meta.with_mutex { mut m => {
+            let _ = m.live.remove(id)
+            m.evictions += 1
+            m.swapped(dt)
+        } }
+    }
+    true
+}
+
+/// Evicts the least recently used idle profile in this lane.
+priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool needs { marrow.net.Sys, marrow.vault.Sys } {
+    let oldest: Option<(u64, u64)> = .None
+    for k in lane.slots.keys_view() {
+        let .Some(x) = lane.slots.get_view(k) else { continue }
+        if x.busy { continue }
+        if oldest is .Some(o) { if o.1 <= x.used { continue } }
+        oldest = .Some((k, x.used))
+    }
+    let .Some(o) = oldest else { return false }
+    lane.evict_profile(o.0, hub, cfg, false)
+}
+
+/// Starts or queues a job for its profile in this lane.
+priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    let pid: u64 = job.profile
+    lane.local_tick += 1
+    let ltick: u64 = lane.local_tick
+    if lane.slots.remove(pid) is .Some(found) {
+        let s: LaneSlot = found
+        if s.busy {
+            s.waiting.push_back(move job)
+            lane.slots.insert(pid, s)
+            return
+        }
+        s.busy = true
+        s.used = ltick
+        lane.slots.insert(pid, s)
+        hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        lane.start_job(move job, "", hub, cfg)
+        return
+    }
+    // Not mounted in this lane.
+    if job.method == "evict" {
+        hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        let msg: str = reply_ok(job, "{\"evicted\":false}")
+        hub.reply(cfg, job.conn, move msg)
+        return
+    }
+    // Cold mount: read profile from thread-local WAL reader (zero contention!).
+    let t0: u64 = std.perf.now_ns()
+    let profile: marrow.vault.Profile = lane.reader.load(pid) catch { e => {
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        let msg: str = reply_error(job, Failure { code: -32001, message: vault_text(e) })
+        hub.reply(cfg, job.conn, move msg)
+        return
+    } }
+    let last_url: str = profile.last_url.clone()
+    let tab: marrow.dom.Tab = marrow.dom.Tab.new(profile, cfg.limits) catch { e => {
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        let msg: str = reply_error(job, tab_failure(e))
+        hub.reply(cfg, job.conn, move msg)
+        return
+    } }
+    // Enforce global max_workers cap cleanly.
+    let local_cap: u64 = (cfg.max_workers + cfg.threads - 1) / cfg.threads
+    let need_global_evict: bool = false
+    let my_lane: u64 = lane.id
+    let cross_evict: Option<(u64, u64)> = hub.meta.with_mutex { mut m => {
+        m.tick += 1
+        let t: u64 = m.tick
+        let out: Option<(u64, u64)> = .None
+        if m.live.len() >= cfg.max_workers {
+            // Prefer evicting locally if this lane is at/above its share; else pick global LRU.
+            let local_cnt: u64 = 0
+            for k in m.live.keys_view() { if m.live.get_view(k) is .Some(x) { if x.lane == my_lane { local_cnt += 1 } } }
+            if local_cnt >= local_cap || cfg.threads == 1 {
+                need_global_evict = true
+            } else {
+                let oldest: Option<(u64, u64, u64)> = .None
+                for k in m.live.keys_view() {
+                    let .Some(x) = m.live.get_view(k) else { continue }
+                    if oldest is .Some(o) { if o.1 <= x.used { continue } }
+                    oldest = .Some((k, x.used, x.lane))
+                }
+                if oldest is .Some(o) {
+                    if o.2 == my_lane { need_global_evict = true } else {
+                        let _ = m.live.remove(o.0)
+                        out = .Some((o.0, o.2))
+                    }
+                }
+            }
+        }
+        m.live.insert(pid, LiveEntry { lane: my_lane, used: t, url: last_url.clone() })
+        m.mounts += 1
+        m.swapped(std.perf.now_ns() - t0)
+        out
+    } }
+    if need_global_evict {
+        if lane.evict_lru_local(hub, cfg) { marrow.net.Sys.trim() } else { lane.evict_deficit += 1 }
+    } else if cross_evict is .Some(ev) {
+        hub.lanes[ev.1].with_mutex { mut box => box.evict_profiles.push(ev.0) }
+        marrow.net.Sys.event_set(cfg.lane_wakes[ev.1])
+    }
+    lane.slots.insert(pid, LaneSlot { tab, busy: true, used: ltick, last_wal_seq: 0, waiting: std.VecDeque.new(), evict_when_idle: false })
+    hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    lane.start_job(move job, last_url, hub, cfg)
+}
+
+/// Begins executing `job` on its mounted (and marked busy) slot in this lane.
+priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    let pid: u64 = job.profile
+    let .Some(found) = lane.slots.remove(pid) else { return }
+    let s: LaneSlot = found
+    let p: view std.json.Value = job.params
+
+    // Evict is instant.
+    if job.method == "evict" {
+        let t0: u64 = std.perf.now_ns()
+        let reply: str = reply_ok(job, "{\"evicted\":true}")
+        let _ = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move reply, s.last_wal_seq)
+        s.tab.close()
+        let dt: u64 = std.perf.now_ns() - t0
+        hub.meta.with_mutex { mut m => {
+            let _ = m.live.remove(pid)
+            m.evictions += 1
+            m.swapped(dt)
+        } }
+        hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        marrow.net.Sys.trim()
+        // Any jobs that queued behind evict get dispatched fresh (will remount).
+        while s.waiting.pop_front() is .Some(next_j) { lane.dispatch(move next_j, hub, cfg) }
+        return
+    }
+
+    // Open
+    if job.method == "open" {
+        let url: str = text_param(p, "url")
+        if url.is_empty() {
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(Failure { code: -32602, message: "url is required" }), hub, cfg)
+        }
+        let tier: str = text_param(p, "tier")
+        if tier == "3" {
+            let res: Result<str, Failure> = try heavy(mut s.tab, url)
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, res, hub, cfg)
+        }
+        let want_snap: bool = if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true }
+        let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
+        lane.slots.insert(pid, s)
+        match start_res {
+            .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+            .Ok(run) => {
+                let aj: ActiveJob = ActiveJob { job, kind: 0, run, tier, want_snap, eval_keep: 0, eval_val: marrow.js.UNDEF }
+                if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+            },
+        }
+        return
+    }
+
+    // Resume an evicted profile at its `last_url` before running the actual method.
+    if s.tab.vm.page.url == "about:blank" && !last_url.is_empty() {
+        let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(last_url)
+        lane.slots.insert(pid, s)
+        match start_res {
+            .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+            .Ok(run) => {
+                let aj: ActiveJob = ActiveJob { job, kind: 3, run, tier: "", want_snap: true, eval_keep: 0, eval_val: marrow.js.UNDEF }
+                if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+            },
+        }
+        return
+    }
+
+    lane.slots.insert(pid, s)
+    lane.start_post_resume(move job, hub, cfg)
+}
+
+priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    let pid: u64 = job.profile
+    let .Some(found) = lane.slots.remove(pid) else { return }
+    let s: LaneSlot = found
+    let p: view std.json.Value = job.params
     match job.method {
-        "snapshot" => t.snapshot(),
-        "act" => {
-            let action: str = text_param(p, "action")
-            let on: str = text_param(p, "ref")
-            if action == "eval" { return eval(mut t, on)? }
-            t.act(action, on, text_param(p, "value")) catch { e => fail tab_failure(e) }
-            summary(mut t, if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true })
+        "snapshot" => {
+            let out: str = s.tab.snapshot()
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
         },
-        "eval" => eval(mut t, text_param(p, "expression"))?,
         "console" => {
             let out: str = "{\"lines\":["
-            for i in 0..t.vm.log.len() {
+            for i in 0..s.tab.vm.log.len() {
                 if i > 0 { out.push(",") }
-                marrow.dom.json_str(mut out, t.vm.log[i])
+                marrow.dom.json_str(mut out, s.tab.vm.log[i])
             }
             out.push("]}")
-            out
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
         },
         "html" => {
             let out: str = "{\"html\":"
-            marrow.dom.json_str(mut out, t.vm.page.dom.html(0, false))
+            marrow.dom.json_str(mut out, s.tab.vm.page.dom.html(0, false))
             out.push("}")
-            out
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
         },
-        "cdp" => cdp_call(mut t, p)?,
-        _ => fail Failure { code: -32601, message: "unknown method: ${job.method}" },
+        "cdp" => {
+            let res: Result<str, Failure> = try cdp_call(mut s.tab, job.params)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, res, hub, cfg)
+        },
+        "act" => {
+            let action: str = text_param(p, "action")
+            let on: str = text_param(p, "ref")
+            if action == "eval" {
+                let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
+                lane.slots.insert(pid, s)
+                match start_res {
+                    .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                    .Ok(triple) => {
+                        let aj: ActiveJob = ActiveJob { job, kind: 2, run: triple.0, tier: "", want_snap: false, eval_keep: triple.1, eval_val: triple.2 }
+                        if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                    },
+                }
+                return
+            }
+            let want_snap: bool = if p.get_view("snapshot") is .Some(v) { v.as_bool() ?? true } else { true }
+            let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
+            lane.slots.insert(pid, s)
+            match start_res {
+                .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                .Ok(run) => {
+                    let aj: ActiveJob = ActiveJob { job, kind: 1, run, tier: "", want_snap, eval_keep: 0, eval_val: marrow.js.UNDEF }
+                    if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                },
+            }
+        },
+        "eval" => {
+            let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(text_param(p, "expression"))
+            lane.slots.insert(pid, s)
+            match start_res {
+                .Err(e) => lane.complete_job(job, .Err(tab_failure(e)), hub, cfg),
+                .Ok(triple) => {
+                    let aj: ActiveJob = ActiveJob { job, kind: 2, run: triple.0, tier: "", want_snap: false, eval_keep: triple.1, eval_val: triple.2 }
+                    if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                },
+            }
+        },
+        _ => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Err(Failure { code: -32601, message: "unknown method: ${job.method}" }), hub, cfg)
+        },
     }
 }
 
-priv fn eval(mut t: marrow.dom.Tab, source: str) -> str needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
-    let v: str = t.eval(source) catch { e => fail tab_failure(e) }
-    "{\"value\":$v}"
+/// Steps an in-flight `ActiveJob`. Returns `.Some(aj)` if still waiting on I/O or timer, or `.None` if finished.
+priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    let .Some(found) = lane.slots.remove(pid) else { return .None }
+    let s: LaneSlot = found
+    let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
+    match step_res {
+        .Ok(.Some(_wait)) => {
+            lane.slots.insert(pid, s)
+            return .Some(aj)
+        },
+        .Err(e) => {
+            if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(tab_failure(e)), hub, cfg)
+            return .None
+        },
+        .Ok(.None) => {},
+    }
+    // AsyncRun finished!
+    if aj.kind == 3 {
+        // Finished resuming last_url for an evicted profile.
+        lane.slots.insert(pid, s)
+        if aj.job.method == "act" && text_param(aj.job.params, "ref").starts_with("@e") {
+            lane.complete_job(aj.job, .Err(Failure { code: -32011, message: "this profile had been swapped out and its page was reloaded; take a new snapshot" }), hub, cfg)
+            return .None
+        }
+        lane.start_post_resume(move aj.job, hub, cfg)
+        return .None
+    }
+    let res: Result<str, Failure> = match aj.kind {
+        0 => {
+            if aj.tier == "2" { s.tab.wake() }
+            .Ok(summary(mut s.tab, aj.want_snap))
+        },
+        1 => .Ok(summary(mut s.tab, aj.want_snap)),
+        2 => {
+            let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
+            match ev { .Ok(v) => .Ok("{\"value\":$v}"), .Err(e) => .Err(tab_failure(e)) }
+        },
+        _ => .Err(Failure { code: -32603, message: "invalid async state" }),
+    }
+    lane.slots.insert(pid, s)
+    lane.complete_job(aj.job, res, hub, cfg)
+    .None
+}
+
+/// Completes a job: rests GC, flushes ONLY if dirty, sends reply (directly if clean, via WAL if dirty),
+/// and starts the next waiting job on this profile (or evicts if marked `evict_when_idle`).
+priv fn Lane.complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys, HeavyBrowserAdapter } {
+    let pid: u64 = job.profile
+    let reply: str = match r {
+        .Ok(text) => reply_ok(job, text),
+        .Err(e) => {
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            reply_error(job, e)
+        },
+    }
+    hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+    hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+
+    let .Some(found) = lane.slots.remove(pid) else {
+        hub.reply(cfg, job.conn, move reply)
+        return
+    }
+    let s: LaneSlot = found
+    s.tab.rest()
+    let dirty_before: bool = s.tab.is_dirty()
+    let cur_url: str = if dirty_before && cfg.cdp_port != 0 { s.tab.vm.page.url.clone() } else { "" }
+    s.last_wal_seq = lane.flush_if_dirty(pid, mut s.tab, hub, cfg, job.conn, move reply, s.last_wal_seq)
+    if dirty_before && cfg.cdp_port != 0 {
+        hub.meta.with_mutex { mut m => {
+            if m.live.remove(pid) is .Some(e) {
+                let entry: LiveEntry = e
+                entry.url = cur_url
+                m.live.insert(pid, entry)
+            }
+        } }
+    }
+    if (s.evict_when_idle || lane.evict_deficit > 0) && s.waiting.is_empty() {
+        if !s.evict_when_idle && lane.evict_deficit > 0 { lane.evict_deficit -= 1 }
+        let t0: u64 = std.perf.now_ns()
+        s.tab.close()
+        let dt: u64 = std.perf.now_ns() - t0
+        hub.meta.with_mutex { mut m => {
+            let _ = m.live.remove(pid)
+            m.evictions += 1
+            m.swapped(dt)
+        } }
+        marrow.net.Sys.trim()
+        return
+    }
+    if s.waiting.pop_front() is .Some(next_j) {
+        lane.local_tick += 1
+        s.used = lane.local_tick
+        s.busy = true
+        lane.slots.insert(pid, s)
+        hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        lane.start_job(move next_j, "", hub, cfg)
+        return
+    }
+    s.busy = false
+    lane.slots.insert(pid, s)
 }
 
 priv fn summary(mut t: marrow.dom.Tab, full: bool) -> str needs { marrow.net.Sys } {

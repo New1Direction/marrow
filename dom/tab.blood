@@ -38,10 +38,14 @@ priv struct Flight {
 
 pub struct Tab {
     pub vm: marrow.js.Vm
-    priv client: marrow.net.Client
+    pub client: marrow.net.Client
     pub who: marrow.net.Identity
     /// As stored in the profile, for handing to another browser. Contains credentials.
     pub proxy_uri: str
+    /// Profile metadata kept in memory so flushing never needs a SQLite read first.
+    pub profile_id: u64
+    pub timezone: str
+    pub saved_url: str
     /// The page has its JavaScript environment. Pages without scripts get one on first use.
     pub awake: bool
     priv hooks: marrow.js.Val
@@ -54,11 +58,43 @@ pub struct Tab {
     pub halted: bool
 }
 
+/// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
+pub struct AsyncRun {
+    /// 0 done, 1 doc fetch, 2 script fetch, 3 settle.
+    pub stage: u8
+    pub nav_hops: u32
+    pub navigated: bool
+    priv doc_req: marrow.net.Request
+    priv doc_from: str
+    priv doc_nav_url: str
+    priv doc_until: i64
+    priv doc_same: bool
+    priv doc_hop: u32
+    priv doc_id: u64
+    priv now_scripts: Vec<u32>
+    priv later_scripts: Vec<u32>
+    priv bodies: Map<u32, str>
+    priv script_until: i64
+    priv began: i64
+    priv quiet_since: i64
+}
+
+pub fn AsyncRun.done() -> AsyncRun {
+    AsyncRun {
+        stage: 0, nav_hops: 0, navigated: false,
+        doc_req: marrow.net.Request { method: "GET", url: "", headers: [], body: [] },
+        doc_from: "", doc_nav_url: "", doc_until: 0, doc_same: true, doc_hop: 0, doc_id: 0,
+        now_scripts: [], later_scripts: [], bodies: Map.new(), script_until: 0, began: 0, quiet_since: 0,
+    }
+}
+
 pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { marrow.net.Sys } fails { TabError } {
     let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(profile.proxy_uri) catch { e => fail .Net(e) }
     let t: Tab = Tab {
         vm: marrow.js.Vm.new(limits.heap, limits.fuel), client: marrow.net.Client.new(),
-        who: marrow.net.Identity { proxy, accept_language: profile.accept_language.clone() }, proxy_uri: profile.proxy_uri.clone(), awake: false, hooks: marrow.js.UNDEF,
+        who: marrow.net.Identity { proxy, accept_language: profile.accept_language.clone() }, proxy_uri: profile.proxy_uri.clone(),
+        profile_id: profile.id, timezone: profile.timezone.clone(), saved_url: profile.last_url.clone(),
+        awake: false, hooks: marrow.js.UNDEF,
         flights: [], refs: Map.new(), by_ref: [], limits, status: 0, halted: false,
     }
     t.vm.page.jar = profile.jar.clone()
@@ -67,6 +103,31 @@ pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { mar
     t.vm.page.languages = languages_of(profile.accept_language)
     t.vm.page.viewport = (profile.viewport_w, profile.viewport_h)
     t
+}
+
+/// Builds a Profile snapshot directly from this mounted tab (zero SQLite read).
+pub fn Tab.to_profile(t: Tab) -> marrow.vault.Profile {
+    marrow.vault.Profile {
+        id: t.profile_id,
+        proxy_uri: t.proxy_uri.clone(),
+        accept_language: t.who.accept_language.clone(),
+        timezone: t.timezone.clone(),
+        viewport_w: t.vm.page.viewport.0,
+        viewport_h: t.vm.page.viewport.1,
+        jar: t.vm.page.jar.clone(),
+        local_storage: t.vm.page.local.clone(),
+        session_storage: t.vm.page.session.clone(),
+        last_url: if t.vm.page.url != "about:blank" { t.vm.page.url.clone() } else { t.saved_url.clone() },
+    }
+}
+
+pub fn Tab.is_dirty(t: Tab) -> bool {
+    t.vm.page.dirty || (t.vm.page.url != "about:blank" && t.vm.page.url != t.saved_url)
+}
+
+pub fn Tab.mark_clean(mut t: Tab) {
+    t.vm.page.dirty = false
+    if t.vm.page.url != "about:blank" { t.saved_url = t.vm.page.url.clone() }
 }
 
 priv fn languages_of(header: str) -> Vec<str> {
@@ -166,7 +227,7 @@ priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> m
         let id: u64 = t.client.send(req.clone(), t.who.proxy, left) catch { e => fail .Net(e) }
         while !t.client.ready().contains(id) { t.client.pump(1000, -1) }
         let r: marrow.net.Response = t.client.take(id) catch { e => fail .Net(e) }
-        marrow.net.absorb(mut t.vm.page.jar, r, now)
+        if marrow.net.absorb(mut t.vm.page.jar, r, now) { t.vm.page.dirty = true }
         if marrow.net.redirect(r, req) is .Some(next) {
             req = next.clone()
             continue
@@ -230,6 +291,7 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
     page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
     page.local = std.mem.take(mut old.page.local)
     page.session = std.mem.take(mut old.page.session)
+    page.dirty = old.page.dirty || (url != "about:blank" && url != t.saved_url)
     page.languages = old.page.languages.clone()
     page.viewport = old.page.viewport
     page.url = url.clone()
@@ -474,7 +536,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             t.dispatch(f.call, req, 0, 0, f.script, true)
             continue
         }
-        if f.call.credentials { marrow.net.absorb(mut t.vm.page.jar, r, marrow.net.Sys.unix_ms() / 1000) }
+        if f.call.credentials { if marrow.net.absorb(mut t.vm.page.jar, r, marrow.net.Sys.unix_ms() / 1000) { t.vm.page.dirty = true } }
         let readable: bool = f.call.mode == 2 || !f.crossed || allowed(r, own, f.call.credentials)
         if marrow.net.redirect(r, f.req) is .Some(next) {
             let away: bool = f.crossed || origin_of(next.url) != own
@@ -669,3 +731,291 @@ pub fn Tab.eval(mut t: Tab, source: str) -> str needs { marrow.js.Host, marrow.n
 }
 
 priv fn drop_pins(mut vm: marrow.js.Vm, keep: u64) { if vm.pinned.len() > keep { vm.pinned.truncate(keep) } }
+
+// ---- Non-blocking async progression for sharded daemon lanes ----
+
+priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64) -> u64 needs { marrow.net.Sys } fails { TabError } {
+    let now: i64 = marrow.net.Sys.unix_ms() / 1000
+    let site: marrow.vault.Site = if same { .Same } else if req.method == "GET" { .CrossNavigation } else { .CrossResource }
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now, site, true)
+    let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
+    t.client.send(req.clone(), t.who.proxy, left) catch { e => fail .Net(e) }
+}
+
+priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs { marrow.net.Sys } fails { TabError } {
+    let req: marrow.net.Request = marrow.net.Request { method: n.method.clone(), url: n.url.clone(), headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")], body: std.bytes.of_str(n.body) }
+    if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
+    if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
+    if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
+    let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
+    let same: bool = from.is_empty() || site_between(from, req.url)
+    let id: u64 = t.send_doc_hop(mut req, same, until)?
+    r.stage = 1
+    r.doc_req = req
+    r.doc_from = from.clone()
+    r.doc_nav_url = n.url.clone()
+    r.doc_until = until
+    r.doc_same = same
+    r.doc_hop = 0
+    r.doc_id = id
+}
+
+/// Starts a non-blocking `open(url)`.
+pub fn Tab.start_open(mut t: Tab, url: str) -> AsyncRun needs { marrow.net.Sys } fails { TabError } {
+    let full: str = if url.contains("://") { url.clone() } else { "https://$url" }
+    let r: AsyncRun = AsyncRun.done()
+    r.nav_hops = 10
+    t.begin_nav_into(Nav { url: full, replace: false, method: "GET", body: "", content_type: "" }, "", mut r)?
+    r
+}
+
+/// Starts a non-blocking `act(action, name, value)` up through the synchronous DOM hook,
+/// returning an `AsyncRun` to settle timers/fetches/navigations.
+pub fn Tab.start_act(mut t: Tab, action: str, name: str, value: str) -> AsyncRun needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    let id: u32 = t.target(name)?
+    if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
+    if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
+    t.wake()
+    let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
+    let ok: marrow.js.Val = match action {
+        "click" => {
+            let _ = t.hook("click", [node])
+            marrow.js.TRUE
+        },
+        "type" => {
+            let editable: bool = t.vm.page.dom.is(id, "input") || t.vm.page.dom.is(id, "textarea") || t.vm.page.dom.has_attr(id, "contenteditable")
+            if !editable { fail .NotInteractable("$name does not accept text") }
+            if t.vm.page.dom.has_attr(id, "readonly") { fail .NotInteractable("$name is read-only") }
+            let v: marrow.js.Val = t.vm.h.str(value)
+            t.hook("type", [node, v])
+        },
+        "select" => {
+            let v: marrow.js.Val = t.vm.h.str(value)
+            t.hook("select", [node, v])
+        },
+        "submit" => t.hook("submit", [node]),
+        _ => fail .BadAction("unknown action: $action"),
+    }
+    if ok.same(marrow.js.FALSE) { fail .NotInteractable(if action == "select" { "$name has no option '$value'" } else { "$name is not part of a form" }) }
+    let r: AsyncRun = AsyncRun.done()
+    let now: i64 = marrow.net.Sys.now_ms()
+    r.stage = 3
+    r.nav_hops = 10
+    r.began = now
+    r.quiet_since = now
+    r
+}
+
+/// Starts a non-blocking `eval(source)`. Caller must call `finish_eval` or `drop_eval_pins(keep)`.
+pub fn Tab.start_eval(mut t: Tab, source: str) -> (AsyncRun, u64, marrow.js.Val) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    if t.halted { fail .Script("this page's scripts were stopped; reload it first") }
+    t.wake()
+    t.vm.fuel = t.limits.fuel
+    let keep: u64 = t.vm.pinned.len()
+    let v: marrow.js.Val = t.vm.run_script(source, "marrow:eval") catch { e => {
+        let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+        if e.fatal { t.halted = true }
+        fail .Script(why)
+    } }
+    t.vm.pinned.push(v)
+    t.microtasks()
+    let r: AsyncRun = AsyncRun.done()
+    let now: i64 = marrow.net.Sys.now_ms()
+    r.stage = 3
+    r.nav_hops = 10
+    r.began = now
+    r.quiet_since = now
+    (r, keep, v)
+}
+
+pub fn Tab.drop_eval_pins(mut t: Tab, keep: u64) { drop_pins(mut t.vm, keep) }
+
+pub fn Tab.finish_eval(mut t: Tab, keep: u64, v0: marrow.js.Val, navigated: bool) -> str needs { marrow.js.Host } fails { TabError } {
+    defer drop_pins(mut t.vm, keep)
+    if navigated { return "null" }
+    let v: marrow.js.Val = v0
+    if t.vm.is_promise(v) {
+        let (state, inner) = t.vm.promise_state(v)
+        if state == 0 { fail .Script("the promise did not settle in time") }
+        if state == 2 { fail .Script(t.vm.error_text(inner)) }
+        v = inner
+        t.vm.pinned.push(v)
+    }
+    t.vm.fuel = t.limits.fuel
+    let out: Option<Vec<u8>> = t.vm.json_text(v, marrow.js.UNDEF, marrow.js.UNDEF) catch { _ => fail .Script(t.vm.error_text(t.vm.exc)) }
+    match out { .Some(b) => std.text.from_utf8_lossy(b), .None => "null" }
+}
+
+priv fn Tab.commit_async(mut t: Tab, url: str, referrer: str, status: u32, source: str, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } {
+    for f in t.flights { t.client.cancel(f.id) }
+    t.flights.clear()
+    t.refs = Map.new()
+    t.by_ref.clear()
+    t.status = status
+    t.halted = false
+    let old: marrow.js.Vm = std.mem.replace(mut t.vm, marrow.js.Vm.new(t.limits.heap, t.limits.fuel))
+    let page: Page = Page.blank()
+    page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
+    page.local = std.mem.take(mut old.page.local)
+    page.session = std.mem.take(mut old.page.session)
+    page.dirty = old.page.dirty || (url != "about:blank" && url != t.saved_url)
+    page.languages = old.page.languages.clone()
+    page.viewport = old.page.viewport
+    page.url = url.clone()
+    page.referrer = referrer.clone()
+    page.started = marrow.net.Sys.now_ms()
+    page.dom = parse(source, true)
+    t.vm.page = page
+    t.awake = false
+    if !scripted(t.vm.page.dom) {
+        t.refresh_tag()
+        r.stage = 0
+        return
+    }
+    t.awake = true
+    if !t.boot() {
+        r.stage = 0
+        return
+    }
+    let list: Vec<u32> = []
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "script") && t.vm.page.ran.insert(n) { list.push(n) }
+        n = t.vm.page.dom.following(n, 0)
+    }
+    r.now_scripts.clear()
+    r.later_scripts.clear()
+    r.bodies = Map.new()
+    for id in list {
+        let kind: str = t.vm.page.dom.attr(id, "type") ?? ""
+        let module: bool = kind == "module"
+        if !module && !is_script_type(kind) { continue }
+        let src: str = t.vm.page.dom.attr(id, "src") ?? ""
+        if !src.is_empty() { t.request_script(id, src) }
+        if module || (!src.is_empty() && (t.vm.page.dom.has_attr(id, "defer") || t.vm.page.dom.has_attr(id, "async"))) { r.later_scripts.push(id) } else { r.now_scripts.push(id) }
+    }
+    r.script_until = marrow.net.Sys.now_ms() + t.limits.load_ms
+    r.stage = 2
+}
+
+/// Advances `r` without blocking on `poll`. Returns `.None` when complete, or `.Some(wait_ms)`
+/// when the caller should poll `t.client` and call `step_run` again.
+pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    loop {
+        if r.stage == 0 {
+            if std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
+                r.navigated = true
+                if r.nav_hops > 0 {
+                    r.nav_hops -= 1
+                    let from: str = t.vm.page.url.clone()
+                    t.begin_nav_into(n, from, mut r)?
+                    continue
+                }
+            }
+            return .None
+        }
+        if r.stage == 1 {
+            if !t.client.ready().contains(r.doc_id) {
+                let left: i64 = r.doc_until - marrow.net.Sys.now_ms()
+                return .Some(std.num.clamp(left, 1, 250))
+            }
+            let resp: marrow.net.Response = t.client.take(r.doc_id) catch { e => fail .Net(e) }
+            let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+            if marrow.net.absorb(mut t.vm.page.jar, resp, now_s) { t.vm.page.dirty = true }
+            if marrow.net.redirect(resp, r.doc_req) is .Some(next) {
+                r.doc_hop += 1
+                if r.doc_hop >= 20 { fail .Net(.TooManyRedirects) }
+                r.doc_req = next.clone()
+                r.doc_id = t.send_doc_hop(mut r.doc_req, r.doc_same, r.doc_until)?
+                continue
+            }
+            marrow.net.decompress(mut resp) catch { e => fail .Net(e) }
+            if resp.status == 204 || (marrow.net.header(resp.headers, "content-disposition") ?? "").starts_with("attachment") {
+                r.stage = 0
+                continue
+            }
+            let kind: str = marrow.vault.ascii_lower(marrow.net.header(resp.headers, "content-type") ?? "text/html")
+            let text: str = decode_text(resp.body, kind)
+            let html_like: bool = kind.contains("html") || kind.contains("xml")
+            if !html_like { text = "<html><head></head><body><pre>${text.replace("&", "&amp;").replace("<", "&lt;")}</pre></body></html>" }
+            let url: str = resp.url.clone()
+            let at: u64 = r.doc_nav_url.find("#") ?? r.doc_nav_url.len()
+            if at < r.doc_nav_url.len() && !url.contains("#") { url.push(r.doc_nav_url[at..]) }
+            let referrer: str = if r.doc_from.is_empty() { "" } else if origin_of(r.doc_from) == origin_of(url) { r.doc_from.clone() } else { "${origin_of(r.doc_from)}/" }
+            t.commit_async(url, referrer, resp.status, text, mut r)
+            continue
+        }
+        if r.stage == 2 {
+            t.land(mut r.bodies)
+            if t.script_flights() > 0 && marrow.net.Sys.now_ms() < r.script_until {
+                let left: i64 = r.script_until - marrow.net.Sys.now_ms()
+                return .Some(std.num.clamp(left, 1, 250))
+            }
+            r.now_scripts.append_copy(r.later_scripts)
+            r.later_scripts.clear()
+            for id in std.mem.take(mut r.now_scripts) {
+                t.run_script(id, r.bodies)
+                if t.vm.page.nav.is_some() { break }
+            }
+            r.bodies = Map.new()
+            if t.vm.page.nav.is_some() {
+                r.stage = 0
+                continue
+            }
+            let inter: marrow.js.Val = t.vm.h.str("interactive")
+            let _ = t.hook("ready", [inter])
+            if t.vm.page.nav.is_some() {
+                r.stage = 0
+                continue
+            }
+            let done: marrow.js.Val = t.vm.h.str("complete")
+            let _ = t.hook("ready", [done])
+            t.refresh_tag()
+            let now: i64 = marrow.net.Sys.now_ms()
+            r.stage = 3
+            r.began = now
+            r.quiet_since = now
+            continue
+        }
+        // r.stage == 3: settle
+        t.land(mut r.bodies)
+        for k in r.bodies.keys_view().to_vec() {
+            t.run_script(k, r.bodies)
+            let _ = r.bodies.remove(k)
+        }
+        if t.vm.page.nav.is_some() || t.halted {
+            r.stage = 0
+            continue
+        }
+        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+        for id in std.mem.take(mut t.vm.page.aborted) {
+            if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
+                let f: Flight = t.flights.remove(i) catch { _ => continue }
+                t.client.cancel(f.id)
+            }
+        }
+        for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
+        let now: i64 = marrow.net.Sys.now_ms()
+        if t.due_timer(now) is .Some(id) {
+            let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
+            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() {
+                r.stage = 0
+                continue
+            }
+            continue
+        }
+        if t.flights.len() > 0 { r.quiet_since = now }
+        if now - r.began > t.limits.load_ms {
+            r.stage = 0
+            continue
+        }
+        let next: i64 = std.i64.MAX
+        for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
+        if t.flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
+            r.stage = 0
+            continue
+        }
+        if t.client.ready().len() > 0 { continue }
+        return .Some(std.num.clamp(next, 1, 250))
+    }
+}

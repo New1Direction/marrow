@@ -1,4 +1,4 @@
-/// The socket thread: accepts clients, frames their messages, and hands work to other threads.
+/// The socket thread: accepts clients, frames their messages, and routes work to sharded lanes.
 namespace marrow.daemon
 
 @derive(Copy, Eq)
@@ -30,12 +30,17 @@ const MAX_CONNS: u64 = 4096
 /// A client that stops reading is dropped before its backlog grows past this.
 const MAX_BACKLOG: u64 = 67_108_864
 
-pub fn reactor(move w: WorkerArg, listener: i32, cdp: i32, stop: i32) needs { marrow.net.Sys, marrow.vault.Sys } {
-    let state: view Shared<Mutex<State>> = w.state
+pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, stop: i32) needs { marrow.net.Sys, marrow.vault.Sys } {
+    let hub: view Hub = w.hub
     let cfg: view Config = w.cfg
+    let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => {
+        w.release()
+        return
+    } }
     let conns: Vec<Conn> = []
     let next: u64 = 1
     let draining: i64 = 0
+    let read_buf: Vec<u8> = Vec.filled(65536, 0)
     loop {
         let fds: Vec<i32> = [listener, cfg.wake, stop, cdp]
         let events: Vec<u8> = [if draining == 0 && conns.len() < MAX_CONNS { 1 } else { 0 }, 1, 1, if cdp >= 0 && draining == 0 { 1 } else { 0 }]
@@ -43,20 +48,20 @@ pub fn reactor(move w: WorkerArg, listener: i32, cdp: i32, stop: i32) needs { ma
             fds.push(c.fd)
             events.push((if c.closing || c.out.len() - c.out_at > MAX_BACKLOG { 0 } else { 1 }) | (if c.out_at < c.out.len() { 2 } else { 0 }))
         }
-        let _ = marrow.net.Sys.poll(fds, mut events, if draining > 0 { 100 } else { -1 })
+        let _ = marrow.net.Sys.poll(fds, mut events, if draining > 0 { 20 } else { -1 })
         if events[1] != 0 { marrow.net.Sys.event_clear(cfg.wake) }
         if events[2] != 0 && draining == 0 {
-            // Let running jobs finish, briefly; their state is flushed as they do.
+            // Let running jobs finish, briefly; dirty state is flushed before replies and on exit.
             marrow.net.Sys.event_clear(stop)
             draining = marrow.net.Sys.now_ms()
-            state.with_mutex { mut s => s.stopping = true }
+            hub.meta.with_mutex { mut m => m.stopping = true }
         }
         for i in 0..conns.len() {
             let e: u8 = events[i + 4]
-            if e & 1 != 0 { conns[i].read() }
-            if conns[i].inp.len() > 0 && draining == 0 { conns[i].handle(state, cfg) }
+            if e & 1 != 0 { conns[i].read(mut read_buf) }
+            if conns[i].inp.len() > 0 && draining == 0 { conns[i].handle(reader, hub, cfg) }
         }
-        let replies: Vec<(u64, str)> = state.with_mutex { mut s => std.mem.take(mut s.out) }
+        let replies: Vec<(u64, str)> = hub.outbox.with_mutex { mut out => std.mem.take(mut out) }
         for r in replies {
             // A client that left before its answer is simply not found.
             if conns.find_index({ c => c.id == r.0 }) is .Some(i) { conns[i].reply(r.1) }
@@ -80,15 +85,13 @@ pub fn reactor(move w: WorkerArg, listener: i32, cdp: i32, stop: i32) needs { ma
             }
         }
         if draining > 0 {
-            let busy: bool = state.with_mutex { mut s => {
-                let n: u64 = s.jobs.len() + s.in_flight
-                for k in s.slots.keys_view() { if s.slots.get_view(k) is .Some(x) { if x.busy { n += 1 } } }
-                n > 0
-            } }
-            if !busy || marrow.net.Sys.now_ms() - draining > 5000 { break }
+            let busy: u64 = hub.active.with { a => a.load(.Relaxed) } + hub.queued.with { a => a.load(.Relaxed) } + hub.in_flight.with { a => a.load(.Relaxed) }
+            let wal_busy: bool = hub.wal.with_mutex { mut x => !x.items.is_empty() || !x.creates.is_empty() }
+            if (busy == 0 && !wal_busy) || marrow.net.Sys.now_ms() - draining > 5000 { break }
         }
     }
     for c in mut conns { c.shut() }
+    marrow.vault.Vault.close(move reader)
     w.release()
 }
 
@@ -97,8 +100,7 @@ priv fn Conn.shut(mut c: Conn) needs { marrow.net.Sys } {
     c.fd = -1
 }
 
-priv fn Conn.read(mut c: Conn) needs { marrow.net.Sys } {
-    let buf: Vec<u8> = Vec.filled(65536, 0)
+priv fn Conn.read(mut c: Conn, mut buf: Vec<u8>) needs { marrow.net.Sys } {
     for _i in 0..16u32 {
         if c.fd < 0 { return }
         let n: i64 = marrow.net.Sys.recv(c.fd, mut buf)
@@ -140,7 +142,7 @@ priv fn Conn.reply(mut c: Conn, text: str) {
     c.out.push('\n')
 }
 
-priv fn Conn.handle(mut c: Conn, state: Shared<Mutex<State>>, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys } {
+priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys } {
     match c.kind {
         .Rpc => {
             loop {
@@ -160,12 +162,12 @@ priv fn Conn.handle(mut c: Conn, state: Shared<Mutex<State>>, cfg: Config) needs
                 if line.is_empty() { continue }
                 c.pending += 1
                 let conn: u64 = c.id
-                let now: Option<str> = state.with_mutex { mut s => receive(mut s, cfg, conn, line) }
+                let now: Option<str> = receive(reader, hub, cfg, conn, line)
                 if now is .Some(text) { c.reply(text) }
             }
         },
-        .Http => c.upgrade(state, cfg),
-        .WebSocket => c.frames(state, cfg),
+        .Http => c.upgrade(reader, hub, cfg),
+        .WebSocket => c.frames(hub, cfg),
     }
 }
 
@@ -189,8 +191,8 @@ pub fn profile_param(p: std.json.Value) -> Option<u64> {
     (try std.num.parse_u64(t[from..])).ok()
 }
 
-/// Validates one JSON-RPC request. Returns an immediate reply, or queues work and returns none.
-priv fn receive(mut s: State, cfg: Config, conn: u64, line: Vec<u8>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } {
+/// Validates one JSON-RPC request. Returns an immediate reply, or routes work to a lane/WAL/fetcher.
+priv fn receive(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, line: Vec<u8>) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } {
     let v: std.json.Value = std.json.decode_value_bytes(line, 64) catch { _ => return .Some(error_text("null", Failure { code: -32700, message: "invalid JSON" }, false)) }
     let id: str = id_text(v.get_view("id")) ?? { return .Some(error_text("null", Failure { code: -32600, message: "invalid request: id must be a string or a number" }, false)) }
     if text_param(v, "jsonrpc") != "2.0" { return .Some(error_text(id, Failure { code: -32600, message: "invalid request: jsonrpc must be \"2.0\"" }, false)) }
@@ -200,7 +202,7 @@ priv fn receive(mut s: State, cfg: Config, conn: u64, line: Vec<u8>) -> Option<s
         if !(p is .Object { .. }) { return .Some(error_text(id, Failure { code: -32602, message: "params must be an object" }, false)) }
         params = p.to_owned()
     }
-    let r: Result<Option<str>, Failure> = try route(mut s, cfg, conn, id, method, params)
+    let r: Result<Option<str>, Failure> = try route(reader, hub, cfg, conn, id, method, params)
     match r {
         .Ok(.Some(text)) => .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$text}"),
         .Ok(.None) => .None,
@@ -210,9 +212,9 @@ priv fn receive(mut s: State, cfg: Config, conn: u64, line: Vec<u8>) -> Option<s
 
 priv fn need_profile(p: std.json.Value) -> u64 fails { Failure } { profile_param(p) ?? { fail Failure { code: -32602, message: "profile is required, as a number or \"p<number>\"" } } }
 
-priv fn route(mut s: State, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str, method: str, params: std.json.Value) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
     match method {
-        "stats" => .Some(s.stats(cfg) catch { e => fail Failure { code: -32001, message: vault_text(e) } }),
+        "stats" => .Some(hub.stats(cfg)),
         "profile.create" => {
             let count: u64 = number_param(params, "count") ?? 1
             if count == 0 || count > 100_000 { fail Failure { code: -32602, message: "count must be between 1 and 100000" } }
@@ -228,12 +230,15 @@ priv fn route(mut s: State, cfg: Config, conn: u64, id: str, method: str, params
                     proxies.push(uri)
                 }
             }
-            let first: u64 = s.vault.create(count, proxies, marrow.net.Sys.unix_ms() / 1000) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
-            .Some("{\"first\":\"p$first\",\"last\":\"p${first + count - 1}\",\"count\":$count}")
+            let now: i64 = marrow.net.Sys.unix_ms() / 1000
+            hub.wal.with_mutex { mut w => w.creates.push(CreateReq { conn, id: id.clone(), count, proxies, now }) }
+            marrow.net.Sys.event_set(cfg.wal_wake)
+            .None
         },
         "profile.get" => {
             let want: u64 = need_profile(params)?
-            let p: marrow.vault.Profile = s.vault.load(want) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+            let p: marrow.vault.Profile = reader.load(want) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+            let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(p.id) }
             // Counts and settings only: never cookie values, storage or proxy credentials.
             let out: str = "{\"profile\":\"p${p.id}\",\"proxied\":${!p.proxy_uri.is_empty()},\"accept_language\":"
             marrow.dom.json_str(mut out, p.accept_language)
@@ -241,30 +246,35 @@ priv fn route(mut s: State, cfg: Config, conn: u64, id: str, method: str, params
             marrow.dom.json_str(mut out, p.timezone)
             out.push(",\"viewport\":[${p.viewport_w},${p.viewport_h}],\"cookies\":${p.jar.cookies.len()},\"local_storage\":${p.local_storage.len()},\"last_url\":")
             marrow.dom.json_str(mut out, p.last_url)
-            out.push(",\"live\":${s.slots.contains(p.id)}}")
+            out.push(",\"live\":$is_live}")
             .Some(out)
         },
         "fetch" => {
             let profile: u64 = need_profile(params)?
-            queue_fetch(mut s, cfg, conn, id, profile, params)?
+            queue_fetch(hub, cfg, conn, id, profile, params)?
             .None
         },
         "open" | "snapshot" | "act" | "eval" | "console" | "html" | "evict" => {
             let profile: u64 = need_profile(params)?
             if method == "open" && text_param(params, "tier") == "1" {
-                queue_fetch(mut s, cfg, conn, id, profile, params)?
+                queue_fetch(hub, cfg, conn, id, profile, params)?
                 return .None
             }
-            if method == "evict" && !s.slots.contains(profile) { return .Some("{\"evicted\":false}") }
-            s.jobs.push_back(Job { conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false })
-            marrow.net.Sys.sem_post(cfg.sem)
+            if method == "evict" {
+                let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
+                if !is_live { return .Some("{\"evicted\":false}") }
+            }
+            let lane_id: u64 = lane_for(profile, cfg.threads)
+            hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false }) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
             .None
         },
         _ => fail Failure { code: -32601, message: "unknown method: $method" },
     }
 }
 
-priv fn queue_fetch(mut s: State, cfg: Config, conn: u64, id: str, profile: u64, p: std.json.Value) needs { marrow.net.Sys } fails { Failure } {
+priv fn queue_fetch(hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, p: std.json.Value) needs { marrow.net.Sys } fails { Failure } {
     let url: str = text_param(p, "url")
     if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
     let method: str = text_param(p, "method")
@@ -278,11 +288,12 @@ priv fn queue_fetch(mut s: State, cfg: Config, conn: u64, id: str, profile: u64,
         headers.push(("Content-Type", "application/json"))
     }
     let timeout: u64 = std.num.clamp(number_param(p, "timeout_ms") ?? 30_000, 1, 300_000)
-    s.fetches.push(Fetch {
+    let f: Fetch = Fetch {
         conn, id: id.clone(), profile, timeout_ms: timeout.to_i64(), want_body: if p.get_view("body_text") is .Some(b) { b.as_bool() ?? true } else { true },
         req: marrow.net.Request { method: if method.is_empty() { "GET" } else { std.text.ascii_upper_str(method) }, url, headers, body: std.bytes.of_str(body) },
-    })
-    s.in_flight += 1
+    }
+    hub.in_flight.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    hub.fetches.with_mutex { mut box => box.fetches.push(f) }
     marrow.net.Sys.event_set(cfg.fetch_wake)
 }
 
@@ -311,7 +322,7 @@ priv fn Conn.http(mut c: Conn, status: str, body: str) {
 /// CDP grants full control of a profile, so a loopback port is not protection enough: any local
 /// page or process could connect. Every path carries the daemon's secret token, and requests
 /// from web pages (which always send `Origin`) are refused outright.
-priv fn Conn.upgrade(mut c: Conn, state: Shared<Mutex<State>>, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys } {
+priv fn Conn.upgrade(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys } {
     let end: u64 = 0
     for i in 3..std.num.max(c.inp.len(), 3) { if c.inp[i] == 10 && c.inp[i - 1] == 13 && c.inp[i - 2] == 10 && c.inp[i - 3] == 13 && end == 0 { end = i + 1 } }
     if end == 0 {
@@ -340,12 +351,11 @@ priv fn Conn.upgrade(mut c: Conn, state: Shared<Mutex<State>>, cfg: Config) need
     let rest: str = path[prefix.len()..].clone()
     if rest == "json/version" { return c.http("200 OK", "{\"Browser\":\"Marrow/0.1\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"${marrow.vault.USER_AGENT}\"}") }
     if rest == "json" || rest == "json/list" {
-        let list: str = state.with_mutex { mut s => targets(s, cfg) }
-        return c.http("200 OK", list)
+        return c.http("200 OK", targets(hub, cfg))
     }
     if rest.starts_with("devtools/page/p") && !key.is_empty() {
         let n: u64 = std.num.parse_u64(rest[15..]) ?? 0
-        let ok: bool = state.with_mutex { mut s => (try s.vault.load(n)).is_ok() }
+        let ok: bool = (try reader.load(n)).is_ok()
         if !ok { return c.http("404 Not Found", "{\"error\":\"no such profile\"}") }
         let digest: Vec<u8> = Vec.filled(20, 0)
         marrow.vault.Sys.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), mut digest)
@@ -365,22 +375,7 @@ priv fn same_secret(path: str, prefix: str) -> bool {
     diff == 0
 }
 
-pub fn targets(s: State, cfg: Config) -> str {
-    let out: str = "["
-    let first: bool = true
-    for k in s.slots.keys_view() {
-        let .Some(x) = s.slots.get_view(k) else { continue }
-        if !first { out.push(",") }
-        first = false
-        out.push("{\"id\":\"p$k\",\"type\":\"page\",\"url\":")
-        marrow.dom.json_str(mut out, if x.tab is .Some(t) { t.vm.page.url.clone() } else { "" })
-        out.push(",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${cfg.cdp_port}/${cfg.token}/devtools/page/p$k\"}")
-    }
-    out.push("]")
-    out
-}
-
-priv fn Conn.frames(mut c: Conn, state: Shared<Mutex<State>>, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys } {
+priv fn Conn.frames(mut c: Conn, hub: Hub, cfg: Config) needs { marrow.net.Sys, marrow.vault.Sys } {
     loop {
         if c.inp.len() < 2 { return }
         let op: u8 = c.inp[0] & 15
@@ -418,18 +413,20 @@ priv fn Conn.frames(mut c: Conn, state: Shared<Mutex<State>>, cfg: Config) needs
         c.pending += 1
         let profile: u64 = c.profile
         let id: u64 = c.id
-        let now: Option<str> = state.with_mutex { mut s => receive_cdp(mut s, cfg, id, profile, data) }
+        let now: Option<str> = receive_cdp(hub, cfg, id, profile, data)
         if now is .Some(text) { c.reply(text) }
     }
 }
 
-priv fn receive_cdp(mut s: State, cfg: Config, conn: u64, profile: u64, data: Vec<u8>) -> Option<str> needs { marrow.net.Sys } {
+priv fn receive_cdp(hub: Hub, cfg: Config, conn: u64, profile: u64, data: Vec<u8>) -> Option<str> needs { marrow.net.Sys } {
     let v: std.json.Value = std.json.decode_value_bytes(data, 64) catch { _ => return .Some("{\"id\":null,\"error\":{\"code\":-32700,\"message\":\"invalid JSON\"}}") }
     let id: str = id_text(v.get_view("id")) ?? "null"
     let method: str = text_param(v, "method")
     if method.ends_with(".enable") || method.ends_with(".disable") || method == "Target.setDiscoverTargets" || method == "Target.setAutoAttach" { return .Some("{\"id\":$id,\"result\":{}}") }
-    if method == "Target.getTargets" { return .Some("{\"id\":$id,\"result\":{\"targetInfos\":${targets(s, cfg)}}}") }
-    s.jobs.push_back(Job { conn, id, method: "cdp", profile, params: v, cdp: true })
-    marrow.net.Sys.sem_post(cfg.sem)
+    if method == "Target.getTargets" { return .Some("{\"id\":$id,\"result\":{\"targetInfos\":${targets(hub, cfg)}}}") }
+    let lane_id: u64 = lane_for(profile, cfg.threads)
+    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job { conn, id, method: "cdp", profile, params: v, cdp: true }) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
     .None
 }

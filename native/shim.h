@@ -75,6 +75,7 @@ void     mw_tls_free(uint64_t t);
 void     mw_trim(void);
 void     mw_low_memory(void);
 void     mw_private_output(void);
+uint64_t mw_ncpu(void);
 int32_t  mw_sem_new(void);
 void     mw_sem_post(int32_t fd);
 void     mw_sem_wait(int32_t fd);

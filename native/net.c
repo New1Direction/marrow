@@ -34,6 +34,11 @@ void mw_net_init(void) {
 
 void mw_trim(void) { malloc_trim(0); }
 
+uint64_t mw_ncpu(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint64_t)n : 1;
+}
+
 static int cstr(const uint8_t *p, size_t n, char *out, size_t cap) {
     if (n == 0 || n >= cap || memchr(p, 0, n) != NULL) return 0;
     memcpy(out, p, n);
@@ -350,20 +355,18 @@ __attribute__((constructor)) static void keep_args(int argc, char **argv) {
     (void)argc;
     g_argv = argv;
 }
-/* Restarts this program once, in place, with per-thread memory caches off.
+/* Restarts this program once, in place, with bounded per-thread tcache.
  *
- * Tabs move between threads, so blocks freed on one thread sit in that thread's caches (the Blood
- * runtime keeps at least 4 MiB of slabs per thread, glibc a list per size) and pin whole pages.
- * Across 64 threads that held over 150 MB after every tab was gone. Both caches can only be turned
- * off from the environment, before the process starts. */
+ * Profiles are pinned to N = ncpu sharded worker lanes, so allocations stay thread-local and
+ * Blood's per-thread slab cache does not fragment across threads. Capping glibc's tcache at 2
+ * entries per bin eliminates arena-lock contention while keeping idle RSS low. */
 void mw_low_memory(void) {
     if (getenv("MARROW_TUNED") != NULL || g_argv == NULL) return;
     const char *old = getenv("GLIBC_TUNABLES");
     char tun[512];
-    int n = snprintf(tun, sizeof tun, "%s%sglibc.malloc.tcache_count=0", old ? old : "", old && *old ? ":" : "");
+    int n = snprintf(tun, sizeof tun, "%s%sglibc.malloc.tcache_count=2", old ? old : "", old && *old ? ":" : "");
     if (n < 0 || (size_t)n >= sizeof tun) return;
     setenv("MARROW_TUNED", "1", 1);
-    setenv("BLOOD_RT_NOCACHE", "1", 1);
     setenv("GLIBC_TUNABLES", tun, 1);
     execv("/proc/self/exe", g_argv); /* On failure, carry on untuned. */
 }

@@ -1,7 +1,8 @@
-/// What the daemon's threads share, always behind one mutex held only for short, local work.
+/// Shared coordination state for the sharded daemon: per-lane inboxes, batched WAL writer queue,
+/// lock-free counters, and cold mount/eviction metadata.
 namespace marrow.daemon
 
-/// Work for a tab thread.
+/// Work for a tab lane.
 pub struct Job {
     pub conn: u64
     /// The request's `id`, already encoded.
@@ -24,15 +25,98 @@ pub struct Fetch {
     pub want_body: bool
 }
 
-/// A mounted profile.
-pub struct Slot {
-    /// Absent while a job is using it.
-    pub tab: Option<marrow.dom.Tab>
-    pub busy: bool
+/// Per-lane incoming work and control messages. Only locked briefly on dispatch or cross-lane eviction.
+pub struct LaneInbox {
+    pub jobs: std.VecDeque<Job>
+    pub evict_profiles: Vec<u64>
+    pub evict_any: u64
+    pub merge_cookies: Vec<(u64, Vec<(str, marrow.vault.Target)>)>
+    pub stopping: bool
+}
+
+pub fn LaneInbox.new() -> LaneInbox {
+    LaneInbox { jobs: std.VecDeque.new(), evict_profiles: [], evict_any: 0, merge_cookies: [], stopping: false }
+}
+
+/// A pre-encrypted profile blob ready for the batched WAL writer.
+pub struct WalWrite {
+    pub id: u64
+    pub accept_language: str
+    pub timezone: str
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub now: i64
+    pub sealed: Vec<u8>
+}
+
+/// One queued entry for the WAL writer: either a dirty encrypted write + optional reply,
+/// or a write-free reply ordered behind an earlier dirty write for the same profile.
+pub struct WalItem {
+    pub seq: u64
+    pub write: Option<WalWrite>
+    pub conn: u64
+    pub reply: str
+}
+
+/// A `profile.create` request executed on the single SQLite writer thread.
+pub struct CreateReq {
+    pub conn: u64
+    pub id: str
+    pub count: u64
+    pub proxies: Vec<str>
+    pub now: i64
+}
+
+pub struct WalInbox {
+    pub creates: Vec<CreateReq>
+    pub items: Vec<WalItem>
+    pub next_seq: u64
+    pub stopping: bool
+}
+
+pub fn WalInbox.new() -> WalInbox {
+    WalInbox { creates: [], items: [], next_seq: 1, stopping: false }
+}
+
+pub struct FetchInbox {
+    pub fetches: Vec<Fetch>
+    pub stopping: bool
+}
+
+pub fn FetchInbox.new() -> FetchInbox {
+    FetchInbox { fetches: [], stopping: false }
+}
+
+/// Lightweight registry entry for a mounted profile (no `Tab` stored here).
+pub struct LiveEntry {
+    pub lane: u64
     pub used: u64
-    pub waiting: Vec<Job>
-    /// `Set-Cookie` values Tier 1 received while the tab was out.
-    pub cookies: Vec<(str, marrow.vault.Target)>
+    pub url: str
+}
+
+/// Cold metadata touched only on mount, evict, `stats`, `profile.get`, or CDP target listing.
+pub struct PoolMeta {
+    pub live: Map<u64, LiveEntry>
+    pub tick: u64
+    pub mounts: u64
+    pub evictions: u64
+    pub vaulted: u64
+    pub swaps: Vec<u64>
+    pub swap_at: u64
+    pub stopping: bool
+}
+
+const SWAP_SAMPLES: u64 = 4096
+
+pub fn PoolMeta.new(vaulted: u64) -> PoolMeta {
+    PoolMeta { live: Map.new(), tick: 0, mounts: 0, evictions: 0, vaulted, swaps: [], swap_at: 0, stopping: false }
+}
+
+pub fn PoolMeta.swapped(mut m: PoolMeta, ns: u64) {
+    if m.swaps.len() < SWAP_SAMPLES { m.swaps.push(ns / 1000) } else {
+        m.swaps[m.swap_at] = ns / 1000
+        m.swap_at = (m.swap_at + 1) % SWAP_SAMPLES
+    }
 }
 
 pub struct Config {
@@ -43,84 +127,139 @@ pub struct Config {
     pub max_rss: u64
     pub cdp_port: u32
     pub limits: marrow.dom.Limits
-    /// Fds: the reactor's wakeup, the fetcher's wakeup, and the job semaphore.
+    /// Fds: reactor wakeup, fetcher wakeup, WAL writer wakeup, and per-lane wakeups.
     pub wake: i32
     pub fetch_wake: i32
-    pub sem: i32
+    pub wal_wake: i32
+    pub lane_wakes: Vec<i32>
     /// Secret path component every CDP client must present.
     pub token: str
+    /// Derived 32-byte AES-256-GCM key shared with lanes and fetcher for parallel crypto & WAL reads.
+    pub vault_key: Vec<u8>
 }
 
-pub struct State {
-    pub vault: marrow.vault.Vault
-    pub slots: Map<u64, Slot>
-    pub jobs: std.VecDeque<Job>
-    pub fetches: Vec<Fetch>
-    /// Finished replies: connection, text.
-    pub out: Vec<(u64, str)>
-    pub tick: u64
-    pub stopping: bool
-    pub mounts: u64
-    pub evictions: u64
-    pub tier1: u64
-    pub tier2: u64
-    pub errors: u64
-    pub in_flight: u64
-    /// The last few thousand mount and evict times, in microseconds.
-    pub swaps: Vec<u64>
-    pub swap_at: u64
+/// Shared handles passed to every daemon thread.
+pub linear struct Hub {
+    pub lanes: Vec<Shared<Mutex<LaneInbox>>>
+    pub wal: Shared<Mutex<WalInbox>>
+    pub outbox: Shared<Mutex<Vec<(u64, str)>>>
+    pub meta: Shared<Mutex<PoolMeta>>
+    pub fetches: Shared<Mutex<FetchInbox>>
+    pub wal_done: Shared<std.sync.Atomic<u64>>
+    pub active: Shared<std.sync.Atomic<u64>>
+    pub queued: Shared<std.sync.Atomic<u64>>
+    pub in_flight: Shared<std.sync.Atomic<u64>>
+    pub tier1: Shared<std.sync.Atomic<u64>>
+    pub tier2: Shared<std.sync.Atomic<u64>>
+    pub errors: Shared<std.sync.Atomic<u64>>
 }
 
-pub fn State.new(move vault: marrow.vault.Vault) -> State {
-    State {
-        vault, slots: Map.new(), jobs: std.VecDeque.new(), fetches: [], out: [], tick: 0, stopping: false, mounts: 0,
-        evictions: 0, tier1: 0, tier2: 0, errors: 0, in_flight: 0, swaps: [], swap_at: 0,
+pub fn Hub.new(n_lanes: u64, vaulted: u64) -> Hub {
+    let lanes: Vec<Shared<Mutex<LaneInbox>>> = Vec.new_linear()
+    for _i in 0..n_lanes { lanes.push_linear(Shared.new_mutex(LaneInbox.new())) }
+    Hub {
+        lanes,
+        wal: Shared.new_mutex(WalInbox.new()),
+        outbox: Shared.new_mutex([]),
+        meta: Shared.new_mutex(PoolMeta.new(vaulted)),
+        fetches: Shared.new_mutex(FetchInbox.new()),
+        wal_done: Shared.new_atomic(0u64),
+        active: Shared.new_atomic(0u64),
+        queued: Shared.new_atomic(0u64),
+        in_flight: Shared.new_atomic(0u64),
+        tier1: Shared.new_atomic(0u64),
+        tier2: Shared.new_atomic(0u64),
+        errors: Shared.new_atomic(0u64),
     }
 }
 
-const SWAP_SAMPLES: u64 = 4096
-
-pub fn State.swapped(mut s: State, ns: u64) {
-    if s.swaps.len() < SWAP_SAMPLES { s.swaps.push(ns / 1000) } else {
-        s.swaps[s.swap_at] = ns / 1000
-        s.swap_at = (s.swap_at + 1) % SWAP_SAMPLES
+pub fn Hub.share(h: Hub) -> Hub {
+    let lanes: Vec<Shared<Mutex<LaneInbox>>> = Vec.new_linear()
+    for i in 0..h.lanes.len() { lanes.push_linear(h.lanes[i].share()) }
+    Hub {
+        lanes,
+        wal: h.wal.share(),
+        outbox: h.outbox.share(),
+        meta: h.meta.share(),
+        fetches: h.fetches.share(),
+        wal_done: h.wal_done.share(),
+        active: h.active.share(),
+        queued: h.queued.share(),
+        in_flight: h.in_flight.share(),
+        tier1: h.tier1.share(),
+        tier2: h.tier2.share(),
+        errors: h.errors.share(),
     }
 }
 
-/// Writes a tab's cookies and storage to the vault.
-pub fn State.flush(mut s: State, id: u64, t: marrow.dom.Tab) needs { marrow.vault.Sys, marrow.net.Sys } fails { marrow.vault.VaultError } {
-    let p: marrow.vault.Profile = s.vault.load(id)?
-    t.save_into(mut p)
-    s.vault.save(p, marrow.net.Sys.unix_ms() / 1000)?
+pub fn Hub.release(move h: Hub) {
+    let Hub { lanes, wal, outbox, meta, fetches, wal_done, active, queued, in_flight, tier1, tier2, errors } = move h
+    Vec.drain_with(move lanes) { move l => Shared.release_mutex(move l) }
+    Shared.release_mutex(move wal)
+    Shared.release_mutex(move outbox)
+    Shared.release_mutex(move meta)
+    Shared.release_mutex(move fetches)
+    Shared.release_atomic(move wal_done)
+    Shared.release_atomic(move active)
+    Shared.release_atomic(move queued)
+    Shared.release_atomic(move in_flight)
+    Shared.release_atomic(move tier1)
+    Shared.release_atomic(move tier2)
+    Shared.release_atomic(move errors)
 }
 
-/// Takes the least recently used idle tab out of memory, flushing it first. `.None` when every
-/// mounted profile is busy. The caller closes the tab after releasing the lock.
-pub fn State.evict_one(mut s: State) -> Option<marrow.dom.Tab> needs { marrow.vault.Sys, marrow.net.Sys } {
-    let oldest: Option<(u64, u64)> = .None
-    for k in s.slots.keys_view() {
-        let .Some(x) = s.slots.get_view(k) else { continue }
-        if x.busy { continue }
-        if oldest is .Some(o) { if o.1 <= x.used { continue } }
-        oldest = .Some((k, x.used))
-    }
-    let .Some(o) = oldest else { return .None }
-    let t0: u64 = std.perf.now_ns()
-    let .Some(slot) = s.slots.remove(o.0) else { return .None }
-    let .Some(tab) = slot.tab else { return .None }
-    s.flush(o.0, tab) catch { _ => s.errors += 1 }
-    s.evictions += 1
-    s.swapped(std.perf.now_ns() - t0)
-    .Some(tab)
+pub fn lane_for(profile: u64, n_lanes: u64) -> u64 { profile % n_lanes }
+
+/// Pushes one reply to the reactor outbox and wakes the reactor.
+pub fn Hub.reply(h: Hub, cfg: Config, conn: u64, move text: str) needs { marrow.net.Sys } {
+    if conn == 0 { return }
+    h.outbox.with_mutex { mut out => out.push((conn, move text)) }
+    marrow.net.Sys.event_set(cfg.wake)
+}
+
+/// Enqueues a dirty write (or ordered reply) on the dedicated WAL writer thread. Returns its sequence number.
+pub fn Hub.enqueue_wal(h: Hub, cfg: Config, move write: Option<WalWrite>, conn: u64, move reply: str) -> u64 needs { marrow.net.Sys } {
+    let seq: u64 = h.wal.with_mutex { mut w => {
+        let s: u64 = w.next_seq
+        w.next_seq += 1
+        w.items.push(WalItem { seq: s, write, conn, reply: move reply })
+        s
+    } }
+    marrow.net.Sys.event_set(cfg.wal_wake)
+    seq
 }
 
 pub fn percentile(sorted: Vec<u64>, pct: u64) -> u64 { if sorted.is_empty() { 0 } else { sorted[std.num.min(sorted.len() * pct / 100, sorted.len() - 1)] } }
 
 /// The `stats` reply.
-pub fn State.stats(s: State, cfg: Config) -> str needs { marrow.vault.Sys } fails { marrow.vault.VaultError } {
-    let busy: u64 = 0
-    for k in s.slots.keys_view() { if s.slots.get_view(k) is .Some(x) { if x.busy { busy += 1 } } }
-    let sorted: Vec<u64> = s.swaps.clone()
+pub fn Hub.stats(h: Hub, cfg: Config) -> str needs { marrow.vault.Sys } {
+    let (live_n, mounts, evictions, vaulted, sorted) = h.meta.with_mutex { mut m => {
+        let s: Vec<u64> = m.swaps.clone()
+        (m.live.len(), m.mounts, m.evictions, m.vaulted, s)
+    } }
     sorted.sort()
-    "{\"rss_bytes\":${marrow.vault.Sys.rss_bytes()},\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"active_workers\":$busy,\"live_workers\":${s.slots.len()},\"max_workers\":${cfg.max_workers},\"vaulted_profiles\":${s.vault.count()?},\"tier1_in_flight\":${s.in_flight},\"tier1_total\":${s.tier1},\"tier2_total\":${s.tier2},\"mounts\":${s.mounts},\"evictions\":${s.evictions},\"errors\":${s.errors},\"queued\":${s.jobs.len()},\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
+    let busy: u64 = h.active.with { a => a.load(.Relaxed) }
+    let in_flight: u64 = h.in_flight.with { a => a.load(.Relaxed) }
+    let tier1: u64 = h.tier1.with { a => a.load(.Relaxed) }
+    let tier2: u64 = h.tier2.with { a => a.load(.Relaxed) }
+    let errors: u64 = h.errors.with { a => a.load(.Relaxed) }
+    let queued: u64 = h.queued.with { a => a.load(.Relaxed) }
+    "{\"rss_bytes\":${marrow.vault.Sys.rss_bytes()},\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"active_workers\":$busy,\"live_workers\":$live_n,\"max_workers\":${cfg.max_workers},\"vaulted_profiles\":$vaulted,\"tier1_in_flight\":$in_flight,\"tier1_total\":$tier1,\"tier2_total\":$tier2,\"mounts\":$mounts,\"evictions\":$evictions,\"errors\":$errors,\"queued\":$queued,\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
+}
+
+pub fn targets(h: Hub, cfg: Config) -> str {
+    h.meta.with_mutex { mut m => {
+        let out: str = "["
+        let first: bool = true
+        for k in m.live.keys_view() {
+            let .Some(x) = m.live.get_view(k) else { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"id\":\"p$k\",\"type\":\"page\",\"url\":")
+            marrow.dom.json_str(mut out, x.url)
+            out.push(",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${cfg.cdp_port}/${cfg.token}/devtools/page/p$k\"}")
+        }
+        out.push("]")
+        out
+    } }
 }

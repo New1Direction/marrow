@@ -58,26 +58,39 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     let path: str = option(args, "--vault", "$home/.marrow/vault.db")
     if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
     let max_workers: u64 = std.num.clamp(flag(args, "--max-workers", 64)?, 1, 4096)
+    let default_lanes: u64 = marrow.net.Sys.ncpu()
+    let n_lanes: u64 = std.num.min(std.num.clamp(flag(args, "--threads", default_lanes)?, 1, 256), max_workers)
     let token: Vec<u8> = Vec.filled(16, 0)
     let _ = marrow.vault.Sys.random(mut token)
     let hex: Vec<u8> = []
     for b in token { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let vault: marrow.vault.Vault = marrow.vault.Vault.open(path, key) catch { e => fail Failure { code: 1, message: vault_text(e) } }
+    let vaulted: u64 = vault.count() catch { _ => 0 }
+    let vault_key: Vec<u8> = vault.key_copy()
+    let lane_wakes: Vec<i32> = []
+    for _i in 0..n_lanes { lane_wakes.push(marrow.net.Sys.event_new()) }
     let cfg: Config = Config {
         socket: option(args, "--socket", "/tmp/marrowd.sock"), vault: path.clone(), max_workers,
-        // No more threads than tabs, so a mount can always find an idle tab to evict.
-        threads: std.num.min(std.num.clamp(flag(args, "--threads", 64)?, 1, 256), max_workers),
+        threads: n_lanes,
         max_rss: flag(args, "--max-rss-mb", 450)? * 1_048_576, cdp_port: flag(args, "--cdp-port", 0)?.to_u32(),
         limits: marrow.dom.Limits { heap: flag(args, "--js-heap-mb", 32)? * 1_048_576, settle_ms: flag(args, "--settle-ms", 1500)?.to_i64() },
-        wake: marrow.net.Sys.event_new(), fetch_wake: marrow.net.Sys.event_new(), sem: marrow.net.Sys.sem_new(), token: std.text.from_utf8_lossy(hex),
+        wake: marrow.net.Sys.event_new(), fetch_wake: marrow.net.Sys.event_new(), wal_wake: marrow.net.Sys.event_new(),
+        lane_wakes, token: std.text.from_utf8_lossy(hex), vault_key,
     }
-    let vault: marrow.vault.Vault = marrow.vault.Vault.open(path, key) catch { e => fail Failure { code: 1, message: vault_text(e) } }
     let listener: i32 = marrow.net.Sys.listen_unix(std.bytes.of_str(cfg.socket))
-    if listener < 0 { fail Failure { code: 1, message: if listener == -98 { "another marrowd is already listening on ${cfg.socket}" } else { "cannot listen on ${cfg.socket} (errno ${-listener})" } } }
+    if listener < 0 {
+        marrow.vault.Vault.close(move vault)
+        fail Failure { code: 1, message: if listener == -98 { "another marrowd is already listening on ${cfg.socket}" } else { "cannot listen on ${cfg.socket} (errno ${-listener})" } }
+    }
     let cdp: i32 = if cfg.cdp_port == 0 { -1 } else { marrow.net.Sys.listen_tcp(cfg.cdp_port) }
-    if cfg.cdp_port != 0 && cdp < 0 { fail Failure { code: 1, message: "cannot listen on CDP port ${cfg.cdp_port}" } }
+    if cfg.cdp_port != 0 && cdp < 0 {
+        marrow.net.Sys.close(listener)
+        marrow.vault.Vault.close(move vault)
+        fail Failure { code: 1, message: "cannot listen on CDP port ${cfg.cdp_port}" }
+    }
     let stop: i32 = marrow.net.Sys.event_new()
     marrow.net.Sys.stop_on_signal(stop)
-    std.sys.Stdio.eprintln("marrowd: listening on ${cfg.socket}, ${vault.count() ?? 0} profiles, up to $max_workers live tabs")
+    std.sys.Stdio.eprintln("marrowd: listening on ${cfg.socket}, $vaulted profiles, up to $max_workers live tabs ($n_lanes lanes)")
     // The token goes to a 0600 file, not to logs.
     if cdp >= 0 {
         let at: str = "${cfg.socket}.cdp"
@@ -86,37 +99,68 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         std.sys.Stdio.eprintln("marrowd: CDP endpoint written to $at")
     }
 
-    let state: Shared<Mutex<State>> = Shared.new_mutex(State.new(move vault))
+    let hub: Hub = Hub.new(n_lanes, vaulted)
     let prelude: Shared<marrow.js.Unit> = Shared.new(marrow.dom.prelude_unit())
-    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
-    for i in 0..cfg.threads + 1 {
-        let arg: WorkerArg = WorkerArg { state: state.share(), cfg: cfg.clone(), prelude: prelude.share() }
-        let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(8_388_608) }
-        let r = if i == 0 { std.sys.Thread.spawn(move arg, opts, { move a => fetcher(move a) }) } else { std.sys.Thread.spawn(move arg, opts, { move a => work(move a) }) }
-        match move r {
-            .Ok(t) => threads.push_linear(move t),
+    let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(8_388_608) }
+
+    // Dedicated group-commit WAL writer owns the write Vault handle.
+    let wal_arg: WalArg = WalArg { vault: move vault, hub: hub.share(), cfg: cfg.clone() }
+    let wal_thread: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    match std.sys.Thread.spawn(move wal_arg, opts, { move a => wal_writer(move a) }) {
+        .Ok(t) => wal_thread.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: back, .. } = move e
+            let WalArg { vault: v, hub: h, .. } = move back
+            marrow.vault.Vault.close(move v)
+            Hub.release(move h)
+            Vec.drain_with(move wal_thread) { move t => std.sys.Thread.join(move t) }
+            Shared.release(move prelude)
+            Hub.release(move hub)
+            fail Failure { code: 1, message: "cannot spawn WAL writer thread" }
+        },
+    }
+
+    // Spawn Tier 1 fetcher + N sharded worker lanes.
+    let workers: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let f_arg: LaneArg = LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }
+    match std.sys.Thread.spawn(move f_arg, opts, { move a => fetcher(move a) }) {
+        .Ok(t) => workers.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: back, .. } = move e
+            back.release()
+        },
+    }
+    for i in 0..n_lanes {
+        let arg: LaneArg = LaneArg { lane: i, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }
+        match std.sys.Thread.spawn(move arg, opts, { move a => work_lane(move a) }) {
+            .Ok(t) => workers.push_linear(move t),
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg: back, .. } = move e
                 back.release()
             },
         }
     }
-    reactor(WorkerArg { state: state.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, stop)
-    // Wake everyone so they see `stopping`, then write every live tab back.
+
+    reactor(LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, stop)
+
+    // Shut down lanes and fetcher first so every live dirty tab is flushed to the WAL writer.
+    hub.fetches.with_mutex { mut box => box.stopping = true }
     marrow.net.Sys.event_set(cfg.fetch_wake)
-    for _i in 0..cfg.threads { marrow.net.Sys.sem_post(cfg.sem) }
-    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
-    Shared.release(move prelude)
-    marrow.net.Sys.close(listener)
-    std.sys.Fs.remove(cfg.socket) catch { _ => {} }
-    Shared.release_mutex_with(move state) { move s =>
-        let last: State = s
-        while last.evict_one() is .Some(t) {
-            let tab: marrow.dom.Tab = t
-            tab.close()
-        }
-        let State { vault: v, .. } = move last
-        marrow.vault.Vault.close(move v)
+    for i in 0..n_lanes {
+        hub.lanes[i].with_mutex { mut box => box.stopping = true }
+        marrow.net.Sys.event_set(cfg.lane_wakes[i])
     }
+    Vec.drain_with(move workers) { move t => std.sys.Thread.join(move t) }
+
+    // Now stop and join the WAL writer so every last dirty batch is committed and the vault closed.
+    hub.wal.with_mutex { mut w => w.stopping = true }
+    marrow.net.Sys.event_set(cfg.wal_wake)
+    Vec.drain_with(move wal_thread) { move t => std.sys.Thread.join(move t) }
+
+    Shared.release(move prelude)
+    Hub.release(move hub)
+    marrow.net.Sys.close(listener)
+    if cdp >= 0 { marrow.net.Sys.close(cdp) }
+    std.sys.Fs.remove(cfg.socket) catch { _ => {} }
     std.sys.Stdio.eprintln("marrowd: stopped cleanly")
 }
