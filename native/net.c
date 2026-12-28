@@ -38,8 +38,8 @@ void mw_net_init(void) {
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int arenas = (ncpu > 0 && ncpu <= 8) ? (int)ncpu + 2 : 10;
     mallopt(M_ARENA_MAX, arenas);
-    mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
-    mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+    mallopt(M_MMAP_THRESHOLD, 2 * 1024 * 1024);
 }
 
 void mw_trim(void) { malloc_trim(0); }
