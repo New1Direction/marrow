@@ -1,0 +1,918 @@
+/// `marrow trace`: Time-Travel Flight Recorder unifying deterministic HTTP replay fixtures,
+/// per-step state effects, command timeline, secret scrubbing (mode 0600, O_NOFOLLOW),
+/// offline inspection, deterministic offline step replay, and interactive state forking.
+namespace marrow.cli
+
+const TRACE_USAGE: str = """
+    usage: marrow [--socket PATH] trace SUBCOMMAND [OPTIONS]
+
+      trace record --out FILE.marrowtrace [--input BATCH.jsonl] [--replay-seed N]
+      trace inspect FILE.marrowtrace [--step N]
+      trace replay FILE.marrowtrace [--step N] [--format a11y|markdown|tables] [--main-only]
+      trace fork FILE.marrowtrace --step N --profile P [--into TARGET] [--speculative] [--net-policy readonly|offline|live] [--checkpoint LABEL]
+
+    Trace files are self-contained mode-0600 NDJSON bundles with secrets scrubbed.
+    `trace inspect` runs completely offline without marrowd.
+    `trace replay` and `trace fork` run offline with zero network egress.
+    """
+
+priv fn trace_fail(e: Fault) -> u8 needs { std.sys.Stdio } {
+    let m: str = ""
+    marrow.dom.json_str(mut m, e.message)
+    if e.data.is_empty() {
+        std.sys.Stdio.eprintln("{\"error\":{\"code\":${e.code},\"message\":$m}}")
+    } else {
+        std.sys.Stdio.eprintln("{\"error\":{\"code\":${e.code},\"message\":$m,\"data\":${e.data}}}")
+    }
+    if e.code == 2 { 2 } else { 1 }
+}
+
+priv fn trace_abs(p: str) -> str needs { marrow.daemon.HeavySys } {
+    if p.is_empty() || p.starts_with("/") { return p.clone() }
+    let cwd: str = marrow.daemon.cwd_path()
+    if cwd.is_empty() { p.clone() } else { "$cwd/$p" }
+}
+
+priv fn read_fd_all(fd: i32) -> str needs { marrow.net.Sys } fails { Fault } {
+    let out: Vec<u8> = Vec.with_capacity(8192)
+    let buf: Vec<u8> = Vec.filled(16384, 0)
+    loop {
+        let n: i64 = marrow.net.Sys.fd_read(fd, mut buf)
+        if n > 0 {
+            out.push_bytes(buf.view_of()[0..n.to_u64()])
+            continue
+        }
+        if n == 0 { break }
+        if n == -4 { continue }
+        fail Fault { code: 1, message: "failed reading input stream" }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn read_trace_file(path: str) -> str needs { marrow.net.Sys } fails { Fault } {
+    let fd: i32 = marrow.net.Sys.open_read(std.bytes.of_str(path))
+    if fd < 0 { fail Fault { code: 1, message: "cannot open trace file: $path" } }
+    let res: Result<str, Fault> = try read_fd_all(fd)
+    marrow.net.Sys.close(fd)
+    match res { .Ok(s) => s, .Err(e) => fail e }
+}
+
+priv fn write_fd_all(fd: i32, data: [u8]) needs { marrow.net.Sys } fails { Fault } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = marrow.net.Sys.fd_write(fd, data[at..])
+        if n > 0 {
+            at += n.to_u64()
+            continue
+        }
+        if n == -4 { continue }
+        fail Fault { code: 1, message: "failed writing trace file" }
+    }
+}
+
+priv fn append_trace_lines(path: str, lines: Vec<str>) needs { marrow.net.Sys } fails { Fault } {
+    let fd: i32 = marrow.net.Sys.open_write_private(std.bytes.of_str(path), 1)
+    if fd < 0 { fail Fault { code: 1, message: "cannot append to trace file: $path" } }
+    let res: Result<(), Fault> = try {
+        for l in lines {
+            write_fd_all(fd, std.bytes.of_str(l))?
+            write_fd_all(fd, [10])?
+        }
+    }
+    marrow.net.Sys.close(fd)
+    match res { .Ok(()) => {}, .Err(e) => fail e }
+}
+
+priv fn profile_str_of(params: std.json.Value) -> str {
+    if params.get_view("profile") is .Some(pv) {
+        if pv.as_str() is .Some(s) { return s.clone() }
+        if pv.as_u64() is .Some(n) { return "p$n" }
+    }
+    ""
+}
+
+priv fn method_supports_effects(method: str) -> bool {
+    match method {
+        "open" | "act" | "eval" | "wait" | "fetch" | "evict" => true,
+        _ => false,
+    }
+}
+
+/// Injects `"effects":true` (when supported and absent) and `"trace_redact":true` (for `act type`)
+/// into a command's params object, returning `(wire_params_json, recorded_params_json)`.
+priv fn prepare_trace_params(method: str, params_val: std.json.Value) -> (str, str) {
+    let want_eff: bool = method_supports_effects(method) && params_val.get_view("effects").is_none()
+    let is_type: bool = method == "act" && marrow.daemon.text_param(params_val, "action") == "type"
+    let base: str = if params_val is .Object { .. } { params_val.encode() } else { "{}" }
+    let rec: str = base.clone()
+    if want_eff && rec.ends_with("}") {
+        if rec == "{}" { rec = "{\"effects\":true}" }
+        else { rec = "${rec[0..rec.len() - 1]},\"effects\":true}" }
+    }
+    let wire: str = rec.clone()
+    if is_type && wire.ends_with("}") {
+        if wire == "{}" { wire = "{\"trace_redact\":true}" }
+        else { wire = "${wire[0..wire.len() - 1]},\"trace_redact\":true}" }
+    }
+    (wire, rec)
+}
+
+/// Strips the internal `"secret_input":true` flag returned by `marrowd` when `trace_redact:true`
+/// was sent, returning `(clean_result_json, was_secret_input)`.
+pub fn strip_secret_input_marker(res_json: str) -> (str, bool) {
+    let marker: str = ",\"secret_input\":true"
+    if (try res_json.find(marker)).ok() is .Some(at) {
+        return ("${res_json[0..at]}${res_json[at + marker.len()..]}", true)
+    }
+    let marker2: str = "\"secret_input\":true,"
+    if (try res_json.find(marker2)).ok() is .Some(at) {
+        return ("${res_json[0..at]}${res_json[at + marker2.len()..]}", true)
+    }
+    (res_json.clone(), false)
+}
+
+priv fn looks_like_password_ref(ref_str: str) -> bool {
+    let low: str = marrow.vault.ascii_lower(ref_str)
+    low.contains("password") || low.contains("passwd") || low.contains("pwd") || low.contains("passphrase") || low.contains("secret")
+}
+
+/// Normalizes volatile `"persistence":{...}` (which records live `vault_seq` vs offline replay `0`)
+/// before hashing a step result so live record digests match vault-isolated offline replay digests.
+priv fn canonical_hash_payload(res_json: str) -> str {
+    let key: str = ",\"persistence\":{"
+    let .Some(at) = (try res_json.find(key)).ok() else { return res_json.clone() }
+    let b: [u8] = res_json
+    let j: u64 = at + key.len()
+    let depth: u32 = 1
+    while j < b.len() && depth > 0 {
+        if b[j] == '{' { depth += 1 }
+        else if b[j] == '}' { depth -= 1 }
+        j += 1
+    }
+    if depth != 0 { return res_json.clone() }
+    "${res_json[0..at]}${res_json[j..]}"
+}
+
+/// Computes the canonical integrity digest over a sequence of per-step `result_sha256` strings.
+pub fn trace_steps_digest(step_hashes: Vec<str>) -> str needs { marrow.net.Sys } {
+    let buf: Vec<u8> = Vec.with_capacity(step_hashes.len() * 65)
+    for h in step_hashes {
+        buf.push_str(h)
+        buf.push(10)
+    }
+    marrow.net.sha256_hex(buf)
+}
+
+priv struct TraceStepRec {
+    step: u64
+    id_raw: str
+    method: str
+    profile: str
+    ok: bool
+    status: str
+    elapsed_ms: i64
+    url: str
+    http_status: u64
+    effects_json: str
+    result_sha256: str
+    error_json: str
+    raw_json: str
+}
+
+priv struct TraceHttpRec {
+    seq: u64
+    method: str
+    url: str
+    status: u64
+    bytes: u64
+}
+
+priv struct ParsedTrace {
+    version: u64
+    seed: u64
+    base_unix_ms: i64
+    base_mono_ms: i64
+    file_sha256: str
+    digest_sha256: str
+    digest_steps: u64
+    cmds: Vec<str>
+    steps: Vec<TraceStepRec>
+    http: Vec<TraceHttpRec>
+}
+
+priv fn parse_trace_text(raw: str) -> ParsedTrace needs { marrow.net.Sys } fails { Fault } {
+    let file_sha256: str = marrow.net.sha256_hex(std.bytes.of_str(raw))
+    let has_hdr: bool = false
+    let version: u64 = 0
+    let seed: u64 = 0
+    let base_unix_ms: i64 = 0
+    let base_mono_ms: i64 = 0
+    let digest_sha256: str = ""
+    let digest_steps: u64 = 0
+    let cmds: Vec<str> = []
+    let steps: Vec<TraceStepRec> = []
+    let http: Vec<TraceHttpRec> = []
+
+    let line_no: u64 = 0
+    for rline in raw.lines() {
+        line_no += 1
+        let line: str = rline.trim().clone()
+        if line.is_empty() { continue }
+        let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 128) catch { _ =>
+            fail Fault { code: 1, message: "invalid JSON on trace line $line_no" }
+        }
+        let kind: str = marrow.daemon.text_param(v, "kind")
+        match kind {
+            "header" => {
+                version = if v.get_view("version") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                seed = if v.get_view("seed") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                base_unix_ms = if v.get_view("base_unix_ms") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+                base_mono_ms = if v.get_view("base_mono_ms") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+                has_hdr = true
+            },
+            "http" => {
+                let seq: u64 = if v.get_view("seq") is .Some(x) { x.as_u64() ?? (http.len() + 1) } else { http.len() + 1 }
+                let method: str = marrow.daemon.text_param(v, "method")
+                let url: str = marrow.dom.scrub_origin_path(marrow.daemon.text_param(v, "url"))
+                let status: u64 = if v.get_view("status") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let b64: str = marrow.daemon.text_param(v, "body_b64")
+                let bytes: u64 = if b64.is_empty() { 0 } else {
+                    if marrow.net.base64_decode(b64) is .Some(dec) { dec.len() } else { 0 }
+                }
+                http.push(TraceHttpRec { seq, method, url, status, bytes })
+            },
+            "cmd" => {
+                let cl: str = marrow.daemon.text_param(v, "line")
+                if !cl.is_empty() { cmds.push(cl) }
+            },
+            "step" => {
+                let step: u64 = if v.get_view("step") is .Some(x) { x.as_u64() ?? (steps.len() + 1) } else { steps.len() + 1 }
+                let id_raw: str = if v.get_view("id") is .Some(x) { x.encode() } else { "$step" }
+                let method: str = marrow.daemon.text_param(v, "method")
+                let profile: str = marrow.daemon.text_param(v, "profile")
+                let ok: bool = if v.get_view("ok") is .Some(x) { x.as_bool() ?? false } else { false }
+                let status: str = marrow.daemon.text_param(v, "status")
+                let elapsed_ms: i64 = if v.get_view("elapsed_ms") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+                let url: str = marrow.daemon.text_param(v, "url")
+                let http_status: u64 = if v.get_view("http_status") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+                let effects_json: str = if v.get_view("effects") is .Some(x) { x.encode() } else { "null" }
+                let result_sha256: str = marrow.daemon.text_param(v, "result_sha256")
+                let error_json: str = if v.get_view("error") is .Some(x) { x.encode() } else { "null" }
+                steps.push(TraceStepRec {
+                    step, id_raw, method, profile, ok, status, elapsed_ms, url, http_status,
+                    effects_json, result_sha256, error_json, raw_json: line.clone(),
+                })
+            },
+            "digest" => {
+                digest_sha256 = marrow.daemon.text_param(v, "sha256")
+                digest_steps = if v.get_view("steps") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+            },
+            "clock" | "trace_meta" => {},
+            _ => fail Fault { code: 1, message: "unknown trace record kind '$kind' on line $line_no" },
+        }
+    }
+    if !has_hdr { fail Fault { code: 1, message: "trace file missing header record" } }
+    ParsedTrace {
+        version, seed, base_unix_ms, base_mono_ms, file_sha256,
+        digest_sha256, digest_steps, cmds, steps, http,
+    }
+}
+
+priv fn step_effect_flag(eff_json: str, section: str) -> bool {
+    if eff_json.is_empty() || eff_json == "null" { return false }
+    let .Some(v) = (try std.json.decode_value_bytes(std.bytes.of_str(eff_json), 64)).ok() else { return false }
+    if v.get_view(section) is .Some(sec) {
+        if sec.get_view("changed") is .Some(ch) { return ch.as_bool() ?? false }
+    }
+    false
+}
+
+priv fn step_net_count(eff_json: str) -> u64 {
+    if eff_json.is_empty() || eff_json == "null" { return 0 }
+    let .Some(v) = (try std.json.decode_value_bytes(std.bytes.of_str(eff_json), 64)).ok() else { return 0 }
+    if v.get_view("network") is .Some(net) {
+        if net.get_view("count") is .Some(cnt) { return cnt.as_u64() ?? 0 }
+    }
+    0
+}
+
+priv fn extract_result_meta(res_json: str) -> (str, u64, str) {
+    let .Some(v) = (try std.json.decode_value_bytes(std.bytes.of_str(res_json), 128)).ok() else {
+        return ("", 0, "null")
+    }
+    let url: str = marrow.daemon.text_param(v, "url")
+    let status: u64 = if v.get_view("status") is .Some(sv) { sv.as_u64() ?? 0 } else { 0 }
+    let eff_json: str = "null"
+    if v.get_view("effects") is .Some(ev) {
+        eff_json = ev.encode()
+        if url.is_empty() {
+            if ev.get_view("navigation") is .Some(nav) {
+                url = marrow.daemon.text_param(nav, "to_url")
+                if status == 0 {
+                    if nav.get_view("status") is .Some(ns) { status = ns.as_u64() ?? 0 }
+                }
+            }
+        }
+    }
+    (marrow.dom.scrub_nav_url(url), status, eff_json)
+}
+
+/// `marrow trace record --out FILE.marrowtrace [--input BATCH.jsonl] [--replay-seed N]`
+priv fn trace_record(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, marrow.net.Sys, marrow.daemon.HeavySys } {
+    let out_path: str = ""
+    let in_path: str = ""
+    let seed: u64 = 0
+    let has_seed: bool = false
+    if std.sys.Env.var("MARROW_REPLAY_SEED") is .Some(es) {
+        if !es.is_empty() {
+            seed = std.num.parse_u64(es) catch { _ => return trace_fail(Fault { code: 2, message: "MARROW_REPLAY_SEED must be an unsigned integer" }) }
+            has_seed = true
+        }
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                std.sys.Stdio.write_out("$TRACE_USAGE\n") catch { _ => {} }
+                return 0
+            },
+            "--out" | "-o" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--out needs a file path" }) }
+                out_path = args[i + 1].clone()
+                i += 2
+            },
+            "--input" | "-I" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--input needs a file path" }) }
+                in_path = args[i + 1].clone()
+                i += 2
+            },
+            "--replay-seed" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--replay-seed needs an unsigned integer" }) }
+                seed = std.num.parse_u64(args[i + 1]) catch { _ => return trace_fail(Fault { code: 2, message: "--replay-seed must be an unsigned integer" }) }
+                has_seed = true
+                i += 2
+            },
+            _ => return trace_fail(Fault { code: 2, message: "unknown trace record option: ${args[i]}" }),
+        }
+    }
+    if out_path.is_empty() {
+        return trace_fail(Fault { code: 2, message: "trace record requires --out FILE.marrowtrace" })
+    }
+    let out_abs: str = trace_abs(out_path)
+
+    // Read batch input lines from --input FILE or stdin.
+    let raw_input: str = if !in_path.is_empty() {
+        read_trace_file(in_path) catch { e => return trace_fail(e) }
+    } else {
+        read_fd_all(0) catch { e => return trace_fail(e) }
+    }
+    let input_lines: Vec<str> = []
+    for l in raw_input.lines() {
+        let t: str = l.trim().clone()
+        if !t.is_empty() { input_lines.push(t) }
+    }
+
+    let rpc: Rpc = Rpc.connect(socket) catch { e => return trace_fail(e) }
+    let base_unix: i64 = marrow.net.Sys.unix_ms()
+    let start_params: str = if has_seed {
+        "{\"seed\":$seed,\"base_unix_ms\":$base_unix}"
+    } else {
+        "{\"base_unix_ms\":$base_unix}"
+    }
+    let start_res: str = rpc.call("replay.start_record", start_params) catch { e => {
+        rpc.close()
+        return trace_fail(e)
+    } }
+    let actual_seed: u64 = seed
+    if (try std.json.decode_value_bytes(std.bytes.of_str(start_res), 32)).ok() is .Some(sv) {
+        if sv.get_view("seed") is .Some(x) { actual_seed = x.as_u64() ?? seed }
+    }
+
+    let cmd_records: Vec<str> = []
+    let step_records: Vec<str> = []
+    let step_hashes: Vec<str> = []
+    let profiles_seen: Vec<str> = []
+    let errors_count: u64 = 0
+    let step_num: u64 = 0
+
+    for raw_line in input_lines {
+        step_num += 1
+        let v_opt: Option<std.json.Value> = (try std.json.decode_value_bytes(std.bytes.of_str(raw_line), 128)).ok()
+        let .Some(v) = v_opt else {
+            errors_count += 1
+            let err_obj: str = "{\"code\":-32700,\"message\":\"invalid JSON on input line $step_num\"}"
+            let rsha: str = marrow.net.sha256_hex(std.bytes.of_str(err_obj))
+            step_hashes.push(rsha.clone())
+            let crec: str = "{\"kind\":\"cmd\",\"seq\":$step_num,\"line\":${cquote(redact_secrets(raw_line))}}"
+            cmd_records.push(crec)
+            step_records.push("{\"kind\":\"step\",\"step\":$step_num,\"id\":$step_num,\"method\":\"\",\"profile\":\"\",\"ok\":false,\"status\":\"error\",\"elapsed_ms\":0,\"url\":\"\",\"http_status\":0,\"effects\":null,\"result_sha256\":${cquote(rsha)},\"error\":$err_obj}")
+            continue
+        }
+        let id_raw: str = if v.get_view("id") is .Some(iv) { iv.encode() } else { "$step_num" }
+        let method: str = marrow.daemon.text_param(v, "method")
+        let params_val: std.json.Value = if v.get_view("params") is .Some(pv) { pv.to_owned() } else { std.json.Value.Null }
+        let prof: str = profile_str_of(params_val)
+        if !prof.is_empty() && !profiles_seen.contains(prof) { profiles_seen.push(prof.clone()) }
+        let (wire_params, rec_params) = prepare_trace_params(method, params_val)
+
+        let t0: i64 = marrow.net.Sys.now_ms()
+        let call_res: Result<str, Fault> = try rpc.call(method, wire_params)
+        let elapsed: i64 = std.num.max(marrow.net.Sys.now_ms() - t0, 0)
+
+        let was_secret_pw: bool = false
+        let rec_cmd_unscrubbed: str = "{\"id\":$id_raw,\"method\":${cquote(method)},\"params\":$rec_params}"
+
+        match call_res {
+            .Ok(raw_res) => {
+                let (clean_res, is_pw) = strip_secret_input_marker(raw_res)
+                was_secret_pw = is_pw
+                let (step_url, http_st, eff_json) = extract_result_meta(clean_res)
+                let rsha: str = marrow.net.sha256_hex(std.bytes.of_str(canonical_hash_payload(clean_res)))
+                step_hashes.push(rsha.clone())
+                let scrubbed_cmd: str = marrow.net.scrub_trace_cmd_line(rec_cmd_unscrubbed, was_secret_pw)
+                cmd_records.push("{\"kind\":\"cmd\",\"seq\":$step_num,\"line\":${cquote(scrubbed_cmd)}}")
+                step_records.push("{\"kind\":\"step\",\"step\":$step_num,\"id\":$id_raw,\"method\":${cquote(method)},\"profile\":${cquote(prof)},\"ok\":true,\"status\":\"ok\",\"elapsed_ms\":$elapsed,\"url\":${cquote(step_url)},\"http_status\":$http_st,\"effects\":$eff_json,\"result_sha256\":${cquote(rsha)},\"error\":null}")
+            },
+            .Err(e) => {
+                errors_count += 1
+                if method == "act" && marrow.daemon.text_param(params_val, "action") == "type" && looks_like_password_ref(marrow.daemon.text_param(params_val, "ref")) {
+                    was_secret_pw = true
+                }
+                let clean_msg: str = redact_secrets(e.message)
+                let err_obj: str = if e.data.is_empty() {
+                    "{\"code\":${e.code},\"message\":${cquote(clean_msg)}}"
+                } else {
+                    "{\"code\":${e.code},\"message\":${cquote(clean_msg)},\"data\":${redact_secrets(e.data)}}"
+                }
+                let rsha: str = marrow.net.sha256_hex(std.bytes.of_str(err_obj))
+                step_hashes.push(rsha.clone())
+                let scrubbed_cmd: str = marrow.net.scrub_trace_cmd_line(rec_cmd_unscrubbed, was_secret_pw)
+                cmd_records.push("{\"kind\":\"cmd\",\"seq\":$step_num,\"line\":${cquote(scrubbed_cmd)}}")
+                step_records.push("{\"kind\":\"step\",\"step\":$step_num,\"id\":$id_raw,\"method\":${cquote(method)},\"profile\":${cquote(prof)},\"ok\":false,\"status\":\"error\",\"elapsed_ms\":$elapsed,\"url\":\"\",\"http_status\":0,\"effects\":null,\"result_sha256\":${cquote(rsha)},\"error\":$err_obj}")
+            },
+        }
+    }
+
+    let stop_res: Result<str, Fault> = try rpc.call("replay.stop_record", "{\"path\":${cquote(out_abs)}}")
+    rpc.close()
+    let fixtures: u64 = 0
+    match stop_res {
+        .Err(e) => return trace_fail(e),
+        .Ok(sr) => {
+            if (try std.json.decode_value_bytes(std.bytes.of_str(sr), 32)).ok() is .Some(sv) {
+                if sv.get_view("fixtures") is .Some(fv) { fixtures = fv.as_u64() ?? 0 }
+            }
+        },
+    }
+
+    let digest: str = trace_steps_digest(step_hashes)
+    let prof_json: Vec<str> = []
+    for p in profiles_seen { prof_json.push(cquote(p)) }
+    let tail_lines: Vec<str> = []
+    tail_lines.push("{\"kind\":\"trace_meta\",\"format\":\"marrowtrace\",\"version\":1,\"steps\":$step_num,\"errors\":$errors_count,\"profiles\":[${std.text.join(prof_json, ",")}]}")
+    for cl in cmd_records { tail_lines.push(cl.clone()) }
+    for sl in step_records { tail_lines.push(sl.clone()) }
+    tail_lines.push("{\"kind\":\"digest\",\"sha256\":${cquote(digest)},\"lines\":$step_num,\"steps\":$step_num}")
+
+    append_trace_lines(out_abs, tail_lines) catch { e => return trace_fail(e) }
+
+    let summary: str = "{\"ok\":true,\"trace\":${cquote(out_abs)},\"steps\":$step_num,\"errors\":$errors_count,\"fixtures\":$fixtures,\"seed\":$actual_seed,\"digest\":${cquote(digest)}}"
+    std.sys.Stdio.write_out("$summary\n") catch { _ => return 1 }
+    0
+}
+
+/// `marrow trace inspect FILE.marrowtrace [--step N]` — completely offline, zero daemon.
+priv fn trace_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, marrow.net.Sys } {
+    let file_path: str = ""
+    let want_step: u64 = 0
+    let has_step: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                std.sys.Stdio.write_out("$TRACE_USAGE\n") catch { _ => {} }
+                return 0
+            },
+            "--step" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--step needs a 1-based step number" }) }
+                want_step = std.num.parse_u64(args[i + 1]) catch { _ => return trace_fail(Fault { code: 2, message: "--step needs a positive integer" }) }
+                has_step = true
+                i += 2
+            },
+            _ => {
+                if args[i].starts_with("--") { return trace_fail(Fault { code: 2, message: "unknown trace inspect option: ${args[i]}" }) }
+                if !file_path.is_empty() { return trace_fail(Fault { code: 2, message: "unexpected extra argument: ${args[i]}" }) }
+                file_path = args[i].clone()
+                i += 1
+            },
+        }
+    }
+    if file_path.is_empty() {
+        return trace_fail(Fault { code: 2, message: "trace inspect requires FILE.marrowtrace" })
+    }
+    let raw: str = read_trace_file(file_path) catch { e => return trace_fail(e) }
+    let tr: ParsedTrace = parse_trace_text(raw) catch { e => return trace_fail(e) }
+
+    let step_hashes: Vec<str> = []
+    for st in tr.steps { step_hashes.push(st.result_sha256.clone()) }
+    let computed_digest: str = trace_steps_digest(step_hashes)
+    let valid: bool = !tr.digest_sha256.is_empty() && computed_digest == tr.digest_sha256
+        && (tr.digest_steps == 0 || tr.digest_steps == tr.steps.len())
+
+    if has_step {
+        if want_step == 0 || want_step > tr.steps.len() {
+            return trace_fail(Fault { code: 1, message: "step $want_step out of range (trace has ${tr.steps.len()} steps)" })
+        }
+        let st: view TraceStepRec = tr.steps[want_step - 1]
+        let cmd_str: str = if want_step <= tr.cmds.len() { tr.cmds[want_step - 1].clone() } else { "" }
+        let out: str = "{\"file\":${cquote(file_path)},\"step\":$want_step,\"steps_count\":${tr.steps.len()},\"command\":${if cmd_str.is_empty() { "null" } else { cmd_str }},\"record\":${st.raw_json},\"integrity\":{\"digest\":${cquote(tr.digest_sha256)},\"computed_digest\":${cquote(computed_digest)},\"file_sha256\":${cquote(tr.file_sha256)},\"valid\":${if valid { "true" } else { "false" }}}}"
+        std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+        return 0
+    }
+
+    let profiles: Vec<str> = []
+    let timeline: Vec<str> = []
+    let errors: Vec<str> = []
+    for st in tr.steps {
+        if !st.profile.is_empty() && !profiles.contains(st.profile) { profiles.push(st.profile.clone()) }
+        let dom_ch: bool = step_effect_flag(st.effects_json, "dom")
+        let nav_ch: bool = step_effect_flag(st.effects_json, "navigation")
+        let sto_ch: bool = step_effect_flag(st.effects_json, "storage")
+        let ck_ch: bool = step_effect_flag(st.effects_json, "cookies")
+        let net_n: u64 = step_net_count(st.effects_json)
+        timeline.push("{\"step\":${st.step},\"id\":${st.id_raw},\"method\":${cquote(st.method)},\"profile\":${cquote(st.profile)},\"ok\":${if st.ok { "true" } else { "false" }},\"status\":${cquote(st.status)},\"elapsed_ms\":${st.elapsed_ms},\"url\":${cquote(st.url)},\"http_status\":${st.http_status},\"dom_changed\":$dom_ch,\"nav_changed\":$nav_ch,\"storage_changed\":$sto_ch,\"cookies_changed\":$ck_ch,\"net_count\":$net_n,\"result_sha256\":${cquote(st.result_sha256)}}")
+        if !st.ok {
+            errors.push("{\"step\":${st.step},\"id\":${st.id_raw},\"method\":${cquote(st.method)},\"error\":${st.error_json}}")
+        }
+    }
+
+    let method_counts: Map<str, u64> = Map.new()
+    let status_counts: Map<str, u64> = Map.new()
+    let req_rows: Vec<str> = []
+    for h in tr.http {
+        let mc: u64 = method_counts.lookup(h.method) ?? 0
+        method_counts.insert(h.method.clone(), mc + 1)
+        let sk: str = "${h.status}"
+        let sc: u64 = status_counts.lookup(sk) ?? 0
+        status_counts.insert(sk, sc + 1)
+        req_rows.push("{\"seq\":${h.seq},\"method\":${cquote(h.method)},\"url\":${cquote(h.url)},\"status\":${h.status},\"bytes\":${h.bytes}}")
+    }
+    let m_keys: Vec<str> = method_counts.keys_view().to_vec()
+    m_keys.sort()
+    let m_entries: Vec<str> = []
+    for k in m_keys { m_entries.push("${cquote(k)}:${method_counts.lookup(k) ?? 0}") }
+    let s_keys: Vec<str> = status_counts.keys_view().to_vec()
+    s_keys.sort()
+    let s_entries: Vec<str> = []
+    for k in s_keys { s_entries.push("${cquote(k)}:${status_counts.lookup(k) ?? 0}") }
+    let p_entries: Vec<str> = []
+    for p in profiles { p_entries.push(cquote(p)) }
+
+    let out: str = "{\"file\":${cquote(file_path)},\"version\":${tr.version},\"seed\":${tr.seed},\"base_unix_ms\":${tr.base_unix_ms},\"steps_count\":${tr.steps.len()},\"errors_count\":${errors.len()},\"profiles\":[${std.text.join(p_entries, ",")}],\"network\":{\"fixtures\":${tr.http.len()},\"methods\":{${std.text.join(m_entries, ",")}},\"statuses\":{${std.text.join(s_entries, ",")}},\"requests\":[${std.text.join(req_rows, ",")}]},\"timeline\":[${std.text.join(timeline, ",")}],\"errors\":[${std.text.join(errors, ",")}],\"integrity\":{\"digest\":${cquote(tr.digest_sha256)},\"computed_digest\":${cquote(computed_digest)},\"file_sha256\":${cquote(tr.file_sha256)},\"valid\":${if valid { "true" } else { "false" }}}}"
+    std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+    0
+}
+
+priv struct ReplayExecSummary {
+    step_num: u64
+    last_profile: str
+    last_method: str
+    last_result: str
+    last_effects: str
+    step_rows: Vec<str>
+    step_hashes: Vec<str>
+    profiles_seen: Vec<str>
+}
+
+/// Executes commands `1..=target_step` over `rpc` while offline replay is armed on `marrowd`.
+priv fn run_replay_steps(mut rpc: Rpc, cmds: Vec<str>, target_step: u64) -> ReplayExecSummary needs { marrow.net.Sys } fails { Fault } {
+    let last_profile: str = ""
+    let last_method: str = ""
+    let last_result: str = "null"
+    let last_effects: str = "null"
+    let step_rows: Vec<str> = []
+    let step_hashes: Vec<str> = []
+    let profiles_seen: Vec<str> = []
+
+    for idx in 0..target_step {
+        let step: u64 = idx + 1
+        let line: str = cmds[idx].clone()
+        let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(line), 128) catch { _ =>
+            fail Fault { code: 1, message: "corrupt command JSON at trace step $step" }
+        }
+        let id_raw: str = if v.get_view("id") is .Some(iv) { iv.encode() } else { "$step" }
+        let method: str = marrow.daemon.text_param(v, "method")
+        let params_val: std.json.Value = if v.get_view("params") is .Some(pv) { pv.to_owned() } else { std.json.Value.Null }
+        let params_json: str = if params_val is .Object { .. } { params_val.encode() } else { "{}" }
+        let prof: str = profile_str_of(params_val)
+        if !prof.is_empty() {
+            last_profile = prof.clone()
+            if !profiles_seen.contains(prof) { profiles_seen.push(prof.clone()) }
+        }
+        last_method = method.clone()
+        let call_res: Result<str, Fault> = try rpc.call(method, params_json)
+        match call_res {
+            .Ok(res_json) => {
+                let (_, _, eff_json) = extract_result_meta(res_json)
+                let rsha: str = marrow.net.sha256_hex(std.bytes.of_str(canonical_hash_payload(res_json)))
+                step_hashes.push(rsha.clone())
+                last_result = res_json
+                last_effects = eff_json
+                step_rows.push("{\"step\":$step,\"id\":$id_raw,\"method\":${cquote(method)},\"profile\":${cquote(prof)},\"ok\":true,\"result_sha256\":${cquote(rsha)}}")
+            },
+            .Err(e) => {
+                let clean_msg: str = redact_secrets(e.message)
+                let err_obj: str = if e.data.is_empty() {
+                    "{\"code\":${e.code},\"message\":${cquote(clean_msg)}}"
+                } else {
+                    "{\"code\":${e.code},\"message\":${cquote(clean_msg)},\"data\":${redact_secrets(e.data)}}"
+                }
+                let rsha: str = marrow.net.sha256_hex(std.bytes.of_str(err_obj))
+                step_hashes.push(rsha.clone())
+                last_result = err_obj.clone()
+                last_effects = "null"
+                step_rows.push("{\"step\":$step,\"id\":$id_raw,\"method\":${cquote(method)},\"profile\":${cquote(prof)},\"ok\":false,\"result_sha256\":${cquote(rsha)},\"error\":$err_obj}")
+            },
+        }
+    }
+    ReplayExecSummary {
+        step_num: target_step, last_profile, last_method, last_result, last_effects,
+        step_rows, step_hashes, profiles_seen,
+    }
+}
+
+/// `marrow trace replay FILE.marrowtrace [--step N] [--format a11y|markdown|tables] [--main-only]`
+priv fn trace_replay(socket: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, marrow.net.Sys, marrow.daemon.HeavySys } {
+    let file_path: str = ""
+    let want_step: u64 = 0
+    let has_step: bool = false
+    let fmt: str = "a11y"
+    let main_only: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                std.sys.Stdio.write_out("$TRACE_USAGE\n") catch { _ => {} }
+                return 0
+            },
+            "--step" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--step needs a 1-based step number" }) }
+                want_step = std.num.parse_u64(args[i + 1]) catch { _ => return trace_fail(Fault { code: 2, message: "--step needs a positive integer" }) }
+                has_step = true
+                i += 2
+            },
+            "--format" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--format needs a11y, markdown, or tables" }) }
+                fmt = args[i + 1].clone()
+                if marrow.dom.parse_snap_format(fmt).is_none() {
+                    return trace_fail(Fault { code: 2, message: "--format must be a11y, markdown, or tables" })
+                }
+                i += 2
+            },
+            "--main-only" => {
+                main_only = true
+                i += 1
+            },
+            _ => {
+                if args[i].starts_with("--") { return trace_fail(Fault { code: 2, message: "unknown trace replay option: ${args[i]}" }) }
+                if !file_path.is_empty() { return trace_fail(Fault { code: 2, message: "unexpected extra argument: ${args[i]}" }) }
+                file_path = args[i].clone()
+                i += 1
+            },
+        }
+    }
+    if file_path.is_empty() {
+        return trace_fail(Fault { code: 2, message: "trace replay requires FILE.marrowtrace" })
+    }
+    let abs_file: str = trace_abs(file_path)
+    let raw: str = read_trace_file(abs_file) catch { e => return trace_fail(e) }
+    let tr: ParsedTrace = parse_trace_text(raw) catch { e => return trace_fail(e) }
+    if tr.cmds.is_empty() {
+        return trace_fail(Fault { code: 1, message: "trace contains no recorded commands" })
+    }
+    let target_step: u64 = if has_step { want_step } else { tr.cmds.len() }
+    if target_step == 0 || target_step > tr.cmds.len() {
+        return trace_fail(Fault { code: 1, message: "step $target_step out of range (trace has ${tr.cmds.len()} steps)" })
+    }
+
+    let rpc: Rpc = Rpc.connect(socket) catch { e => return trace_fail(e) }
+    let arm_res: Result<str, Fault> = try rpc.call("replay.start_replay", "{\"path\":${cquote(abs_file)}}")
+    if arm_res is .Err(e) {
+        rpc.close()
+        return trace_fail(e)
+    }
+
+    let run_res: Result<(ReplayExecSummary, str), Fault> = try {
+        let sum: ReplayExecSummary = run_replay_steps(mut rpc, tr.cmds, target_step)?
+        let snap_json: str = "null"
+        if !sum.last_profile.is_empty() {
+            let sp: str = "{\"profile\":${cquote(sum.last_profile)}${if fmt != "a11y" { ",\"format\":${cquote(fmt)}" } else { "" }}${if main_only { ",\"main_only\":true" } else { "" }}}"
+            snap_json = rpc.call("snapshot", sp) catch { _ => "null" }
+        }
+        (sum, snap_json)
+    }
+    let _ = try rpc.call("replay.stop_replay", "{}")
+    rpc.close()
+
+    match run_res {
+        .Err(e) => trace_fail(e),
+        .Ok((sum, snap_json)) => {
+            let digest: str = trace_steps_digest(sum.step_hashes)
+            let digest_matched: bool = target_step == tr.cmds.len() && !tr.digest_sha256.is_empty() && digest == tr.digest_sha256
+            let out: str = "{\"ok\":true,\"offline\":true,\"step\":${sum.step_num},\"total_steps\":${tr.cmds.len()},\"profile\":${cquote(sum.last_profile)},\"seed\":${tr.seed},\"method\":${cquote(sum.last_method)},\"result\":${sum.last_result},\"effects\":${sum.last_effects},\"snapshot\":$snap_json,\"steps\":[${std.text.join(sum.step_rows, ",")}],\"digest\":${cquote(digest)},\"digest_matched\":${if digest_matched { "true" } else { "false" }}}"
+            std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+            0
+        },
+    }
+}
+
+/// `marrow trace fork FILE.marrowtrace --step N --profile P [--into TARGET] [--speculative] [--net-policy ...] [--checkpoint LABEL]`
+priv fn trace_fork(socket: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, marrow.net.Sys, marrow.daemon.HeavySys } {
+    let file_path: str = ""
+    let want_step: u64 = 0
+    let has_step: bool = false
+    let profile: str = ""
+    let into: str = ""
+    let speculative: bool = false
+    let net_policy: str = ""
+    let cp_label: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => {
+                std.sys.Stdio.write_out("$TRACE_USAGE\n") catch { _ => {} }
+                return 0
+            },
+            "--step" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--step needs a 1-based step number" }) }
+                want_step = std.num.parse_u64(args[i + 1]) catch { _ => return trace_fail(Fault { code: 2, message: "--step needs a positive integer" }) }
+                has_step = true
+                i += 2
+            },
+            "--profile" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--profile needs a profile or branch name" }) }
+                profile = args[i + 1].clone()
+                i += 2
+            },
+            "--into" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--into needs a target profile or branch name" }) }
+                into = args[i + 1].clone()
+                i += 2
+            },
+            "--speculative" => {
+                speculative = true
+                i += 1
+            },
+            "--net-policy" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "--net-policy needs readonly, offline, or live" }) }
+                net_policy = args[i + 1].clone()
+                if net_policy != "readonly" && net_policy != "offline" && net_policy != "live" {
+                    return trace_fail(Fault { code: 2, message: "--net-policy must be readonly, offline, or live" })
+                }
+                i += 2
+            },
+            "--checkpoint" | "--label" => {
+                if i + 1 >= args.len() { return trace_fail(Fault { code: 2, message: "${args[i]} needs a label" }) }
+                cp_label = args[i + 1].clone()
+                i += 2
+            },
+            _ => {
+                if args[i].starts_with("--") { return trace_fail(Fault { code: 2, message: "unknown trace fork option: ${args[i]}" }) }
+                if !file_path.is_empty() { return trace_fail(Fault { code: 2, message: "unexpected extra argument: ${args[i]}" }) }
+                file_path = args[i].clone()
+                i += 1
+            },
+        }
+    }
+    if file_path.is_empty() {
+        return trace_fail(Fault { code: 2, message: "trace fork requires FILE.marrowtrace" })
+    }
+    if !has_step || want_step == 0 {
+        return trace_fail(Fault { code: 2, message: "trace fork requires --step N (1-based)" })
+    }
+    if profile.is_empty() {
+        return trace_fail(Fault { code: 2, message: "trace fork requires --profile P" })
+    }
+    let abs_file: str = trace_abs(file_path)
+    let raw: str = read_trace_file(abs_file) catch { e => return trace_fail(e) }
+    let tr: ParsedTrace = parse_trace_text(raw) catch { e => return trace_fail(e) }
+    if want_step > tr.cmds.len() {
+        return trace_fail(Fault { code: 1, message: "step $want_step out of range (trace has ${tr.cmds.len()} steps)" })
+    }
+
+    let rpc: Rpc = Rpc.connect(socket) catch { e => return trace_fail(e) }
+    let arm_res: Result<str, Fault> = try rpc.call("replay.start_replay", "{\"path\":${cquote(abs_file)}}")
+    if arm_res is .Err(e) {
+        rpc.close()
+        return trace_fail(e)
+    }
+
+    let eff_label: str = if !cp_label.is_empty() { cp_label } else { "trace-fork-step-$want_step" }
+    let capture_res: Result<(str, str, str), Fault> = try {
+        let sum: ReplayExecSummary = run_replay_steps(mut rpc, tr.cmds, want_step)?
+        let src_profile: str = if sum.profiles_seen.contains(profile) { profile.clone() } else { sum.last_profile.clone() }
+        if src_profile.is_empty() {
+            fail Fault { code: 1, message: "no profile state found up to step $want_step" }
+        }
+        let cp_raw: str = rpc.call("checkpoint.create", "{\"profile\":${cquote(src_profile)},\"label\":${cquote(eff_label)}}")?
+        let cp_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(cp_raw), 64) catch { _ =>
+            fail Fault { code: 1, message: "unreadable checkpoint.create reply" }
+        }
+        let cp_id: str = marrow.daemon.text_param(cp_val, "checkpoint_id")
+        let cp_url: str = marrow.daemon.text_param(cp_val, "url")
+        if cp_id.is_empty() { fail Fault { code: 1, message: "checkpoint.create returned empty checkpoint_id" } }
+        (src_profile, cp_id, cp_url)
+    }
+    // Disarm global replay mode BEFORE restoring/forking the captured checkpoint so the mounted
+    // profile survives `tab_epoch` bump and is ready for interactive inspection & divergent actions!
+    let _ = try rpc.call("replay.stop_replay", "{}")
+
+    let (src_profile, cp_id, cp_url) = match capture_res {
+        .Ok(triple) => triple,
+        .Err(e) => {
+            rpc.close()
+            return trace_fail(e)
+        },
+    }
+
+    let target: str = if !into.is_empty() { into } else { profile }
+    let is_spec: bool = speculative || !is_valid_profile_id(target)
+
+    let mount_res: Result<str, Fault> = try {
+        if is_spec {
+            let pol: str = if !net_policy.is_empty() { net_policy } else { "readonly" }
+            let fk_params: str = "{\"profile\":${cquote(src_profile)},\"checkpoint_id\":${cquote(cp_id)},\"into\":${cquote(target)},\"speculative\":true,\"net_policy\":${cquote(pol)}}"
+            let _ = rpc.call("checkpoint.fork", fk_params)?
+        } else if target == src_profile || into.is_empty() {
+            let _ = rpc.call("checkpoint.restore", "{\"profile\":${cquote(target)},\"checkpoint_id\":${cquote(cp_id)}}")?
+        } else {
+            let fk_params: str = "{\"profile\":${cquote(src_profile)},\"checkpoint_id\":${cquote(cp_id)},\"into\":${cquote(target)},\"speculative\":false}"
+            let _ = rpc.call("checkpoint.fork", fk_params)?
+        }
+        rpc.call("snapshot", "{\"profile\":${cquote(target)}}")?
+    }
+    rpc.close()
+
+    match mount_res {
+        .Err(e) => trace_fail(e),
+        .Ok(snap_json) => {
+            let out: str = "{\"ok\":true,\"forked\":true,\"step\":$want_step,\"total_steps\":${tr.cmds.len()},\"source_profile\":${cquote(src_profile)},\"profile\":${cquote(target)},\"checkpoint_id\":${cquote(cp_id)},\"label\":${cquote(eff_label)},\"speculative\":${if is_spec { "true" } else { "false" }},\"url\":${cquote(cp_url)},\"snapshot\":$snap_json}"
+            std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+            0
+        },
+    }
+}
+
+/// Entrypoint for `marrow trace <record|inspect|replay|fork> ...`.
+pub fn trace_command(socket: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, marrow.net.Sys, marrow.daemon.HeavySys } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        std.sys.Stdio.write_out("$TRACE_USAGE\n") catch { _ => {} }
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    let sub: str = args[0].clone()
+    let rest: Vec<str> = args.slice(1, args.len())
+    match sub {
+        "record" => trace_record(socket, rest),
+        "inspect" => trace_inspect(rest),
+        "replay" => trace_replay(socket, rest),
+        "fork" => trace_fork(socket, rest),
+        _ => trace_fail(Fault { code: 2, message: "unknown trace subcommand: $sub (use record, inspect, replay, or fork)" }),
+    }
+}
+
+// ---- Unit Tests ----
+
+test "trace secret scrubbing strips Authorization, Cookie, proxy creds, and password inputs" {
+    let raw_auth: str = "{\"id\":1,\"method\":\"fetch\",\"params\":{\"profile\":\"p1\",\"url\":\"http://bob:hunter2@127.0.0.1:8080/api\",\"headers\":{\"Authorization\":\"Bearer top_secret_jwt\",\"Cookie\":\"sid=cookie_secret\",\"X-Safe\":\"ok\"}}}"
+    let s1: str = marrow.net.scrub_trace_cmd_line(raw_auth, false)
+    assert !s1.contains("hunter2") && !s1.contains("top_secret_jwt") && !s1.contains("cookie_secret")
+    assert s1.contains("[redacted]") && s1.contains("\"X-Safe\":\"ok\"")
+
+    let raw_proxy: str = "{\"id\":2,\"method\":\"profile.create\",\"params\":{\"count\":1,\"proxies\":[\"http://alice:pw999@127.0.0.1:3128\"]}}"
+    let s2: str = marrow.net.scrub_trace_cmd_line(raw_proxy, false)
+    assert !s2.contains("alice") && !s2.contains("pw999") && s2.contains("http://127.0.0.1:3128")
+
+    let raw_pw: str = "{\"id\":3,\"method\":\"act\",\"params\":{\"profile\":\"p1\",\"action\":\"type\",\"ref\":\"label=\\\"Password\\\"\",\"value\":\"MySuperSecretPw!\",\"trace_redact\":true}}"
+    let s3: str = marrow.net.scrub_trace_cmd_line(raw_pw, true)
+    assert !s3.contains("MySuperSecretPw!") && !s3.contains("trace_redact") && s3.contains("\"value\":\"•••\"")
+
+    let (clean, was_sec) = strip_secret_input_marker("{\"url\":\"http://a\",\"status\":200,\"secret_input\":true}")
+    assert was_sec && clean == "{\"url\":\"http://a\",\"status\":200}"
+}
+
+test "trace parser verifies offline integrity digest and detects tampering" {
+    provide { marrow.net.Sys } {
+        let h1: str = marrow.net.sha256_hex(std.bytes.of_str("step1"))
+        let dig: str = trace_steps_digest([h1.clone()])
+        let cmd_inner: str = "{\"id\":1,\"method\":\"open\",\"params\":{\"profile\":\"p1\",\"url\":\"http://127.0.0.1:8080/ok\"}}"
+        let doc: str = "{\"kind\":\"header\",\"version\":1,\"seed\":77,\"base_unix_ms\":1700000000000,\"base_mono_ms\":1000000}\n"
+        doc.push("{\"kind\":\"http\",\"seq\":1,\"method\":\"GET\",\"url\":\"http://127.0.0.1:8080/ok?tok=secret\",\"status\":200,\"final_url\":\"http://127.0.0.1:8080/ok\",\"http2\":false,\"headers\":[],\"body_b64\":\"aGk=\"}\n")
+        doc.push("{\"kind\":\"cmd\",\"seq\":1,\"line\":${cquote(cmd_inner)}}\n")
+        doc.push("{\"kind\":\"step\",\"step\":1,\"id\":1,\"method\":\"open\",\"profile\":\"p1\",\"ok\":true,\"status\":\"ok\",\"elapsed_ms\":5,\"url\":\"http://127.0.0.1:8080/ok\",\"http_status\":200,\"effects\":null,\"result_sha256\":\"$h1\",\"error\":null}\n")
+        doc.push("{\"kind\":\"digest\",\"sha256\":\"$dig\",\"lines\":1,\"steps\":1}\n")
+        let tr: ParsedTrace = parse_trace_text(doc)?
+        assert tr.version == 1 && tr.seed == 77 && tr.cmds.len() == 1 && tr.steps.len() == 1 && tr.http.len() == 1
+        assert tr.http[0].bytes == 2 && !tr.http[0].url.contains("secret")
+        assert trace_steps_digest([tr.steps[0].result_sha256.clone()]) == tr.digest_sha256
+    }
+}

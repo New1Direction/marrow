@@ -84,6 +84,14 @@ priv fn tab_failure(e: marrow.dom.TabError) -> Failure {
         },
         .StaleRef(r) => Failure { code: -32011, message: "no element for $r on the current page; take a new snapshot" },
         .SelectorUnmatched(s) => Failure { code: -32011, message: "no element matched selector '$s' on the current page" },
+        .LocatorUnmatched(loc, cands) => {
+            let data: str = "{\"reason\":\"locator_unmatched\",\"stale_ref\":false,\"locator\":${quoted(loc)},\"matched_count\":0,\"candidates\":${marrow.dom.candidates_to_json(cands)},\"hint\":\"no visible element matched locator; check candidates or take a snapshot\"}"
+            Failure { code: -32011, message: "locator_unmatched: no visible element matched '$loc'", data }
+        },
+        .LocatorAmbiguous(loc, count, cands) => {
+            let data: str = "{\"reason\":\"locator_ambiguous\",\"stale_ref\":false,\"locator\":${quoted(loc)},\"matched_count\":$count,\"candidates\":${marrow.dom.candidates_to_json(cands)},\"hint\":\"locator matched $count elements; narrow with exact=true or use one of the candidate @eN refs\"}"
+            Failure { code: -32011, message: "locator_ambiguous: '$loc' matched $count elements", data }
+        },
         .NotInteractable(m) => Failure { code: -32012, message: m.clone() },
         .Script(m) => Failure { code: -32013, message: "script: $m" },
         .BadAction(m) => Failure { code: -32602, message: m.clone() },
@@ -267,6 +275,30 @@ priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.T
             data.push(",\"hint\":\"use wait --selector or take a new snapshot\"}")
             Failure { code: -32011, message: msg, data }
         },
+        .LocatorUnmatched(loc, cands) => {
+            let msg: str = "locator_unmatched: no visible element matched '$loc'"
+            let data: str = "{\"reason\":\"locator_unmatched\",\"stale_ref\":false,\"locator\":"
+            marrow.dom.json_str(mut data, loc)
+            data.push(",\"matched_count\":0,\"candidates\":")
+            data.push(marrow.dom.candidates_to_json(cands))
+            data.push(",\"url\":")
+            marrow.dom.json_str(mut data, url)
+            push_diag_errors(mut data, recent_page_errors(t.vm.log, 0))
+            data.push(",\"hint\":\"no visible element matched locator; check candidates or take a snapshot\"}")
+            Failure { code: -32011, message: msg, data }
+        },
+        .LocatorAmbiguous(loc, count, cands) => {
+            let msg: str = "locator_ambiguous: '$loc' matched $count elements"
+            let data: str = "{\"reason\":\"locator_ambiguous\",\"stale_ref\":false,\"locator\":"
+            marrow.dom.json_str(mut data, loc)
+            data.push(",\"matched_count\":$count,\"candidates\":")
+            data.push(marrow.dom.candidates_to_json(cands))
+            data.push(",\"url\":")
+            marrow.dom.json_str(mut data, url)
+            push_diag_errors(mut data, recent_page_errors(t.vm.log, 0))
+            data.push(",\"hint\":\"locator matched $count elements; narrow with exact=true or use one of the candidate @eN refs\"}")
+            Failure { code: -32011, message: msg, data }
+        },
         .NotInteractable(m) => {
             let reason: str = "not_interactable"
             let hint: str = "take a new snapshot to inspect element state"
@@ -385,9 +417,11 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         let cdp_out: Vec<OutMsg> = []
         for req in creates {
             let res: Result<u64, marrow.vault.VaultError> = try vault.create(req.count, req.proxies, req.now)
+            hub.observe_duration(cfg, req.started_ms)
             match res {
                 .Ok(first) => {
                     let count: u64 = req.count
+                    hub.wal_commits.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                     hub.meta.with_mutex { mut m => m.vaulted += count }
                     let body: str = "{\"first\":\"p$first\",\"last\":\"p${first + count - 1}\",\"count\":$count}"
                     replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
@@ -510,7 +544,9 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                     vault.rollback()
                 }
             }
-            if !ok {
+            if ok {
+                hub.wal_commits.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            } else {
                 commit_ok = false
                 hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             }
@@ -559,6 +595,9 @@ priv struct ActiveJob {
     want_diff: bool
     want_sanitize: bool = false
     want_boundaries: bool = false
+    snap_format: u8 = marrow.dom.FMT_A11Y
+    main_only: bool = false
+    trace_redact: bool = false
     eval_keep: u64
     eval_val: marrow.js.Val
     before_ver: u64
@@ -1110,7 +1149,7 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
             continue
         }
         marrow.net.decompress(mut r) catch { e => return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }) }
-        let out: str = "{\"status\":${r.status},\"url\":${quoted(r.url)},\"http2\":${r.http2},\"headers\":{"
+        let out: str = "{\"status\":${r.status},\"url\":${quoted(marrow.dom.scrub_nav_url(r.url))},\"http2\":${r.http2},\"headers\":{"
         let first: bool = true
         for h in r.headers {
             if h.0 == "set-cookie" || h.0 == "authorization" { continue }
@@ -1302,6 +1341,13 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         return
     } }
     if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+        // Vault-isolated replay: start from pristine ephemeral cookie/storage/URL state so
+        // post-record writes in vault.db never pollute deterministic offline replays.
+        profile.jar = marrow.vault.Jar.new()
+        profile.local_storage.clear()
+        profile.session_storage.clear()
+        profile.idb_storage.clear()
+        profile.last_url = ""
         let extra: Vec<(str, marrow.vault.Target)> = hub.replay_cookies.with_mutex { mut m => {
             let out: Vec<(str, marrow.vault.Target)> = []
             if m.get_view(pid) is .Some(v) { for x in v { out.push((x.0.clone(), x.1.clone())) } }
@@ -1598,6 +1644,12 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let want_diff: bool = bool_param(p, "diff", false)
         let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
         let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
+        let fmt_raw: str = text_param(p, "format")
+        let .Some(snap_format) = marrow.dom.parse_snap_format(fmt_raw) else {
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(Failure { code: -32602, message: "format must be a11y, markdown, or tables" }), hub, cfg)
+        }
+        let main_only: bool = bool_param(p, "main_only", false)
         let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
         let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
         let full_url: str = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") { url.clone() } else { "https://$url" }
@@ -1688,7 +1740,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                 let aj: ActiveJob = ActiveJob {
                     job, kind: 0, run, wait_run: marrow.dom.WaitRun.empty(), tier,
                     want_snap, want_interactive, want_diff,
-                    want_sanitize: want_san, want_boundaries: want_bounds,
+                    want_sanitize: want_san, want_boundaries: want_bounds, snap_format, main_only,
                     eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
                     eff_base, want_effects: want_eff,
                     auto_escalate: auto_esc_on, demoted, pre_flushed_dirty: pre_flushed,
@@ -1918,7 +1970,29 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_diff: bool = bool_param(p, "diff", false)
             let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
             let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
+            let fmt_raw: str = text_param(p, "format")
+            let .Some(snap_format) = marrow.dom.parse_snap_format(fmt_raw) else {
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(Failure { code: -32602, message: "format must be a11y, markdown, or tables" }), hub, cfg)
+            }
+            let main_only: bool = bool_param(p, "main_only", false)
+            let scope_raw: str = text_param(p, "scope")
+            let scope_id: u32 = 0
+            if !scope_raw.is_empty() {
+                let sc_res: Result<u32, marrow.dom.TabError> = try s.tab.resolve_target(scope_raw)
+                match sc_res {
+                    .Ok(id) => scope_id = id,
+                    .Err(e) => {
+                        let fail_err: Failure = act_failure(s.tab, "snapshot", scope_raw, e, s.tab.vm.log.len())
+                        lane.slots.insert(pid, s)
+                        return lane.complete_job(job, .Err(fail_err), hub, cfg)
+                    },
+                }
+            }
             let sopts: marrow.dom.SnapOpts = snap_opts_for(want_interactive, want_diff, 0, false, want_san, want_bounds)
+            sopts.format = snap_format
+            sopts.main_only = main_only
+            sopts.scope_id = scope_id
             let out: str = s.tab.snapshot_opts(sopts)
             lane.slots.insert(pid, s)
             lane.complete_job(job, .Ok(out), hub, cfg)
@@ -2127,6 +2201,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_snap: bool = bool_param(p, "snapshot", true)
             let want_interactive: bool = bool_param(p, "interactive", false)
             let want_diff: bool = bool_param(p, "diff", false)
+            let trace_redact: bool = bool_param(p, "trace_redact", false)
             let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
             let before_ver: u64 = s.tab.vm.page.dom.version
             let before_gen: u64 = s.tab.page_gen
@@ -2143,7 +2218,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     let aj: ActiveJob = ActiveJob {
                         job, kind: 1, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                         want_snap, want_interactive, want_diff,
-                        want_sanitize: want_san, want_boundaries: want_bounds,
+                        want_sanitize: want_san, want_boundaries: want_bounds, trace_redact,
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
                         eff_base, want_effects: want_eff,
                         auto_escalate: cfg.auto_escalate || bool_param(p, "auto_escalate", false),
@@ -2593,7 +2668,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                             .Err(e) => .Err(e),
                         }
                     } else {
-                        let base: str = summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries)
+                        let base: str = summary_opts_ex(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries, aj.snap_format, aj.main_only)
                         let out: str = format_suggested_json(if aj.demoted { format_demoted_json(base) } else { base }, wall.reason)
                         s.tab.vm.page.effects.record_escalation_suggestion(wall.reason)
                         hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
@@ -2601,7 +2676,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                     }
                 },
                 .None => {
-                    let base: str = summary_opts(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries)
+                    let base: str = summary_opts_ex(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries, aj.snap_format, aj.main_only)
                     .Ok(if aj.demoted { format_demoted_json(base) } else { base })
                 },
             }
@@ -2649,7 +2724,11 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                         return .None
                     }
                 }
-                .Ok(if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) })
+                let base: str = if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) }
+                if aj.trace_redact && s.tab.last_typed_secret && base.ends_with("}") {
+                    base = "${base[0..base.len() - 1]},\"secret_input\":true}"
+                }
+                .Ok(base)
             }
         },
         2 => {
@@ -2686,6 +2765,7 @@ priv fn Lane.complete_job_ex(
     let pid: u64 = job.profile
     hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
     hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    hub.observe_duration(cfg, job.started_ms)
 
     let .Some(found) = lane.slots.remove(pid) else {
         match r {
@@ -2879,13 +2959,22 @@ priv fn compact_act_base(t: marrow.dom.Tab, before_gen: u64, before_url: str, be
 }
 
 priv fn summary_opts(mut t: marrow.dom.Tab, full: bool, interactive: bool, diff: bool, sanitize: bool, untrusted_boundaries: bool) -> str needs { marrow.net.Sys, marrow.vault.Sys } {
+    summary_opts_ex(mut t, full, interactive, diff, sanitize, untrusted_boundaries, marrow.dom.FMT_A11Y, false)
+}
+
+priv fn summary_opts_ex(mut t: marrow.dom.Tab, full: bool, interactive: bool, diff: bool, sanitize: bool, untrusted_boundaries: bool, snap_format: u8, main_only: bool) -> str needs { marrow.net.Sys, marrow.vault.Sys } {
     let blocked: bool = false
     if t.status == 403 || t.status == 429 || t.status == 503 {
         let body: str = t.vm.page.dom.text_of(0)
         blocked = challenge(t.status, [], if body.len() < 20_000 { t.vm.page.dom.html(0, false) } else { "" })
     }
     let tier: u8 = if t.awake { 2 } else { 1 }
-    if full { return t.snapshot_opts(snap_opts_for(interactive, diff, tier, blocked, sanitize, untrusted_boundaries)) }
+    if full {
+        let sopts: marrow.dom.SnapOpts = snap_opts_for(interactive, diff, tier, blocked, sanitize, untrusted_boundaries)
+        sopts.format = snap_format
+        sopts.main_only = main_only
+        return t.snapshot_opts(sopts)
+    }
     let out: str = "{\"url\":"
     marrow.dom.json_str(mut out, t.vm.page.url)
     out.push(",\"status\":${t.status},\"tier\":$tier${if blocked { ",\"challenge\":true" } else { "" }}}")
