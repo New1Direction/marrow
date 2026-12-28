@@ -4,10 +4,10 @@ Drop-in [Model Context Protocol (2025-06-18)](https://modelcontextprotocol.io/) 
 
 ## Why `--profile core`?
 
-Marrow exposes 25 canonical browser tools in `--profile full` (`23,418 B` of JSON schemas loaded into every model turn). Passing `--profile core` trims `tools/list` to the **5 essential tools** (`open`, `act`, `snapshot`, `wait`, `fetch` — `2,625 B`), saving **88.8% of tool-schema context tokens** on every turn while still letting Claude:
+Marrow exposes 27 canonical browser tools in `--profile full` (`25,382 B` of JSON schemas loaded into every model turn). Passing `--profile core` trims `tools/list` to the **5 essential tools** (`open`, `act`, `snapshot`, `wait`, `fetch` — `2,625 B`), saving **89.7% of tool-schema context tokens** on every turn while still letting Claude:
 
-1. Discover all 25 tools anytime via the read-only resource `marrow://tools/catalog`.
-2. Call any canonical tool on demand (including `profile_create`, `preview`, `checkpoint_create`, `lease_acquire`, and `auth_mint`) via `tools/call`.
+1. Discover all 27 tools anytime via the read-only resource `marrow://tools/catalog`.
+2. Call any canonical tool on demand (including `profile_create`, `preview`, `checkpoint_create`, `lease_acquire`, `profile_export`, `profile_import`, and `auth_mint`) via `tools/call`.
 
 ## Quick Setup
 

@@ -6,7 +6,7 @@ Every starter runs end-to-end against a real `marrowd` daemon with **zero paid L
 
 | Starter | Framework / Pattern | Key Marrow Primitives Demonstrated | Verify Command |
 |---|---|---|---|
-| [`claude-code-mcp/`](./claude-code-mcp/) | **Claude Code (MCP 2025-06-18)** | Drop-in `.mcp.json`, `--profile core` (**-88.8%** tool-schema bytes vs. `full`), `marrow://tools/catalog`, on-demand `tools/call`, `--sanitize`, `preview`, `--diff` | `node examples/claude-code-mcp/verify.mjs` |
+| [`claude-code-mcp/`](./claude-code-mcp/) | **Claude Code (MCP 2025-06-18)** | Drop-in `.mcp.json`, `--profile core` (**-89.7%** tool-schema bytes vs. 27-tool `full`), `marrow://tools/catalog`, on-demand `tools/call`, `--sanitize`, `preview`, `--diff` | `node examples/claude-code-mcp/verify.mjs` |
 | [`vercel-ai-sdk/`](./vercel-ai-sdk/) | **Vercel AI SDK (TypeScript / ESM)** | `@marrow/sdk` `asTools({ profile: 'core' })`, `preview()` dry-run safety guardrail blocking unapproved `DELETE` mutations, live `act` with `--diff` + `--effects` | `node examples/vercel-ai-sdk/agent.mjs` |
 | [`openai-agents/`](./openai-agents/) | **OpenAI Tool Calling / Agents (Python + JS)** | `as_openai_tools()` / `asTools().openai`, `execute_tool()` / `execute()`, atomic pool leases (`acquire_lease`), `-32018` fencing, 4-way concurrent multiplexed fan-out over 1 socket | `python3 examples/openai-agents/agent.py` &amp; `node examples/openai-agents/agent.mjs` |
 | [`langgraph/`](./langgraph/) | **LangGraph Stateful Agent (Python)** | `observe -> reason -> preview -> act -> verify_effects` graph, AES-256-GCM **durable checkpoints** (`durable=True`) surviving a real `SIGKILL` daemon crash &amp; restart | `python3 examples/langgraph/graph_agent.py` |
