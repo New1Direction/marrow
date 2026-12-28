@@ -46,13 +46,15 @@ pub struct Page {
     pub started: i64
     /// True when cookies, web storage, or committed URL mutated since the last vault flush.
     pub dirty: bool
+    /// Lazily computed CSS style cascade and box layout cache (allocated only on geometry/style queries).
+    pub layout: Option<LayoutCache>
 }
 
 pub fn Page.blank() -> Page {
     Page {
         dom: Dom.new(), url: "about:blank", referrer: "", jar: marrow.vault.Jar.new(), local: [], session: [],
         languages: ["en-US"], timezone: "UTC", viewport: (1280, 800), timers: [], calls: [], aborted: [], nav: .None, ran: Set.new(),
-        scripts: [], selectors: Map.new(), started: 0, dirty: false,
+        scripts: [], selectors: Map.new(), started: 0, dirty: false, layout: .None,
     }
 }
 
@@ -206,6 +208,7 @@ priv fn store_find(vm: marrow.js.Vm, local: bool, key: str) -> Option<u64> {
 pub fn bridge(mut vm: marrow.js.Vm) -> marrow.js.Val {
     let o: marrow.js.Val = vm.new_object()
     vm.install(o.id(), FNS_DOM)
+    vm.install(o.id(), FNS_LAYOUT)
     o
 }
 
@@ -743,6 +746,7 @@ timezone/0:
     let tz: str = vm.page.timezone.clone()
     vm.h.str(tz)
 intlSrc/0: vm.h.str(INTL_JS)
+extrasSrc/0: vm.h.str(EXTRAS_JS)
 abNew/2:
     let n: f64 = num_at(vm, args, 0)
     if n < 0.0 || n > 67108864.0 || n != n { fail vm.range_error("Invalid array buffer length") }
@@ -788,7 +792,7 @@ abConcat/2:
     make_ab(mut vm, move out, proto_at(vm, args, 1))?
 taNew/5:
     let kind: u8 = num_at(vm, args, 0).to_u8()
-    if kind > 9 { fail vm.range_error("Invalid view kind") }
+    if kind > 11 { fail vm.range_error("Invalid view kind") }
     let buf: marrow.js.Val = vm.arg(args, 1)
     if !buf.is_obj() || vm.h.objs[buf.id().to_u64()].cls != marrow.js.Cls.ArrayBuffer { fail vm.type_error("Invalid ArrayBuffer") }
     let off_f: f64 = num_at(vm, args, 2)
@@ -854,7 +858,10 @@ taCopy/3:
     let dbpe: u64 = marrow.js.typed_elem_size(dkind).to_u64()
     vm.need(slen * sbpe)?
     let src_bytes: Vec<u8> = vm.h.buffers.items[sbd].bytes.slice(soff, soff + slen * sbpe)
-    if dkind == skind {
+    let dst_big: bool = dkind == 10 || dkind == 11
+    let src_big: bool = skind == 10 || skind == 11
+    if dst_big != src_big { fail vm.type_error("Cannot mix BigInt and other types, use explicit conversions") }
+    if dkind == skind || (dst_big && src_big) {
         let base: u64 = doff + dst_at * dbpe
         for i in 0..src_bytes.len() { vm.h.buffers.items[dbd].bytes[base + i] = src_bytes[i] }
     } else {
@@ -877,13 +884,17 @@ dvGet/4:
     if !at_f.is_finite() || at_f < 0.0 || size > vlen || at_f > (vlen - size).to_f64() { fail vm.range_error("Offset is outside the bounds of the DataView") }
     let pos: u64 = vm.h.views.items[vd].offset.to_u64() + at_f.to_u64()
     let bd: u64 = vm.h.objs[vm.h.views.items[vd].buf.to_u64()].data.to_u64()
+    if kind == 10 || kind == 11 {
+        let u: u64 = marrow.js.read_u64_at(vm.h.buffers.items[bd].bytes, pos, le)
+        return if kind == 10 { vm.h.bigint_i64(u.to_i64()) } else { vm.h.bigint_u64(u) }
+    }
     marrow.js.Val.num(marrow.js.read_typed_at(vm.h.buffers.items[bd].bytes, kind, pos, le))
 dvSet/5:
     let v: marrow.js.Val = vm.arg(args, 0)
     if !v.is_obj() || vm.h.objs[v.id().to_u64()].cls != marrow.js.Cls.DataView { fail vm.type_error("Incompatible receiver") }
     let kind: u8 = num_at(vm, args, 1).to_u8()
     let at_f: f64 = num_at(vm, args, 2)
-    let x: f64 = num_at(vm, args, 3)
+    let val_arg: marrow.js.Val = vm.arg(args, 3)
     let le: bool = vm.truthy(vm.arg(args, 4))
     let vd: u64 = vm.h.objs[v.id().to_u64()].data.to_u64()
     let size: u64 = marrow.js.typed_elem_size(kind).to_u64()
@@ -891,6 +902,13 @@ dvSet/5:
     if !at_f.is_finite() || at_f < 0.0 || size > vlen || at_f > (vlen - size).to_f64() { fail vm.range_error("Offset is outside the bounds of the DataView") }
     let pos: u64 = vm.h.views.items[vd].offset.to_u64() + at_f.to_u64()
     let bd: u64 = vm.h.objs[vm.h.views.items[vd].buf.to_u64()].data.to_u64()
+    if kind == 10 || kind == 11 {
+        if !val_arg.is_bigint() { fail vm.type_error("Cannot convert value to a BigInt") }
+        let raw: u64 = vm.h.bigint_low_u64(val_arg.id())
+        marrow.js.write_u64_at(mut vm.h.buffers.items[bd].bytes, pos, raw, le)
+        return marrow.js.UNDEF
+    }
+    let x: f64 = num_at(vm, args, 3)
     marrow.js.write_typed_at(mut vm.h.buffers.items[bd].bytes, kind, pos, x, le)
     marrow.js.UNDEF
 randBuf/1:
@@ -898,7 +916,7 @@ randBuf/1:
     if !v.is_obj() || vm.h.objs[v.id().to_u64()].cls != marrow.js.Cls.Typed { return marrow.js.Val.int(-1) }
     let vd: u64 = vm.h.objs[v.id().to_u64()].data.to_u64()
     let kind: u8 = vm.h.views.items[vd].kind
-    if kind > 6 { return marrow.js.Val.int(-1) }
+    if kind > 6 && kind != 10 && kind != 11 { return marrow.js.Val.int(-1) }
     let byte_len: u64 = vm.h.views.items[vd].len.to_u64() * marrow.js.typed_elem_size(kind).to_u64()
     if byte_len > 65536 { return marrow.js.Val.int(-2) }
     if byte_len > 0 {

@@ -225,7 +225,7 @@ pub fn Vm.proxy_call(mut vm: Vm, id: u32, this_val: Val, args: Vec<Val>, new_tar
 /// The value of `this` for a primitive wrapper method.
 pub fn Vm.unwrap(mut vm: Vm, v: Val, cls: Cls, what: str) -> Val fails { Throw } {
     if v.is_obj() && vm.h.objs[v.id().to_u64()].cls == cls { return vm.h.objs[v.id().to_u64()].prim }
-    let ok: bool = match cls { .Symbol => v.is_sym(), .Boolean => v.is_bool(), .Number => v.is_num(), .String => v.is_str(), _ => false }
+    let ok: bool = match cls { .Symbol => v.is_sym(), .Boolean => v.is_bool(), .Number => v.is_num(), .BigInt => v.is_bigint(), .String => v.is_str(), _ => false }
     if !ok { fail vm.type_error("$what requires that 'this' be a primitive of its own type") }
     v
 }
@@ -336,6 +336,7 @@ __defineSetter__/2:
     UNDEF
 == Misc
 Function/1: vm.make_function(args, "function")?
+AsyncFunction/1: vm.make_function(args, "async function")?
 call/1:
     vm.need_fn(this_val)?
     let rest: Vec<Val> = []
@@ -534,6 +535,28 @@ revoke/0:
     }
     UNDEF
 restricted/0: fail vm.type_error("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+BigInt/1:
+    if !args.new_target.is_undef() { fail vm.type_error("BigInt is not a constructor") }
+    vm.call_bigint(vm.arg(args, 0))?
+asIntN/2:
+    let bits: u64 = vm.to_index(vm.arg(args, 0))?
+    let bv: Val = vm.to_bigint(vm.arg(args, 1))?
+    vm.roots.push(bv)
+    vm.bigint_as_n(bits, bv.id(), true)?
+asUintN/2:
+    let bits: u64 = vm.to_index(vm.arg(args, 0))?
+    let bv: Val = vm.to_bigint(vm.arg(args, 1))?
+    vm.roots.push(bv)
+    vm.bigint_as_n(bits, bv.id(), false)?
+bigintToString/0:
+    let bv: Val = vm.unwrap(this_val, .BigInt, "BigInt.prototype.toString")?
+    let r: f64 = if vm.arg(args, 0).is_undef() { 10.0 } else { vm.to_int(vm.arg(args, 0))? }
+    if r < 2.0 || r > 36.0 { fail vm.range_error("toString() radix argument must be between 2 and 36") }
+    vm.h.str(vm.h.bigint_to_str(bv.id(), r.to_u32()))
+bigintValueOf/0: vm.unwrap(this_val, .BigInt, "BigInt.prototype.valueOf")?
+bigintToLocaleString/0:
+    let bv: Val = vm.unwrap(this_val, .BigInt, "BigInt.prototype.toLocaleString")?
+    vm.h.str(vm.h.bigint_to_str(bv.id(), 10))
 == Promise
 Promise/1:
     vm.need_new(args, "Promise")?
