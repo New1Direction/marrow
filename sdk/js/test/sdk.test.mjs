@@ -17,7 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const DAEMON_BIN = process.env.MARROW_DAEMON_BIN || path.join(REPO_ROOT, 'build', 'marrowd');
 const CLI_BIN = process.env.MARROW_BIN || path.join(REPO_ROOT, 'build', 'marrow');
-const REQUIRE_PHASE6 = process.env.MARROW_SDK_REQUIRE_PHASE6 === '1';
+const REQUIRE_PHASE6 = process.env.MARROW_SDK_REQUIRE_PHASE6 !== '0';
 
 let passed = 0;
 let failed = 0;
@@ -582,77 +582,129 @@ async function run() {
       [true, 42, true],
     );
 
-    // 2.12 Conditional Phase-6 Cross-Feature Checks (become unconditional after marshal merges onboarding + swarmops)
-    // doctor()
-    try {
-      const doc = await marrow.doctor();
-      check('doctor() returns structured read-only diagnostics', [typeof doc.ok === 'boolean', typeof doc.version === 'string'], [true, true]);
-    } catch (err) {
-      if (REQUIRE_PHASE6 || !(err instanceof MarrowError && err.code === 2)) {
-        check('doctor() supported', String(err.message), 'ok');
-      } else {
-        skip('doctor()', 'marrow doctor lands in feat/onboarding');
-      }
-    }
+    // 2.12 Unconditional Phase-6 Cross-Feature Checks (doctor, leases/fencing, 1-to-N fan-out, durable checkpoint + durable idempotency across restart)
+    const doc = await marrow.doctor();
+    check('doctor() returns structured read-only diagnostics with live daemon', [
+      typeof doc.ok === 'boolean',
+      doc.version,
+      doc.socket?.daemon_reachable,
+    ], [true, '0.1.0', true]);
 
     // acquireLease / fencing -32018 / renew / listLeases / release
+    const leased = await marrow.acquireLease({ pool: 'sdk-pool', profile: 'p6', owner: 'js-agent-1', ttlMs: 15000 });
+    check('acquireLease() returns MarrowLeaseSession', [leased.profile, Boolean(leased.leaseToken)], ['p6', true]);
+    let fenceErr = null;
     try {
-      const leased = await marrow.acquireLease({ pool: 'sdk-pool', profile: 'p6', owner: 'js-agent-1', ttlMs: 15000 });
-      check('acquireLease() returns MarrowLeaseSession', [leased.profile, Boolean(leased.leaseToken)], ['p6', true]);
-      let fenceErr = null;
-      try {
-        await marrow.session('p6').open(`${site}/page?i=fenced`, { snapshot: false });
-      } catch (err) {
-        fenceErr = err;
-      }
-      check(
-        'fencing rejects unleased access with MarrowError(-32018)',
-        [fenceErr instanceof MarrowError, fenceErr?.code, fenceErr?.isProfileLeased],
-        [true, ERROR_CODES.PROFILE_LEASED, true],
-      );
-      await leased.open(`${site}/page?i=leased-ok`, { snapshot: false });
-      const renewed = await leased.renew({ ttlMs: 20000 });
-      const listed = await marrow.listLeases({ pool: 'sdk-pool' });
-      check(
-        'lease renew & listLeases hide lease_token',
-        [Boolean(renewed.ok), JSON.stringify(listed).includes(leased.leaseToken)],
-        [true, false],
-      );
-      await leased.release();
-      check('lease release marks session released', leased.released, true);
+      await marrow.session('p6').open(`${site}/page?i=fenced`, { snapshot: false });
     } catch (err) {
-      if (REQUIRE_PHASE6 || !(err instanceof MarrowError && err.code === ERROR_CODES.METHOD_NOT_FOUND)) {
-        check('acquireLease() supported', String(err.message), 'ok');
-      } else {
-        skip('acquireLease / fencing / release', 'lease.* RPCs land in feat/swarmops');
-      }
+      fenceErr = err;
     }
+    check(
+      'fencing rejects unleased access with MarrowError(-32018)',
+      [fenceErr instanceof MarrowError, fenceErr?.code, fenceErr?.isProfileLeased],
+      [true, ERROR_CODES.PROFILE_LEASED, true],
+    );
+    await leased.open(`${site}/page?i=leased-ok`, { snapshot: false });
+    const renewed = await leased.renew({ ttlMs: 20000 });
+    const listed = await marrow.listLeases({ pool: 'sdk-pool' });
+    check(
+      'lease renew & listLeases hide lease_token',
+      [Boolean(renewed.ok), JSON.stringify(listed).includes(leased.leaseToken)],
+      [true, false],
+    );
+    await leased.release();
+    check('lease release marks session released', leased.released, true);
 
     // 1-to-N fork({ count: 6, policy: 'readonly' }) + discardAllBranches
     const cpFan = await s1.checkpoint({ label: 'fanout-base' });
     const fanRes = await cpFan.fork({ count: 6, policy: 'readonly' });
-    if (Array.isArray(fanRes.branches) && fanRes.branches.length === 6) {
-      check('fork({ count: 6, policy: readonly }) fans out 6 branches', fanRes.branches.length, 6);
-      const discAll = await marrow.discardAllBranches('p1');
-      check('discardAllBranches() clears all branches', Boolean(discAll.ok || discAll.discarded !== undefined), true);
-    } else if (REQUIRE_PHASE6) {
-      check('fork({ count: 6 }) returns 6 branches', fanRes, 'branches[6]');
-    } else {
-      if (fanRes.profile) await marrow.discardBranch(fanRes.profile);
-      skip('fork({ count: 6 }) + discardAllBranches', '1-to-N fan-out lands in feat/swarmops');
-    }
+    check('fork({ count: 6, policy: readonly }) fans out 6 branches', [
+      Array.isArray(fanRes.branches),
+      fanRes.branches?.length,
+      fanRes.sessions?.length,
+    ], [true, 6, 6]);
+    const discAll = await marrow.discardAllBranches('p1');
+    check('discardAllBranches() clears all 6 branches', [Boolean(discAll.ok), discAll.discarded], [true, 6]);
     await cpFan.delete();
 
-    // Durable checkpoint
-    const cpDur = await s1.checkpoint({ label: 'durable-check', durable: true });
-    if (cpDur.durable) {
-      check('checkpoint({ durable: true }) persisted durably', cpDur.durable, true);
-    } else if (REQUIRE_PHASE6) {
-      check('checkpoint({ durable: true }) durable flag', cpDur.durable, true);
-    } else {
-      skip('checkpoint({ durable: true })', 'durable checkpoints land in feat/swarmops');
+    // Durable checkpoint + durable idempotency across managed daemon restart on same encrypted vault
+    const durVault = path.join(workDir, 'durable-sdk.db');
+    const durKey = 'js-sdk-durable-restart-key-12345';
+    const dur1 = createMarrow({
+      spawn: true,
+      vault: durVault,
+      masterKey: durKey,
+      marrowdBin: DAEMON_BIN,
+      marrowBin: CLI_BIN,
+      threads: 2,
+      maxWorkers: 8,
+      settleMs: 150,
+    });
+    let durCpId = '';
+    const postsBeforeDur = serverPosts;
+    try {
+      await dur1.createProfiles(1);
+      const ds1 = dur1.session('p1');
+      await ds1.open(`${site}/app`, { snapshot: false });
+      await ds1.type('label="Email"', 'durable-js@example.com', { snapshot: false });
+      const dcp = await ds1.checkpoint({ label: 'js-durable-cp', durable: true });
+      durCpId = dcp.checkpointId;
+      check('checkpoint({ durable: true }) persists durable checkpoint', [dcp.durable, durCpId.startsWith('dcp_')], [true, true]);
+      const post1 = await ds1.fetch('POST', `${site}/api/mutate`, {
+        json: { durable: 'js' },
+        idempotencyKey: 'js-dur-idem-1',
+      });
+      check('initial durable idempotent POST executes once', [post1.status, serverPosts - postsBeforeDur], [200, 1]);
+    } finally {
+      await dur1.close();
     }
-    await cpDur.delete();
+
+    const dur2 = createMarrow({
+      spawn: true,
+      vault: durVault,
+      masterKey: durKey,
+      marrowdBin: DAEMON_BIN,
+      marrowBin: CLI_BIN,
+      threads: 2,
+      maxWorkers: 8,
+      settleMs: 150,
+    });
+    try {
+      const ds2 = dur2.session('p1');
+      const cpsAfter = await ds2.checkpoints();
+      const foundDur = (cpsAfter.checkpoints || []).find(c => c.checkpoint_id === durCpId);
+      const restDur = await dur2.call('checkpoint.restore', { profile: 'p1', checkpoint_id: durCpId });
+      const restoredEmail = (await ds2.eval("document.getElementById('emailIn').value")).value;
+      check('durable checkpoint survives daemon restart & restores form state', [
+        Boolean(foundDur && foundDur.durable === true),
+        restDur.restored,
+        restDur.durable,
+        restoredEmail,
+      ], [true, true, true, 'durable-js@example.com']);
+
+      const postRetry = await ds2.fetch('POST', `${site}/api/mutate`, {
+        json: { durable: 'js' },
+        idempotencyKey: 'js-dur-idem-1',
+      });
+      let durConflict = null;
+      try {
+        await ds2.fetch('POST', `${site}/api/mutate`, {
+          json: { durable: 'DIFFERENT' },
+          idempotencyKey: 'js-dur-idem-1',
+        });
+      } catch (err) {
+        durConflict = err;
+      }
+      check('durable idempotency survives daemon restart (deduplicated:true, 0 dup POSTs, -32009 on mismatch)', [
+        postRetry.deduplicated,
+        serverPosts - postsBeforeDur,
+        durConflict instanceof MarrowError,
+        durConflict?.code,
+      ], [true, 1, true, ERROR_CODES.IDEMPOTENCY_CONFLICT]);
+      await dur2.deleteCheckpoint(durCpId);
+    } finally {
+      await dur2.close();
+    }
 
     check('all tests ran over 1 single persistent Unix socket', marrow.socketConnectCount, 1);
   } finally {

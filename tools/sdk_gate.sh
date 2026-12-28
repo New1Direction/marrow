@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 export PYTHONDONTWRITEBYTECODE=1
+export MARROW_SDK_REQUIRE_PHASE6=1
 
 if [ ! -x "$ROOT/build/marrowd" ] || [ ! -x "$ROOT/build/marrow" ]; then
   echo "=== Building marrow & marrowd ==="

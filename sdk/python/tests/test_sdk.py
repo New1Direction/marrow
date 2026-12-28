@@ -27,7 +27,7 @@ from marrow_browser import AsyncMarrow, ErrorCode, Marrow, MarrowError, TOOL_PRO
 
 DAEMON_BIN = os.environ.get("MARROW_DAEMON_BIN") or str(REPO_ROOT / "build" / "marrowd")
 CLI_BIN = os.environ.get("MARROW_BIN") or str(REPO_ROOT / "build" / "marrow")
-REQUIRE_PHASE6 = os.environ.get("MARROW_SDK_REQUIRE_PHASE6") == "1"
+REQUIRE_PHASE6 = os.environ.get("MARROW_SDK_REQUIRE_PHASE6") != "0"
 
 passed = 0
 failed = 0
@@ -485,6 +485,35 @@ def test_sync_client(sock: str, site: str, state: _State) -> None:
         ex2 = m.execute_tool("act", json.dumps({"action": "eval", "ref": "3 * 14"}), default_profile="p1")
         check("sync execute_tool() live RPCs", (isinstance(ex1.get("markdown"), str), ex2.get("value")), (True, 42))
 
+        # Sync Phase-6 cross-feature checks (doctor, lease fencing, 1-to-6 fan-out + discard_all)
+        sdoc = m.doctor()
+        check(
+            "sync doctor() returns structured diagnostics with live daemon",
+            (isinstance(sdoc.get("ok"), bool), sdoc.get("version"), sdoc.get("socket", {}).get("daemon_reachable")),
+            (True, "0.1.0", True),
+        )
+        with m.acquire_lease(pool="py-sync-pool", profile="p9", owner="py-sync-1", ttl_ms=15000) as sleased:
+            sfence: MarrowError | None = None
+            try:
+                m.session("p9").open(f"{site}/page?i=fenced", snapshot=False)
+            except MarrowError as err:
+                sfence = err
+            check(
+                "sync lease fencing rejects unleased access (-32018)",
+                (sfence is not None, sfence.is_profile_leased if sfence else False),
+                (True, True),
+            )
+            sleased.open(f"{site}/page?i=sync-leased", snapshot=False)
+            sleased.renew(ttl_ms=20000)
+        check("sync lease context manager released", sleased.released, True)
+
+        scp_fan = s1.checkpoint(label="py-sync-fan")
+        sfan = scp_fan.fork(count=6, policy="readonly")
+        check("sync fork(count=6, policy='readonly') fans out 6 branches", len(sfan.get("branches", [])), 6)
+        sdisc = m.discard_all_branches("p1")
+        check("sync discard_all_branches clears all 6 branches", (bool(sdisc.get("ok")), sdisc.get("discarded")), (True, 6))
+        scp_fan.delete()
+
         check("sync total socket connects == 1", m.socket_connect_count, 1)
 
 
@@ -572,57 +601,104 @@ async def test_async_client(sock: str, site: str, state: _State) -> None:
         ex = await m.execute_tool("snapshot", {"format": "markdown"}, default_profile="p1")
         check("async as_openai_tools + as_anthropic_tools + execute_tool", (len(oa), len(an), isinstance(ex.get("markdown"), str)), (5, 5, True))
 
-        # Conditional Phase-6 Cross-Feature Checks
-        try:
-            doc = await m.doctor()
-            check("async doctor() returns structured diagnostics", (isinstance(doc.get("ok"), bool), isinstance(doc.get("version"), str)), (True, True))
-        except MarrowError as err:
-            if REQUIRE_PHASE6 or err.code != 2:
-                check("async doctor() supported", err.message, "ok")
-            else:
-                skip("doctor()", "marrow doctor lands in feat/onboarding")
+        # Unconditional Phase-6 Cross-Feature Checks (doctor, leases/fencing, 1-to-N fan-out, durable checkpoint + durable idempotency across restart)
+        doc = await m.doctor()
+        check(
+            "async doctor() returns structured diagnostics with live daemon",
+            (isinstance(doc.get("ok"), bool), doc.get("version"), doc.get("socket", {}).get("daemon_reachable")),
+            (True, "0.1.0", True),
+        )
 
-        try:
-            async with await m.acquire_lease(pool="py-pool", profile="p8", owner="py-agent-1", ttl_ms=15000) as leased:
-                fence_err: MarrowError | None = None
-                try:
-                    await m.session("p8").open(f"{site}/page?i=fenced", snapshot=False)
-                except MarrowError as err:
-                    fence_err = err
-                check("async lease fencing rejects unleased access (-32018)", (fence_err is not None, fence_err.is_profile_leased if fence_err else False), (True, True))
-                await leased.open(f"{site}/page?i=ok", snapshot=False)
-                await leased.renew(ttl_ms=20000)
-                leases = await m.list_leases(pool="py-pool")
-                check("async list_leases hides lease_token", (leased.lease_token or "") not in json.dumps(leases), True)
-            check("async lease context manager released", leased.released, True)
-        except MarrowError as err:
-            if REQUIRE_PHASE6 or err.code != ErrorCode.METHOD_NOT_FOUND:
-                check("async acquire_lease() supported", err.message, "ok")
-            else:
-                skip("acquire_lease / fencing / release", "lease.* RPCs land in feat/swarmops")
+        async with await m.acquire_lease(pool="py-pool", profile="p8", owner="py-agent-1", ttl_ms=15000) as leased:
+            fence_err: MarrowError | None = None
+            try:
+                await m.session("p8").open(f"{site}/page?i=fenced", snapshot=False)
+            except MarrowError as err:
+                fence_err = err
+            check(
+                "async lease fencing rejects unleased access (-32018)",
+                (fence_err is not None, fence_err.is_profile_leased if fence_err else False),
+                (True, True),
+            )
+            await leased.open(f"{site}/page?i=ok", snapshot=False)
+            await leased.renew(ttl_ms=20000)
+            leases = await m.list_leases(pool="py-pool")
+            check("async list_leases hides lease_token", (leased.lease_token or "") not in json.dumps(leases), True)
+        check("async lease context manager released", leased.released, True)
 
         cp_fan = await s1.checkpoint(label="py-fan-base")
         fan_res = await cp_fan.fork(count=6, policy="readonly")
-        if isinstance(fan_res.get("branches"), list) and len(fan_res["branches"]) == 6:
-            check("async fork(count=6, policy='readonly')", len(fan_res["branches"]), 6)
-            disc_all = await m.discard_all_branches("p1")
-            check("async discard_all_branches", bool(disc_all.get("ok") or "discarded" in disc_all), True)
-        elif REQUIRE_PHASE6:
-            check("async fork(count=6) branches", fan_res, "6 branches")
-        else:
-            if fan_res.get("profile"):
-                await m.discard_branch(fan_res["profile"])
-            skip("fork(count=6) + discard_all_branches", "1-to-N fan-out lands in feat/swarmops")
+        check("async fork(count=6, policy='readonly') fans out 6 branches", len(fan_res.get("branches", [])), 6)
+        disc_all = await m.discard_all_branches("p1")
+        check("async discard_all_branches clears all 6 branches", (bool(disc_all.get("ok")), disc_all.get("discarded")), (True, 6))
         await cp_fan.delete()
 
-        cp_dur = await s1.checkpoint(label="py-durable", durable=True)
-        if cp_dur.durable:
-            check("async checkpoint(durable=True)", cp_dur.durable, True)
-        elif REQUIRE_PHASE6:
-            check("async checkpoint(durable=True)", cp_dur.durable, True)
-        else:
-            skip("checkpoint(durable=True)", "durable checkpoints land in feat/swarmops")
-        await cp_dur.delete()
+        # Durable checkpoint + durable idempotency across daemon restart on same encrypted vault
+        dur_dir = tempfile.mkdtemp(prefix="marrow-py-dur-")
+        os.chmod(dur_dir, 0o700)
+        dur_vault = os.path.join(dur_dir, "dur.db")
+        dur_key = "py-sdk-durable-restart-key-12345"
+        posts_before_dur = state.posts
+        try:
+            async with AsyncMarrow(
+                spawn=True,
+                vault=dur_vault,
+                master_key=dur_key,
+                marrowd_bin=DAEMON_BIN,
+                marrow_bin=CLI_BIN,
+                threads=2,
+                max_workers=8,
+                settle_ms=150,
+            ) as dm1:
+                await dm1.create_profiles(1)
+                ds1 = dm1.session("p1")
+                await ds1.open(f"{site}/app", snapshot=False)
+                await ds1.type('label="Email"', "durable-py@example.com", snapshot=False)
+                cp_dur = await ds1.checkpoint(label="py-durable", durable=True)
+                dur_cp_id = cp_dur.checkpoint_id
+                check("async checkpoint(durable=True) persists durable checkpoint", (cp_dur.durable, dur_cp_id.startswith("dcp_")), (True, True))
+                p1_res = await ds1.fetch("POST", f"{site}/api/mutate", json={"durable": "py"}, idempotency_key="py-dur-idem-1")
+                check("async initial durable idempotent POST executes once", (p1_res.get("status"), state.posts - posts_before_dur), (200, 1))
+
+            async with AsyncMarrow(
+                spawn=True,
+                vault=dur_vault,
+                master_key=dur_key,
+                marrowd_bin=DAEMON_BIN,
+                marrow_bin=CLI_BIN,
+                threads=2,
+                max_workers=8,
+                settle_ms=150,
+            ) as dm2:
+                ds2 = dm2.session("p1")
+                cps = await ds2.checkpoints()
+                found_dur = next((c for c in cps.get("checkpoints", []) if c.get("checkpoint_id") == dur_cp_id), None)
+                rest_dur = await dm2.call("checkpoint.restore", {"profile": "p1", "checkpoint_id": dur_cp_id})
+                email_val = (await ds2.eval("document.getElementById('emailIn').value")).get("value")
+                check(
+                    "async durable checkpoint survives daemon restart & restores form state",
+                    (bool(found_dur and found_dur.get("durable") is True), rest_dur.get("restored"), rest_dur.get("durable"), email_val),
+                    (True, True, True, "durable-py@example.com"),
+                )
+                retry_res = await ds2.fetch("POST", f"{site}/api/mutate", json={"durable": "py"}, idempotency_key="py-dur-idem-1")
+                dur_conflict: MarrowError | None = None
+                try:
+                    await ds2.fetch("POST", f"{site}/api/mutate", json={"durable": "DIFFERENT"}, idempotency_key="py-dur-idem-1")
+                except MarrowError as err:
+                    dur_conflict = err
+                check(
+                    "async durable idempotency survives restart (deduplicated:True, 0 dup POSTs, -32009 mismatch)",
+                    (
+                        retry_res.get("deduplicated"),
+                        state.posts - posts_before_dur,
+                        dur_conflict is not None,
+                        dur_conflict.code if dur_conflict else 0,
+                    ),
+                    (True, 1, True, ErrorCode.IDEMPOTENCY_CONFLICT),
+                )
+                await dm2.delete_checkpoint(dur_cp_id)
+        finally:
+            shutil.rmtree(dur_dir, ignore_errors=True)
 
         check("async total socket connects == 1", m.socket_connect_count, 1)
 
