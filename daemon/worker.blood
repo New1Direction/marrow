@@ -583,7 +583,7 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
 
 /// What phase an in-flight async job on a tab is in.
 /// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run, 4 = wait, 5 = cdp_nav, 6 = cdp_eval, 7 = cdp_input,
-/// 8 = dry-run act preview, 9 = dry-run eval preview.
+/// 8 = dry-run act preview, 9 = dry-run eval preview, 10 = cooperative Tier-3 auth.mint handoff.
 priv struct ActiveJob {
     job: Job
     kind: u8
@@ -639,6 +639,8 @@ priv struct Lane {
     pending_spec_jobs: Map<u64, std.VecDeque<Job>>
     /// Optional per-profile Tier-3 CDP sessions; remains empty (0 overhead) for Tier 1 & 2.
     heavy: Map<u64, HeavySession>
+    /// Optional in-flight cooperative `auth.mint` sessions; empty (0 overhead) when idle.
+    auth_mints: Map<u64, AuthMintState>
     /// Ephemeral isolated dry-run preview clones (immediately destroyed on completion/cancel; 0 idle overhead).
     dry_tabs: Map<u64, marrow.dom.Tab>
     active: Vec<ActiveJob>
@@ -681,7 +683,7 @@ priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js
 
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0, local_epoch: 0 }
+    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, evict_deficit: 0, local_epoch: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
         lane.sync_epoch(hub, cfg)
@@ -752,7 +754,12 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                 if cancel_matches(cancels, lane.active[ci].job.conn, lane.active[ci].job.id) {
                     let aj: ActiveJob = lane.active.remove(ci) catch { _ => break }
                     let pid: u64 = aj.job.profile
-                    if aj.kind == 8 || aj.kind == 9 {
+                    if aj.kind == 10 {
+                        if lane.auth_mints.remove(pid) is .Some(am0) {
+                            let am: AuthMintState = am0
+                            am.close()
+                        }
+                    } else if aj.kind == 8 || aj.kind == 9 {
                         if lane.dry_tabs.remove(pid) is .Some(dt) {
                             let clone: marrow.dom.Tab = dt
                             clone.cancel_run(mut aj.run)
@@ -830,6 +837,17 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         let poll_now: i64 = marrow.net.Sys.now_ms()
         for k in 0..lane.active.len() {
             let pid: u64 = lane.active[k].job.profile
+            if lane.active[k].kind == 10 {
+                if lane.auth_mints.get_view(pid) is .Some(am) {
+                    let wfd: i32 = am.ws_fd()
+                    if wfd >= 0 {
+                        fds.push(wfd)
+                        events.push(1)
+                    }
+                    wait = std.num.min(wait, std.num.max(am.next_poll_ms - poll_now, 0))
+                }
+                continue
+            }
             let is_dry: bool = lane.active[k].kind == 8 || lane.active[k].kind == 9
             let from: u64 = fds.len()
             let who: Vec<u64> = []
@@ -884,6 +902,13 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         }
     }
     // Clean shutdown: flush any remaining dirty mounted tabs and close all tabs & Tier-3 processes.
+    let amkeys: Vec<u64> = lane.auth_mints.keys_view().to_vec()
+    for amk in amkeys {
+        if lane.auth_mints.remove(amk) is .Some(am0) {
+            let am: AuthMintState = am0
+            am.close()
+        }
+    }
     let dkeys: Vec<u64> = lane.dry_tabs.keys_view().to_vec()
     for dk in dkeys {
         if lane.dry_tabs.remove(dk) is .Some(dt) {
@@ -1572,6 +1597,54 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let res: Result<str, Failure> = spec_fetch_sync(hub, pid, mut s.tab, job.params)
         lane.slots.insert(pid, s)
         return lane.complete_job_ex(job, res, .Some(eff_base), true, false, false, hub, cfg)
+    }
+
+    // Human-interactive "Mint Once, Vault Forever" Tier-3 auth handoff (strictly cooperative!).
+    if job.method == "auth.mint" {
+        let opts_res: Result<AuthMintOpts, Failure> = try parse_auth_mint_opts(p, cfg)
+        let opts: AuthMintOpts = match opts_res {
+            .Ok(o) => o,
+            .Err(e) => {
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(e), hub, cfg)
+            },
+        }
+        if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+            let pol: str = s.tab.net_policy.as_str()
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(speculative_blocked_failure(pol, "AUTH_MINT", opts.url)), hub, cfg)
+        }
+        let has_proxy: bool = s.tab.who.proxy.is_some()
+        if check_tier3_policy(hub, pid, opts.url, p, true, has_proxy) is .Some(pf) {
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(pf), hub, cfg)
+        }
+        for orig in opts.explicit_origins {
+            if check_tier3_policy(hub, pid, orig, p, false, has_proxy) is .Some(pf) {
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(pf), hub, cfg)
+            }
+        }
+        lane.close_heavy(pid)
+        let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+        let want_eff: bool = job.want_effects
+        let pname: str = "p$pid"
+        let start_res: Result<AuthMintState, Failure> = try AuthMintState.start(opts, pname, s.tab)
+        lane.slots.insert(pid, s)
+        match start_res {
+            .Err(e) => lane.complete_job(job, .Err(e), hub, cfg),
+            .Ok(am) => {
+                lane.auth_mints.insert(pid, am)
+                let aj: ActiveJob = ActiveJob {
+                    job, kind: 10, run: marrow.dom.AsyncRun.done(), wait_run: marrow.dom.WaitRun.empty(), tier: "3",
+                    want_snap: false, want_interactive: false, want_diff: false,
+                    eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
+                    eff_base, want_effects: want_eff,
+                }
+                if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+            },
+        }
+        return
     }
 
     // Screenshot requires a profile on Tier 3 (or auto-escalates when enabled and Tier 3 is configured).
@@ -2461,6 +2534,50 @@ priv fn format_dry_run_preview(
 priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let aj: ActiveJob = aj0
     let pid: u64 = aj.job.profile
+    // Cooperative Tier-3 human-interactive auth handoff (`kind == 10`).
+    if aj.kind == 10 {
+        let .Some(am0) = lane.auth_mints.remove(pid) else {
+            lane.complete_job(aj.job, .Err(Failure { code: -32603, message: "auth mint session vanished" }), hub, cfg)
+            return .None
+        }
+        let am: AuthMintState = am0
+        if marrow.net.Sys.lane_cancelled() != 0 {
+            am.close()
+            lane.complete_job(aj.job, .Err(cancelled_failure()), hub, cfg)
+            return .None
+        }
+        let has_proxy: bool = if lane.slots.get_view(pid) is .Some(sl) { sl.tab.who.proxy.is_some() } else { false }
+        let step_res: Result<AuthMintStep, Failure> = try am.step(hub, pid, has_proxy)
+        match step_res {
+            .Ok(.Pending) => {
+                lane.auth_mints.insert(pid, am)
+                return .Some(aj)
+            },
+            .Err(e) => {
+                am.close()
+                lane.complete_job(aj.job, .Err(e), hub, cfg)
+                return .None
+            },
+            .Ok(.Done(extracted)) => {
+                let elapsed: i64 = std.num.max(marrow.net.Sys.now_ms() - am.began_ms, 0)
+                let mode: str = am.opts.mode.clone()
+                let pname: str = am.profile_name.clone()
+                am.close()
+                lane.close_heavy(pid)
+                let .Some(found) = lane.slots.remove(pid) else {
+                    lane.complete_job(aj.job, .Err(Failure { code: -32603, message: "profile slot vanished during auth mint" }), hub, cfg)
+                    return .None
+                }
+                let s: LaneSlot = found
+                apply_auth_mint_state(mut s.tab, extracted)
+                hub.demotions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                let res_json: str = format_auth_mint_result(pname, mode, extracted, elapsed)
+                lane.slots.insert(pid, s)
+                lane.complete_job_ex(aj.job, .Ok(res_json), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
+                return .None
+            },
+        }
+    }
     // Ephemeral speculative dry-run preview execution (`kind == 8` act, `kind == 9` eval).
     if aj.kind == 8 || aj.kind == 9 {
         let .Some(dt) = lane.dry_tabs.remove(pid) else {

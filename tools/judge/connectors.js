@@ -254,11 +254,13 @@ const stopDaemon = async () => {
   const tlRes = await mcp.waitMsg(m => m.id === 2);
   const snapTool = tlRes.result.tools.find(t => t.name === 'snapshot');
   const actTool = tlRes.result.tools.find(t => t.name === 'act');
-  check('mcp tools/list 20 tools with annotations', [
+  const authMintTool = tlRes.result.tools.find(t => t.name === 'auth_mint');
+  check('mcp tools/list 21 tools with annotations', [
     tlRes.result.tools.length,
     Boolean(snapTool && snapTool.annotations.readOnlyHint === true && snapTool.annotations.idempotentHint === true),
     Boolean(actTool && actTool.annotations.readOnlyHint === false && actTool.annotations.openWorldHint === true),
-  ], [20, true, true]);
+    Boolean(authMintTool && authMintTool.annotations.readOnlyHint === false && authMintTool.annotations.idempotentHint === false && authMintTool.annotations.openWorldHint === true),
+  ], [21, true, true, true]);
 
   mcp.send({ jsonrpc: '2.0', id: 3, method: 'resources/list' });
   mcp.send({ jsonrpc: '2.0', id: 4, method: 'resources/templates/list' });
@@ -368,10 +370,10 @@ const stopDaemon = async () => {
     rcManifest && rcManifest.discovery.cdp_file,
     rcManifest && rcManifest.discovery.cdp_available,
     rcManifestRes.out.includes(cdpToken),
-  ], [0, 'marrow.recodeing.connector/v1', 20, sock, sock + '.cdp', true, false]);
+  ], [0, 'marrow.recodeing.connector/v1', 21, sock, sock + '.cdp', true, false]);
 
   // Verify exact safety annotations parity between binary --manifest and connectors/recodeing/manifest.json!
-  const safetyMatch = rcManifest.tools.every((t, idx) => {
+  const safetyMatch = rcManifest.tools.length === staticManifest.tools.length && rcManifest.tools.every((t, idx) => {
     const refT = staticManifest.tools[idx];
     return refT
       && t.name === refT.name
@@ -380,9 +382,14 @@ const stopDaemon = async () => {
       && t.safety.idempotent === refT.safety.idempotent
       && t.safety.network_access === refT.safety.network_access
       && t.safety.tier === refT.safety.tier
-      && t.safety.profile_isolated === refT.safety.profile_isolated;
+      && t.safety.profile_isolated === refT.safety.profile_isolated
+      && t.safety.effect === refT.safety.effect;
   });
-  check('recodeing manifest safety annotations match canonical spec', safetyMatch, true);
+  const rcAuthMint = rcManifest.tools.find(t => t.name === 'auth_mint');
+  check('recodeing manifest safety annotations match canonical spec', [
+    safetyMatch,
+    Boolean(rcAuthMint && rcAuthMint.safety.tier === 'tier3' && rcAuthMint.safety.effect === 'auth_session_import' && rcAuthMint.safety.network_access === true && rcAuthMint.safety.read_only === false && rcAuthMint.safety.idempotent === false && rcAuthMint.safety.profile_isolated === true),
+  ], [true, true]);
 
   // Recodeing live stdio bridge (both MCP JSON-RPC 2.0 + Recodeing NDJSON envelopes!)
   const rc = new StdioClient(path.join(root, 'build/marrow'), ['connect', 'recodeing'], {

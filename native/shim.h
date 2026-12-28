@@ -142,12 +142,21 @@ uint64_t mw_heavy_spawn(const uint8_t *bin, size_t bin_len,
                         uint32_t viewport_w, uint32_t viewport_h,
                         int32_t timeout_ms,
                         uint8_t *err_out, size_t err_cap);
+uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
+                           const uint8_t *proxy_server, size_t proxy_len,
+                           const uint8_t *lang, size_t lang_len,
+                           const uint8_t *user_data_dir, size_t udd_len,
+                           int32_t headed,
+                           uint32_t viewport_w, uint32_t viewport_h,
+                           int32_t timeout_ms,
+                           uint8_t *err_out, size_t err_cap);
 uint64_t mw_heavy_connect(const uint8_t *ws_url, size_t ws_url_len,
                           int32_t timeout_ms,
                           uint8_t *err_out, size_t err_cap);
 size_t   mw_heavy_ws_url(uint64_t h, uint8_t *out, size_t cap);
 size_t   mw_heavy_temp_dir(uint64_t h, uint8_t *out, size_t cap);
 int64_t  mw_heavy_pid(uint64_t h);
+int32_t  mw_heavy_ws_fd(uint64_t h);
 int32_t  mw_heavy_send(uint64_t h, const uint8_t *data, size_t data_len, int32_t timeout_ms);
 int64_t  mw_heavy_recv(uint64_t h, int32_t timeout_ms);
 size_t   mw_heavy_msg_copy(uint64_t h, uint8_t *out, size_t cap);

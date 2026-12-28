@@ -1,0 +1,972 @@
+/// Phase 5 Track B: Honest Human-Interactive "Mint Once, Vault Forever" Auth Handoff (`auth.mint`).
+///
+/// Strictly human-in-the-loop (ZERO stealth flags, ZERO fingerprint spoofing, ZERO anti-bot
+/// evasion, ZERO automated CAPTCHA solving):
+/// - Attach mode (`--cdp ws://... | http://127.0.0.1:PORT`): opens ONE tab in the user's running
+///   browser, waits cooperatively for login completion, extracts strictly origin-scoped session
+///   state, closes ONLY the tab Marrow created, and disconnects without touching the user's browser.
+/// - Managed mode (`--bin PATH [--user-data-dir DIR] [--headed]`): spawns the user-supplied binary,
+///   waits cooperatively for login completion, extracts strictly origin-scoped session state, and
+///   cleanly terminates/reaps the subprocess (never deleting a user-supplied `--user-data-dir`).
+/// - Extracts ALL 4 authenticated stores for allowed origins (cookies incl. HttpOnly/Secure/SameSite,
+///   localStorage, sessionStorage, and full IndexedDB databases/stores/indexes/records serialized
+///   into Marrow's exact v2 `idb_storage` vault format), persists them atomically into the
+///   AES-256-GCM encrypted mode-0600 vault, and immediately demotes to lightweight Tier 2.
+namespace marrow.daemon
+
+pub const AUTH_MINT_DEFAULT_TIMEOUT_MS: i64 = 120_000
+pub const AUTH_MINT_MAX_TIMEOUT_MS: i64 = 600_000
+pub const AUTH_MINT_POLL_INTERVAL_MS: i64 = 100
+
+pub struct AuthMintOpts {
+    pub url: str
+    pub mode: str
+    pub cdp_endpoint: str
+    pub bin_path: str
+    pub user_data_dir: str
+    pub headed: bool
+    pub explicit_origins: Vec<str>
+    pub wait_url: str
+    pub wait_selector: str
+    pub wait_cookie: str
+    pub timeout_ms: i64
+}
+
+pub struct AuthMintState {
+    pub opts: AuthMintOpts
+    pub sess: HeavySession
+    pub began_ms: i64
+    pub deadline_ms: i64
+    pub next_poll_ms: i64
+    pub load_fired: bool
+    pub initial_origin: str
+    pub profile_name: str
+    pub last_pending: Vec<str>
+}
+
+pub struct AuthMintExtracted {
+    pub final_url: str
+    pub final_status: u32
+    pub origins: Vec<str>
+    pub storage_origins: Vec<str>
+    pub idb_origins: Vec<str>
+    pub cookies: Vec<marrow.vault.Cookie>
+    pub local_items: Vec<marrow.vault.StorageItem>
+    pub session_items: Vec<marrow.vault.StorageItem>
+    pub idb_items: Vec<marrow.vault.StorageItem>
+    pub idb_records: u64
+}
+
+pub enum AuthMintStep {
+    Pending
+    Done(AuthMintExtracted)
+}
+
+priv fn am_json_q(s: str) -> str {
+    let out: str = ""
+    marrow.dom.json_str(mut out, s)
+    out
+}
+
+/// Normalizes an HTTP/HTTPS URL or origin to canonical `<scheme>://<host>[:<port>]` (lowercase host,
+/// default ports omitted, path/query/fragment stripped). Returns `.None` for non-HTTP(S) schemes.
+pub fn normalize_origin(raw: str) -> Option<str> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let u: std.url.Url = (try std.url.parse(s)).ok() ?? { return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    let orig: str = marrow.js.url_origin(u)
+    if orig.is_empty() || orig == "null" { .None } else { .Some(orig) }
+}
+
+/// Computes strict allowed origins for state extraction:
+/// - Explicit `--origins` list when provided;
+/// - Otherwise deduplicated `[origin(initial_url), origin(final_url)]`.
+pub fn compute_allowed_origins(explicit: Vec<str>, initial_url: str, final_url: str) -> Vec<str> {
+    if !explicit.is_empty() {
+        let out: Vec<str> = []
+        for raw in explicit {
+            if normalize_origin(raw) is .Some(o) {
+                if !out.contains(o) { out.push(o) }
+            }
+        }
+        return out
+    }
+    let out: Vec<str> = []
+    if normalize_origin(initial_url) is .Some(o1) {
+        out.push(o1)
+    }
+    if normalize_origin(final_url) is .Some(o2) {
+        if !out.contains(o2) { out.push(o2) }
+    }
+    out
+}
+
+priv fn is_loopback_origin_host(host: str) -> bool {
+    let h: str = marrow.vault.ascii_lower(host)
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Strict origin-scoped RFC 6265 cookie filter: returns `true` ONLY when `ck` applies to at least
+/// one allowed origin, strictly excluding cookies from unrelated domains in a personal browser profile.
+pub fn cookie_matches_origins(ck: marrow.vault.Cookie, allowed_origins: Vec<str>) -> bool {
+    if ck.domain.is_empty() || allowed_origins.is_empty() { return false }
+    let ck_dom: str = marrow.vault.ascii_lower(ck.domain)
+    for orig in allowed_origins {
+        let .Some(u) = (try std.url.parse(orig)).ok() else { continue }
+        let host: str = marrow.vault.ascii_lower(u.host)
+        if host.is_empty() { continue }
+        if ck.secure && u.scheme != "https" && !is_loopback_origin_host(host) { continue }
+        let host_ok: bool = if ck.host_only {
+            host == ck_dom
+        } else {
+            marrow.vault.domain_match(host, ck_dom)
+        }
+        if host_ok { return true }
+    }
+    false
+}
+
+/// Parses and validates `auth.mint` JSON-RPC parameters.
+pub fn parse_auth_mint_opts(p: std.json.Value, cfg: Config) -> AuthMintOpts fails { Failure } {
+    let raw_url: str = text_param(p, "url").trim().clone()
+    if raw_url.is_empty() {
+        fail Failure { code: -32602, message: "url is required for auth.mint" }
+    }
+    let full_url: str = if raw_url.contains("://") { raw_url } else { "https://$raw_url" }
+    let low_url: str = marrow.vault.ascii_lower(full_url)
+    if !(low_url.starts_with("http://") || low_url.starts_with("https://")) {
+        fail Failure { code: -32602, message: "auth.mint requires an http:// or https:// URL" }
+    }
+    if normalize_origin(full_url).is_none() {
+        fail Failure { code: -32602, message: "invalid auth.mint URL" }
+    }
+
+    let cdp_arg: str = text_param(p, "cdp").trim().clone()
+    let bin_arg: str = text_param(p, "bin").trim().clone()
+    let udd_arg: str = text_param(p, "user_data_dir").trim().clone()
+    let headed: bool = if p.get_view("headed") is .Some(v) {
+        v.as_bool() ?? { fail Failure { code: -32602, message: "headed must be a boolean" } }
+    } else { false }
+
+    if !cdp_arg.is_empty() && !bin_arg.is_empty() {
+        fail Failure { code: -32602, message: "auth.mint accepts either cdp or bin, not both" }
+    }
+    if !cdp_arg.is_empty() && !udd_arg.is_empty() {
+        fail Failure { code: -32602, message: "user_data_dir is only valid with bin (managed mode), not cdp (attach mode)" }
+    }
+
+    let mode: str = ""
+    let cdp_endpoint: str = ""
+    let bin_path: str = ""
+    if !cdp_arg.is_empty() {
+        mode = "attach"
+        cdp_endpoint = cdp_arg
+    } else if !bin_arg.is_empty() {
+        mode = "managed"
+        bin_path = bin_arg
+    } else if !cfg.tier3_cdp.is_empty() {
+        mode = "attach"
+        cdp_endpoint = cfg.tier3_cdp.clone()
+    } else if !cfg.tier3_bin.is_empty() {
+        mode = "managed"
+        bin_path = cfg.tier3_bin.clone()
+    } else {
+        fail Failure {
+            code: -32020,
+            message: "no Tier 3 browser configured for auth mint (pass --cdp WS_OR_HTTP_URL or --bin PATH, or start marrowd with --tier3-cdp / --tier3-bin)",
+        }
+    }
+
+    if mode == "attach" {
+        let low_cdp: str = marrow.vault.ascii_lower(cdp_endpoint)
+        if !(low_cdp.starts_with("ws://") || low_cdp.starts_with("http://")) {
+            fail Failure { code: -32602, message: "cdp must be a ws://... or http://127.0.0.1:PORT endpoint" }
+        }
+    }
+
+    let explicit_origins: Vec<str> = []
+    if p.get_view("origins") is .Some(ov) {
+        if ov is .Null {
+            // omitted
+        } else if ov.as_str() is .Some(csv) {
+            for part in csv.split(",") {
+                let t: str = part.trim().clone()
+                if t.is_empty() { continue }
+                let .Some(norm) = normalize_origin(t) else {
+                    fail Failure { code: -32602, message: "invalid origin in origins list (expected http:// or https:// origin)" }
+                }
+                if !explicit_origins.contains(norm) { explicit_origins.push(norm) }
+            }
+        } else if ov.encode().starts_with("[") {
+            let i: u64 = 0
+            while ov.at_view(i) is .Some(item) {
+                let .Some(raw_o) = item.as_str() else {
+                    fail Failure { code: -32602, message: "origins entries must be strings" }
+                }
+                let t: str = raw_o.trim().clone()
+                if !t.is_empty() {
+                    let .Some(norm) = normalize_origin(t) else {
+                        fail Failure { code: -32602, message: "invalid origin in origins list (expected http:// or https:// origin)" }
+                    }
+                    if !explicit_origins.contains(norm) { explicit_origins.push(norm) }
+                }
+                i += 1
+            }
+        } else {
+            fail Failure { code: -32602, message: "origins must be an array of origin strings or a comma-separated string" }
+        }
+    }
+
+    let wait_url: str = text_param(p, "wait_url")
+    let wait_selector: str = text_param(p, "wait_selector")
+    let wait_cookie: str = text_param(p, "wait_cookie")
+
+    let timeout_ms: i64 = AUTH_MINT_DEFAULT_TIMEOUT_MS
+    if p.get_view("timeout_ms") is .Some(tv) {
+        if !(tv is .Null) {
+            let raw_t: u64 = tv.as_u64() ?? {
+                fail Failure { code: -32602, message: "timeout_ms must be an integer between 1 and 600000" }
+            }
+            if raw_t == 0 || raw_t > AUTH_MINT_MAX_TIMEOUT_MS.to_u64() {
+                fail Failure { code: -32602, message: "timeout_ms must be between 1 and 600000" }
+            }
+            timeout_ms = raw_t.to_i64()
+        }
+    }
+
+    AuthMintOpts {
+        url: full_url, mode, cdp_endpoint, bin_path, user_data_dir: udd_arg, headed,
+        explicit_origins, wait_url, wait_selector, wait_cookie, timeout_ms,
+    }
+}
+
+/// Starts an interactive Tier-3 auth mint session and navigates its dedicated tab to `opts.url`.
+pub fn AuthMintState.start(opts: AuthMintOpts, profile_name: str, t: marrow.dom.Tab) -> AuthMintState needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let began_ms: i64 = marrow.net.Sys.now_ms()
+    let init_budget: i32 = std.num.clamp(opts.timeout_ms, 5_000, 30_000).to_i32()
+    let sess: HeavySession = HeavySession.start_for_auth_mint(
+        opts.mode, opts.cdp_endpoint, opts.bin_path, opts.user_data_dir, opts.headed, t, init_budget,
+    )?
+    let load_fired: bool = false
+    let nav_res: Result<std.json.Value, (i64, str)> = sess.cdp_call_auth(
+        "Page.navigate", "{\"url\":${am_json_q(opts.url)}}", true, init_budget, mut load_fired,
+    ) catch { e => {
+        sess.close_for_auth_mint()
+        fail e
+    } }
+    match nav_res {
+        .Err(pair) => {
+            sess.close_for_auth_mint()
+            fail Failure { code: -32010, message: "network: ${sanitize_diag(pair.1)}" }
+        },
+        .Ok(nv) => {
+            let err_text: str = text_param(nv, "errorText")
+            if !err_text.is_empty() {
+                sess.close_for_auth_mint()
+                fail Failure { code: -32010, message: "network: ${sanitize_diag(err_text)}" }
+            }
+        },
+    }
+    sess.url = opts.url.clone()
+    let initial_origin: str = normalize_origin(opts.url) ?? ""
+    AuthMintState {
+        opts: opts.clone(),
+        sess,
+        began_ms,
+        deadline_ms: began_ms + opts.timeout_ms,
+        next_poll_ms: began_ms,
+        load_fired,
+        initial_origin,
+        profile_name: profile_name.clone(),
+        last_pending: [],
+    }
+}
+
+pub fn AuthMintState.ws_fd(st: AuthMintState) -> i32 needs { HeavySys } {
+    st.sess.ws_fd()
+}
+
+pub fn AuthMintState.close(mut st: AuthMintState) needs { HeavySys, marrow.net.Sys } {
+    st.sess.close_for_auth_mint()
+}
+
+priv fn parse_cdp_cookie_obj(cv: std.json.Value, now_s: i64) -> Option<marrow.vault.Cookie> {
+    let name: str = text_param(cv, "name")
+    let value: str = text_param(cv, "value")
+    let raw_dom: str = text_param(cv, "domain")
+    if name.is_empty() || raw_dom.is_empty() { return .None }
+    let has_dot: bool = raw_dom.starts_with(".")
+    let clean_dom: str = marrow.vault.ascii_lower(if has_dot { raw_dom[1..].clone() } else { raw_dom.clone() })
+    if clean_dom.is_empty() { return .None }
+    let path: str = text_param(cv, "path")
+    if path.is_empty() { path = "/" }
+    let is_session: bool = if cv.get_view("session") is .Some(sv) { sv.as_bool() ?? false } else { false }
+    let exp_opt: Option<i64> = .None
+    if !is_session {
+        if cv.get_view("expires") is .Some(ev) {
+            let e_i64: i64 = ev.as_i64() ?? (if ev.as_f64() is .Some(f) { f.to_i64() } else { -1 })
+            if e_i64 > 0 {
+                if e_i64 <= now_s { return .None }
+                exp_opt = .Some(e_i64)
+            }
+        }
+    }
+    let ss_str: str = marrow.vault.ascii_lower(text_param(cv, "sameSite"))
+    let same_site: marrow.vault.SameSite = if ss_str == "lax" { .Lax } else if ss_str == "strict" { .Strict } else if ss_str == "none" { .Off } else { .Unset }
+    let secure: bool = if cv.get_view("secure") is .Some(v) { v.as_bool() ?? false } else { false }
+    let http_only: bool = if cv.get_view("httpOnly") is .Some(v) { v.as_bool() ?? false } else { false }
+    let host_only: bool = !has_dot || marrow.vault.is_ip(clean_dom)
+    .Some(marrow.vault.Cookie {
+        name, value, domain: clean_dom, path, expires: exp_opt,
+        host_only, secure, http_only, same_site, created: now_s,
+    })
+}
+
+/// Fetches browser cookies via CDP `Storage.getCookies` (falling back to `Network.getAllCookies`
+/// / `Network.getCookies`) and filters strictly to `allowed_origins`.
+priv fn fetch_scoped_cookies(mut sess: HeavySession, allowed_origins: Vec<str>, mut load_fired: bool, timeout_ms: i32) -> Vec<marrow.vault.Cookie> needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let raw_res: Result<std.json.Value, (i64, str)> = sess.cdp_call_auth("Storage.getCookies", "{}", true, timeout_ms, mut load_fired)?
+    if raw_res.is_err() {
+        raw_res = sess.cdp_call_auth("Storage.getCookies", "{}", false, timeout_ms, mut load_fired)?
+    }
+    if raw_res.is_err() {
+        raw_res = sess.cdp_call_auth("Network.getAllCookies", "{}", true, timeout_ms, mut load_fired)?
+    }
+    if raw_res.is_err() {
+        raw_res = sess.cdp_call_auth("Network.getCookies", "{}", true, timeout_ms, mut load_fired)?
+    }
+    let out: Vec<marrow.vault.Cookie> = []
+    let .Ok(res) = raw_res else { return out }
+    let .Some(arr) = res.get_view("cookies") else { return out }
+    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+    let i: u64 = 0
+    while arr.at_view(i) is .Some(cv) {
+        i += 1
+        if parse_cdp_cookie_obj(cv.to_owned(), now_s) is .Some(ck) {
+            if cookie_matches_origins(ck, allowed_origins) {
+                out.push(ck)
+            }
+        }
+    }
+    out
+}
+
+pub fn auth_mint_timeout_failure(st: AuthMintState, elapsed_ms: i64) -> Failure {
+    let safe_url: str = marrow.dom.scrub_origin_path(st.sess.url)
+    let pending_list: Vec<str> = if st.last_pending.is_empty() { ["load"] } else { st.last_pending.clone() }
+    let pend_str: str = std.text.join(pending_list, ", ")
+    let pend_json: str = "["
+    for i in 0..pending_list.len() {
+        if i > 0 { pend_json.push(",") }
+        pend_json.push(am_json_q(pending_list[i]))
+    }
+    pend_json.push("]")
+    let data: str = "{\"reason\":\"auth_mint_timeout\",\"timeout_ms\":${st.opts.timeout_ms},\"elapsed_ms\":$elapsed_ms,\"mode\":${am_json_q(st.opts.mode)},\"final_url\":${am_json_q(safe_url)},\"pending\":$pend_json}"
+    Failure {
+        code: -32022,
+        message: "auth mint timed out after ${elapsed_ms}ms waiting for $pend_str",
+        data,
+    }
+}
+
+/// Async JavaScript snippet executed in Tier 3 (`Runtime.evaluate(awaitPromise: true)`) to pull
+/// EVERY IndexedDB database, version, object store, keyPath, autoIncrement, nextKey, indexes, and
+/// records for `location.origin` into Marrow's exact v2 `idb_storage` serialized JSON format
+/// (`dom/idb.js` `serializeDb`/`deserializeDb` + `packVal`/`unpackVal`).
+const IDB_EXTRACT_JS: str = r##"(async function(){
+  try {
+    var orig = location.origin;
+    if (!orig || orig === "null" || typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function") {
+      return JSON.stringify({ origin: orig || "", dbs: [], total_records: 0 });
+    }
+    var b64Of = function(u8) {
+      var s = "";
+      for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+      return btoa(s);
+    };
+    var packVal = function(v, depth) {
+      if (depth > 64) return null;
+      if (v === undefined) return { __$idb: "u" };
+      if (v === null || typeof v === "boolean" || typeof v === "string") return v;
+      if (typeof v === "number") {
+        if (Number.isNaN(v)) return { __$idb: "n", v: "NaN" };
+        if (v === Infinity) return { __$idb: "n", v: "Inf" };
+        if (v === -Infinity) return { __$idb: "n", v: "-Inf" };
+        if (Object.is(v, -0)) return { __$idb: "n", v: "-0" };
+        return v;
+      }
+      if (typeof v === "bigint") return { __$idb: "bi", v: String(v) };
+      if (v instanceof Date) return { __$idb: "d", v: v.getTime() };
+      if (v instanceof RegExp) return { __$idb: "r", s: v.source, f: v.flags };
+      if (v instanceof ArrayBuffer) return { __$idb: "ab", v: b64Of(new Uint8Array(v)) };
+      if (ArrayBuffer.isView(v)) {
+        var tag = Object.prototype.toString.call(v).slice(8, -1);
+        var bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        return { __$idb: "ta", k: tag, v: b64Of(bytes) };
+      }
+      if (v instanceof Map) {
+        var me = [];
+        v.forEach(function(val, key) { me.push([packVal(key, depth + 1), packVal(val, depth + 1)]); });
+        return { __$idb: "m", v: me };
+      }
+      if (v instanceof Set) {
+        var se = [];
+        v.forEach(function(val) { se.push(packVal(val, depth + 1)); });
+        return { __$idb: "s", v: se };
+      }
+      if (Array.isArray(v)) {
+        var arr = [];
+        for (var i = 0; i < v.length; i++) arr.push(packVal(v[i], depth + 1));
+        return arr;
+      }
+      if (typeof v === "object") {
+        var o = {};
+        if ("__$idb" in v) o.__$esc = true;
+        var ks = Object.keys(v);
+        for (var i = 0; i < ks.length; i++) o[ks[i]] = packVal(v[ks[i]], depth + 1);
+        return o;
+      }
+      return null;
+    };
+    var list = await indexedDB.databases();
+    var dbs = [];
+    var totalRecs = 0;
+    for (var di = 0; di < list.length; di++) {
+      var info = list[di];
+      if (!info || !info.name) continue;
+      var db = await new Promise(function(resolve, reject) {
+        var req = indexedDB.open(info.name);
+        req.onsuccess = function() { resolve(req.result); };
+        req.onerror = function() { reject(req.error || new Error("open failed")); };
+        req.onblocked = function() { reject(new Error("blocked")); };
+      });
+      try {
+        var storeNames = Array.from(db.objectStoreNames);
+        var stores = [];
+        var dbRecs = 0;
+        for (var si = 0; si < storeNames.length; si++) {
+          var sn = storeNames[si];
+          var tx = db.transaction([sn], "readonly");
+          var st = tx.objectStore(sn);
+          var ixs = [];
+          var idxNames = Array.from(st.indexNames);
+          for (var ii = 0; ii < idxNames.length; ii++) {
+            var ix = st.index(idxNames[ii]);
+            ixs.push({
+              n: ix.name,
+              kp: Array.isArray(ix.keyPath) ? Array.from(ix.keyPath) : ix.keyPath,
+              u: !!ix.unique,
+              m: !!ix.multiEntry
+            });
+          }
+          var recs = [];
+          var nextKey = 1;
+          await new Promise(function(resolve, reject) {
+            var creq = st.openCursor();
+            creq.onsuccess = function(ev) {
+              var cur = ev.target.result;
+              if (!cur) { resolve(); return; }
+              if (st.autoIncrement && typeof cur.key === "number" && Number.isFinite(cur.key) && cur.key >= 1) {
+                var cand = Math.floor(cur.key) + 1;
+                if (cand > nextKey) nextKey = cand;
+              }
+              recs.push([packVal(cur.key, 0), packVal(cur.value, 0)]);
+              dbRecs++;
+              cur.continue();
+            };
+            creq.onerror = function() { reject(creq.error || new Error("cursor failed")); };
+          });
+          stores.push({
+            n: st.name,
+            kp: Array.isArray(st.keyPath) ? Array.from(st.keyPath) : (st.keyPath === undefined ? null : st.keyPath),
+            ai: !!st.autoIncrement,
+            nk: nextKey,
+            ix: ixs,
+            r: recs
+          });
+        }
+        totalRecs += dbRecs;
+        dbs.push({
+          name: db.name,
+          data: JSON.stringify({ v: db.version || 1, s: stores }),
+          records: dbRecs
+        });
+      } finally {
+        db.close();
+      }
+    }
+    return JSON.stringify({ origin: orig, dbs: dbs, total_records: totalRecs });
+  } catch (e) {
+    return JSON.stringify({ origin: "", dbs: [], total_records: 0 });
+  }
+})()"##
+
+/// Extracts ALL 4 authenticated stores (cookies, localStorage, sessionStorage, IndexedDB) strictly
+/// scoped to `allowed_origins`.
+priv fn extract_auth_state(mut st: AuthMintState, allowed_origins: Vec<str>) -> AuthMintExtracted needs { HeavySys, marrow.net.Sys } fails { Failure } {
+    let cookies: Vec<marrow.vault.Cookie> = fetch_scoped_cookies(mut st.sess, allowed_origins, mut st.load_fired, 10_000)?
+
+    let local_items: Vec<marrow.vault.StorageItem> = []
+    let session_items: Vec<marrow.vault.StorageItem> = []
+    let storage_origins: Vec<str> = []
+    let seen_storage: Set<str> = Set.new()
+
+    let ls_expr: str = r##"(function(){try{var o=location.origin;if(!o||o==="null")return "";var a=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);a.push([k,localStorage.getItem(k)]);}var s=[];try{for(var j=0;j<sessionStorage.length;j++){var sk=sessionStorage.key(j);s.push([sk,sessionStorage.getItem(sk)]);}}catch(e){}return JSON.stringify({origin:o,local:a,session:s});}catch(e){return "";}})()"##
+    let active_origin: str = ""
+    if st.sess.cdp_call_auth("Runtime.evaluate", "{\"expression\":${am_json_q(ls_expr)},\"returnByValue\":true}", true, 10_000, mut st.load_fired)? is .Ok(ev) {
+        if ev.get_view("result") is .Some(rv) {
+            let payload: str = text_param(rv, "value")
+            if !payload.is_empty() {
+                if (try std.json.decode_value_bytes(std.bytes.of_str(payload), 128)).ok() is .Some(parsed) {
+                    let raw_o: str = text_param(parsed, "origin")
+                    if normalize_origin(raw_o) is .Some(orig) {
+                        active_origin = orig.clone()
+                        if allowed_origins.contains(orig) {
+                            let _ = seen_storage.insert(orig.clone())
+                            storage_origins.push(orig.clone())
+                            if parsed.get_view("local") is .Some(items) {
+                                let i: u64 = 0
+                                while items.at_view(i) is .Some(pair) {
+                                    i += 1
+                                    let k: str = if pair.at_view(0) is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                                    let v: str = if pair.at_view(1) is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                                    local_items.push(marrow.vault.StorageItem { origin: orig.clone(), key: k, value: v })
+                                }
+                            }
+                            if parsed.get_view("session") is .Some(s_items) {
+                                let i: u64 = 0
+                                while s_items.at_view(i) is .Some(pair) {
+                                    i += 1
+                                    let k: str = if pair.at_view(0) is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                                    let v: str = if pair.at_view(1) is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                                    session_items.push(marrow.vault.StorageItem { origin: orig.clone(), key: k, value: v })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Best-effort DOMStorage extraction for any additional allowed origins beyond the active page.
+    let extra_origins: Vec<str> = []
+    for orig in allowed_origins {
+        if !seen_storage.contains(orig) { extra_origins.push(orig.clone()) }
+    }
+    if !extra_origins.is_empty() {
+        let _ = st.sess.cdp_call_auth("DOMStorage.enable", "{}", true, 3_000, mut st.load_fired)?
+        for orig in extra_origins {
+            let got_any: bool = false
+            if st.sess.cdp_call_auth("DOMStorage.getDOMStorageItems", "{\"storageId\":{\"securityOrigin\":${am_json_q(orig)},\"isLocalStorage\":true}}", true, 3_000, mut st.load_fired)? is .Ok(res) {
+                if res.get_view("entries") is .Some(arr) {
+                    got_any = true
+                    let i: u64 = 0
+                    while arr.at_view(i) is .Some(pair) {
+                        i += 1
+                        let k: str = if pair.at_view(0) is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                        let v: str = if pair.at_view(1) is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                        local_items.push(marrow.vault.StorageItem { origin: orig.clone(), key: k, value: v })
+                    }
+                }
+            }
+            if st.sess.cdp_call_auth("DOMStorage.getDOMStorageItems", "{\"storageId\":{\"securityOrigin\":${am_json_q(orig)},\"isLocalStorage\":false}}", true, 3_000, mut st.load_fired)? is .Ok(res) {
+                if res.get_view("entries") is .Some(arr) {
+                    got_any = true
+                    let i: u64 = 0
+                    while arr.at_view(i) is .Some(pair) {
+                        i += 1
+                        let k: str = if pair.at_view(0) is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                        let v: str = if pair.at_view(1) is .Some(vv) { vv.as_str() ?? "" } else { "" }
+                        session_items.push(marrow.vault.StorageItem { origin: orig.clone(), key: k, value: v })
+                    }
+                }
+            }
+            if got_any { storage_origins.push(orig.clone()) }
+        }
+    }
+
+    // Full async IndexedDB extraction on the authenticated origin (strictly gated by allowed_origins).
+    let idb_items: Vec<marrow.vault.StorageItem> = []
+    let idb_origins: Vec<str> = []
+    let idb_records: u64 = 0
+    if !active_origin.is_empty() && allowed_origins.contains(active_origin) {
+        if st.sess.cdp_call_auth("Runtime.evaluate", "{\"expression\":${am_json_q(IDB_EXTRACT_JS)},\"returnByValue\":true,\"awaitPromise\":true}", true, 15_000, mut st.load_fired)? is .Ok(ev) {
+            if ev.get_view("result") is .Some(rv) {
+                let payload: str = text_param(rv, "value")
+                if !payload.is_empty() {
+                    if (try std.json.decode_value_bytes(std.bytes.of_str(payload), 256)).ok() is .Some(parsed) {
+                        let raw_o: str = text_param(parsed, "origin")
+                        if normalize_origin(raw_o) is .Some(orig) {
+                            if allowed_origins.contains(orig) {
+                                idb_origins.push(orig.clone())
+                                if parsed.get_view("dbs") is .Some(dbs) {
+                                    let i: u64 = 0
+                                    while dbs.at_view(i) is .Some(dbv) {
+                                        i += 1
+                                        let db_name: str = text_param(dbv, "name")
+                                        let db_data: str = text_param(dbv, "data")
+                                        let recs: u64 = if dbv.get_view("records") is .Some(rc) { rc.as_u64() ?? 0 } else { 0 }
+                                        if !db_name.is_empty() && !db_data.is_empty() {
+                                            idb_items.push(marrow.vault.StorageItem {
+                                                origin: orig.clone(),
+                                                key: db_name,
+                                                value: db_data,
+                                            })
+                                            idb_records += recs
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    AuthMintExtracted {
+        final_url: st.sess.url.clone(),
+        final_status: if st.sess.status >= 100 && st.sess.status <= 599 { st.sess.status } else { 200 },
+        origins: allowed_origins.clone(),
+        storage_origins,
+        idb_origins,
+        cookies,
+        local_items,
+        session_items,
+        idb_items,
+        idb_records,
+    }
+}
+
+/// Runs ONE cooperative non-blocking step of `AuthMintState`.
+/// Never blocks sibling profiles on the lane during long interactive human logins!
+pub fn AuthMintState.step(mut st: AuthMintState, hub: Hub, pid: u64, has_proxy: bool) -> AuthMintStep needs { HeavySys, marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    let alive: bool = st.sess.drain_events_nonblock(mut st.load_fired)?
+    if !alive || st.sess.broken {
+        fail Failure { code: -32020, message: "Tier 3 browser tab closed before auth mint completed" }
+    }
+
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    if now_ms < st.next_poll_ms {
+        return .Pending
+    }
+
+    let left_ms: i64 = st.deadline_ms - now_ms
+    let rpc_timeout: i32 = std.num.clamp(if left_ms > 0 { left_ms } else { 1_000 }, 500, 3_000).to_i32()
+
+    // Single lightweight page probe: current URL, document.readyState, and optional --wait-selector.
+    let probe_expr: str = "(function(sel){var u=\"\";var rs=\"\";var ok=true;try{u=location.href||\"\";}catch(e){}try{rs=document.readyState||\"\";}catch(e){}if(sel){try{var el=document.querySelector(sel);if(!el){ok=false;}else{var cs=getComputedStyle(el);ok=!el.hidden&&cs.display!==\"none\"&&cs.visibility!==\"hidden\";}}catch(e){ok=false;}}return JSON.stringify({url:u,ready:rs,sel_ok:ok});})(${am_json_q(st.opts.wait_selector)})"
+
+    let cur_ready: str = ""
+    let sel_ok: bool = st.opts.wait_selector.is_empty()
+    let probe_ok: bool = false
+    let probe_res: Result<std.json.Value, (i64, str)> = st.sess.cdp_call_auth(
+        "Runtime.evaluate", "{\"expression\":${am_json_q(probe_expr)},\"returnByValue\":true}", true, rpc_timeout, mut st.load_fired,
+    )?
+    match probe_res {
+        .Err(pair) => {
+            if pair.1.contains("Session with given id not found") || pair.1.contains("No target with given id") || pair.1.contains("Target closed") {
+                st.sess.broken = true
+                fail Failure { code: -32020, message: "Tier 3 browser tab closed before auth mint completed" }
+            }
+        },
+        .Ok(ev) => {
+            if ev.get_view("result") is .Some(rv) {
+                let s: str = text_param(rv, "value")
+                if !s.is_empty() {
+                    if (try std.json.decode_value_bytes(std.bytes.of_str(s), 64)).ok() is .Some(obj) {
+                        let u: str = text_param(obj, "url")
+                        if !u.is_empty() { st.sess.url = u }
+                        cur_ready = text_param(obj, "ready")
+                        if !st.opts.wait_selector.is_empty() {
+                            sel_ok = if obj.get_view("sel_ok") is .Some(sv) { sv.as_bool() ?? false } else { false }
+                        }
+                        probe_ok = true
+                    }
+                }
+            }
+        },
+    }
+
+    let has_criteria: bool = !st.opts.wait_url.is_empty() || !st.opts.wait_selector.is_empty() || !st.opts.wait_cookie.is_empty()
+    let pending: Vec<str> = []
+    let ready_now: bool = false
+
+    if !probe_ok {
+        pending.push("navigation")
+    } else if !has_criteria {
+        if (st.load_fired || cur_ready == "complete") && !st.sess.url.is_empty() && st.sess.url != "about:blank" {
+            ready_now = true
+        } else {
+            pending.push("load")
+        }
+    } else {
+        let url_ok: bool = st.opts.wait_url.is_empty() || st.sess.url.contains(st.opts.wait_url)
+        if !url_ok { pending.push("wait_url") }
+        let doc_ready: bool = if !st.opts.wait_selector.is_empty() {
+            cur_ready == "interactive" || cur_ready == "complete"
+        } else {
+            cur_ready == "complete" || st.load_fired
+        }
+        if !st.opts.wait_selector.is_empty() && !(sel_ok && doc_ready) {
+            pending.push("wait_selector")
+        } else if st.opts.wait_selector.is_empty() && !doc_ready {
+            pending.push("load")
+        }
+        let cookie_ok: bool = true
+        if !st.opts.wait_cookie.is_empty() {
+            let allowed_now: Vec<str> = compute_allowed_origins(st.opts.explicit_origins, st.opts.url, st.sess.url)
+            let cks: Vec<marrow.vault.Cookie> = fetch_scoped_cookies(mut st.sess, allowed_now, mut st.load_fired, rpc_timeout)?
+            cookie_ok = false
+            for ck in cks {
+                if ck.name == st.opts.wait_cookie {
+                    cookie_ok = true
+                    break
+                }
+            }
+            if !cookie_ok { pending.push("wait_cookie") }
+        }
+        ready_now = pending.is_empty()
+    }
+
+    st.last_pending = pending
+
+    if ready_now {
+        // Re-check guardian policy against final_url before importing any state (blocks open redirects to denied/SSRF hosts).
+        if !st.sess.url.is_empty() && st.sess.url != st.opts.url {
+            if check_tier3_policy(hub, pid, st.sess.url, std.json.Value.Null, false, has_proxy) is .Some(pf) {
+                fail pf
+            }
+        }
+        let allowed: Vec<str> = compute_allowed_origins(st.opts.explicit_origins, st.opts.url, st.sess.url)
+        let extracted: AuthMintExtracted = extract_auth_state(mut st, allowed)?
+        return .Done(extracted)
+    }
+
+    let after_ms: i64 = marrow.net.Sys.now_ms()
+    if after_ms >= st.deadline_ms {
+        fail auth_mint_timeout_failure(st, std.num.max(after_ms - st.began_ms, 0))
+    }
+    st.next_poll_ms = std.num.min(after_ms + AUTH_MINT_POLL_INTERVAL_MS, st.deadline_ms)
+    .Pending
+}
+
+priv fn replace_origin_items(mut list: Vec<marrow.vault.StorageItem>, origins: Vec<str>, incoming: Vec<marrow.vault.StorageItem>) {
+    if origins.is_empty() && incoming.is_empty() { return }
+    let keep: Vec<marrow.vault.StorageItem> = []
+    for it in list {
+        if !origins.contains(it.origin) {
+            keep.push(it.clone())
+        }
+    }
+    for it in incoming {
+        keep.push(it.clone())
+    }
+    list = keep
+}
+
+/// Imports extracted auth state into `tab`, resets any stale Tier-2 VM (including `liveDbs` IDB cache)
+/// into a lightweight clean Tier-2 shell at `final_url`, marks dirty for atomic WAL sealing, and
+/// records secret-free effect deltas + Tier 3 -> Tier 2 demotion.
+pub fn apply_auth_mint_state(mut tab: marrow.dom.Tab, extracted: AuthMintExtracted) needs { marrow.js.Host, marrow.net.Sys } {
+    let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+    for ck in extracted.cookies {
+        let dom_rec: str = ck.domain.clone()
+        let nm_rec: str = ck.name.clone()
+        let delta: u8 = tab.vm.page.jar.store_delta(ck.clone(), now_s)
+        if delta == marrow.vault.COOKIE_SET {
+            tab.vm.page.effects.record_cookie_set(dom_rec, nm_rec)
+        } else if delta == marrow.vault.COOKIE_REMOVED {
+            tab.vm.page.effects.record_cookie_removed(dom_rec, nm_rec)
+        }
+    }
+
+    if !extracted.storage_origins.is_empty() {
+        replace_origin_items(mut tab.vm.page.local, extracted.storage_origins, extracted.local_items)
+        for it in extracted.local_items { tab.vm.page.effects.record_storage_set(true, it.key) }
+        replace_origin_items(mut tab.vm.page.session, extracted.storage_origins, extracted.session_items)
+        for it in extracted.session_items { tab.vm.page.effects.record_storage_set(false, it.key) }
+    }
+
+    if !extracted.idb_origins.is_empty() {
+        replace_origin_items(mut tab.vm.page.idb, extracted.idb_origins, extracted.idb_items)
+        for it in extracted.idb_items { tab.vm.page.effects.record_idb_set(it.key) }
+    }
+
+    let safe_final: str = marrow.dom.scrub_origin_path(extracted.final_url)
+    let commit_url: str = if !safe_final.is_empty() && safe_final != "about:blank" {
+        safe_final
+    } else {
+        tab.vm.page.url.clone()
+    }
+    tab.commit(commit_url, "", extracted.final_status, "")
+    tab.vm.page.dirty = true
+    tab.vm.page.effects.record_demotion(3, 2)
+}
+
+/// Formats the secret-free structured metadata reply for `auth.mint`.
+pub fn format_auth_mint_result(profile_name: str, mode: str, extracted: AuthMintExtracted, elapsed_ms: i64) -> str {
+    let safe_url: str = marrow.dom.scrub_origin_path(extracted.final_url)
+    let out: str = "{\"ok\":true,\"profile\":${am_json_q(profile_name)},\"tier\":2,\"demoted\":true,\"mode\":${am_json_q(mode)},\"final_url\":${am_json_q(safe_url)},\"origins\":["
+    for i in 0..extracted.origins.len() {
+        if i > 0 { out.push(",") }
+        out.push(am_json_q(extracted.origins[i]))
+    }
+    out.push("],\"cookies_imported\":${extracted.cookies.len()},\"local_storage_keys\":${extracted.local_items.len()},\"session_storage_keys\":${extracted.session_items.len()},\"idb_databases\":${extracted.idb_items.len()},\"idb_records\":${extracted.idb_records},\"elapsed_ms\":$elapsed_ms}")
+    out
+}
+
+// ---- Unit Tests ----
+
+test "normalize_origin and compute_allowed_origins enforce strict HTTP(S) origin scoping" {
+    assert normalize_origin("https://App.Example.COM:443/login?token=secret#frag") == .Some("https://app.example.com")
+    assert normalize_origin("http://127.0.0.1:45678/dashboard") == .Some("http://127.0.0.1:45678")
+    assert normalize_origin("http://example.com:80/") == .Some("http://example.com")
+    assert normalize_origin("javascript:alert(1)").is_none()
+    assert normalize_origin("file:///etc/passwd").is_none()
+    assert normalize_origin("about:blank").is_none()
+
+    // Implicit origins = initial + final deduplicated
+    let o1: Vec<str> = compute_allowed_origins([], "http://127.0.0.1:4000/login", "http://127.0.0.1:4000/dashboard")
+    assert o1.len() == 1 && o1[0] == "http://127.0.0.1:4000"
+
+    let o2: Vec<str> = compute_allowed_origins([], "https://sso.corp.test/auth", "https://app.corp.test/home")
+    assert o2.len() == 2 && o2[0] == "https://sso.corp.test" && o2[1] == "https://app.corp.test"
+
+    // Explicit --origins strictly overrides initial/final
+    let o3: Vec<str> = compute_allowed_origins(["https://only.corp.test/path"], "https://sso.corp.test/auth", "https://app.corp.test/home")
+    assert o3.len() == 1 && o3[0] == "https://only.corp.test"
+}
+
+test "cookie_matches_origins excludes unrelated personal-browser domains and allows parent domain SSO cookies" {
+    let allowed: Vec<str> = ["http://127.0.0.1:41234", "https://app.corp.test"]
+    let ok_local: marrow.vault.Cookie = marrow.vault.Cookie {
+        name: "sid", value: "v1", domain: "127.0.0.1", path: "/", expires: .None,
+        host_only: true, secure: false, http_only: true, same_site: .Lax, created: 1,
+    }
+    let ok_parent: marrow.vault.Cookie = marrow.vault.Cookie {
+        name: "corp_sso", value: "v2", domain: "corp.test", path: "/", expires: .None,
+        host_only: false, secure: true, http_only: true, same_site: .Lax, created: 1,
+    }
+    let bad_other: marrow.vault.Cookie = marrow.vault.Cookie {
+        name: "personal", value: "v3", domain: "other.example", path: "/", expires: .None,
+        host_only: true, secure: false, http_only: true, same_site: .Lax, created: 1,
+    }
+    let bad_other_sub: marrow.vault.Cookie = marrow.vault.Cookie {
+        name: "personal2", value: "v4", domain: "other.example", path: "/", expires: .None,
+        host_only: false, secure: false, http_only: false, same_site: .Unset, created: 1,
+    }
+    let bad_suffix: marrow.vault.Cookie = marrow.vault.Cookie {
+        name: "spoof", value: "v5", domain: "evilcorp.test", path: "/", expires: .None,
+        host_only: false, secure: true, http_only: true, same_site: .Lax, created: 1,
+    }
+    let bad_hostonly_parent: marrow.vault.Cookie = marrow.vault.Cookie {
+        name: "root_only", value: "v6", domain: "corp.test", path: "/", expires: .None,
+        host_only: true, secure: true, http_only: true, same_site: .Lax, created: 1,
+    }
+    assert cookie_matches_origins(ok_local, allowed)
+    assert cookie_matches_origins(ok_parent, allowed)
+    assert !cookie_matches_origins(bad_other, allowed)
+    assert !cookie_matches_origins(bad_other_sub, allowed)
+    assert !cookie_matches_origins(bad_suffix, allowed)
+    assert !cookie_matches_origins(bad_hostonly_parent, allowed)
+}
+
+test "parse_auth_mint_opts validates attach vs managed modes, defaults, origins, and timeout" {
+    let cfg_none: Config = Config {
+        socket: "/tmp/x.sock", vault: "/tmp/v.db", max_workers: 4, threads: 1,
+        max_rss: 100_000_000, cdp_port: 0, limits: marrow.dom.Limits {},
+        wake: -1, fetch_wake: -1, wal_wake: -1, lane_wakes: [], token: "", vault_key: [],
+    }
+    let cfg_def_cdp: Config = Config {
+        socket: "/tmp/x.sock", vault: "/tmp/v.db", max_workers: 4, threads: 1,
+        max_rss: 100_000_000, cdp_port: 0, limits: marrow.dom.Limits {},
+        wake: -1, fetch_wake: -1, wal_wake: -1, lane_wakes: [], token: "", vault_key: [],
+        tier3_cdp: "http://127.0.0.1:9222",
+    }
+
+    let j1: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"url\":\"http://127.0.0.1:8080/login\",\"cdp\":\"http://127.0.0.1:9222\",\"wait_url\":\"/dashboard\",\"wait_cookie\":\"sid\",\"timeout_ms\":5000}"), 64)?
+    let o1: AuthMintOpts = parse_auth_mint_opts(j1, cfg_none)?
+    assert o1.mode == "attach" && o1.cdp_endpoint == "http://127.0.0.1:9222" && o1.timeout_ms == 5000
+
+    let j2: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"url\":\"http://127.0.0.1:8080/login\",\"bin\":\"/usr/local/bin/chrome-headless-shell\",\"user_data_dir\":\"/tmp/u\",\"headed\":true,\"origins\":[\"http://127.0.0.1:8080/a\"]}"), 64)?
+    let o2: AuthMintOpts = parse_auth_mint_opts(j2, cfg_none)?
+    assert o2.mode == "managed" && o2.headed && o2.user_data_dir == "/tmp/u" && o2.explicit_origins.len() == 1 && o2.explicit_origins[0] == "http://127.0.0.1:8080" && o2.timeout_ms == 120_000
+
+    // Falls back to daemon --tier3-cdp default when neither cdp nor bin passed
+    let j3: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"url\":\"https://example.test/login\"}"), 64)?
+    let o3: AuthMintOpts = parse_auth_mint_opts(j3, cfg_def_cdp)?
+    assert o3.mode == "attach" && o3.cdp_endpoint == "http://127.0.0.1:9222"
+
+    // Error cases: neither configured, both cdp+bin, cdp+user_data_dir, bad URL scheme, bad timeout
+    assert (try parse_auth_mint_opts(j3, cfg_none)).is_err()
+    let j_both: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"url\":\"https://x.test\",\"cdp\":\"ws://127.0.0.1:9\",\"bin\":\"/bin/true\"}"), 64)?
+    assert (try parse_auth_mint_opts(j_both, cfg_none)).is_err()
+    let j_udd: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"url\":\"https://x.test\",\"cdp\":\"ws://127.0.0.1:9\",\"user_data_dir\":\"/tmp/x\"}"), 64)?
+    assert (try parse_auth_mint_opts(j_udd, cfg_none)).is_err()
+    let j_scheme: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str("{\"url\":\"file:///etc/passwd\",\"cdp\":\"ws://127.0.0.1:9\"}"), 64)?
+    assert (try parse_auth_mint_opts(j_scheme, cfg_none)).is_err()
+}
+
+test "apply_auth_mint_state persists all 4 stores into v2 vault and format_auth_mint_result leaks zero secrets" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let prelude: marrow.dom.BootSnap = marrow.dom.prelude_boot()
+        provide { marrow.dom.PageHost(prelude) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            let t: marrow.dom.Tab = marrow.dom.Tab.new(p, marrow.dom.Limits {})?
+            let orig: str = "http://127.0.0.1:45678"
+            let idb_json: str = r##"{"v":1,"s":[{"n":"sessions","kp":"id","ai":false,"nk":1,"ix":[{"n":"by_user","kp":"user","u":false,"m":false}],"r":[["s1",{"id":"s1","user":"alice","token":"idb_secret_999"}]]}]}"##
+            let ex: AuthMintExtracted = AuthMintExtracted {
+                final_url: "http://127.0.0.1:45678/dashboard?code=oauth_secret_888#access_token=frag_secret_777",
+                final_status: 200,
+                origins: [orig.clone()],
+                storage_origins: [orig.clone()],
+                idb_origins: [orig.clone()],
+                cookies: [marrow.vault.Cookie {
+                    name: "sid", value: "cookie_secret_111", domain: "127.0.0.1", path: "/",
+                    expires: .None, host_only: true, secure: false, http_only: true, same_site: .Lax, created: 100,
+                }],
+                local_items: [marrow.vault.StorageItem { origin: orig.clone(), key: "tok", value: "ls_secret_222" }],
+                session_items: [marrow.vault.StorageItem { origin: orig.clone(), key: "mfa", value: "ss_secret_333" }],
+                idb_items: [marrow.vault.StorageItem { origin: orig.clone(), key: "auth_db", value: idb_json }],
+                idb_records: 1,
+            }
+            apply_auth_mint_state(mut t, ex)
+            assert t.is_dirty()
+            assert t.to_profile().last_url == "http://127.0.0.1:45678/dashboard"
+            assert !t.to_profile().last_url.contains("oauth_secret_888") && !t.to_profile().last_url.contains("frag_secret_777")
+
+            // Verify secret-free result JSON scrubs query/fragment and leaks 0 secret values.
+            let res_json: str = format_auth_mint_result("p1", "attach", ex, 42)
+            assert res_json.contains("\"ok\":true") && res_json.contains("\"tier\":2") && res_json.contains("\"demoted\":true")
+            assert res_json.contains("\"cookies_imported\":1") && res_json.contains("\"local_storage_keys\":1")
+            assert res_json.contains("\"session_storage_keys\":1") && res_json.contains("\"idb_databases\":1") && res_json.contains("\"idb_records\":1")
+            assert res_json.contains("\"final_url\":\"http://127.0.0.1:45678/dashboard\"")
+            assert !res_json.contains("cookie_secret_111") && !res_json.contains("ls_secret_222")
+            assert !res_json.contains("ss_secret_333") && !res_json.contains("idb_secret_999")
+            assert !res_json.contains("oauth_secret_888") && !res_json.contains("frag_secret_777")
+
+            // Round-trip through v2 encrypted vault binary codec and verify Tier-2 JS reads IndexedDB!
+            let encoded: Vec<u8> = marrow.vault.encode_secret(t.to_profile())
+            assert encoded[0] == 2
+            let p2: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            marrow.vault.decode_secret(mut p2, move encoded)?
+            assert p2.jar.cookies.len() == 1 && p2.jar.cookies[0].http_only
+            assert p2.local_storage.len() == 1 && p2.session_storage.len() == 1 && p2.idb_storage.len() == 1
+            t.close()
+
+            let t2: marrow.dom.Tab = marrow.dom.Tab.new(p2, marrow.dom.Limits {})?
+            t2.commit("http://127.0.0.1:45678/dashboard", "", 200, "")
+            let (run, keep, val) = t2.start_eval(r##"new Promise(function(res, rej){ var r = indexedDB.open('auth_db'); r.onsuccess = function(){ var db = r.result; var tx = db.transaction('sessions', 'readonly'); var g = tx.objectStore('sessions').index('by_user').get('alice'); g.onsuccess = function(){ res(localStorage.getItem('tok') + '|' + sessionStorage.getItem('mfa') + '|' + g.result.token); }; g.onerror = function(){ rej(g.error); }; }; r.onerror = function(){ rej(r.error); }; })"##)?
+            loop {
+                let st: Option<i64> = t2.step_run(mut run)?
+                if st.is_none() { break }
+            }
+            let out_v: str = t2.finish_eval(keep, val, run.navigated)?
+            assert out_v == "\"ls_secret_222|ss_secret_333|idb_secret_999\""
+            t2.close()
+        }
+    }
+}
