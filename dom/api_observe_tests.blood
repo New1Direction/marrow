@@ -1,0 +1,147 @@
+/// Unit tests for Network-First JSON Observation (`dom/api_observe.blood`):
+/// bounded ring buffer caps (entries + 4 MiB byte cap), eviction/reset on close,
+/// URL glob / method / status filters, non-HTML payload option, and strict secret redaction.
+namespace marrow.dom
+
+priv fn parse_obs_json(s: str) -> std.json.Value {
+    std.json.decode_value_bytes(std.bytes.of_str(s), 256) catch { _ => std.json.Value.Null }
+}
+
+test "api_glob_match supports wildcards, exact matches, and path globs" {
+    assert api_glob_match("", "https://example.test/anything")
+    assert api_glob_match("*", "https://example.test/anything")
+    assert api_glob_match("*/api/*", "http://127.0.0.1:8080/api/items")
+    assert api_glob_match("*/api/*", "http://127.0.0.1:8080/api/v2/users?page=2")
+    assert !api_glob_match("*/api/*", "http://127.0.0.1:8080/static/app.js")
+    assert api_glob_match("https://*.example.com/v?/items*", "https://api.example.com/v1/items?limit=10")
+    assert !api_glob_match("https://*.example.com/v?/items*", "https://api.example.com/v12/items")
+
+    let f: ApiFilter = ApiFilter { url_pattern: "/api/items*", method: "GET,POST", status_min: 200, status_max: 299, include_non_json: false }
+    assert f.matches_meta("get", "http://127.0.0.1:9999/api/items?page=1", 200)
+    assert f.matches_meta("POST", "http://127.0.0.1:9999/api/items", 201)
+    assert !f.matches_meta("DELETE", "http://127.0.0.1:9999/api/items", 200)
+    assert !f.matches_meta("GET", "http://127.0.0.1:9999/api/items", 500)
+    assert !f.matches_meta("GET", "http://127.0.0.1:9999/other/path", 200)
+}
+
+test "sanitize_api_url, sanitize_api_headers, and redact_api_body strictly strip all secrets and JWTs" {
+    // 1) URL userinfo, sensitive query params, fragments, and embedded tokens
+    let raw_url: str = "https://alice:superpass@api.example.test/v1/items?page=2&token=raw_tok_999&api_key=my_api_key_88&q=sk-ant-api03_ABCDEFGHIJ0123456789_xy#access_token=frag_leak_77"
+    let (clean_url, u_red) = sanitize_api_url(raw_url)
+    assert u_red >= 4
+    assert !clean_url.contains("alice") && !clean_url.contains("superpass")
+    assert !clean_url.contains("raw_tok_999") && !clean_url.contains("my_api_key_88")
+    assert !clean_url.contains("sk-ant-") && !clean_url.contains("frag_leak_77")
+    assert clean_url.contains("https://api.example.test/v1/items?")
+    assert clean_url.contains("page=2")
+    assert clean_url.contains("[REDACTED_SECRET]")
+
+    // 2) Headers: strict allowlist drops Authorization, Cookie, Set-Cookie, X-Api-Key, custom secret headers
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Authorization", "Bearer eyJ01234567.abcdefghij.klmnopqrst_1"),
+        ("Cookie", "sid=cookie_secret_123"),
+        ("Set-Cookie", "session=setcookie_secret_456; HttpOnly"),
+        ("X-Api-Key", "sk-proj-0123456789abcdefghij"),
+        ("X-Request-Id", "req-42"),
+        ("X-Correlation-Id", "ghp_0123456789abcdefghij"),
+    ]
+    let (clean_hdrs, h_red) = sanitize_api_headers(hdrs)
+    assert clean_hdrs.len() == 3
+    assert h_red == 1
+    for h in clean_hdrs {
+        assert h.0 != "authorization" && h.0 != "cookie" && h.0 != "set-cookie" && h.0 != "x-api-key"
+        assert !h.1.contains("eyJ01234567") && !h.1.contains("cookie_secret") && !h.1.contains("sk-proj-") && !h.1.contains("ghp_")
+    }
+    assert clean_hdrs[2].0 == "x-correlation-id" && clean_hdrs[2].1 == "[REDACTED_SECRET]"
+
+    // 3) JSON body redaction: API keys, AWS, GitHub, Slack, Bearer JWT, bare JWT, password, access_token
+    let bare_jwt: str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_Xg"
+    let raw_body: str = "{\"ok\":true,\"items\":[{\"id\":1,\"title\":\"Widget\",\"note\":\"ghp_0123456789abcdefghij\"}],\"auth\":{\"jwt\":\"$bare_jwt\",\"bearer\":\"Bearer $bare_jwt\",\"api_key\":\"my_secret_key_val\",\"password\":\"Hunter2!\",\"aws\":\"AKIAIOSFODNN7EXAMPLE\",\"anthropic\":\"sk-ant-api03_ABCDEFGHIJ0123456789_xy\"}}"
+    let (safe_body, is_json, trunc, b_red) = redact_api_body(raw_body, true)
+    assert is_json && !trunc && b_red >= 6
+    assert !safe_body.contains("ghp_") && !safe_body.contains("eyJhbGci") && !safe_body.contains("my_secret_key_val")
+    assert !safe_body.contains("Hunter2!") && !safe_body.contains("AKIAIOSFODNN7EXAMPLE") && !safe_body.contains("sk-ant-")
+    assert safe_body.contains("\"title\":\"Widget\"") && safe_body.contains("[REDACTED_SECRET]")
+    // Resulting body must parse cleanly as valid JSON.
+    let parsed: std.json.Value = parse_obs_json(safe_body)
+    assert parsed.get_view("ok") is .Some(v) && (v.as_bool() ?? false)
+}
+
+test "ApiObserver enforces bounded entry cap, byte cap, URL/method/status filters, and zero leak on close" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let prelude: BootSnap = prelude_boot()
+        provide { PageHost(prelude) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(21)
+            let t: Tab = Tab.new(p, Limits { settle_ms: 100 })?
+
+            // Zero allocation before any API observation or subscription.
+            assert t.api_obs.is_empty()
+
+            // Subscribe with small ring-buffer entry cap (3 entries) and 4 KiB byte cap.
+            let sub_res: str = t.api_subscribe(ApiFilter.none(), true, 3, 4096, false)
+            assert sub_res.contains("\"max_entries\":3") && sub_res.contains("\"max_bytes\":4096")
+
+            // Push 5 JSON responses -> oldest 2 evicted cleanly, dropped == 2, len == 3.
+            let hdrs: Vec<(str, str)> = [("content-type", "application/json"), ("authorization", "Bearer eyJ01234567.abcdefghij.klmnopqrst_1"), ("set-cookie", "s=secret_ck")]
+            for i in 1..6u64 {
+                let body: str = "{\"n\":$i,\"key\":\"sk-ant-api03_ABCDEFGHIJ0123456789_$i\"}"
+                t.observe_api_response("GET", "https://user:pw@app.test/api/item/$i?token=qtok_$i", 200, hdrs, std.bytes.of_str(body), 100, 115)
+            }
+            assert t.api_obs[0].entries.len() == 3
+            assert t.api_obs[0].dropped_count == 2
+            assert t.api_obs[0].total_bytes <= 4096
+
+            // Verify stored entries ALREADY contain zero raw secrets BEFORE drain!
+            for e in t.api_obs[0].entries {
+                assert !e.url.contains("user:pw") && !e.url.contains("qtok_")
+                assert !e.body.contains("sk-ant-") && e.body.contains("[REDACTED_SECRET]")
+                assert e.secrets_redacted >= 3
+                for h in e.headers {
+                    assert h.0 != "authorization" && h.0 != "set-cookie"
+                }
+            }
+
+            // Peek with URL glob filter leaves buffer intact.
+            let peek_json: str = t.api_drain_json(ApiFilter { url_pattern: "*/api/item/4*", method: "GET", status_min: 200, status_max: 200, include_non_json: false }, 0, true, 0)
+            let pk: std.json.Value = parse_obs_json(peek_json)
+            assert (pk.get_view("count") ?? std.json.Value.Null).as_u64() == .Some(1)
+            assert (pk.get_view("remaining") ?? std.json.Value.Null).as_u64() == .Some(3)
+            assert ((pk.get_view("secrets_redacted") ?? std.json.Value.Null).as_u64() ?? 0) >= 3
+            assert !peek_json.contains("sk-ant-") && !peek_json.contains("qtok_") && !peek_json.contains("user:pw")
+
+            // Drain removes matched entries cleanly.
+            let drain_json: str = t.api_drain_json(ApiFilter.none(), 0, false, 0)
+            let dr: std.json.Value = parse_obs_json(drain_json)
+            assert (dr.get_view("count") ?? std.json.Value.Null).as_u64() == .Some(3)
+            assert (dr.get_view("remaining") ?? std.json.Value.Null).as_u64() == .Some(0)
+            assert t.api_obs[0].total_bytes == 0
+
+            // Byte cap enforcement: push payloads > 1.5 KiB into a 2048-byte cap ring buffer.
+            let _ = t.api_subscribe(ApiFilter.none(), true, 128, 2048, true)
+            let big_val: str = ""
+            for _j in 0..80u32 { big_val.push("abcdefghij") }
+            let big_body: str = "{\"blob\":\"$big_val\"}"
+            for k in 0..5u32 {
+                t.observe_api_response("POST", "https://app.test/api/bulk/$k", 201, hdrs, std.bytes.of_str(big_body), 200, 210)
+            }
+            assert t.api_obs[0].total_bytes <= 2048
+            assert t.api_obs[0].entries.len() <= 2
+            assert t.api_obs[0].dropped_count >= 3
+
+            // HTML responses are ignored even with include_non_json: true; text/xml captured when enabled.
+            let _ = t.api_subscribe(ApiFilter { url_pattern: "", method: "", status_min: 0, status_max: 0, include_non_json: true }, true, 128, 65536, true)
+            t.observe_api_response("GET", "https://app.test/page", 200, [("content-type", "text/html")], std.bytes.of_str("<html><body>hi</body></html>"), 0, 1)
+            t.observe_api_response("GET", "https://app.test/api/xml", 200, [("content-type", "application/xml")], std.bytes.of_str("<r>ok ghp_0123456789abcdefghij</r>"), 0, 1)
+            assert t.api_obs[0].entries.len() == 1
+            assert !t.api_obs[0].entries[0].is_json
+            assert t.api_obs[0].entries[0].body == "<r>ok [REDACTED_SECRET]</r>"
+
+            // Clear resets buffer and Tab.close releases observer completely (zero leak).
+            let clr: str = t.api_clear(true)
+            assert clr.contains("\"cleared\":1") && t.api_obs[0].total_bytes == 0
+            t.close()
+            assert t.api_obs.is_empty()
+        }
+    }
+}

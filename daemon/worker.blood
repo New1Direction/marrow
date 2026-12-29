@@ -723,12 +723,14 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
 
 /// What phase an in-flight async job on a tab is in.
 /// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run, 4 = wait, 5 = cdp_nav, 6 = cdp_eval, 7 = cdp_input,
-/// 8 = dry-run act preview, 9 = dry-run eval preview, 10 = cooperative Tier-3 auth.mint handoff.
+/// 8 = dry-run act preview, 9 = dry-run eval preview, 10 = cooperative Tier-3 auth.mint handoff,
+/// 11 = deterministic quiesce `act --settled`.
 priv struct ActiveJob {
     job: Job
     kind: u8
     run: marrow.dom.AsyncRun
     wait_run: marrow.dom.WaitRun
+    quiesce_run: marrow.dom.QuiesceRun = marrow.dom.QuiesceRun.empty()
     tier: str
     want_snap: bool
     want_interactive: bool
@@ -744,6 +746,9 @@ priv struct ActiveJob {
     before_gen: u64
     before_url: str
     before_log: u64
+    settled_before_snap: str = ""
+    settled_before_api_seq: u64 = 0
+    settled_is_eval: bool = false
     eff_base: marrow.dom.EffectBaseline = marrow.dom.EffectBaseline.empty()
     want_effects: bool = false
     cdp_loader_id: str = ""
@@ -922,8 +927,10 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                         }
                     } else if lane.slots.remove(pid) is .Some(found) {
                         let s: LaneSlot = found
-                        if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) } else { s.tab.cancel_run(mut aj.run) }
-                        if aj.kind == 2 || aj.kind == 6 { s.tab.drop_eval_pins(aj.eval_keep) }
+                        if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) }
+                        else if aj.kind == 11 { s.tab.cancel_quiesce(mut aj.quiesce_run) }
+                        else { s.tab.cancel_run(mut aj.run) }
+                        if aj.kind == 2 || aj.kind == 6 || (aj.kind == 11 && aj.settled_is_eval) { s.tab.drop_eval_pins(aj.eval_keep) }
                         lane.slots.insert(pid, s)
                     }
                     lane.complete_job(aj.job, .Err(cancelled_failure()), hub, cfg)
@@ -1034,13 +1041,18 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                 wait = slot.tab.client.collect_poll(mut fds, mut events, mut who, poll_now, wait)
                 s_from = fds.len()
                 wait = slot.tab.collect_stream_poll(mut fds, mut events, mut s_who, poll_now, wait)
-                // Also account for due JS timers on this tab.
+                // Also account for due JS timers on this tab (ignore long >500ms heartbeats during settled quiesce).
                 for tm in slot.tab.vm.page.timers {
+                    if lane.active[k].kind == 11 && slot.tab.vm.page.is_long_timer(tm.0) { continue }
                     wait = std.num.min(wait, std.num.max(tm.1 - poll_now, 0))
                 }
             }
             if lane.active[k].kind == 4 {
                 wait = std.num.min(wait, std.num.max(lane.active[k].wait_run.until - poll_now, 0))
+            }
+            if lane.active[k].kind == 11 {
+                let qrem: i64 = lane.active[k].quiesce_run.next_poll_wait(poll_now)
+                wait = std.num.min(wait, std.num.max(qrem, 0))
             }
             if who.len() > 0 { slices.push((pid, from, who, is_dry)) }
             if !is_dry && (s_who.len() > 0 || (lane.slots.get_view(pid) is .Some(sl0) && sl0.tab.has_open_streams())) {
@@ -2372,7 +2384,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     }
 
     // Resume an evicted profile at its `last_url` before running the actual method.
-    let skip_resume: bool = job.method == "cdp_init_nav" || (job.method == "cdp" && cdp_skips_resume(text_param(p, "method")))
+    let skip_resume: bool = job.method == "cdp_init_nav" || job.method == "api.subscribe" || job.method == "api.clear" || (job.method == "cdp" && cdp_skips_resume(text_param(p, "method")))
     if !skip_resume && s.tab.vm.page.url == "about:blank" && !last_url.is_empty() {
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(last_url)
         lane.slots.insert(pid, s)
@@ -2732,6 +2744,32 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             lane.slots.insert(pid, s)
             lane.complete_job(job, .Ok(out), hub, cfg)
         },
+        "api.subscribe" => {
+            let filt: marrow.dom.ApiFilter = parse_api_filter_param(p)
+            let enabled: bool = bool_param(p, "enabled", true)
+            let max_entries: u64 = if p.get_view("max_entries") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let max_bytes: u64 = if p.get_view("max_bytes") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let clear_existing: bool = bool_param(p, "clear", false)
+            let out: str = s.tab.api_subscribe(filt, enabled, max_entries, max_bytes, clear_existing)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
+        },
+        "api.drain" => {
+            s.tab.drain_live_streams()
+            let filt: marrow.dom.ApiFilter = parse_api_filter_param(p)
+            let limit: u64 = if p.get_view("limit") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let peek: bool = bool_param(p, "peek", false)
+            let since_seq: u64 = if p.get_view("since_seq") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let out: str = s.tab.api_drain_json(filt, limit, peek, since_seq)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
+        },
+        "api.clear" => {
+            let reset_filter: bool = bool_param(p, "reset_filter", false)
+            let out: str = s.tab.api_clear(reset_filter)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
+        },
         "html" => {
             let out: str = "{\"html\":"
             marrow.dom.json_str(mut out, s.tab.vm.page.dom.html(0, false))
@@ -2868,6 +2906,85 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             }
             arm_tab_policy(hub, pid, mut s.tab, job.params, false)
             let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+            let want_settled: bool = bool_param(p, "settled", false)
+            if want_settled {
+                let max_ms: i64 = if p.get_view("max_ms") is .Some(v) {
+                    (v.as_u64() ?? 5_000).to_i64()
+                } else if p.get_view("timeout_ms") is .Some(v) {
+                    (v.as_u64() ?? 5_000).to_i64()
+                } else {
+                    marrow.dom.QUIESCE_DEFAULT_MAX_MS
+                }
+                let quiet_ms: i64 = if p.get_view("quiet_ms") is .Some(v) {
+                    (v.as_u64() ?? 50).to_i64()
+                } else {
+                    marrow.dom.QUIESCE_DEFAULT_QUIET_MS
+                }
+                let want_interactive: bool = bool_param(p, "interactive", false)
+                let trace_redact: bool = bool_param(p, "trace_redact", false)
+                let want_eff: bool = job.want_effects || !job.idem_key.is_empty()
+                if action != "eval" {
+                    let chk_res: Result<(u32, u32), marrow.dom.TabError> = try s.tab.target_in(on)
+                    if chk_res is .Err(e) {
+                        let fail_err: Failure = act_failure(s.tab, action, on, e, before_log)
+                        lane.slots.insert(pid, s)
+                        return lane.complete_job(job, .Err(fail_err), hub, cfg)
+                    }
+                }
+                let before_snap: str = s.tab.capture_before_snap(want_interactive, want_san)
+                let before_ver: u64 = s.tab.total_dom_version()
+                let before_gen: u64 = s.tab.page_gen
+                let before_url: str = s.tab.vm.page.url.clone()
+                let before_api_seq: u64 = s.tab.api_cursor()
+                if action == "eval" {
+                    let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
+                    match start_res {
+                        .Err(e) => {
+                            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, "eval", "", e, before_log) }
+                            lane.slots.insert(pid, s)
+                            lane.complete_job(job, .Err(fail_err), hub, cfg)
+                        },
+                        .Ok(triple) => {
+                            let qrun: marrow.dom.QuiesceRun = s.tab.start_quiesce(max_ms, quiet_ms)
+                            qrun.seed_before_dom(before_gen, before_ver)
+                            lane.slots.insert(pid, s)
+                            let aj: ActiveJob = ActiveJob {
+                                job, kind: 11, run: marrow.dom.AsyncRun.done(), wait_run: marrow.dom.WaitRun.empty(),
+                                quiesce_run: qrun, tier: "", want_snap: false, want_interactive, want_diff: false,
+                                want_sanitize: want_san, want_boundaries: want_bounds, trace_redact,
+                                eval_keep: triple.1, eval_val: triple.2, before_ver, before_gen, before_url, before_log,
+                                settled_before_snap: before_snap, settled_before_api_seq: before_api_seq, settled_is_eval: true,
+                                eff_base, want_effects: want_eff,
+                            }
+                            if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                        },
+                    }
+                    return
+                }
+                let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
+                match start_res {
+                    .Err(e) => {
+                        let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, action, on, e, before_log) }
+                        lane.slots.insert(pid, s)
+                        lane.complete_job(job, .Err(fail_err), hub, cfg)
+                    },
+                    .Ok(_run) => {
+                        let qrun: marrow.dom.QuiesceRun = s.tab.start_quiesce(max_ms, quiet_ms)
+                        qrun.seed_before_dom(before_gen, before_ver)
+                        lane.slots.insert(pid, s)
+                        let aj: ActiveJob = ActiveJob {
+                            job, kind: 11, run: marrow.dom.AsyncRun.done(), wait_run: marrow.dom.WaitRun.empty(),
+                            quiesce_run: qrun, tier: "", want_snap: false, want_interactive, want_diff: false,
+                            want_sanitize: want_san, want_boundaries: want_bounds, trace_redact,
+                            eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
+                            settled_before_snap: before_snap, settled_before_api_seq: before_api_seq, settled_is_eval: false,
+                            eff_base, want_effects: want_eff,
+                        }
+                        if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+                    },
+                }
+                return
+            }
             if action == "eval" {
                 let want_eff: bool = job.want_effects || !job.idem_key.is_empty()
                 let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
@@ -3389,6 +3506,63 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
         return .None
     }
+    if aj.kind == 11 {
+        let q_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_quiesce(mut aj.quiesce_run)
+        match q_res {
+            .Ok(.Some(_wait)) => {
+                lane.slots.insert(pid, s)
+                return .Some(aj)
+            },
+            .Err(e) => {
+                if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+                let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                    cancelled_failure()
+                } else if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
+                    policy_or_tab_failure(hub, pid, e)
+                } else if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+                    pf
+                } else {
+                    act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
+                }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
+                return .None
+            },
+            .Ok(.None) => {},
+        }
+        if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+            if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(pf), hub, cfg)
+            return .None
+        }
+        let eval_out: Option<str> = .None
+        if aj.settled_is_eval {
+            let ev_res: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.quiesce_run.navigated)
+            match ev_res {
+                .Ok(v) => eval_out = .Some(v),
+                .Err(e) => {
+                    let f: Failure = act_failure(s.tab, "eval", "", e, aj.before_log)
+                    lane.slots.insert(pid, s)
+                    lane.complete_job(aj.job, .Err(f), hub, cfg)
+                    return .None
+                },
+            }
+        }
+        let bnonce: u64 = if aj.want_boundaries { next_boundary_nonce() } else { 0 }
+        let out: str = marrow.dom.format_settled_act_diff(
+            mut s.tab, aj.quiesce_run.report, aj.settled_before_snap,
+            aj.before_gen, aj.before_url, aj.before_log, aj.settled_before_api_seq,
+            aj.quiesce_run.navigated, aj.want_interactive, aj.want_sanitize,
+            aj.want_boundaries, bnonce, eval_out,
+        )
+        if aj.trace_redact && s.tab.last_typed_secret && out.ends_with("}") {
+            out = "${out[0..out.len() - 1]},\"secret_input\":true}"
+        }
+        lane.slots.insert(pid, s)
+        lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
+        return .None
+    }
     if aj.kind == 6 && s.tab.vm.is_promise(aj.eval_val) && s.tab.vm.promise_state(aj.eval_val).0 != 0 {
         let ev: Result<str, Failure> = try cdp_finish_eval(mut s.tab, aj.eval_keep, aj.eval_val, aj.cdp_by_val, aj.cdp_group, aj.cdp_silent)
         drain_cdp_events(pid, mut s.tab, hub, cfg)
@@ -3791,6 +3965,23 @@ priv fn Lane.complete_job_ex(
     }
     s.busy = false
     lane.slots.insert(pid, s)
+}
+
+priv fn parse_api_filter_param(p: std.json.Value) -> marrow.dom.ApiFilter {
+    let url_pat: str = text_param(p, "url_pattern")
+    if url_pat.is_empty() { url_pat = text_param(p, "url") }
+    let method: str = text_param(p, "method")
+    let status_min: u32 = if p.get_view("status_min") is .Some(v) { (v.as_u64() ?? 0).to_u32() } else { 0 }
+    let status_max: u32 = if p.get_view("status_max") is .Some(v) { (v.as_u64() ?? 0).to_u32() } else { 0 }
+    if p.get_view("status") is .Some(v) {
+        let exact: u32 = (v.as_u64() ?? 0).to_u32()
+        if exact > 0 {
+            status_min = exact
+            status_max = exact
+        }
+    }
+    let include_non_json: bool = bool_param(p, "include_non_json", false)
+    marrow.dom.ApiFilter { url_pattern: url_pat, method, status_min, status_max, include_non_json }
 }
 
 priv fn compact_act_base(t: marrow.dom.Tab, before_gen: u64, before_url: str, before_log: u64, navigated: bool) -> str {

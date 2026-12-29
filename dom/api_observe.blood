@@ -1,0 +1,831 @@
+/// Network-first JSON & structured API observation ring buffer for `Tab`.
+///
+/// Captures `fetch`/`XHR` JSON responses (and optionally structured non-HTML API payloads)
+/// into a strictly bounded per-tab ring buffer (`<= 128` entries and `<= 4 MiB` total bytes
+/// by default; zero heap allocation on tabs with no API responses and zero leak on close/evict).
+///
+/// Security invariant: every captured URL (stripping userinfo, fragments, and sensitive query
+/// tokens), safe header subset (dropping `Authorization`, `Cookie`, `Set-Cookie`, and secret
+/// headers), and response body passes through `dom/redact.blood` (`redact_snapshot_payload` +
+/// `redact_sensitive_text`) plus bare-JWT & secret-key scrubbing BEFORE being stored or returned.
+namespace marrow.dom
+
+pub const API_OBS_DEFAULT_MAX_ENTRIES: u64 = 128
+pub const API_OBS_HARD_MAX_ENTRIES: u64 = 1024
+pub const API_OBS_DEFAULT_MAX_BYTES: u64 = 4_194_304
+pub const API_OBS_HARD_MAX_BYTES: u64 = 4_194_304
+pub const API_OBS_MAX_SINGLE_BODY: u64 = 524_288
+priv const MAX_API_JSON_DEPTH: u32 = 24
+
+pub struct ApiFilter {
+    pub url_pattern: str = ""
+    pub method: str = ""
+    pub status_min: u32 = 0
+    pub status_max: u32 = 0
+    pub include_non_json: bool = false
+}
+
+pub fn ApiFilter.none() -> ApiFilter {
+    ApiFilter { url_pattern: "", method: "", status_min: 0, status_max: 0, include_non_json: false }
+}
+
+pub struct ApiCaptureEntry {
+    pub seq: u64
+    pub timestamp_ms: i64
+    pub duration_ms: i64
+    pub method: str
+    pub url: str
+    pub status: u32
+    pub content_type: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+    pub is_json: bool
+    pub truncated: bool
+    pub body_bytes: u64
+    pub approx_bytes: u64
+    pub secrets_redacted: u64
+}
+
+pub struct ApiObserver {
+    pub enabled: bool = true
+    pub subscribed: bool = false
+    pub filter: ApiFilter
+    pub max_entries: u64 = API_OBS_DEFAULT_MAX_ENTRIES
+    pub max_bytes: u64 = API_OBS_DEFAULT_MAX_BYTES
+    pub next_seq: u64 = 1
+    pub dropped_count: u64 = 0
+    pub total_bytes: u64 = 0
+    pub entries: Vec<ApiCaptureEntry>
+}
+
+pub fn ApiObserver.new() -> ApiObserver {
+    ApiObserver {
+        enabled: true,
+        subscribed: false,
+        filter: ApiFilter.none(),
+        max_entries: API_OBS_DEFAULT_MAX_ENTRIES,
+        max_bytes: API_OBS_DEFAULT_MAX_BYTES,
+        next_seq: 1,
+        dropped_count: 0,
+        total_bytes: 0,
+        entries: [],
+    }
+}
+
+// ---- Secret Redaction Helpers (Layered on `dom/redact.blood`) ----
+
+priv fn is_jwt_part_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Matches a bare JWT (`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`) at `pos`.
+priv fn match_bare_jwt_at(b: [u8], pos: u64) -> Option<u64> {
+    if pos + 30 > b.len() { return .None }
+    if b[pos] != 'e' || b[pos + 1] != 'y' || b[pos + 2] != 'J' { return .None }
+    if pos > 0 && is_word_byte(b[pos - 1]) { return .None }
+    let s1: u64 = pos + 3
+    let p1: u64 = s1
+    while p1 < b.len() && is_jwt_part_byte(b[p1]) { p1 += 1 }
+    if p1 - s1 < 8 || p1 >= b.len() || b[p1] != '.' { return .None }
+    let s2: u64 = p1 + 1
+    let p2: u64 = s2
+    while p2 < b.len() && is_jwt_part_byte(b[p2]) { p2 += 1 }
+    if p2 - s2 < 8 || p2 >= b.len() || b[p2] != '.' { return .None }
+    let s3: u64 = p2 + 1
+    let p3: u64 = s3
+    while p3 < b.len() && is_jwt_part_byte(b[p3]) { p3 += 1 }
+    while p3 > s3 && b[p3 - 1] == '-' { p3 -= 1 }
+    if p3 - s3 < 8 { return .None }
+    if p3 < b.len() && is_word_byte(b[p3]) { return .None }
+    .Some(p3)
+}
+
+/// Redacts bare JWTs (without requiring a `Bearer ` prefix) with `[REDACTED_SECRET]`.
+pub fn redact_bare_jwts(text: str) -> (str, u64) {
+    if text.len() < 30 { return (text.clone(), 0) }
+    let b: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0)
+    let count: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 30 <= b.len() {
+        if b[i] == 'e' && b[i + 1] == 'y' && b[i + 2] == 'J' {
+            if match_bare_jwt_at(b, i) is .Some(end_pos) {
+                if count == 0 { out = std.bytes.Bytes.with_capacity(b.len()) }
+                if i > from { out.push_bytes(b[from..i]) }
+                out.push_str(REDACTED_SECRET)
+                count += 1
+                i = end_pos
+                from = end_pos
+                continue
+            }
+        }
+        i += 1
+    }
+    if count == 0 { return (text.clone(), 0) }
+    if from < b.len() { out.push_bytes(b[from..]) }
+    (std.bytes.Bytes.into_str_lossy(move out), count)
+}
+
+/// Runs `dom/redact.blood`'s `redact_sensitive_text` followed by bare-JWT redaction.
+pub fn redact_text_strict(text: str) -> (str, u64) {
+    let (s1, n1) = redact_sensitive_text(text)
+    let (s2, n2) = redact_bare_jwts(s1)
+    (s2, n1 + n2)
+}
+
+priv fn is_sensitive_param_name(raw_key: str) -> bool {
+    let k: str = marrow.vault.ascii_lower(raw_key.trim())
+    match k {
+        "token" | "access_token" | "refresh_token" | "id_token" | "auth_token" | "session_token"
+        | "api_key" | "apikey" | "x-api-key" | "key" | "secret" | "client_secret" | "private_key"
+        | "password" | "passwd" | "pwd" | "auth" | "authorization" | "jwt" | "bearer"
+        | "session" | "session_id" | "sid" | "cookie" | "sig" | "signature" | "credential" => true,
+        _ => k.ends_with("_token") || k.ends_with("_key") || k.ends_with("_secret")
+            || k.ends_with("_password") || k.ends_with("_auth") || k.ends_with("_jwt"),
+    }
+}
+
+priv fn is_sensitive_json_key(raw_key: str) -> bool {
+    let k: str = marrow.vault.ascii_lower(raw_key.trim())
+    match k {
+        "password" | "passwd" | "secret" | "client_secret" | "private_key"
+        | "api_key" | "apikey" | "access_token" | "refresh_token" | "id_token"
+        | "auth_token" | "session_token" | "api_token" | "bearer_token" | "csrf_token"
+        | "authorization" | "cookie" | "set-cookie" | "set_cookie" | "jwt" => true,
+        _ => k.ends_with("_secret") || k.ends_with("_password") || k.ends_with("_private_key") || k.ends_with("_api_key"),
+    }
+}
+
+priv fn is_opaque_token_key(raw_key: str) -> bool {
+    let k: str = marrow.vault.ascii_lower(raw_key.trim())
+    k == "token" || k == "bearer" || k == "credential"
+}
+
+priv fn looks_like_opaque_secret_val(s: str) -> bool {
+    if s.len() < 16 { return false }
+    let b: [u8] = s
+    for c in b {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+/// Strips userinfo (`user:pass@`), client fragments (`#...`), sensitive query parameters,
+/// and any embedded high-confidence secrets/JWTs from a URL before storage.
+pub fn sanitize_api_url(raw_url: str) -> (str, u64) {
+    if raw_url.is_empty() { return ("", 0) }
+    let count: u64 = 0
+    // 1) Drop client fragment `#...` (often carries OAuth `#access_token=...`).
+    let no_frag: str = raw_url.clone()
+    if (try raw_url.find("#")).ok() is .Some(h_at) {
+        let frag: str = raw_url[h_at + 1..].clone()
+        no_frag = raw_url[0..h_at].clone()
+        let low_f: str = marrow.vault.ascii_lower(frag)
+        if low_f.contains("token") || low_f.contains("secret") || low_f.contains("key=") || low_f.contains("eyj") {
+            count += 1
+        }
+    }
+    // 2) Split query string `?` from base.
+    let base: str = no_frag.clone()
+    let query: str = ""
+    let has_query: bool = false
+    if (try no_frag.find("?")).ok() is .Some(q_at) {
+        base = no_frag[0..q_at].clone()
+        query = no_frag[q_at + 1..].clone()
+        has_query = true
+    }
+    // 3) Strip `userinfo@` from authority in `base`.
+    if (try base.find("://")).ok() is .Some(sep) {
+        let after: u64 = sep + 3
+        let rest: str = base[after..].clone()
+        let slash: u64 = rest.find("/") ?? rest.len()
+        let auth: str = rest[0..slash].clone()
+        if (try auth.find("@")).ok() is .Some(at) {
+            base = "${base[0..after]}${auth[at + 1..]}${rest[slash..]}"
+            count += 1
+        }
+    }
+    let (clean_base, bn) = redact_text_strict(base)
+    count += bn
+    if !has_query {
+        return (clean_base, count)
+    }
+    // 4) Scrub sensitive query parameter values and any embedded secret tokens.
+    let q_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(query.len() + 32)
+    let first: bool = true
+    for part in query.split("&") {
+        if !first { q_out.push_byte('&') }
+        first = false
+        if part.is_empty() { continue }
+        if (try part.find("=")).ok() is .Some(eq) {
+            let k: str = part[0..eq].clone()
+            let v: str = part[eq + 1..].clone()
+            q_out.push_str(k)
+            q_out.push_byte('=')
+            if is_sensitive_param_name(k) {
+                if v.is_empty() || v == REDACTED_SECRET {
+                    q_out.push_str(v)
+                } else {
+                    q_out.push_str(REDACTED_SECRET)
+                    count += 1
+                }
+            } else {
+                let (rv, vn) = redact_text_strict(v)
+                if vn > 0 {
+                    q_out.push_str(rv)
+                    count += vn
+                } else if v.contains("%") {
+                    let dec: str = decode_pct(v)
+                    let (dv, dn) = redact_text_strict(dec)
+                    if dn > 0 {
+                        q_out.push_str(dv)
+                        count += dn
+                    } else {
+                        q_out.push_str(v)
+                    }
+                } else {
+                    q_out.push_str(v)
+                }
+            }
+        } else {
+            let (rp, pn) = redact_text_strict(part)
+            q_out.push_str(rp)
+            count += pn
+        }
+    }
+    let clean_q: str = std.bytes.Bytes.into_str_lossy(move q_out)
+    let combined: str = if clean_q.is_empty() { clean_base } else { "$clean_base?$clean_q" }
+    let (final_url, fn_n) = redact_text_strict(combined)
+    (final_url, count + fn_n)
+}
+
+/// Strict allowlist of non-sensitive response metadata headers safe for observation.
+priv fn is_safe_api_header(low_name: str) -> bool {
+    match low_name {
+        "content-type" | "content-length" | "cache-control" | "etag" | "last-modified"
+        | "expires" | "vary" | "retry-after" | "x-request-id" | "x-correlation-id"
+        | "x-ratelimit-limit" | "x-ratelimit-remaining" | "x-ratelimit-reset"
+        | "x-total-count" | "x-next-cursor" | "x-page" | "x-per-page"
+        | "content-language" | "date" => true,
+        _ => false,
+    }
+}
+
+/// Keeps only strictly allowlisted safe response headers and passes every value through `dom/redact.blood`.
+/// `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and any custom secret headers are ALWAYS dropped.
+pub fn sanitize_api_headers(headers: Vec<(str, str)>) -> (Vec<(str, str)>, u64) {
+    let out: Vec<(str, str)> = []
+    let red_n: u64 = 0
+    for h in headers {
+        if out.len() >= 16 { break }
+        let low: str = marrow.vault.ascii_lower(h.0.trim())
+        if !is_safe_api_header(low) { continue }
+        let raw_v: str = if h.1.len() > 512 { h.1[0..h.1.floor_char_boundary(512)].clone() } else { h.1.clone() }
+        let (clean_v, n) = redact_text_strict(raw_v)
+        red_n += n
+        out.push((low, clean_v))
+    }
+    (out, red_n)
+}
+
+priv fn redact_api_json_node(v: view std.json.Value, key: str, depth: u32, mut out: std.bytes.Bytes) -> u64 {
+    if depth > MAX_API_JSON_DEPTH {
+        let (enc_red, n) = redact_text_strict(v.encode())
+        out.push_str(enc_red)
+        return n
+    }
+    match v {
+        .Null => {
+            out.push_str("null")
+            0
+        },
+        .Str(s) => {
+            if s.is_empty() || s == REDACTED_SECRET {
+                push_json_str(mut out, s)
+                return 0
+            }
+            if is_sensitive_json_key(key) {
+                if s == "***" || s == "•••" {
+                    push_json_str(mut out, s)
+                    return 0
+                }
+                push_json_str(mut out, REDACTED_SECRET)
+                return 1
+            }
+            let (red, n) = redact_text_strict(s)
+            if n > 0 {
+                push_json_str(mut out, red)
+                return n
+            }
+            if is_opaque_token_key(key) && looks_like_opaque_secret_val(s) {
+                push_json_str(mut out, REDACTED_SECRET)
+                return 1
+            }
+            push_json_str(mut out, s)
+            0
+        },
+        .Object { keys, .. } => {
+            let is_pw: bool = match v.get_view("type") {
+                .Some(tv) => match tv.as_str() {
+                    .Some(ts) => std.text.eq_ignore_ascii_case(ts, "password"),
+                    .None => false,
+                },
+                .None => false,
+            }
+            out.push_byte('{')
+            let first: bool = true
+            let total: u64 = 0
+            for i in 0..keys.len() {
+                let k: view str = keys[i]
+                let .Some(child) = v.get_view(k) else { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                if is_pw && k == "value" {
+                    if child is .Null {
+                        out.push_str("null")
+                    } else if child.as_str() is .Some(sv) {
+                        if sv.is_empty() || sv == "***" || sv == "•••" {
+                            push_json_str(mut out, sv)
+                        } else {
+                            out.push_str("\"***\"")
+                            total += 1
+                        }
+                    } else {
+                        out.push_str("\"***\"")
+                        total += 1
+                    }
+                } else {
+                    total += redact_api_json_node(child, k.clone(), depth + 1, mut out)
+                }
+            }
+            out.push_byte('}')
+            total
+        },
+        _ => {
+            if v.at_view(0).is_some() {
+                out.push_byte('[')
+                let total: u64 = 0
+                let i: u64 = 0
+                while v.at_view(i) is .Some(item) {
+                    if i > 0 { out.push_byte(',') }
+                    total += redact_api_json_node(item, "", depth + 1, mut out)
+                    i += 1
+                }
+                out.push_byte(']')
+                return total
+            }
+            out.push_str(v.encode())
+            0
+        },
+    }
+}
+
+/// Redacts a captured API response body via `dom/redact.blood` (`redact_snapshot_payload` +
+/// `redact_sensitive_text`) plus bare-JWT & secret-key scrubbing BEFORE storage.
+/// Returns `(redacted_body, is_valid_json, truncated, secrets_redacted)`.
+pub fn redact_api_body(raw_body: str, try_json: bool) -> (str, bool, bool, u64) {
+    if raw_body.is_empty() {
+        return ("", false, false, 0)
+    }
+    if raw_body.len() > API_OBS_MAX_SINGLE_BODY {
+        let cut: str = raw_body[0..raw_body.floor_char_boundary(API_OBS_MAX_SINGLE_BODY)].clone()
+        let (red, n) = redact_text_strict(cut)
+        return (red, false, true, n)
+    }
+    if try_json {
+        if (try std.json.decode_value_bytes(std.bytes.of_str(raw_body), 512)).ok() is .Some(root) {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_body.len() + 32)
+            let n1: u64 = redact_api_json_node(root, "", 0, mut out)
+            let body1: str = std.bytes.Bytes.into_str_lossy(move out)
+            // Defense-in-depth pass through `dom/redact.blood`'s `redact_snapshot_payload`.
+            let wrapped: str = "{\"payload\":$body1}"
+            let (wrap_red, n2) = redact_snapshot_payload(wrapped)
+            if n2 > 0 {
+                if (try std.json.decode_value_bytes(std.bytes.of_str(wrap_red), 512)).ok() is .Some(wroot) {
+                    if wroot.get_view("payload") is .Some(pv) {
+                        return (pv.encode(), true, false, n1 + n2)
+                    }
+                }
+            }
+            return (body1, true, false, n1 + n2)
+        }
+    }
+    let (red, n) = redact_text_strict(raw_body)
+    (red, false, false, n)
+}
+
+// ---- Glob & Filter Matching ----
+
+/// Iterative O(N*M) wildcard glob matcher supporting `*` (0+ chars) and `?` (1 char).
+pub fn api_glob_match(pattern: str, text: str) -> bool {
+    if pattern.is_empty() || pattern == "*" { return true }
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: i64 = -1
+    let star_t: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = pi.to_i64()
+            star_t = ti
+            pi += 1
+        } else if star_p >= 0 {
+            pi = (star_p + 1).to_u64()
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1 }
+    pi == p.len()
+}
+
+priv fn url_path_and_query(url: str) -> str {
+    if (try url.find("://")).ok() is .Some(sep) {
+        let rest: str = url[sep + 3..].clone()
+        if (try rest.find("/")).ok() is .Some(sl) {
+            return rest[sl..].clone()
+        }
+        return "/"
+    }
+    url.clone()
+}
+
+pub fn ApiFilter.matches_meta(f: ApiFilter, method: str, url: str, status: u32) -> bool {
+    if !f.method.is_empty() {
+        let m_up: str = std.text.ascii_upper_str(method)
+        let hit_m: bool = false
+        for part in f.method.split(",") {
+            if std.text.ascii_upper_str(part.trim()) == m_up {
+                hit_m = true
+                break
+            }
+        }
+        if !hit_m { return false }
+    }
+    if f.status_min > 0 && status < f.status_min { return false }
+    if f.status_max > 0 && status > f.status_max { return false }
+    if !f.url_pattern.is_empty() {
+        if api_glob_match(f.url_pattern, url) { return true }
+        if f.url_pattern.starts_with("/") && api_glob_match(f.url_pattern, url_path_and_query(url)) {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+priv fn base_mime(raw_ct: str) -> str {
+    let low: str = marrow.vault.ascii_lower(raw_ct)
+    let cut: u64 = low.find(";") ?? low.len()
+    low[0..cut].trim().clone()
+}
+
+priv fn is_json_mime(mime: str) -> bool {
+    mime == "application/json" || mime == "text/json" || mime == "application/x-ndjson" || mime.ends_with("+json")
+}
+
+priv fn is_structured_non_html_mime(mime: str) -> bool {
+    if mime.is_empty() { return false }
+    if mime == "text/html" || mime == "application/xhtml+xml" || mime == "text/css" { return false }
+    if mime.contains("javascript") || mime.contains("ecmascript") { return false }
+    if mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime.starts_with("font/") { return false }
+    if mime == "application/wasm" || mime == "application/octet-stream" || mime == "application/pdf" { return false }
+    mime == "text/plain" || mime == "application/xml" || mime == "text/xml" || mime == "text/csv" || mime == "text/event-stream" || mime.ends_with("+xml")
+}
+
+priv fn looks_like_json_payload(body_str: str) -> bool {
+    let t: str = body_str.trim().clone()
+    if t.is_empty() { return false }
+    let c0: u8 = t.byte(0)
+    if c0 != '{' && c0 != '[' { return false }
+    (try std.json.decode_value_bytes(std.bytes.of_str(t), 512)).is_ok()
+}
+
+// ---- Ring Buffer Operations ----
+
+priv fn entry_approx_bytes(e: ApiCaptureEntry) -> u64 {
+    let n: u64 = 128 + e.method.len() + e.url.len() + e.content_type.len() + e.body.len()
+    for h in e.headers { n += 16 + h.0.len() + h.1.len() }
+    n
+}
+
+pub fn ApiObserver.enforce_caps(mut obs: ApiObserver) {
+    while !obs.entries.is_empty() && (obs.entries.len() > obs.max_entries || obs.total_bytes > obs.max_bytes) {
+        if (try obs.entries.remove(0)).ok() is .Some(old) {
+            obs.total_bytes = if obs.total_bytes >= old.approx_bytes { obs.total_bytes - old.approx_bytes } else { 0 }
+            obs.dropped_count += 1
+        } else {
+            break
+        }
+    }
+}
+
+pub fn ApiObserver.push_entry(mut obs: ApiObserver, move entry0: ApiCaptureEntry) {
+    let entry: ApiCaptureEntry = entry0
+    if entry.approx_bytes > obs.max_bytes {
+        // Truncate body so a single huge payload cannot blow past `max_bytes`.
+        let overhead: u64 = entry.approx_bytes - entry.body.len()
+        if overhead >= obs.max_bytes {
+            obs.dropped_count += 1
+            return
+        }
+        let budget: u64 = obs.max_bytes - overhead
+        let cut: str = entry.body[0..entry.body.floor_char_boundary(budget)].clone()
+        entry.body = cut
+        entry.is_json = false
+        entry.truncated = true
+        entry.approx_bytes = entry_approx_bytes(entry)
+    }
+    while !obs.entries.is_empty() && (obs.entries.len() >= obs.max_entries || obs.total_bytes + entry.approx_bytes > obs.max_bytes) {
+        if (try obs.entries.remove(0)).ok() is .Some(old) {
+            obs.total_bytes = if obs.total_bytes >= old.approx_bytes { obs.total_bytes - old.approx_bytes } else { 0 }
+            obs.dropped_count += 1
+        } else {
+            break
+        }
+    }
+    entry.seq = obs.next_seq
+    obs.next_seq += 1
+    obs.total_bytes += entry.approx_bytes
+    obs.entries.push(move entry)
+}
+
+pub fn ApiCaptureEntry.write_json(e: ApiCaptureEntry, mut out: std.bytes.Bytes) {
+    out.push_str("{\"seq\":")
+    out.push_u64(e.seq)
+    out.push_str(",\"timestamp_ms\":")
+    out.push_i64(e.timestamp_ms)
+    out.push_str(",\"duration_ms\":")
+    out.push_i64(e.duration_ms)
+    out.push_str(",\"method\":")
+    push_json_str(mut out, e.method)
+    out.push_str(",\"url\":")
+    push_json_str(mut out, e.url)
+    out.push_str(",\"status\":")
+    out.push_u64(e.status.to_u64())
+    out.push_str(",\"content_type\":")
+    push_json_str(mut out, e.content_type)
+    out.push_str(",\"headers\":{")
+    for i in 0..e.headers.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, e.headers[i].0)
+        out.push_byte(':')
+        push_json_str(mut out, e.headers[i].1)
+    }
+    out.push_str("},\"is_json\":")
+    out.push_str(if e.is_json { "true" } else { "false" })
+    out.push_str(",\"truncated\":")
+    out.push_str(if e.truncated { "true" } else { "false" })
+    out.push_str(",\"body_bytes\":")
+    out.push_u64(e.body_bytes)
+    out.push_str(",\"body\":")
+    if e.is_json && !e.body.is_empty() {
+        out.push_str(e.body)
+    } else {
+        push_json_str(mut out, e.body)
+    }
+    out.push_str(",\"secrets_redacted\":")
+    out.push_u64(e.secrets_redacted)
+    out.push_byte('}')
+}
+
+// ---- Tab Integration ----
+
+/// Releases all ring-buffer memory on tab close / evict (zero memory leak).
+pub fn Tab.clear_api_observer(mut t: Tab) {
+    if !t.api_obs.is_empty() {
+        t.api_obs.clear()
+    }
+}
+
+/// Current monotonic API capture cursor (`next_seq - 1`, or `0` if none captured yet).
+pub fn Tab.api_cursor(t: Tab) -> u64 {
+    if t.api_obs.is_empty() { return 0 }
+    if t.api_obs[0].next_seq > 1 { t.api_obs[0].next_seq - 1 } else { 0 }
+}
+
+/// Captures a completed `fetch`/`XHR` response into this tab's bounded ring buffer if it is
+/// JSON (or structured non-HTML when enabled) and matches any active subscription filter.
+/// Every URL, header subset, and payload is strictly redacted via `dom/redact.blood` BEFORE storage.
+pub fn Tab.observe_api_response(
+    mut t: Tab, method: str, raw_url: str, status: u32,
+    headers: Vec<(str, str)>, body: Vec<u8>, started_ms: i64, now_ms: i64,
+) {
+    let has_obs: bool = !t.api_obs.is_empty()
+    if has_obs && !t.api_obs[0].enabled { return }
+    let include_non_json: bool = if has_obs { t.api_obs[0].filter.include_non_json } else { false }
+    let raw_ct: str = marrow.net.header(headers, "content-type") ?? ""
+    let mime: str = base_mime(raw_ct)
+    let is_json_ct: bool = is_json_mime(mime)
+    let allow_non_json: bool = include_non_json && is_structured_non_html_mime(mime)
+    let maybe_sniff_json: bool = !is_json_ct && (mime.is_empty() || mime == "text/plain")
+    if !is_json_ct && !allow_non_json && !maybe_sniff_json { return }
+    if !std.bytes.is_valid_utf8(body) { return }
+    let body_text: str = std.text.from_utf8_lossy(body)
+    let want_json: bool = is_json_ct || (maybe_sniff_json && looks_like_json_payload(body_text))
+    if !want_json && !allow_non_json { return }
+
+    let m_up: str = std.text.ascii_upper_str(method)
+    let (safe_url, url_red) = sanitize_api_url(raw_url)
+    if has_obs && t.api_obs[0].subscribed {
+        if !t.api_obs[0].filter.matches_meta(m_up, safe_url, status) { return }
+    }
+    let (safe_headers, hdr_red) = sanitize_api_headers(headers)
+    let (safe_body, body_is_json, truncated, body_red) = redact_api_body(body_text, want_json)
+    let total_red: u64 = url_red + hdr_red + body_red
+    let dur: i64 = std.num.max(now_ms - started_ms, 0)
+    let (safe_ct, ct_red) = redact_text_strict(if mime.is_empty() { "application/json" } else { mime })
+
+    let entry: ApiCaptureEntry = ApiCaptureEntry {
+        seq: 0,
+        timestamp_ms: now_ms,
+        duration_ms: dur,
+        method: m_up,
+        url: safe_url,
+        status,
+        content_type: safe_ct,
+        headers: safe_headers,
+        body: safe_body,
+        is_json: body_is_json,
+        truncated,
+        body_bytes: body.len(),
+        approx_bytes: 0,
+        secrets_redacted: total_red + ct_red,
+    }
+    entry.approx_bytes = entry_approx_bytes(entry)
+    if t.api_obs.is_empty() {
+        t.api_obs.push(ApiObserver.new())
+    }
+    t.api_obs[0].push_entry(move entry)
+}
+
+/// Configures this tab's API observation filter, ring-buffer caps, and enabled state (`api.subscribe`).
+pub fn Tab.api_subscribe(
+    mut t: Tab, filter: ApiFilter, enabled: bool,
+    max_entries: u64, max_bytes: u64, clear_existing: bool,
+) -> str {
+    if t.api_obs.is_empty() {
+        t.api_obs.push(ApiObserver.new())
+    }
+    let eff_entries: u64 = if max_entries == 0 {
+        API_OBS_DEFAULT_MAX_ENTRIES
+    } else {
+        std.num.clamp(max_entries, 1, API_OBS_HARD_MAX_ENTRIES)
+    }
+    let eff_bytes: u64 = if max_bytes == 0 {
+        API_OBS_DEFAULT_MAX_BYTES
+    } else {
+        std.num.clamp(max_bytes, 1024, API_OBS_HARD_MAX_BYTES)
+    }
+    t.api_obs[0].enabled = enabled
+    t.api_obs[0].subscribed = !filter.url_pattern.is_empty() || !filter.method.is_empty() || filter.status_min > 0 || filter.status_max > 0 || filter.include_non_json
+    t.api_obs[0].filter = ApiFilter {
+        url_pattern: filter.url_pattern.clone(),
+        method: filter.method.clone(),
+        status_min: filter.status_min,
+        status_max: filter.status_max,
+        include_non_json: filter.include_non_json,
+    }
+    t.api_obs[0].max_entries = eff_entries
+    t.api_obs[0].max_bytes = eff_bytes
+    if clear_existing {
+        t.api_obs[0].entries.clear()
+        t.api_obs[0].total_bytes = 0
+        t.api_obs[0].dropped_count = 0
+    } else {
+        t.api_obs[0].enforce_caps()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":true,\"enabled\":")
+    out.push_str(if t.api_obs[0].enabled { "true" } else { "false" })
+    out.push_str(",\"subscribed\":")
+    out.push_str(if t.api_obs[0].subscribed { "true" } else { "false" })
+    out.push_str(",\"url_pattern\":")
+    push_json_str(mut out, t.api_obs[0].filter.url_pattern)
+    out.push_str(",\"method\":")
+    push_json_str(mut out, t.api_obs[0].filter.method)
+    out.push_str(",\"status_min\":")
+    out.push_u64(t.api_obs[0].filter.status_min.to_u64())
+    out.push_str(",\"status_max\":")
+    out.push_u64(t.api_obs[0].filter.status_max.to_u64())
+    out.push_str(",\"include_non_json\":")
+    out.push_str(if t.api_obs[0].filter.include_non_json { "true" } else { "false" })
+    out.push_str(",\"max_entries\":")
+    out.push_u64(t.api_obs[0].max_entries)
+    out.push_str(",\"max_bytes\":")
+    out.push_u64(t.api_obs[0].max_bytes)
+    out.push_str(",\"buffered\":")
+    out.push_u64(t.api_obs[0].entries.len())
+    out.push_str(",\"buffered_bytes\":")
+    out.push_u64(t.api_obs[0].total_bytes)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Drains (or peeks) captured API entries matching `filter` (`api.drain` / `marrow observe api`).
+/// All returned payloads pass through `dom/redact.blood`'s `redact_snapshot_payload_extra`.
+pub fn Tab.api_drain_json(mut t: Tab, filter: ApiFilter, limit: u64, peek: bool, since_seq: u64) -> str {
+    if t.api_obs.is_empty() {
+        return "{\"ok\":true,\"entries\":[],\"count\":0,\"remaining\":0,\"dropped\":0,\"total_bytes\":0,\"next_seq\":1}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"entries\":[")
+    let matched: u64 = 0
+    let pre_redacted: u64 = 0
+    if peek {
+        for i in 0..t.api_obs[0].entries.len() {
+            let e: view ApiCaptureEntry = t.api_obs[0].entries[i]
+            if e.seq <= since_seq { continue }
+            if !filter.matches_meta(e.method, e.url, e.status) { continue }
+            if limit > 0 && matched >= limit { break }
+            if matched > 0 { out.push_byte(',') }
+            e.write_json(mut out)
+            pre_redacted += e.secrets_redacted
+            matched += 1
+        }
+    } else {
+        let kept: Vec<ApiCaptureEntry> = []
+        let kept_bytes: u64 = 0
+        for e in move std.mem.take(mut t.api_obs[0].entries) {
+            let take_it: bool = e.seq > since_seq && filter.matches_meta(e.method, e.url, e.status) && (limit == 0 || matched < limit)
+            if take_it {
+                if matched > 0 { out.push_byte(',') }
+                e.write_json(mut out)
+                pre_redacted += e.secrets_redacted
+                matched += 1
+            } else {
+                kept_bytes += e.approx_bytes
+                kept.push(move e)
+            }
+        }
+        t.api_obs[0].entries = kept
+        t.api_obs[0].total_bytes = kept_bytes
+    }
+    out.push_str("],\"count\":")
+    out.push_u64(matched)
+    out.push_str(",\"remaining\":")
+    out.push_u64(t.api_obs[0].entries.len())
+    out.push_str(",\"dropped\":")
+    out.push_u64(t.api_obs[0].dropped_count)
+    out.push_str(",\"total_bytes\":")
+    out.push_u64(t.api_obs[0].total_bytes)
+    out.push_str(",\"next_seq\":")
+    out.push_u64(t.api_obs[0].next_seq)
+    out.push_byte('}')
+    let raw: str = std.bytes.Bytes.into_str_lossy(move out)
+    let (safe, _) = redact_snapshot_payload_extra(raw, pre_redacted)
+    safe
+}
+
+/// Clears buffered API entries (and optionally resets subscription filter) (`api.clear`).
+pub fn Tab.api_clear(mut t: Tab, reset_filter: bool) -> str {
+    if t.api_obs.is_empty() {
+        return "{\"ok\":true,\"cleared\":0,\"freed_bytes\":0}"
+    }
+    let cleared: u64 = t.api_obs[0].entries.len()
+    let freed: u64 = t.api_obs[0].total_bytes
+    t.api_obs[0].entries.clear()
+    t.api_obs[0].total_bytes = 0
+    t.api_obs[0].dropped_count = 0
+    if reset_filter {
+        t.api_obs[0].filter = ApiFilter.none()
+        t.api_obs[0].subscribed = false
+        t.api_obs[0].enabled = true
+    }
+    "{\"ok\":true,\"cleared\":$cleared,\"freed_bytes\":$freed}"
+}
+
+/// Encodes all captured API entries with `seq > since_seq` into `out` as a JSON array (without draining),
+/// returning the total `secrets_redacted` count across those entries.
+pub fn Tab.write_api_since(t: Tab, since_seq: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte('[')
+    if t.api_obs.is_empty() {
+        out.push_byte(']')
+        return 0
+    }
+    let first: bool = true
+    let total_red: u64 = 0
+    for i in 0..t.api_obs[0].entries.len() {
+        let e: view ApiCaptureEntry = t.api_obs[0].entries[i]
+        if e.seq <= since_seq { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        e.write_json(mut out)
+        total_red += e.secrets_redacted
+    }
+    out.push_byte(']')
+    total_red
+}
