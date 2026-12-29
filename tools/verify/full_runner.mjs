@@ -467,11 +467,11 @@ function main() {
           if (!primaryMarrowEngineMeta && candMeta) primaryMarrowEngineMeta = candMeta;
           if (!primaryChromiumEngineMeta && crMeta) primaryChromiumEngineMeta = crMeta;
           const cSum = doc.comparisons?.candidate_vs_chromium || {};
-          const canonCount = cSum.canonical?.takeRecords?.total ?? 0;
-          const canonMatch = cSum.canonical?.takeRecords?.matched ?? 0;
-          const cbMatch = cSum.canonical?.callback?.matched ?? 0;
-          const mhTotal = cSum.multiHistory?.takeRecords?.total ?? 0;
-          const mhMatch = cSum.multiHistory?.takeRecords?.matched ?? 0;
+          const canonCount = cSum.canonical_takeRecords?.total ?? cSum.canonical?.takeRecords?.total ?? 0;
+          const canonMatch = cSum.canonical_takeRecords?.matched ?? cSum.canonical?.takeRecords?.matched ?? 0;
+          const cbMatch = cSum.canonical_callback?.matched ?? cSum.canonical?.callback?.matched ?? 0;
+          const mhTotal = cSum.multiHistory_takeRecords?.total ?? cSum.multiHistory?.takeRecords?.total ?? 0;
+          const mhMatch = cSum.multiHistory_takeRecords?.matched ?? cSum.multiHistory?.takeRecords?.matched ?? 0;
           const ids = [];
           for (let s = 0; s < 49; s++) for (let a = 0; a < 30; a++) ids.push(`s${String(s).padStart(2, '0')}_a${String(a).padStart(2, '0')}`);
           const allOk = r.ok && cSum.allPass === true && canonMatch === 1470 && cbMatch === 1470 && mhMatch === mhTotal;
@@ -605,6 +605,10 @@ function main() {
     ];
 
     for (const [name, cmd, args] of existingGateDefs) {
+      if (name === 'authmint_gate') {
+        // Allow prior Tier-3 headless browser children from t3parity_gate to exit cleanly before authmint's pgrep=0 assertion.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+      }
       const lf = resolve(logsDir, `gate_${name}.log`);
       const r = runSub(cmd, args, { cwd: repo, env: gateEnv, logFile: lf, timeoutMs: 360000 });
       trackArtifact(lf);
