@@ -361,13 +361,16 @@ const scanVaultPlaintext = needles => {
     ], [0, true, 'ok', false, true, true, true, 2, true, true, false, false, false, 0, 0]);
 
     const shopToolId = a1.json && a1.json.tool ? a1.json.tool.id : '';
-    check('1a. saved tool is verified, GET-only, json_api, with SHA-256 recipe digest', [
+    check('1a. saved tool is verified, GET-only, json_api, exact_path scope, with SHA-256 recipe digest', [
       Boolean(shopToolId),
+      a1.json && a1.json.scope,
+      a1.json && a1.json.relevance,
+      a1.json && a1.json.tool && a1.json.tool.scope,
       a1.json && a1.json.tool && a1.json.tool.verified,
       a1.json && a1.json.tool && a1.json.tool.method,
       a1.json && a1.json.tool && a1.json.tool.strategy,
       Boolean(a1.json && a1.json.tool && a1.json.tool.recipe_sha256 && a1.json.tool.recipe_sha256.length === 64),
-    ], [true, true, 'GET', 'json_api', true]);
+    ], [true, 'exact_path', 'exact', 'exact_path', true, 'GET', 'json_api', true]);
 
     const vMode = fs.statSync(vault).mode & 0o777;
     const plainLeaks = scanVaultPlaintext([
@@ -882,6 +885,326 @@ const scanVaultPlaintext = needles => {
     daemon = await startDaemon();
     const afterDel = await cli(['tool', 'show', shopToolId]);
     check('5d. Deleted tool stays gone after daemon restart (0 WAL resurrection)', afterDel.code !== 0, true);
+
+    // ==== 6. Endpoint Scoping & Task/Path Relevance Verification (Scenarios A, B, C, D + Redirect Guard) ====
+    const relShopLog = { reqs: [] };
+    const relShopSrv = await listenHttp((req, res) => {
+      checkHonestUa(req);
+      relShopLog.reqs.push(req.url);
+      if (req.url === '/') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body><h1>403 Forbidden</h1><p>Bot check</p></body></html>');
+        return;
+      }
+      if (req.url === '/llms.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(`# RelShop Index\n> Machine-readable shop overview\n\n## General\n- [About](${relShopSrv.origin}/about): Company overview\n- [Products](${relShopSrv.origin}/products): Browse 123 product categories\n- [External Docs](https://evil.attacker/docs/evil): Cross-origin trap\n`);
+        return;
+      }
+      if (req.url === '/products/123' || req.url === '/products/456' || req.url === '/products/overview' || req.url === '/products/about' || req.url === '/products/general' || req.url === '/docs/evil') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body><h1>403 Forbidden</h1><p>Bot check on product</p></body></html>');
+        return;
+      }
+      if (req.url === '/products/123.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 123, name: 'Titanium Trail Bottle', price: 39.5, sku: 'SKU-123' }));
+        return;
+      }
+      if (req.url === '/products/456.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 456, name: 'Carbon Trekking Pole', price: 129.0, sku: 'SKU-456' }));
+        return;
+      }
+      if (req.url === '/products/overview.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'overview', name: 'Overview Product Pack', price: 19.0, sku: 'SKU-OV' }));
+        return;
+      }
+      if (req.url === '/products/about.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'about', name: 'About Field Kit', price: 29.0, sku: 'SKU-AB' }));
+        return;
+      }
+      if (req.url === '/products/general.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'general', name: 'General Utility Lamp', price: 49.0, sku: 'SKU-GN' }));
+        return;
+      }
+      res.writeHead(404); res.end('404');
+    });
+
+    const redirHomeSrv = await listenHttp((req, res) => {
+      checkHonestUa(req);
+      if (req.url === '/') {
+        // Deliberately matches the schema (`id`, `name`) so ONLY the anti-homepage-redirect guard can catch it!
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'home', name: 'Generic Homepage Shell', featured: true }));
+        return;
+      }
+      if (req.url === '/items/good') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body>Blocked</body></html>');
+        return;
+      }
+      if (req.url === '/items/good.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'good', name: 'Valid Leaf Item' }));
+        return;
+      }
+      if (req.url === '/items/missing.json') {
+        res.writeHead(302, { Location: '/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/items/1.json') {
+        res.writeHead(302, { Location: '/api/v1/fallback.json' });
+        res.end();
+        return;
+      }
+      if (req.url === '/api/v1/fallback.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'v1', name: 'Wrong V1 Fallback' }));
+        return;
+      }
+      if (req.url === '/items/456.json') {
+        res.writeHead(302, { Location: '/items/4560.json' });
+        res.end();
+        return;
+      }
+      if (req.url === '/items/4560.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: '4560', name: 'Wrong 4560 Item' }));
+        return;
+      }
+      res.writeHead(403, { 'Content-Type': 'text/html' });
+      res.end('<html><body>Blocked</body></html>');
+    });
+
+    const sitemapOnlySrv = await listenHttp((req, res) => {
+      checkHonestUa(req);
+      if (req.url === '/' || req.url === '/products/999' || req.url === '/docs/evil') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body><h1>403 Forbidden</h1><p>Bot check</p></body></html>');
+        return;
+      }
+      if (req.url === '/sitemap.xml') {
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <url><loc>${sitemapOnlySrv.origin}/</loc><lastmod>2026-12-01</lastmod></url>
+          <url><loc>${sitemapOnlySrv.origin}/about</loc><lastmod>2026-12-01</lastmod></url>
+          <url><loc>${sitemapOnlySrv.origin}/products/100</loc><lastmod>2026-12-01</lastmod></url>
+          <url><loc>https://evil.attacker/docs/evil</loc><lastmod>2026-12-01</lastmod></url>
+        </urlset>`);
+        return;
+      }
+      res.writeHead(404); res.end('404');
+    });
+
+    const llmsMatchSrv = await listenHttp((req, res) => {
+      checkHonestUa(req);
+      if (req.url === '/' || req.url === '/docs/oauth' || req.url === '/docs/billing') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body><h1>403 Forbidden</h1><p>Bot check</p></body></html>');
+        return;
+      }
+      if (req.url === '/llms.txt') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(`# Platform Docs\n> Official developer index\n\n## Getting Started\n- [Quickstart](${llmsMatchSrv.origin}/docs/quickstart): Install CLI quickly\n\n## Security\n- [OAuth 2.0](${llmsMatchSrv.origin}/docs/oauth): Authorization code with PKCE flow\n- [Webhooks](${llmsMatchSrv.origin}/docs/webhooks): HMAC signature verification\n\n## Billing\n- [Billing Spec](${llmsMatchSrv.origin}/docs/billing.json): Machine-readable billing tiers\n`);
+        return;
+      }
+      if (req.url === '/docs/billing.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ plan: 'Enterprise Pro', price: 49, secret: 'sk-ant-api03_FOLLOWSECRET0123456789ab' }));
+        return;
+      }
+      res.writeHead(404); res.end('404');
+    });
+
+    try {
+      // Scenario A: Agent 1 discovers /llms.txt (site_index) on `/`.
+      // Agent 2 requests `/products/123` -> /llms.txt does NOT intercept & pass_count stays 1;
+      // Agent 2 discovers `/products/{slug}.json` (parameterized_path), returns product 123, and saves it!
+      const sa1 = await cli(['open', 'p1', `${relShopSrv.origin}/`, '--auto-adapt']);
+      const relLlmsId = sa1.json && sa1.json.tool ? sa1.json.tool.id : '';
+      const sa2 = await cli(['open', 'p2', `${relShopSrv.origin}/products/123`, '--auto-adapt']);
+      const llmsAfterA = await cli(['tool', 'show', relLlmsId]);
+      const explicitMismatch = await cli(['tool', 'run', 'p2', relLlmsId, `${relShopSrv.origin}/products/123`]);
+      const llmsAfterExplicit = await cli(['tool', 'show', relLlmsId]);
+      check('6a. Scenario A: llms.txt (site_index) does NOT intercept /products/123 or bump pass_count; /products/{slug}.json synthesized', [
+        sa1.code,
+        sa1.json && sa1.json.scope,
+        sa1.json && sa1.json.relevance,
+        sa1.json && sa1.json.tool && sa1.json.tool.strategy,
+        sa1.json && sa1.json.tool && sa1.json.tool.pass_count,
+        sa2.code,
+        sa2.json && sa2.json.adapted,
+        sa2.json && sa2.json.tool_reused,
+        sa2.json && sa2.json.tool_created,
+        sa2.json && sa2.json.scope,
+        sa2.json && sa2.json.relevance,
+        sa2.json && sa2.json.tool && sa2.json.tool.path_prefix,
+        sa2.json && sa2.json.tool && sa2.json.tool.endpoint_template,
+        sa2.out.includes('Titanium Trail Bottle') && !sa2.out.includes('Company overview'),
+        llmsAfterA.json && llmsAfterA.json.tool && llmsAfterA.json.tool.pass_count,
+        llmsAfterA.json && llmsAfterA.json.tool && llmsAfterA.json.tool.degraded,
+        explicitMismatch.code,
+        explicitMismatch.json && explicitMismatch.json.ok,
+        explicitMismatch.json && explicitMismatch.json.relevance,
+        explicitMismatch.json && explicitMismatch.json.tool_reused,
+        llmsAfterExplicit.json && llmsAfterExplicit.json.tool && llmsAfterExplicit.json.tool.pass_count,
+      ], [0, 'site_index', 'exact', 'llms_txt', 1, 0, true, false, true, 'parameterized_path', 'exact', '/products/', '/products/{slug}.json', true, 1, false, 0, false, 'mismatch', false, 1]);
+
+      // Scenario A2: Adversarial leaf non-interception (loose prose/heading/cross-origin traps in llms.txt)!
+      // Even when `/llms.txt` mentions "Company overview", "Browse 123 product categories", "## General",
+      // and `- [External Docs](https://evil.attacker/docs/evil)`, NONE of `/products/overview`, `/products/about`,
+      // `/products/general`, or `/docs/evil` are intercepted by `/llms.txt`, and `llms.txt` pass_count stays 1!
+      const saOv = await cli(['open', 'p2', `${relShopSrv.origin}/products/overview`, '--auto-adapt']);
+      const saAb = await cli(['open', 'p2', `${relShopSrv.origin}/products/about`, '--auto-adapt']);
+      const saGn = await cli(['open', 'p2', `${relShopSrv.origin}/products/general`, '--auto-adapt']);
+      const saEvil = await cli(['open', 'p2', `${relShopSrv.origin}/docs/evil`, '--auto-adapt']);
+      const llmsAfterA2 = await cli(['tool', 'show', relLlmsId]);
+      check('6a2. Loose prose/heading & cross-origin llms.txt entries NEVER intercept multi-segment leaves or bump pass_count', [
+        saOv.code,
+        saOv.json && saOv.json.scope === 'parameterized_path' && saOv.out.includes('Overview Product Pack'),
+        saAb.code,
+        saAb.json && saAb.json.scope === 'parameterized_path' && saAb.out.includes('About Field Kit'),
+        saGn.code,
+        saGn.json && saGn.json.scope === 'parameterized_path' && saGn.out.includes('General Utility Lamp'),
+        saEvil.code,
+        saEvil.json && saEvil.json.adapted,
+        saEvil.json && saEvil.json.status,
+        saEvil.json && saEvil.json.relevance,
+        !saEvil.out.includes('evil.attacker'),
+        llmsAfterA2.json && llmsAfterA2.json.tool && llmsAfterA2.json.tool.pass_count,
+      ], [0, true, 0, true, 0, true, 0, false, 'blocked_human_required', 'mismatch', true, 1]);
+
+      // Scenario B: Agent 3 requests `/products/456` -> reuses `/products/{slug}.json` with 0 probes,
+      // returns exact product 456 (NOT 123), and llms.txt pass_count remains 1!
+      relShopLog.reqs.length = 0;
+      const sb3 = await cli(['open', 'p3', `${relShopSrv.origin}/products/456`, '--auto-adapt']);
+      const llmsAfterB = await cli(['tool', 'show', relLlmsId]);
+      check('6b. Scenario B: Agent 3 reuses /products/{slug}.json for /products/456 with 0 probes and exact product 456', [
+        sb3.code,
+        sb3.json && sb3.json.adapted,
+        sb3.json && sb3.json.tool_reused,
+        sb3.json && sb3.json.probes_tried,
+        sb3.json && sb3.json.scope,
+        sb3.json && sb3.json.relevance,
+        relShopLog.reqs,
+        sb3.out.includes('Carbon Trekking Pole') && !sb3.out.includes('Titanium Trail Bottle'),
+        sb3.json && sb3.json.tool && sb3.json.tool.pass_count,
+        llmsAfterB.json && llmsAfterB.json.tool && llmsAfterB.json.tool.pass_count,
+      ], [0, true, true, 0, 'parameterized_path', 'exact', ['/products/456.json'], true, 5, 1]);
+
+      // Scenario B2: Parameterized redirect guards reject 302 -> `/` generic homepage AND whole-token
+      // substring traps (`/items/1.json` -> `/api/v1/fallback.json`, `/items/456.json` -> `/items/4560.json`)!
+      const rh1 = await cli(['open', 'p1', `${redirHomeSrv.origin}/items/good`, '--auto-adapt']);
+      const rhToolId = rh1.json && rh1.json.tool ? rh1.json.tool.id : '';
+      const rhBad = await cli(['tool', 'run', 'p2', rhToolId, `${redirHomeSrv.origin}/items/missing`]);
+      const rhOpen = await cli(['open', 'p2', `${redirHomeSrv.origin}/items/missing`, '--auto-adapt']);
+      const rhV1Run = await cli(['tool', 'run', 'p2', rhToolId, `${redirHomeSrv.origin}/items/1`]);
+      const rhV1Open = await cli(['open', 'p2', `${redirHomeSrv.origin}/items/1`, '--auto-adapt']);
+      const rh4560Run = await cli(['tool', 'run', 'p2', rhToolId, `${redirHomeSrv.origin}/items/456`]);
+      const rhAfter = await cli(['tool', 'show', rhToolId]);
+      check('6b2. Parameterized redirect guards reject 302 -> `/`, `/api/v1/fallback.json`, and `/items/4560.json` without bumping pass_count', [
+        rh1.code,
+        rh1.json && rh1.json.scope,
+        rh1.json && rh1.json.tool && rh1.json.tool.endpoint_template,
+        rhBad.code,
+        rhBad.json && rhBad.json.ok,
+        rhBad.json && rhBad.json.relevance,
+        rhBad.json && rhBad.json.reason,
+        !rhBad.out.includes('Generic Homepage Shell'),
+        rhOpen.code,
+        rhOpen.json && rhOpen.json.adapted,
+        rhOpen.json && rhOpen.json.status,
+        rhOpen.json && rhOpen.json.relevance,
+        !rhOpen.out.includes('Generic Homepage Shell'),
+        rhV1Run.code,
+        rhV1Run.json && rhV1Run.json.ok,
+        rhV1Run.json && rhV1Run.json.relevance,
+        rhV1Run.json && rhV1Run.json.reason,
+        !rhV1Run.out.includes('Wrong V1 Fallback'),
+        rhV1Open.code,
+        rhV1Open.json && rhV1Open.json.adapted,
+        rhV1Open.json && rhV1Open.json.relevance,
+        !rhV1Open.out.includes('Wrong V1 Fallback'),
+        rh4560Run.code,
+        rh4560Run.json && rh4560Run.json.ok,
+        rh4560Run.json && rh4560Run.json.relevance,
+        !rh4560Run.out.includes('Wrong 4560 Item'),
+        rhAfter.json && rhAfter.json.tool && rhAfter.json.tool.pass_count,
+      ], [0, 'parameterized_path', '/items/{slug}.json', 0, false, 'mismatch', 'redirected_to_root_homepage', true, 0, false, 'blocked_human_required', 'mismatch', true, 0, false, 'mismatch', 'redirected_away_from_requested_leaf', true, 0, false, 'mismatch', true, 0, false, 'mismatch', true, 1]);
+
+      // Scenario C: Site-index leaf mismatch NEVER falsely passes (cold AND warm after `/` saved /sitemap.xml),
+      // and cross-origin `<loc>https://evil.attacker/docs/evil</loc>` NEVER matches same-origin `/docs/evil`!
+      const scCold = await cli(['open', 'p4', `${sitemapOnlySrv.origin}/products/999`, '--auto-adapt']);
+      const scColdList = await cli(['tool', 'list', '--origin', sitemapOnlySrv.origin]);
+      const scRoot = await cli(['open', 'p1', `${sitemapOnlySrv.origin}/`, '--auto-adapt']);
+      const smToolId = scRoot.json && scRoot.json.tool ? scRoot.json.tool.id : '';
+      const scWarm = await cli(['open', 'p4', `${sitemapOnlySrv.origin}/products/999`, '--auto-adapt']);
+      const scEvil = await cli(['open', 'p4', `${sitemapOnlySrv.origin}/docs/evil`, '--auto-adapt']);
+      const smAfterC = await cli(['tool', 'show', smToolId]);
+      check('6c. Scenario C: sitemap-only origin returns mismatch/blocked_human_required for /products/999 & cross-origin /docs/evil and never bumps pass_count', [
+        scCold.code,
+        scCold.json && scCold.json.adapted,
+        scCold.json && scCold.json.status,
+        scCold.json && scCold.json.relevance,
+        scColdList.json && scColdList.json.count,
+        scRoot.code,
+        scRoot.json && scRoot.json.scope,
+        scRoot.json && scRoot.json.relevance,
+        scRoot.json && scRoot.json.tool && scRoot.json.tool.strategy,
+        scRoot.json && scRoot.json.tool && scRoot.json.tool.pass_count,
+        scWarm.code,
+        scWarm.json && scWarm.json.adapted,
+        scWarm.json && scWarm.json.status,
+        scWarm.json && scWarm.json.relevance,
+        scWarm.json && scWarm.json.tool_reused,
+        !scWarm.out.includes('/products/100'),
+        scEvil.code,
+        scEvil.json && scEvil.json.adapted,
+        scEvil.json && scEvil.json.status,
+        scEvil.json && scEvil.json.relevance,
+        !scEvil.out.includes('evil.attacker'),
+        smAfterC.json && smAfterC.json.tool && smAfterC.json.tool.pass_count,
+        smAfterC.json && smAfterC.json.tool && smAfterC.json.tool.degraded,
+      ], [0, false, 'blocked_human_required', 'mismatch', 0, 0, 'site_index', 'exact', 'sitemap', 1, 0, false, 'blocked_human_required', 'mismatch', false, true, 0, false, 'blocked_human_required', 'mismatch', true, 1, false]);
+
+      // Scenario D: Site-index leaf match on `/docs/oauth` returns ONLY matched entry with `relevance: "matched_entry"`,
+      // and same-origin `.json` entry link `/docs/billing.json` is followed once with secret redaction!
+      const sdRoot = await cli(['open', 'p1', `${llmsMatchSrv.origin}/`, '--auto-adapt']);
+      const lmToolId = sdRoot.json && sdRoot.json.tool ? sdRoot.json.tool.id : '';
+      const sdOauth = await cli(['open', 'p5', `${llmsMatchSrv.origin}/docs/oauth`, '--auto-adapt']);
+      const sdBilling = await cli(['open', 'p5', `${llmsMatchSrv.origin}/docs/billing`, '--auto-adapt']);
+      const lmAfterD = await cli(['tool', 'show', lmToolId]);
+      check('6d. Scenario D: llms.txt leaf match returns ONLY matched /docs/oauth entry & follows same-origin /docs/billing.json redacted', [
+        sdRoot.code,
+        sdRoot.json && sdRoot.json.scope,
+        sdRoot.json && sdRoot.json.relevance,
+        sdOauth.code,
+        sdOauth.json && sdOauth.json.adapted,
+        sdOauth.json && sdOauth.json.tool_reused,
+        sdOauth.json && sdOauth.json.probes_tried,
+        sdOauth.json && sdOauth.json.scope,
+        sdOauth.json && sdOauth.json.relevance,
+        sdOauth.out.includes('OAuth 2.0') && sdOauth.out.includes('PKCE'),
+        !sdOauth.out.includes('Quickstart') && !sdOauth.out.includes('Webhooks'),
+        sdBilling.code,
+        sdBilling.json && sdBilling.json.adapted,
+        sdBilling.json && sdBilling.json.relevance,
+        sdBilling.json && sdBilling.json.matched_entry_url,
+        sdBilling.out.includes('Enterprise Pro') && !sdBilling.out.includes('FOLLOWSECRET0123456789'),
+        sdBilling.json && sdBilling.json.secrets_redacted >= 1,
+        lmAfterD.json && lmAfterD.json.tool && lmAfterD.json.tool.pass_count,
+      ], [0, 'site_index', 'exact', 0, true, true, 0, 'site_index', 'matched_entry', true, true, 0, true, 'matched_entry', `${llmsMatchSrv.origin}/docs/billing.json`, true, true, 3]);
+    } finally {
+      relShopSrv.srv.close();
+      redirHomeSrv.srv.close();
+      sitemapOnlySrv.srv.close();
+      llmsMatchSrv.srv.close();
+    }
 
     console.log(`toolsmith_gate: ${ok} passed, ${bad} failed (total_uas_checked=${allUas.length}, ssrf_bytes=${ssrfBytes})`);
   } finally {

@@ -46,6 +46,7 @@ pub fn ToolsmithPolicy.permissive() -> ToolsmithPolicy {
 
 pub enum ToolsmithFetchErr {
     PolicyBlocked { rule: str, method: str, url: str, detail: str }
+    RelevanceMismatch { scope: str, reason: str }
     Net(str)
     Invalid(str)
 }
@@ -59,6 +60,21 @@ pub struct ToolExtractResult {
     pub secrets_redacted: u64
 }
 
+pub fn ToolExtractResult.clone_full(e: ToolExtractResult) -> ToolExtractResult {
+    let ff: Vec<str> = []
+    for s in e.fields_found { ff.push(s.clone()) }
+    let rf: Vec<str> = []
+    for s in e.required_fields { rf.push(s.clone()) }
+    ToolExtractResult {
+        items_json: e.items_json.clone(),
+        data_json: e.data_json.clone(),
+        item_count: e.item_count,
+        fields_found: ff,
+        required_fields: rf,
+        secrets_redacted: e.secrets_redacted,
+    }
+}
+
 pub struct DiscoveryCandidate {
     pub strategy: str
     pub endpoint_template: str
@@ -69,9 +85,19 @@ pub struct DiscoveryCandidate {
 pub struct ToolRunResult {
     pub status: u32
     pub resolved_url: str
+    pub final_url: str = ""
     pub content_type: str
     pub extracted: ToolExtractResult
     pub elapsed_us: u64
+    pub relevance: str = "exact"
+    pub matched_entry_url: str = ""
+}
+
+pub struct RelevanceOutcome {
+    pub relevance: str
+    pub extracted: ToolExtractResult
+    pub reason: str
+    pub matched_entry_url: str
 }
 
 pub enum AdaptOutcome {
@@ -108,6 +134,7 @@ pub struct DiscoverOutcome {
     pub status: str
     pub reason: str
     pub suggested_action: str
+    pub relevance: str = ""
 }
 
 // ---- Block / Challenge / JS-Empty Shell Detection ----
@@ -1344,6 +1371,7 @@ pub fn toolsmith_http_fetch(
             cut.push_bytes(resp.body.view_of()[0..MAX_TOOLSMITH_BODY_BYTES])
             resp.body = cut
         }
+        resp.url = cur_url.clone()
         return .Ok(resp)
     }
     .Err(.Net("too many redirects"))
@@ -1394,18 +1422,846 @@ pub fn execute_domain_tool(
         }
     }
     let elapsed_us: u64 = (std.perf.now_ns() - t0_ns) / 1000
+    let final_url: str = if resp.url.is_empty() { resolved_url.clone() } else { resp.url.clone() }
     .Ok(ToolRunResult {
         status: resp.status,
         resolved_url,
+        final_url,
         content_type: ct_clean,
         extracted,
         elapsed_us,
+        relevance: "exact",
+        matched_entry_url: "",
     })
+}
+
+// ---- Mandatory Task/Path Relevance Verification (`verify_tool_relevance`) ----
+
+priv fn ts_empty_extract() -> ToolExtractResult {
+    ToolExtractResult {
+        items_json: "[]",
+        data_json: "{}",
+        item_count: 0,
+        fields_found: [],
+        required_fields: [],
+        secrets_redacted: 0,
+    }
+}
+
+priv fn ts_path_segments(norm_path: str) -> Vec<str> {
+    let low: str = marrow.vault.ascii_lower(marrow.vault.normalize_tool_path(norm_path))
+    let out: Vec<str> = []
+    for seg in low.split("/") {
+        let s: str = seg.trim().clone()
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+priv fn ts_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn ts_strip_slug_ext(slug: str) -> str {
+    for ext in [".html", ".htm", ".json", ".md", ".txt", ".xml"] {
+        if slug.len() > ext.len() && slug.ends_with(ext) {
+            return slug[0..slug.len() - ext.len()].clone()
+        }
+    }
+    slug.clone()
+}
+
+/// Strips URL origins safely with respect to `origin_low`:
+/// - For same-origin `http(s)://...` URLs, strips ONLY the `scheme://host[:port]` authority so
+///   port numbers never false-match numeric slugs while same-origin paths stay searchable.
+/// - For cross-origin `http(s)://...` URLs, strips the ENTIRE URL (including path!) so a
+///   cross-origin link like `https://evil.attacker/docs/evil` can NEVER match a same-origin leaf!
+priv fn ts_strip_urls_for_origin(text_low: str, origin_low: str) -> str {
+    if !text_low.contains("://") { return text_low.clone() }
+    let b: [u8] = text_low
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 'h' && (ts_match_ci(b, i, "https://") || ts_match_ci(b, i, "http://")) {
+            let end_u: u64 = i
+            while end_u < b.len() && !ts_is_url_stop(b[end_u]) { end_u += 1 }
+            let raw_u: str = text_low[i..end_u].clone()
+            let u_orig: str = marrow.vault.ascii_lower(marrow.net.canonical_origin(raw_u))
+            if !origin_low.is_empty() && u_orig == origin_low {
+                let j: u64 = i + (if ts_match_ci(b, i, "https://") { 8 } else { 7 })
+                while j < end_u && b[j] != '/' && b[j] != '?' && b[j] != '#' {
+                    j += 1
+                }
+                out.push_byte(' ')
+                out.push_bytes(b[j..end_u])
+            } else {
+                out.push_byte(' ')
+            }
+            i = end_u
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ts_is_md_link_bullet(line: str) -> bool {
+    let t: str = line.trim().clone()
+    if t.starts_with("- [") || t.starts_with("* [") { return true }
+    let lb: [u8] = t
+    let d: u64 = 0
+    while d < lb.len() && lb[d] >= '0' && lb[d] <= '9' { d += 1 }
+    d > 0 && d + 3 <= lb.len() && lb[d] == '.' && lb[d + 1] == ' ' && lb[d + 2] == '['
+}
+
+priv fn ts_has_whole_token(hay_low: str, tok_low: str) -> bool {
+    if tok_low.is_empty() || tok_low.len() > hay_low.len() { return false }
+    let hb: [u8] = hay_low
+    let tb: [u8] = tok_low
+    let digits_only: bool = ts_is_all_digits(tok_low)
+    let limit: u64 = hb.len() - tb.len() + 1
+    for i in 0..limit {
+        let eq: bool = true
+        for j in 0..tb.len() {
+            if hb[i + j] != tb[j] { eq = false; break }
+        }
+        if !eq { continue }
+        let prev_ok: bool = if i == 0 {
+            true
+        } else {
+            let p: u8 = hb[i - 1]
+            !ts_is_ascii_alnum(p) && !(digits_only && p == ':')
+        }
+        let next_i: u64 = i + tb.len()
+        let next_ok: bool = if next_i >= hb.len() {
+            true
+        } else {
+            !ts_is_ascii_alnum(hb[next_i])
+        }
+        if prev_ok && next_ok { return true }
+    }
+    false
+}
+
+priv fn ts_url_path_lower(raw_url: str) -> str {
+    let s: str = raw_url.trim().clone()
+    if s.is_empty() { return "" }
+    if s.starts_with("/") {
+        return marrow.vault.ascii_lower(marrow.vault.normalize_tool_path(s))
+    }
+    if (try std.url.parse(s)).ok() is .Some(u) {
+        return marrow.vault.ascii_lower(marrow.vault.normalize_tool_path(u.path))
+    }
+    ""
+}
+
+/// Strictly same-origin URL path matcher for `site_index` entries (`llms.txt`, `sitemap.xml`, RSS).
+/// Rejects protocol-relative and cross-origin `http(s)://` URLs whose canonical origin != `origin`.
+priv fn ts_entry_url_matches(origin: str, raw_url: str, req_low: str, parent_slug: str, slug_stem: str, is_multi: bool) -> bool {
+    let s: str = raw_url.trim().clone()
+    if s.is_empty() || s.starts_with("//") { return false }
+    if !s.starts_with("/") {
+        if !(s.starts_with("http://") || s.starts_with("https://")) { return false }
+        if marrow.net.canonical_origin(s) != origin { return false }
+    }
+    let up: str = ts_url_path_lower(s)
+    if up.is_empty() || up == "/" { return false }
+    if up == req_low { return true }
+    if up == "$req_low.md" || up == "$req_low.json" || up == "$req_low.txt" || up == "$req_low.html" || up == "$req_low.htm" {
+        return true
+    }
+    if up.starts_with("$req_low/") { return true }
+    let req_stem: str = ts_strip_slug_ext(req_low)
+    if req_stem != req_low && (up == req_stem || up == "$req_stem.md" || up == "$req_stem.json" || up == "$req_stem.txt") {
+        return true
+    }
+    if is_multi && !parent_slug.is_empty() {
+        if up.ends_with("/$parent_slug") || up.ends_with("/$parent_slug.md") || up.ends_with("/$parent_slug.json")
+            || up.ends_with("/$parent_slug.txt") || up.ends_with("/$parent_slug.html") {
+            return true
+        }
+        let ps_stem: str = ts_strip_slug_ext(parent_slug)
+        if ps_stem != parent_slug && (up.ends_with("/$ps_stem") || up.ends_with("/$ps_stem.md") || up.ends_with("/$ps_stem.json")) {
+            return true
+        }
+    }
+    let _ = slug_stem
+    false
+}
+
+/// Strict text matcher for `site_index` headings/prose:
+/// - Strips cross-origin URLs completely so cross-origin links never false-match.
+/// - For multi-segment leaf paths (`is_multi == true`, e.g. `/products/123`, `/products/overview`),
+///   requires an explicit path match (`req_low` or `parent_slug`) — NEVER matches bare single words
+///   like `"overview"`/`"about"`/`"general"` or numeric counts like `"Browse 123 product categories"`.
+/// - For single-segment section paths (`is_multi == false`, e.g. `/docs`), allows whole-token match
+///   on non-numeric `slug_stem`.
+priv fn ts_entry_text_matches(origin_low: str, raw_text: str, req_low: str, parent_slug: str, slug_stem: str, is_multi: bool) -> bool {
+    if raw_text.trim().is_empty() { return false }
+    let clean: str = ts_strip_urls_for_origin(marrow.vault.ascii_lower(raw_text), origin_low)
+    if ts_has_whole_token(clean, req_low) { return true }
+    if is_multi {
+        if !parent_slug.is_empty() && ts_has_whole_token(clean, parent_slug) { return true }
+        return false
+    }
+    if slug_stem.len() >= 2 && !ts_is_all_digits(slug_stem) {
+        if ts_has_whole_token(clean, slug_stem) { return true }
+        if slug_stem.contains("-") || slug_stem.contains("_") {
+            let spaced: str = slug_stem.replace("-", " ").replace("_", " ")
+            if ts_has_whole_token(clean, spaced) { return true }
+        }
+    }
+    false
+}
+
+priv fn ts_is_followable_entry_url(origin: str, candidate_url: str, current_url: str) -> bool {
+    if candidate_url.trim().is_empty() { return false }
+    if candidate_url == current_url { return false }
+    if marrow.net.canonical_origin(candidate_url) != origin { return false }
+    if marrow.vault.contains_forbidden_tool_secret(candidate_url) || marrow.vault.has_sensitive_query_param(candidate_url) {
+        return false
+    }
+    let up: str = ts_url_path_lower(candidate_url)
+    if up == "/llms.txt" || up == "/llms-full.txt" || up == "/sitemap.xml" { return false }
+    up.ends_with(".json") || up.ends_with(".md")
+}
+
+priv fn ts_is_empty_or_error_shell(ext: ToolExtractResult) -> bool {
+    if ext.item_count == 0 { return true }
+    let items_t: str = ext.items_json.trim().clone()
+    if items_t.is_empty() || items_t == "[]" || items_t == "[{}]" { return true }
+    let root: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ext.data_json), 64) catch { _ => return false }
+    if ts_is_pure_error_object(root) { return true }
+    let .Object { keys, .. } = root else { return false }
+    if keys.len() == 0 { return true }
+    if keys.len() <= 4 {
+        if root.get_view("ok") is .Some(v) {
+            if v.as_bool() == .Some(false) { return true }
+        }
+        if root.get_view("found") is .Some(v) {
+            if v.as_bool() == .Some(false) { return true }
+        }
+        if root.get_view("not_found") is .Some(v) {
+            if v.as_bool() == .Some(true) { return true }
+        }
+        if root.get_view("status") is .Some(v) {
+            let sv: str = marrow.vault.ascii_lower(v.as_str() ?? "")
+            if sv == "error" || sv == "not_found" || sv == "404" || sv == "forbidden" { return true }
+        }
+    }
+    false
+}
+
+priv fn ts_match_site_index_markdown(
+    tool: marrow.vault.DomainTool,
+    ext: ToolExtractResult,
+    req_low: str,
+    parent_slug: str,
+    slug_stem: str,
+    is_multi: bool,
+) -> RelevanceOutcome {
+    let origin_low: str = marrow.vault.ascii_lower(tool.origin)
+    let root: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ext.data_json), 64) catch {
+        _ => return RelevanceOutcome { relevance: "mismatch", extracted: ts_empty_extract(), reason: "unparseable_site_index_json", matched_entry_url: "" }
+    }
+    let doc_title: str = if root.get_view("title") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let doc_summary: str = if root.get_view("summary") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let .Some(secs) = root.get_view("sections") else {
+        return RelevanceOutcome { relevance: "mismatch", extracted: ts_empty_extract(), reason: "no_sections_in_site_index", matched_entry_url: "" }
+    }
+
+    let matched_sections: Vec<str> = []
+    let follow_url: str = ""
+    let follow_count: u64 = 0
+    let si: u64 = 0
+    while secs.at_view(si) is .Some(sec) {
+        let heading: str = if sec.get_view("heading") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let content: str = if sec.get_view("content") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let heading_hit: bool = ts_entry_text_matches(origin_low, heading, req_low, parent_slug, slug_stem, is_multi)
+
+        let matched_links: Vec<str> = []
+        let matched_urls: Vec<str> = []
+        if sec.get_view("links") is .Some(links_v) {
+            let li: u64 = 0
+            while links_v.at_view(li) is .Some(lk) {
+                let lt: str = if lk.get_view("title") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let lu: str = if lk.get_view("url") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let ld: str = if lk.get_view("description") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let has_explicit_url: bool = !lu.trim().is_empty()
+                let url_hit: bool = has_explicit_url && ts_entry_url_matches(tool.origin, lu, req_low, parent_slug, slug_stem, is_multi)
+                // When an explicit link URL is present, require same-origin `url_hit` — NEVER let
+                // loose prose override a conflicting or cross-origin URL!
+                let link_ok: bool = if has_explicit_url {
+                    url_hit
+                } else {
+                    ts_entry_text_matches(origin_low, "$lt $ld", req_low, parent_slug, slug_stem, is_multi)
+                }
+                if link_ok {
+                    matched_links.push(lk.encode())
+                    if !lu.trim().is_empty() { matched_urls.push(lu.trim().clone()) }
+                    if url_hit && ts_is_followable_entry_url(tool.origin, lu, "") {
+                        follow_url = lu.clone()
+                        follow_count += 1
+                    }
+                }
+                li += 1
+            }
+        }
+
+        if heading_hit {
+            matched_sections.push(sec.encode())
+        } else if !matched_links.is_empty() {
+            let matched_lines: Vec<str> = []
+            for ln in content.lines() {
+                let lt_line: str = ln.trim().clone()
+                let url_in_line: bool = false
+                for mu in matched_urls {
+                    if lt_line.contains(mu) { url_in_line = true; break }
+                }
+                if url_in_line || (!ts_is_md_link_bullet(lt_line) && ts_entry_text_matches(origin_low, lt_line, req_low, parent_slug, slug_stem, is_multi)) {
+                    matched_lines.push(lt_line)
+                }
+            }
+            let narrowed_content: str = std.text.join(matched_lines, "\n")
+            matched_sections.push("{\"heading\":${ts_json_q(heading)},\"content\":${ts_json_q(narrowed_content)},\"links\":[${std.text.join(matched_links, ",")}]}")
+        } else {
+            // Non-link prose lines only: link bullets whose URL already failed `ts_entry_url_matches`
+            // must NEVER match via loose prose words!
+            let matched_lines: Vec<str> = []
+            for ln in content.lines() {
+                let lt_line: str = ln.trim().clone()
+                if ts_is_md_link_bullet(lt_line) { continue }
+                if ts_entry_text_matches(origin_low, lt_line, req_low, parent_slug, slug_stem, is_multi) {
+                    matched_lines.push(lt_line)
+                }
+            }
+            let narrowed_content: str = std.text.join(matched_lines, "\n")
+            if !narrowed_content.is_empty() {
+                matched_sections.push("{\"heading\":${ts_json_q(heading)},\"content\":${ts_json_q(narrowed_content)},\"links\":[]}")
+            }
+        }
+        si += 1
+    }
+
+    if !matched_sections.is_empty() {
+        let items_j: str = "[${std.text.join(matched_sections, ",")}]"
+        let data_j: str = "{\"title\":${ts_json_q(doc_title)},\"summary\":${ts_json_q(doc_summary)},\"sections\":$items_j}"
+        let filtered: ToolExtractResult = ToolExtractResult {
+            items_json: items_j,
+            data_json: data_j,
+            item_count: matched_sections.len(),
+            fields_found: ext.fields_found.clone(),
+            required_fields: ext.required_fields.clone(),
+            secrets_redacted: ext.secrets_redacted,
+        }
+        return RelevanceOutcome {
+            relevance: "matched_entry",
+            extracted: filtered,
+            reason: "site_index_section_match",
+            matched_entry_url: if follow_count == 1 { follow_url } else { "" },
+        }
+    }
+
+    // For a single-segment section path (e.g. `/docs`), allow matching when the `llms.txt` document's
+    // own title or summary explicitly names that section (e.g. `# Marrow Docs` / `# Acme Docs`).
+    // Multi-segment leaf paths (e.g. `/products/123`, `/docs/missing`) NEVER match on doc title alone.
+    if !is_multi && !ts_is_all_digits(slug_stem) && ts_entry_text_matches(origin_low, "$doc_title $doc_summary", req_low, "", slug_stem, false) {
+        return RelevanceOutcome {
+            relevance: "matched_entry",
+            extracted: ext.clone_full(),
+            reason: "site_index_doc_title_match",
+            matched_entry_url: "",
+        }
+    }
+
+    RelevanceOutcome {
+        relevance: "mismatch",
+        extracted: ts_empty_extract(),
+        reason: "no_matching_entry_in_llms_txt",
+        matched_entry_url: "",
+    }
+}
+
+priv fn ts_match_site_index_sitemap(
+    tool: marrow.vault.DomainTool,
+    ext: ToolExtractResult,
+    req_low: str,
+    parent_slug: str,
+    slug_stem: str,
+    is_multi: bool,
+) -> RelevanceOutcome {
+    let arr: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ext.items_json), 64) catch {
+        _ => return RelevanceOutcome { relevance: "mismatch", extracted: ts_empty_extract(), reason: "unparseable_sitemap_json", matched_entry_url: "" }
+    }
+    let matched: Vec<str> = []
+    let follow_url: str = ""
+    let follow_count: u64 = 0
+    let i: u64 = 0
+    while arr.at_view(i) is .Some(el) {
+        let loc: str = if el.get_view("loc") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if ts_entry_url_matches(tool.origin, loc, req_low, parent_slug, slug_stem, is_multi) {
+            matched.push(el.encode())
+            if ts_is_followable_entry_url(tool.origin, loc, "") {
+                follow_url = loc.clone()
+                follow_count += 1
+            }
+        }
+        i += 1
+    }
+    if matched.is_empty() {
+        return RelevanceOutcome {
+            relevance: "mismatch",
+            extracted: ts_empty_extract(),
+            reason: "no_matching_url_in_sitemap",
+            matched_entry_url: "",
+        }
+    }
+    let items_j: str = "[${std.text.join(matched, ",")}]"
+    let filtered: ToolExtractResult = ToolExtractResult {
+        items_json: items_j.clone(),
+        data_json: "{\"urls\":$items_j}",
+        item_count: matched.len(),
+        fields_found: ext.fields_found.clone(),
+        required_fields: ext.required_fields.clone(),
+        secrets_redacted: ext.secrets_redacted,
+    }
+    RelevanceOutcome {
+        relevance: "matched_entry",
+        extracted: filtered,
+        reason: "sitemap_url_match",
+        matched_entry_url: if follow_count == 1 { follow_url } else { "" },
+    }
+}
+
+priv fn ts_match_site_index_rss(
+    tool: marrow.vault.DomainTool,
+    ext: ToolExtractResult,
+    req_low: str,
+    parent_slug: str,
+    slug_stem: str,
+    is_multi: bool,
+) -> RelevanceOutcome {
+    let origin_low: str = marrow.vault.ascii_lower(tool.origin)
+    let root: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ext.data_json), 64) catch {
+        _ => return RelevanceOutcome { relevance: "mismatch", extracted: ts_empty_extract(), reason: "unparseable_rss_json", matched_entry_url: "" }
+    }
+    let feed_title: str = if root.get_view("feed_title") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let .Some(arr) = root.get_view("items") else {
+        return RelevanceOutcome { relevance: "mismatch", extracted: ts_empty_extract(), reason: "no_items_in_rss", matched_entry_url: "" }
+    }
+    let matched: Vec<str> = []
+    let follow_url: str = ""
+    let follow_count: u64 = 0
+    let i: u64 = 0
+    while arr.at_view(i) is .Some(el) {
+        let link: str = if el.get_view("link") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let title: str = if el.get_view("title") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let summary: str = if el.get_view("summary") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let has_link: bool = !link.trim().is_empty()
+        let url_hit: bool = has_link && ts_entry_url_matches(tool.origin, link, req_low, parent_slug, slug_stem, is_multi)
+        // When an RSS item has an explicit link URL, require same-origin `url_hit`;
+        // only fall back to strict text matching when `link` is empty.
+        let item_ok: bool = if has_link {
+            url_hit
+        } else {
+            ts_entry_text_matches(origin_low, "$title $summary", req_low, parent_slug, slug_stem, is_multi)
+        }
+        if item_ok {
+            matched.push(el.encode())
+            if url_hit && ts_is_followable_entry_url(tool.origin, link, "") {
+                follow_url = link.clone()
+                follow_count += 1
+            }
+        }
+        i += 1
+    }
+    if !matched.is_empty() {
+        let items_j: str = "[${std.text.join(matched, ",")}]"
+        let filtered: ToolExtractResult = ToolExtractResult {
+            items_json: items_j.clone(),
+            data_json: "{\"feed_title\":${ts_json_q(feed_title)},\"items\":$items_j}",
+            item_count: matched.len(),
+            fields_found: ext.fields_found.clone(),
+            required_fields: ext.required_fields.clone(),
+            secrets_redacted: ext.secrets_redacted,
+        }
+        return RelevanceOutcome {
+            relevance: "matched_entry",
+            extracted: filtered,
+            reason: "rss_entry_match",
+            matched_entry_url: if follow_count == 1 { follow_url } else { "" },
+        }
+    }
+    if !is_multi && !ts_is_all_digits(slug_stem) && ts_entry_text_matches(origin_low, feed_title, req_low, "", slug_stem, false) {
+        return RelevanceOutcome {
+            relevance: "matched_entry",
+            extracted: ext.clone_full(),
+            reason: "rss_feed_title_match",
+            matched_entry_url: "",
+        }
+    }
+    RelevanceOutcome {
+        relevance: "mismatch",
+        extracted: ts_empty_extract(),
+        reason: "no_matching_entry_in_rss",
+        matched_entry_url: "",
+    }
+}
+
+priv fn ts_match_site_index_generic(
+    origin_low: str,
+    ext: ToolExtractResult,
+    req_low: str,
+    parent_slug: str,
+    slug_stem: str,
+    is_multi: bool,
+) -> RelevanceOutcome {
+    let arr: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ext.items_json), 64) catch {
+        _ => return RelevanceOutcome { relevance: "mismatch", extracted: ts_empty_extract(), reason: "unparseable_site_index_items", matched_entry_url: "" }
+    }
+    let matched: Vec<str> = []
+    let i: u64 = 0
+    while arr.at_view(i) is .Some(el) {
+        let enc: str = el.encode()
+        if ts_entry_text_matches(origin_low, enc, req_low, parent_slug, slug_stem, is_multi) {
+            matched.push(enc)
+        }
+        i += 1
+    }
+    if matched.is_empty() {
+        return RelevanceOutcome {
+            relevance: "mismatch",
+            extracted: ts_empty_extract(),
+            reason: "no_matching_entry_in_site_index",
+            matched_entry_url: "",
+        }
+    }
+    let items_j: str = "[${std.text.join(matched, ",")}]"
+    RelevanceOutcome {
+        relevance: "matched_entry",
+        extracted: ToolExtractResult {
+            items_json: items_j.clone(),
+            data_json: items_j,
+            item_count: matched.len(),
+            fields_found: ext.fields_found.clone(),
+            required_fields: ext.required_fields.clone(),
+            secrets_redacted: ext.secrets_redacted,
+        },
+        reason: "site_index_item_match",
+        matched_entry_url: "",
+    }
+}
+
+/// Mandatory Task/Path Relevance Verification before treating any saved-tool or discovered-tool
+/// output as a success or incrementing `pass_count`.
+/// Returns `relevance` strictly in `"exact" | "matched_entry" | "mismatch"`.
+pub fn verify_tool_relevance(
+    tool: marrow.vault.DomainTool,
+    requested_url: str,
+    extracted_output: ToolExtractResult,
+) -> RelevanceOutcome {
+    let eff_url: str = if requested_url.trim().is_empty() { tool.test_url.clone() } else { requested_url.trim().clone() }
+    let req_path: str = marrow.vault.url_normalized_path(eff_url)
+    if extracted_output.item_count == 0 || ts_is_empty_or_error_shell(extracted_output) {
+        return RelevanceOutcome {
+            relevance: "mismatch",
+            extracted: ts_empty_extract(),
+            reason: "empty_or_error_shell_output",
+            matched_entry_url: "",
+        }
+    }
+
+    match tool.scope {
+        "exact_path" => {
+            let tool_path: str = marrow.vault.normalize_tool_path(tool.path_prefix)
+            if req_path != tool_path {
+                return RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "exact_path_mismatch",
+                    matched_entry_url: "",
+                }
+            }
+            RelevanceOutcome {
+                relevance: "exact",
+                extracted: extracted_output.clone_full(),
+                reason: "exact_path_match",
+                matched_entry_url: "",
+            }
+        },
+        "parameterized_path" => {
+            if !marrow.vault.parameterized_path_matches(tool, req_path) {
+                return RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "parameterized_path_prefix_mismatch",
+                    matched_entry_url: "",
+                }
+            }
+            let .Ok(res_u) = marrow.vault.resolve_tool_endpoint(tool, eff_url) else {
+                return RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "parameterized_template_resolve_failed",
+                    matched_entry_url: "",
+                }
+            }
+            // Verify template substitution actually depends on the requested path/slug/query!
+            let probe_u: str = "${tool.origin}/__marrow_rel_probe_a__/__marrow_rel_probe_b__?__marrow_q__=1"
+            let .Ok(res_probe) = marrow.vault.resolve_tool_endpoint(tool, probe_u) else {
+                return RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "parameterized_template_probe_failed",
+                    matched_entry_url: "",
+                }
+            }
+            if res_u == res_probe {
+                return RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "parameterized_template_independent_of_request",
+                    matched_entry_url: "",
+                }
+            }
+            let segs: Vec<str> = ts_path_segments(req_path)
+            let slug: str = if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+            let res_path_low: str = ts_url_path_lower(res_u)
+            if tool.endpoint_template.contains("{slug}") {
+                if slug.is_empty() || !ts_has_whole_token(res_path_low, slug) {
+                    return RelevanceOutcome {
+                        relevance: "mismatch",
+                        extracted: ts_empty_extract(),
+                        reason: "parameterized_slug_missing_in_resolved_url",
+                        matched_entry_url: "",
+                    }
+                }
+            }
+            if tool.endpoint_template.contains("{path}") {
+                if !ts_has_whole_token(res_path_low, marrow.vault.ascii_lower(req_path)) {
+                    return RelevanceOutcome {
+                        relevance: "mismatch",
+                        extracted: ts_empty_extract(),
+                        reason: "parameterized_path_missing_in_resolved_url",
+                        matched_entry_url: "",
+                    }
+                }
+            }
+            RelevanceOutcome {
+                relevance: "exact",
+                extracted: extracted_output.clone_full(),
+                reason: "parameterized_path_match",
+                matched_entry_url: "",
+            }
+        },
+        "site_index" => {
+            if marrow.vault.is_root_or_index_path(req_path) {
+                return RelevanceOutcome {
+                    relevance: "exact",
+                    extracted: extracted_output.clone_full(),
+                    reason: "root_site_index",
+                    matched_entry_url: "",
+                }
+            }
+            let req_low: str = marrow.vault.ascii_lower(req_path)
+            let segs: Vec<str> = ts_path_segments(req_path)
+            if segs.is_empty() {
+                return RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "empty_leaf_segments",
+                    matched_entry_url: "",
+                }
+            }
+            let is_multi: bool = segs.len() >= 2
+            let slug: str = segs[segs.len() - 1].clone()
+            let slug_stem: str = ts_strip_slug_ext(slug)
+            let parent_seg: str = if is_multi { segs[segs.len() - 2].clone() } else { "" }
+            let parent_slug: str = if is_multi { "$parent_seg/$slug" } else { "" }
+            let origin_low: str = marrow.vault.ascii_lower(tool.origin)
+            match tool.extract_mode {
+                "markdown_sections" => ts_match_site_index_markdown(tool, extracted_output, req_low, parent_slug, slug_stem, is_multi),
+                "sitemap_urls" => ts_match_site_index_sitemap(tool, extracted_output, req_low, parent_slug, slug_stem, is_multi),
+                "rss_items" => ts_match_site_index_rss(tool, extracted_output, req_low, parent_slug, slug_stem, is_multi),
+                _ => ts_match_site_index_generic(origin_low, extracted_output, req_low, parent_slug, slug_stem, is_multi),
+            }
+        },
+        _ => RelevanceOutcome {
+            relevance: "mismatch",
+            extracted: ts_empty_extract(),
+            reason: "unknown_tool_scope",
+            matched_entry_url: "",
+        },
+    }
+}
+
+/// Full execution-level relevance verifier: checks HTTP status & non-homepage redirect target,
+/// runs `verify_tool_relevance`, and for `site_index` `matched_entry` hits with a single same-origin
+/// `.json`/`.md` entry link, optionally follows that link ONCE (firewall + SSRF + same-origin checked).
+pub fn verify_tool_run_relevance(
+    mut client: marrow.net.Client,
+    tool: marrow.vault.DomainTool,
+    requested_url: str,
+    run: ToolRunResult,
+    who: marrow.net.Identity,
+    pol: ToolsmithPolicy,
+) -> Result<(ToolRunResult, RelevanceOutcome), ToolsmithFetchErr> needs { marrow.net.Sys } {
+    let eff_url: str = if requested_url.trim().is_empty() { tool.test_url.clone() } else { requested_url.trim().clone() }
+    let req_path: str = marrow.vault.url_normalized_path(eff_url)
+    let res_path: str = marrow.vault.url_normalized_path(run.resolved_url)
+    let fin_url: str = if run.final_url.is_empty() { run.resolved_url.clone() } else { run.final_url.clone() }
+    let fin_path: str = marrow.vault.url_normalized_path(fin_url)
+    let non_root_req: bool = !marrow.vault.is_root_or_index_path(req_path)
+
+    // Strict HTTP 200 & anti-homepage-redirect check for `parameterized_path` (and unexpected root redirect on `exact_path`).
+    if tool.scope == "parameterized_path" {
+        if run.status != 200 {
+            let mm: RelevanceOutcome = RelevanceOutcome {
+                relevance: "mismatch",
+                extracted: ts_empty_extract(),
+                reason: "parameterized_non_200_status_${run.status}",
+                matched_entry_url: "",
+            }
+            let out_r: ToolRunResult = ToolRunResult {
+                status: run.status, resolved_url: run.resolved_url.clone(), final_url: fin_url,
+                content_type: run.content_type.clone(), extracted: ts_empty_extract(),
+                elapsed_us: run.elapsed_us, relevance: "mismatch", matched_entry_url: "",
+            }
+            return .Ok((out_r, mm))
+        }
+        if non_root_req && marrow.vault.is_root_or_index_path(fin_path) {
+            let mm: RelevanceOutcome = RelevanceOutcome {
+                relevance: "mismatch",
+                extracted: ts_empty_extract(),
+                reason: "redirected_to_root_homepage",
+                matched_entry_url: "",
+            }
+            let out_r: ToolRunResult = ToolRunResult {
+                status: run.status, resolved_url: run.resolved_url.clone(), final_url: fin_url,
+                content_type: run.content_type.clone(), extracted: ts_empty_extract(),
+                elapsed_us: run.elapsed_us, relevance: "mismatch", matched_entry_url: "",
+            }
+            return .Ok((out_r, mm))
+        }
+        if non_root_req && fin_path != res_path {
+            let segs: Vec<str> = ts_path_segments(req_path)
+            let slug: str = if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+            let fin_low: str = marrow.vault.ascii_lower(fin_path)
+            if !slug.is_empty() && !ts_has_whole_token(fin_low, slug) {
+                let mm: RelevanceOutcome = RelevanceOutcome {
+                    relevance: "mismatch",
+                    extracted: ts_empty_extract(),
+                    reason: "redirected_away_from_requested_leaf",
+                    matched_entry_url: "",
+                }
+                let out_r: ToolRunResult = ToolRunResult {
+                    status: run.status, resolved_url: run.resolved_url.clone(), final_url: fin_url,
+                    content_type: run.content_type.clone(), extracted: ts_empty_extract(),
+                    elapsed_us: run.elapsed_us, relevance: "mismatch", matched_entry_url: "",
+                }
+                return .Ok((out_r, mm))
+            }
+        }
+    } else if tool.scope == "exact_path" {
+        if non_root_req && fin_path != res_path && marrow.vault.is_root_or_index_path(fin_path) {
+            let mm: RelevanceOutcome = RelevanceOutcome {
+                relevance: "mismatch",
+                extracted: ts_empty_extract(),
+                reason: "redirected_to_root_homepage",
+                matched_entry_url: "",
+            }
+            let out_r: ToolRunResult = ToolRunResult {
+                status: run.status, resolved_url: run.resolved_url.clone(), final_url: fin_url,
+                content_type: run.content_type.clone(), extracted: ts_empty_extract(),
+                elapsed_us: run.elapsed_us, relevance: "mismatch", matched_entry_url: "",
+            }
+            return .Ok((out_r, mm))
+        }
+    }
+
+    let rel: RelevanceOutcome = verify_tool_relevance(tool, eff_url, run.extracted)
+    if rel.relevance == "mismatch" {
+        let out_r: ToolRunResult = ToolRunResult {
+            status: run.status, resolved_url: run.resolved_url.clone(), final_url: fin_url,
+            content_type: run.content_type.clone(), extracted: ts_empty_extract(),
+            elapsed_us: run.elapsed_us, relevance: "mismatch", matched_entry_url: "",
+        }
+        return .Ok((out_r, rel))
+    }
+
+    let out_ext: ToolExtractResult = rel.extracted.clone_full()
+    let out_res_url: str = run.resolved_url.clone()
+    let out_fin_url: str = fin_url.clone()
+    let out_ct: str = run.content_type.clone()
+    let out_followed: str = ""
+
+    // Optional single-hop follow for a matched same-origin `.json`/`.md` entry link inside a `site_index`
+    // (strictly pinned to `tool.origin` + full CapabilityPolicy firewall + SSRF + honest UA + zero cookies).
+    if tool.scope == "site_index" && rel.relevance == "matched_entry"
+        && ts_is_followable_entry_url(tool.origin, rel.matched_entry_url, run.resolved_url) {
+        let entry_u: str = rel.matched_entry_url.clone()
+        let entry_p_low: str = ts_url_path_lower(entry_u)
+        let is_json_entry: bool = entry_p_low.ends_with(".json")
+        let acc: str = if is_json_entry { "application/json" } else { "text/markdown, text/plain" }
+        match toolsmith_http_fetch(mut client, tool.origin, "GET", entry_u, acc, who, pol, TOOLSMITH_PROBE_TIMEOUT_MS) {
+            .Ok(r2) => {
+                let r2_fin: str = if r2.url.is_empty() { entry_u.clone() } else { r2.url.clone() }
+                if r2.status == 200 && !marrow.vault.is_root_or_index_path(marrow.vault.url_normalized_path(r2_fin)) {
+                    let ct2_raw: str = marrow.net.header(r2.headers, "content-type") ?? ""
+                    let body2: str = std.text.from_utf8_lossy(r2.body)
+                    let ext2_res: Result<ToolExtractResult, str> = if is_json_entry {
+                        extract_json_fields(body2, ct2_raw, [], [])
+                    } else {
+                        extract_markdown_sections(body2, ct2_raw, [])
+                    }
+                    if ext2_res is .Ok(ext2) {
+                        if !ts_is_empty_or_error_shell(ext2) {
+                            let (ct2_clean, _) = redact_text_strict(ct2_raw)
+                            out_ext = ext2.clone_full()
+                            out_res_url = entry_u.clone()
+                            out_fin_url = r2_fin
+                            out_ct = ct2_clean
+                            out_followed = entry_u.clone()
+                            rel = RelevanceOutcome {
+                                relevance: "matched_entry",
+                                extracted: ext2,
+                                reason: "site_index_followed_entry",
+                                matched_entry_url: entry_u,
+                            }
+                        }
+                    }
+                }
+            },
+            .Err(.PolicyBlocked { rule, method, url, detail }) => {
+                return .Err(.PolicyBlocked { rule, method, url, detail })
+            },
+            .Err(_) => {},
+        }
+    }
+
+    let out_run: ToolRunResult = ToolRunResult {
+        status: run.status,
+        resolved_url: out_res_url,
+        final_url: out_fin_url,
+        content_type: out_ct,
+        extracted: out_ext,
+        elapsed_us: run.elapsed_us,
+        relevance: rel.relevance.clone(),
+        matched_entry_url: out_followed,
+    }
+    .Ok((out_run, rel))
 }
 
 /// Stage 4: Mandatory live self-test of a synthesized or user-supplied `DomainTool`.
 /// Returns `(verified_tool, run_result)` ONLY if HTTP 2xx, non-empty structured output,
-/// all `required_fields` present, redaction applied, and same-origin/firewall compliant.
+/// task/path relevance verified (`!= "mismatch"`), all `required_fields` present, redaction applied,
+/// and same-origin/firewall compliant.
 pub fn self_test_domain_tool(
     mut client: marrow.net.Client,
     tool0: marrow.vault.DomainTool,
@@ -1417,16 +2273,23 @@ pub fn self_test_domain_tool(
     if marrow.vault.validate_domain_tool(tool0, false) is .Err(msg) {
         return .Err(.Invalid(msg))
     }
-    let run: ToolRunResult = execute_domain_tool(mut client, tool0, url_override, who, pol)?
-    if run.status < 200 || run.status >= 300 || run.extracted.item_count == 0 {
+    let tgt_u: str = if url_override.trim().is_empty() { tool0.test_url.clone() } else { url_override.trim().clone() }
+    let run0: ToolRunResult = execute_domain_tool(mut client, tool0, tgt_u, who, pol)?
+    if run0.status < 200 || run0.status >= 300 || run0.extracted.item_count == 0 {
         return .Err(.Net("self-test failed: non-2xx or empty structured output"))
     }
-    let verified_tool: marrow.vault.DomainTool = tool0.clone_full()
-    if verified_tool.extract_fields.is_empty() && !run.extracted.fields_found.is_empty() {
-        verified_tool.extract_fields = run.extracted.fields_found.clone()
+    let (run, rel) = verify_tool_run_relevance(mut client, tool0, tgt_u, run0, who, pol)?
+    if rel.relevance == "mismatch" {
+        return .Err(.RelevanceMismatch { scope: tool0.scope.clone(), reason: rel.reason })
     }
-    if verified_tool.required_fields.is_empty() && !run.extracted.required_fields.is_empty() {
-        verified_tool.required_fields = run.extracted.required_fields.clone()
+    let verified_tool: marrow.vault.DomainTool = tool0.clone_full()
+    if run.matched_entry_url.is_empty() {
+        if verified_tool.extract_fields.is_empty() && !run.extracted.fields_found.is_empty() {
+            verified_tool.extract_fields = run.extracted.fields_found.clone()
+        }
+        if verified_tool.required_fields.is_empty() && !run.extracted.required_fields.is_empty() {
+            verified_tool.required_fields = run.extracted.required_fields.clone()
+        }
     }
     verified_tool.verified = true
     verified_tool.degraded = false
@@ -1442,6 +2305,22 @@ pub fn self_test_domain_tool(
 
 // ---- Stage 3: Synthesize Declarative `DomainTool` ----
 
+/// Splits a multi-segment normalized path like `"/products/123"` into `("/products/", "123")`.
+/// Returns `.None` for root `"/"` or single-segment paths like `"/products"`.
+priv fn split_parent_and_slug(norm_path: str) -> Option<(str, str)> {
+    if norm_path.len() <= 1 || !norm_path.starts_with("/") { return .None }
+    let b: [u8] = norm_path
+    let last_slash: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '/' { last_slash = i }
+    }
+    if last_slash == 0 || last_slash + 1 >= b.len() { return .None }
+    let parent_dir: str = norm_path[0..last_slash + 1].clone()
+    let slug: str = norm_path[last_slash + 1..].clone()
+    if slug.is_empty() { return .None }
+    .Some((parent_dir, slug))
+}
+
 priv fn synthesize_domain_tool(
     target_url: str,
     origin: str,
@@ -1453,12 +2332,75 @@ priv fn synthesize_domain_tool(
     forced_id: str,
 ) -> Result<marrow.vault.DomainTool, str> needs { marrow.vault.Sys } {
     let norm_path: str = marrow.vault.url_normalized_path(target_url)
-    // Site-wide feeds (`llms.txt`, `/rss.xml`, `/feed`, `/sitemap.xml`) scope to root `/` unless path-specific.
-    let path_prefix: str = match cand.source {
-        "llms_txt" | "sitemap" => "/",
-        _ => norm_path.clone(),
+    let parent_slug_opt: Option<(str, str)> = split_parent_and_slug(norm_path)
+    let is_root: bool = marrow.vault.is_root_or_index_path(norm_path)
+
+    let scope: str = "exact_path"
+    let path_prefix: str = norm_path.clone()
+    let endpoint_template: str = cand.endpoint_template.clone()
+
+    if cand.source == "llms_txt" || cand.source == "sitemap" || strategy == "llms_txt" || strategy == "sitemap" {
+        scope = "site_index"
+        path_prefix = "/"
+    } else if cand.source == "path_json" {
+        if parent_slug_opt is .Some((parent_dir, _slug)) {
+            scope = "parameterized_path"
+            path_prefix = parent_dir.clone()
+            endpoint_template = "${parent_dir}{slug}.json"
+        } else {
+            scope = "exact_path"
+            path_prefix = norm_path.clone()
+        }
+    } else if cand.source == "content_negotiation" {
+        if parent_slug_opt is .Some((parent_dir, _slug)) {
+            scope = "parameterized_path"
+            path_prefix = parent_dir.clone()
+            endpoint_template = "${parent_dir}{slug}"
+        } else {
+            scope = "exact_path"
+            path_prefix = norm_path.clone()
+        }
+    } else if cand.source == "html_link" {
+        if parent_slug_opt is .Some((parent_dir, slug)) {
+            let suffix_json: str = "/$slug.json"
+            let suffix_plain: str = "/$slug"
+            if !endpoint_template.contains("?") && endpoint_template.ends_with(suffix_json) && endpoint_template.len() > suffix_json.len() {
+                scope = "parameterized_path"
+                path_prefix = parent_dir.clone()
+                endpoint_template = "${endpoint_template[0..endpoint_template.len() - suffix_json.len()]}/{slug}.json"
+            } else if !endpoint_template.contains("?") && endpoint_template.ends_with(suffix_plain) && endpoint_template.len() > suffix_plain.len() {
+                scope = "parameterized_path"
+                path_prefix = parent_dir.clone()
+                endpoint_template = "${endpoint_template[0..endpoint_template.len() - suffix_plain.len()]}/{slug}"
+            } else {
+                scope = "exact_path"
+                path_prefix = norm_path.clone()
+            }
+        } else {
+            scope = "exact_path"
+            path_prefix = norm_path.clone()
+        }
+    } else if cand.source == "feed" || cand.source == "wp_json" || cand.source == "openapi" {
+        // Site-wide fallback feeds/endpoints discovered on root `/` OR on a multi-segment leaf
+        // (e.g. `/products/999`) are `site_index` scoped so they require leaf entry matching!
+        // Single-segment section pages (e.g. `/news`) stay `exact_path` on `/news` and never match other paths.
+        if is_root || parent_slug_opt.is_some() {
+            scope = "site_index"
+            path_prefix = "/"
+        } else {
+            scope = "exact_path"
+            path_prefix = norm_path.clone()
+        }
+    } else if marrow.vault.template_has_placeholder(endpoint_template) {
+        scope = "parameterized_path"
+        path_prefix = if parent_slug_opt is .Some((parent_dir, _)) { parent_dir } else { norm_path.clone() }
     }
-    let id: str = if !forced_id.is_empty() { forced_id.clone() } else { marrow.vault.make_tool_id(origin, path_prefix) }
+
+    let id: str = if !forced_id.is_empty() {
+        forced_id.clone()
+    } else {
+        marrow.vault.make_scoped_tool_id(origin, scope, path_prefix)
+    }
     let clean_host: str = match marrow.net.parse_origin_tuple(origin) {
         .Some((_, h, _)) => h,
         .None => "site",
@@ -1471,9 +2413,10 @@ priv fn synthesize_domain_tool(
         name,
         origin: origin.clone(),
         path_prefix,
+        scope,
         strategy: strategy.clone(),
         method: "GET",
-        endpoint_template: cand.endpoint_template.clone(),
+        endpoint_template,
         accept_header: accept_hdr,
         extract_mode: extract_mode.clone(),
         extract_fields: ext.fields_found.clone(),
@@ -1521,18 +2464,22 @@ pub fn discover_sanctioned_tools(
                 source: "json_ld",
             }
             if synthesize_domain_tool(target_url, origin, cand, "json_ld", "json_ld", ext, now_ms, "") is .Ok(tool) {
-                return .Ok(DiscoverOutcome {
-                    found: true,
-                    url: target_url.clone(),
-                    origin,
-                    probes_tried: 0,
-                    candidates_tried: ["inline:json_ld"],
-                    suggested_tool: .Some(tool),
-                    preview: .Some(ext),
-                    status: "discovered",
-                    reason: "",
-                    suggested_action: "",
-                })
+                let rel: RelevanceOutcome = verify_tool_relevance(tool, target_url, ext)
+                if rel.relevance != "mismatch" {
+                    return .Ok(DiscoverOutcome {
+                        found: true,
+                        url: target_url.clone(),
+                        origin,
+                        probes_tried: 0,
+                        candidates_tried: ["inline:json_ld"],
+                        suggested_tool: .Some(tool),
+                        preview: .Some(rel.extracted),
+                        status: "discovered",
+                        reason: "",
+                        suggested_action: "",
+                        relevance: rel.relevance,
+                    })
+                }
             }
         }
     }
@@ -1540,6 +2487,7 @@ pub fn discover_sanctioned_tools(
     let cands: Vec<DiscoveryCandidate> = build_discovery_candidates(target_url, initial_status, initial_html, "", "", max_probes)
     let tried_list: Vec<str> = []
     let probes: u64 = 0
+    let req_non_root: bool = !marrow.vault.is_root_or_index_path(marrow.vault.url_normalized_path(target_url))
 
     for cand in cands {
         let probe_url: str = "$origin${cand.endpoint_template}"
@@ -1567,6 +2515,14 @@ pub fn discover_sanctioned_tools(
         let body_text: str = std.text.from_utf8_lossy(resp.body)
         if classify_probe_response(cand, body_text, ct) is .Some((strat, mode, ext)) {
             if synthesize_domain_tool(target_url, origin, cand, strat, mode, ext, now_ms, "") is .Ok(tool) {
+                if tool.scope == "parameterized_path" {
+                    let fin_u: str = if resp.url.is_empty() { probe_url.clone() } else { resp.url.clone() }
+                    if resp.status != 200 || (req_non_root && marrow.vault.is_root_or_index_path(marrow.vault.url_normalized_path(fin_u))) {
+                        continue
+                    }
+                }
+                let rel: RelevanceOutcome = verify_tool_relevance(tool, target_url, ext)
+                if rel.relevance == "mismatch" { continue }
                 return .Ok(DiscoverOutcome {
                     found: true,
                     url: target_url.clone(),
@@ -1574,10 +2530,11 @@ pub fn discover_sanctioned_tools(
                     probes_tried: probes,
                     candidates_tried: tried_list,
                     suggested_tool: .Some(tool),
-                    preview: .Some(ext),
+                    preview: .Some(rel.extracted),
                     status: "discovered",
                     reason: "",
                     suggested_action: "",
+                    relevance: rel.relevance,
                 })
             }
         }
@@ -1594,6 +2551,7 @@ pub fn discover_sanctioned_tools(
         status: "blocked_human_required",
         reason: "anti_bot_or_auth_gate",
         suggested_action: "auth_mint_or_api_key",
+        relevance: "mismatch",
     })
 }
 
@@ -1725,7 +2683,12 @@ pub fn format_tool_run_json(
 ) -> str {
     let elapsed_ms: u64 = run.elapsed_us / 1000
     let (clean_u, _) = sanitize_api_url(run.resolved_url)
-    let out: str = "{\"ok\":true,\"adapted\":$adapted,\"status\":\"ok\",\"http_status\":${run.status},\"url\":${ts_json_q(clean_u)},\"tool_reused\":$reused,\"tool_created\":$created,\"tool_repaired\":$repaired,\"saved_to_registry\":$saved_to_registry,\"probes_tried\":$probes_tried,\"elapsed_us\":${run.elapsed_us},\"elapsed_ms\":$elapsed_ms,\"item_count\":${run.extracted.item_count},\"secrets_redacted\":${run.extracted.secrets_redacted}"
+    let eff_rel: str = if run.relevance.is_empty() { "exact" } else { run.relevance.clone() }
+    let out: str = "{\"ok\":true,\"adapted\":$adapted,\"status\":\"ok\",\"scope\":${ts_json_q(tool.scope)},\"relevance\":${ts_json_q(eff_rel)},\"http_status\":${run.status},\"url\":${ts_json_q(clean_u)},\"tool_reused\":$reused,\"tool_created\":$created,\"tool_repaired\":$repaired,\"saved_to_registry\":$saved_to_registry,\"probes_tried\":$probes_tried,\"elapsed_us\":${run.elapsed_us},\"elapsed_ms\":$elapsed_ms,\"item_count\":${run.extracted.item_count},\"secrets_redacted\":${run.extracted.secrets_redacted}"
+    if !run.matched_entry_url.is_empty() {
+        let (clean_mu, _) = sanitize_api_url(run.matched_entry_url)
+        out.push(",\"matched_entry_url\":${ts_json_q(clean_mu)}")
+    }
     if !previous_tool_id.is_empty() {
         out.push(",\"previous_tool_id\":${ts_json_q(previous_tool_id)}")
     }
@@ -1733,20 +2696,32 @@ pub fn format_tool_run_json(
     out
 }
 
+pub fn format_relevance_mismatch_json(tool: marrow.vault.DomainTool, url: str, reason: str) -> str {
+    let (clean_u, _) = sanitize_api_url(url)
+    "{\"ok\":false,\"adapted\":false,\"status\":\"relevance_mismatch\",\"scope\":${ts_json_q(tool.scope)},\"relevance\":\"mismatch\",\"reason\":${ts_json_q(reason)},\"url\":${ts_json_q(clean_u)},\"tool_reused\":false,\"tool_created\":false,\"tool_repaired\":false,\"saved_to_registry\":false,\"probes_tried\":0,\"item_count\":0,\"secrets_redacted\":0,\"tool\":${tool.to_json()},\"items\":[],\"data\":{}}"
+}
+
 pub fn format_blocked_human_json(http_status: u32, url: str, probes_tried: u64, reason: str, suggested_action: str) -> str {
     let (clean_u, _) = sanitize_api_url(url)
-    "{\"ok\":false,\"adapted\":false,\"status\":\"blocked_human_required\",\"reason\":${ts_json_q(reason)},\"suggested_action\":${ts_json_q(suggested_action)},\"http_status\":$http_status,\"url\":${ts_json_q(clean_u)},\"probes_tried\":$probes_tried,\"tool_reused\":false,\"saved_to_registry\":false}"
+    "{\"ok\":false,\"adapted\":false,\"status\":\"blocked_human_required\",\"relevance\":\"mismatch\",\"reason\":${ts_json_q(reason)},\"suggested_action\":${ts_json_q(suggested_action)},\"http_status\":$http_status,\"url\":${ts_json_q(clean_u)},\"probes_tried\":$probes_tried,\"tool_reused\":false,\"saved_to_registry\":false}"
 }
 
 pub fn format_discover_outcome_json(d: DiscoverOutcome) -> str {
     let cands_q: Vec<str> = []
     for c in d.candidates_tried { cands_q.push(ts_json_q(c)) }
     let (clean_u, _) = sanitize_api_url(d.url)
-    let out: str = "{\"found\":${d.found},\"status\":${ts_json_q(d.status)},\"url\":${ts_json_q(clean_u)},\"origin\":${ts_json_q(d.origin)},\"probes_tried\":${d.probes_tried},\"candidates_tried\":[${std.text.join(cands_q, ",")}]"
+    let eff_rel: str = if !d.relevance.is_empty() {
+        d.relevance.clone()
+    } else if d.found {
+        "exact"
+    } else {
+        "mismatch"
+    }
+    let out: str = "{\"found\":${d.found},\"status\":${ts_json_q(d.status)},\"relevance\":${ts_json_q(eff_rel)},\"url\":${ts_json_q(clean_u)},\"origin\":${ts_json_q(d.origin)},\"probes_tried\":${d.probes_tried},\"candidates_tried\":[${std.text.join(cands_q, ",")}]"
     if !d.reason.is_empty() { out.push(",\"reason\":${ts_json_q(d.reason)}") }
     if !d.suggested_action.is_empty() { out.push(",\"suggested_action\":${ts_json_q(d.suggested_action)}") }
     match d.suggested_tool {
-        .Some(t) => out.push(",\"suggested_tool\":${t.to_json()}"),
+        .Some(t) => out.push(",\"scope\":${ts_json_q(t.scope)},\"suggested_tool\":${t.to_json()}"),
         .None => out.push(",\"suggested_tool\":null"),
     }
     if d.preview is .Some(p) {
