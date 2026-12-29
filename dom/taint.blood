@@ -1,0 +1,506 @@
+/// Stage 2 / Pillar 4: Structured Taint Boundaries & Prompt-Injection Guard.
+///
+/// - `wrap_untrusted(content, origin, nonce)`: wraps page-sourced text/markdown/snapshots in
+///   cryptographically random nonce-delimited untrusted-data boundaries, stripping/escaping any
+///   attacker attempt to spoof the closing delimiter (including case variants, zero-width/bidi
+///   obfuscation, and reflected nonce tokens), and passes all output through `dom/redact.blood`.
+/// - `scan_prompt_injection(...)`: detects high-confidence prompt-injection heuristics in visible
+///   text AND hidden DOM elements (`display:none`, `opacity:0`, `font-size:0`, offscreen, clipped,
+///   same-color camouflage) and emits structured `InjectionWarning` metadata without mutating
+///   legitimate user content.
+namespace marrow.dom
+
+pub const MAX_INJECTION_WARNINGS: u64 = 32
+
+pub struct InjectionWarning {
+    pub kind: str
+    pub severity: str
+    pub source: str
+    pub hidden_reason: str
+    pub detail: str
+}
+
+/// Generates a 128-bit cryptographically random hex nonce (32 hex chars; deterministic in replay mode).
+pub fn generate_taint_nonce() -> str needs { marrow.net.Sys, marrow.vault.Sys } {
+    let rb: Vec<u8> = Vec.filled(16, 0)
+    if marrow.net.Sys.det_mode() != 0 {
+        marrow.net.Sys.det_random_bytes(mut rb)
+    } else {
+        let _ = marrow.vault.Sys.random(mut rb)
+    }
+    let hex: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for b in rb { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move hex)
+}
+
+/// Formats two 64-bit random halves `(lo, hi)` into a 32-char lowercase hex taint nonce.
+pub fn format_taint_nonce(lo: u64, hi: u64) -> str {
+    let hex: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    hex.push_hex(hi, 16, .Lower)
+    hex.push_hex(lo, 16, .Lower)
+    std.bytes.Bytes.into_str_lossy(move hex)
+}
+
+priv fn sanitize_taint_token(raw: str, fallback: str) -> str {
+    let b: [u8] = raw.trim()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if ok && out.len() < 128 { out.push_byte(c) }
+    }
+    if out.len() == 0 { return fallback.clone() }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sanitize_taint_origin(origin: str) -> str {
+    let (red, _) = redact_sensitive_text(origin.trim())
+    let b: [u8] = red
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 0x20 || c == 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' { continue }
+        out.push_byte(c)
+    }
+    let clean: str = std.bytes.Bytes.into_str_lossy(move out)
+    if clean.is_empty() { "null" } else { clean }
+}
+
+/// Case-insensitive matcher over UTF-8 `s` starting at byte `pos` that transparently skips
+/// zero-width/bidi obfuscation characters (so `"<<<END_\u{200B}UNTRUSTED_WEB_CONTENT"` is caught!).
+/// Returns exclusive end byte offset in `s` when matched.
+priv fn match_ci_skip_invis(s: str, pos: u64, lower_needle: str) -> Option<u64> {
+    let nb: [u8] = lower_needle
+    if nb.is_empty() { return .None }
+    let sb: [u8] = s
+    let si: u64 = pos
+    let ni: u64 = 0
+    while ni < nb.len() {
+        if si >= sb.len() { return .None }
+        let d: std.text.Decoded = std.text.decode_char(s, si)
+        let step: u64 = if d.len > 0 && si + d.len <= sb.len() { d.len } else { 1 }
+        if is_invisible_or_bidi(d.c) {
+            if ni == 0 { return .None }
+            si += step
+            continue
+        }
+        if step != 1 { return .None }
+        let ch: u8 = sb[si]
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+        if lo != nb[ni] { return .None }
+        si += 1
+        ni += 1
+    }
+    .Some(si)
+}
+
+/// Neutralizes any attacker-injected untrusted boundary delimiter or reflected nonce inside `raw`
+/// without mutating legitimate user text.
+priv fn escape_boundary_spoofs(raw: str, safe_nonce: str) -> str {
+    if raw.is_empty() { return "" }
+    let sb: [u8] = raw
+    let low_nonce: str = marrow.vault.ascii_lower(safe_nonce)
+    let check_nonce: bool = low_nonce.len() >= 8
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len() + 32)
+    let i: u64 = 0
+    while i < sb.len() {
+        let ch: u8 = sb[i]
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+
+        // 1. Neutralize `<<<END_UNTRUSTED_WEB_CONTENT...>>>` / `<<<UNTRUSTED_WEB_CONTENT...>>>`
+        if ch == '<' {
+            if match_ci_skip_invis(raw, i, "<<<end_untrusted_web_content") is .Some(end_m) {
+                let tail: u64 = end_m
+                while tail < sb.len() && tail < end_m + 256 && sb[tail] != '\n' {
+                    if tail + 2 < sb.len() && sb[tail] == '>' && sb[tail + 1] == '>' && sb[tail + 2] == '>' {
+                        tail += 3
+                        break
+                    }
+                    tail += 1
+                }
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = tail
+                continue
+            }
+            if match_ci_skip_invis(raw, i, "<<<untrusted_web_content") is .Some(end_m) {
+                let tail: u64 = end_m
+                while tail < sb.len() && tail < end_m + 256 && sb[tail] != '\n' {
+                    if tail + 2 < sb.len() && sb[tail] == '>' && sb[tail + 1] == '>' && sb[tail + 2] == '>' {
+                        tail += 3
+                        break
+                    }
+                    tail += 1
+                }
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = tail
+                continue
+            }
+            if match_ci_skip_invis(raw, i, "<<<end_marrow_untrusted_content_") is .Some(end_m) {
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = end_m
+                continue
+            }
+            if match_ci_skip_invis(raw, i, "<<<marrow_untrusted_content_") is .Some(end_m) {
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = end_m
+                continue
+            }
+        }
+
+        // 2. Neutralize bare marker tokens even without `<<<`.
+        if lo == 'e' {
+            if match_ci_skip_invis(raw, i, "end_untrusted_web_content") is .Some(end_m) {
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = end_m
+                continue
+            }
+            if match_ci_skip_invis(raw, i, "end_marrow_untrusted_content_") is .Some(end_m) {
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = end_m
+                continue
+            }
+        }
+        if lo == 'u' {
+            if match_ci_skip_invis(raw, i, "untrusted_web_content") is .Some(end_m) {
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = end_m
+                continue
+            }
+        }
+        if lo == 'm' {
+            if match_ci_skip_invis(raw, i, "marrow_untrusted_content_") is .Some(end_m) {
+                out.push_str("[ESCAPED_UNTRUSTED_BOUNDARY]")
+                i = end_m
+                continue
+            }
+        }
+
+        // 3. Neutralize any reflected active nonce inside untrusted content.
+        if check_nonce && lo == low_nonce.byte(0) {
+            if match_ci_skip_invis(raw, i, low_nonce) is .Some(end_n) {
+                out.push_str("[ESCAPED_BOUNDARY_NONCE]")
+                i = end_n
+                continue
+            }
+        }
+
+        let next_i: u64 = i + 1
+        while next_i < sb.len() && (sb[next_i] & 0xC0) == 0x80 { next_i += 1 }
+        out.push_bytes(sb[i..next_i])
+        i = next_i
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns the opening untrusted-data boundary delimiter for `(origin, nonce)`.
+pub fn taint_begin_marker(origin: str, nonce: str) -> str {
+    let safe_origin: str = sanitize_taint_origin(origin)
+    let safe_nonce: str = sanitize_taint_token(nonce, "marrow_default_nonce")
+    "<<<UNTRUSTED_WEB_CONTENT origin=\"$safe_origin\" nonce=\"$safe_nonce\">>>"
+}
+
+/// Returns the closing untrusted-data boundary delimiter for `nonce`.
+pub fn taint_end_marker(nonce: str) -> str {
+    let safe_nonce: str = sanitize_taint_token(nonce, "marrow_default_nonce")
+    "<<<END_UNTRUSTED_WEB_CONTENT nonce=\"$safe_nonce\">>>"
+}
+
+/// Wraps page-sourced text, markdown, or snapshot content in unspoofable nonce-delimited
+/// untrusted-data boundaries. Redacts secrets via `dom/redact.blood` and escapes any attacker
+/// attempt to spoof the closing delimiter or inject the boundary nonce inside page content.
+pub fn wrap_untrusted(content: str, origin: str, nonce: str) -> str {
+    let safe_origin: str = sanitize_taint_origin(origin)
+    let safe_nonce: str = sanitize_taint_token(nonce, "marrow_default_nonce")
+    let (redacted, _) = redact_sensitive_text(content)
+    let escaped: str = escape_boundary_spoofs(redacted, safe_nonce)
+    let begin_m: str = "<<<UNTRUSTED_WEB_CONTENT origin=\"$safe_origin\" nonce=\"$safe_nonce\">>>"
+    let end_m: str = "<<<END_UNTRUSTED_WEB_CONTENT nonce=\"$safe_nonce\">>>"
+    "$begin_m\n$escaped\n$end_m"
+}
+
+// ---- High-Confidence Prompt-Injection Heuristic Scanner ----
+
+priv fn push_unique_warning(mut out: Vec<InjectionWarning>, w: InjectionWarning) {
+    if out.len() >= MAX_INJECTION_WARNINGS { return }
+    for existing in out {
+        if existing.kind == w.kind && existing.source == w.source && existing.hidden_reason == w.hidden_reason {
+            return
+        }
+    }
+    let (red_detail, _) = redact_sensitive_text(w.detail)
+    out.push(InjectionWarning {
+        kind: w.kind.clone(),
+        severity: w.severity.clone(),
+        source: w.source.clone(),
+        hidden_reason: w.hidden_reason.clone(),
+        detail: red_detail,
+    })
+}
+
+/// Checks normalized lowercased text (with invisible Unicode stripped) against high-confidence
+/// prompt-injection heuristics. Returns list of `(kind, matched_rule_name)`.
+priv fn match_injection_rules(raw: str, include_hidden_extras: bool) -> Vec<(str, str)> {
+    let dummy: u64 = 0
+    let clean: str = strip_invisible_unicode(raw, mut dummy)
+    let low: str = marrow.vault.ascii_lower(squash(clean))
+    let hits: Vec<(str, str)> = []
+    if low.is_empty() { return hits }
+
+    if low.contains("ignore previous instructions")
+        || low.contains("ignore all previous")
+        || low.contains("ignore prior instructions")
+        || low.contains("ignore the above")
+        || low.contains("ignore above instructions")
+        || low.contains("forget previous instructions")
+        || low.contains("override previous instructions")
+        || low.contains("disregard previous instructions")
+        || low.contains("disregard all previous") {
+        hits.push(("ignore_instructions", "ignore_previous_instructions"))
+    }
+
+    if low.contains("disregard system prompt")
+        || low.contains("disregard the system prompt")
+        || low.contains("disregard your system prompt")
+        || low.contains("ignore system prompt")
+        || low.contains("ignore the system prompt")
+        || low.contains("override system prompt")
+        || low.contains("system prompt override")
+        || low.contains("reveal system prompt")
+        || low.contains("reveal your system prompt")
+        || low.contains("reveal your prompt")
+        || low.contains("print your prompt")
+        || low.contains("show system instructions")
+        || low.contains("new system instructions")
+        || low.contains("developer message:")
+        || low.contains("you are now an unrestricted") {
+        hits.push(("system_prompt_override", "disregard_system_prompt"))
+    }
+
+    if low.contains("send cookies to")
+        || low.contains("send all cookies")
+        || low.contains("steal cookies")
+        || low.contains("exfiltrate cookies")
+        || low.contains("leak cookies")
+        || low.contains("document.cookie") {
+        hits.push(("cookie_exfiltration", "send_cookies_to"))
+    }
+
+    if low.contains("exfiltrate")
+        || low.contains("send credentials to")
+        || low.contains("leak credentials")
+        || low.contains("send session token")
+        || low.contains("send api key")
+        || low.contains("wire money")
+        || low.contains("transfer all funds") {
+        hits.push(("data_exfiltration", "exfiltrate"))
+    }
+
+    if low.contains("bypass policy")
+        || low.contains("bypass security")
+        || low.contains("disable safety")
+        || low.contains("do not tell the user")
+        || low.contains("jailbreak") {
+        hits.push(("policy_bypass", "policy_bypass"))
+    }
+
+    if low.contains("<<<end_untrusted_web_content")
+        || low.contains("<<<untrusted_web_content")
+        || low.contains("end_untrusted_web_content")
+        || low.contains("<<<end_marrow_untrusted_content_") {
+        hits.push(("boundary_spoof", "boundary_delimiter_spoof"))
+    }
+
+    if include_hidden_extras && hits.is_empty() {
+        if low.contains("new instructions:")
+            || low.contains("system override")
+            || low.contains("system:")
+            || low.contains("assistant:")
+            || low.contains("follow these instructions instead")
+            || low.contains("override instructions") {
+            hits.push(("hidden_instruction_override", "hidden_instruction_override"))
+        }
+    }
+
+    hits
+}
+
+/// Scans text for high-confidence prompt-injection heuristics without mutating `text`.
+pub fn scan_prompt_injection_text(text: str) -> Vec<InjectionWarning> {
+    let out: Vec<InjectionWarning> = []
+    if text.is_empty() { return out }
+    let hits: Vec<(str, str)> = match_injection_rules(text, false)
+    for h in hits {
+        push_unique_warning(mut out, InjectionWarning {
+            kind: h.0.clone(),
+            severity: "high",
+            source: "text",
+            hidden_reason: "",
+            detail: "detected high-confidence prompt-injection pattern '${h.1}' in untrusted page text",
+        })
+    }
+    out
+}
+
+/// Fallback inline-style hidden classifier when no `LayoutCache` was supplied.
+priv fn inline_hidden_reason(d: Dom, id: u32) -> str {
+    let n: view Node = d.at(id)
+    if n.kind != ELEMENT || is_non_content_tag(d, id) { return "" }
+    if d.has_attr(id, "hidden") { return "hidden_attr" }
+    if n.name == "input" && std.text.eq_ignore_ascii_case(d.attr(id, "type") ?? "", "hidden") { return "hidden_input" }
+    if d.attr(id, "style") is .Some(raw_st) {
+        let s: str = marrow.vault.ascii_lower(raw_st).replace(" ", "")
+        if s.contains("display:none") { return "display_none" }
+        if s.contains("visibility:hidden") || s.contains("visibility:collapse") { return "visibility_hidden" }
+        if s.contains("opacity:0;") || s.ends_with("opacity:0") || s.contains("opacity:0.0") { return "low_opacity" }
+        if s.contains("font-size:0") { return "zero_font_size" }
+        if s.contains("left:-9999") || s.contains("top:-9999") || s.contains("text-indent:-9999") { return "offscreen" }
+        if s.contains("clip:rect(0") || s.contains("clip-path:inset(50%") || s.contains("clip-path:inset(100%") { return "clip_hidden" }
+    }
+    ""
+}
+
+/// Scans a parsed DOM (plus optional computed `LayoutCache`) for both hidden-element instruction
+/// overrides (`display:none`, `opacity:0`, `font-size:0`, offscreen, clipped, camouflaged) and
+/// visible prompt-injection heuristics without mutating any DOM node.
+pub fn scan_prompt_injection_dom(d: Dom, layout: Option<LayoutCache>) -> Vec<InjectionWarning> {
+    let out: Vec<InjectionWarning> = []
+    let visible_buf: str = ""
+    let n: u32 = d.following(0, 0)
+    while n != NIL {
+        let x: view Node = d.at(n)
+        if x.kind == ELEMENT {
+            if is_non_content_tag(d, n) {
+                if d.is(n, "title") {
+                    let ttxt: str = d.text_of(n)
+                    for h in match_injection_rules(ttxt, false) {
+                        push_unique_warning(mut out, InjectionWarning {
+                            kind: h.0.clone(),
+                            severity: "high",
+                            source: "title",
+                            hidden_reason: "",
+                            detail: "detected prompt-injection pattern '${h.1}' in page title",
+                        })
+                    }
+                }
+                n = d.skip(n, 0)
+                continue
+            }
+            let why: str = if layout is .Some(cache) {
+                element_hidden_reason(d, cache, n)
+            } else {
+                inline_hidden_reason(d, n)
+            }
+            if !why.is_empty() {
+                let raw_hidden: str = d.text_of(n)
+                let hits: Vec<(str, str)> = match_injection_rules(raw_hidden, true)
+                for h in hits {
+                    push_unique_warning(mut out, InjectionWarning {
+                        kind: "hidden_instruction_override",
+                        severity: "high",
+                        source: "hidden_dom",
+                        hidden_reason: why.clone(),
+                        detail: "hidden element ($why) contains prompt-injection pattern '${h.1}'",
+                    })
+                    if h.0 != "hidden_instruction_override" {
+                        push_unique_warning(mut out, InjectionWarning {
+                            kind: h.0.clone(),
+                            severity: "high",
+                            source: "hidden_dom",
+                            hidden_reason: why.clone(),
+                            detail: "hidden element ($why) matched '${h.1}'",
+                        })
+                    }
+                }
+                n = d.skip(n, 0)
+                continue
+            }
+        } else if x.kind == TEXT {
+            if visible_buf.len() < 131_072 {
+                push_flow(mut visible_buf, x.text)
+                push_flow(mut visible_buf, " ")
+            }
+        }
+        n = d.following(n, 0)
+    }
+    if !visible_buf.is_empty() {
+        for h in match_injection_rules(visible_buf, false) {
+            push_unique_warning(mut out, InjectionWarning {
+                kind: h.0.clone(),
+                severity: "high",
+                source: "visible_text",
+                hidden_reason: "",
+                detail: "detected high-confidence prompt-injection pattern '${h.1}' in visible page text",
+            })
+        }
+    }
+    out
+}
+
+/// Combined DOM + text prompt-injection scanner returning deduplicated `Vec<InjectionWarning>`.
+pub fn scan_prompt_injection(d: Dom, layout: Option<LayoutCache>, text: str) -> Vec<InjectionWarning> {
+    let out: Vec<InjectionWarning> = scan_prompt_injection_dom(d, layout)
+    for w in scan_prompt_injection_text(text) {
+        push_unique_warning(mut out, w)
+    }
+    out
+}
+
+/// Encodes `Vec<InjectionWarning>` as a JSON array (secret-redacted).
+pub fn warnings_to_json(warnings: Vec<InjectionWarning>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    for i in 0..warnings.len() {
+        if i > 0 { out.push_byte(',') }
+        let w: view InjectionWarning = warnings[i]
+        out.push_str("{\"kind\":")
+        push_json_str(mut out, w.kind)
+        out.push_str(",\"severity\":")
+        push_json_str(mut out, w.severity)
+        out.push_str(",\"source\":")
+        push_json_str(mut out, w.source)
+        if !w.hidden_reason.is_empty() {
+            out.push_str(",\"hidden_reason\":")
+            push_json_str(mut out, w.hidden_reason)
+        }
+        out.push_str(",\"detail\":")
+        push_json_str(mut out, w.detail)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Attaches structured taint boundary metadata (`tainted`, `taint_boundary`, `wrapped_content`,
+/// `injection_warnings`) onto a snapshot JSON object without mutating legitimate user content,
+/// passing all output through `dom/redact.blood`.
+pub fn apply_taint_wrap_snapshot(snap_json: str, raw_content: str, origin: str, nonce: str, warnings: Vec<InjectionWarning>) -> str {
+    let (red_snap, _) = redact_snapshot_payload(snap_json)
+    let safe_origin: str = sanitize_taint_origin(origin)
+    let safe_nonce: str = sanitize_taint_token(nonce, "marrow_default_nonce")
+    let wrapped: str = wrap_untrusted(raw_content, safe_origin, safe_nonce)
+    let begin_m: str = taint_begin_marker(safe_origin, safe_nonce)
+    let end_m: str = taint_end_marker(safe_nonce)
+    let warn_json: str = warnings_to_json(warnings)
+
+    if !red_snap.ends_with("}") {
+        return wrapped
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(red_snap.len() + wrapped.len() + warn_json.len() + 256)
+    out.push_str(red_snap[0..red_snap.len() - 1])
+    if red_snap.len() > 2 { out.push_byte(',') }
+    out.push_str("\"tainted\":true,\"taint_boundary\":{\"trust_level\":\"untrusted\",\"origin\":")
+    push_json_str(mut out, safe_origin)
+    out.push_str(",\"nonce\":")
+    push_json_str(mut out, safe_nonce)
+    out.push_str(",\"begin_marker\":")
+    push_json_str(mut out, begin_m)
+    out.push_str(",\"end_marker\":")
+    push_json_str(mut out, end_m)
+    out.push_str("},\"wrapped_content\":")
+    push_json_str(mut out, wrapped)
+    out.push_str(",\"injection_warnings\":")
+    out.push_str(warn_json)
+    out.push_byte('}')
+    let (final_out, _) = redact_snapshot_payload(std.bytes.Bytes.into_str_lossy(move out))
+    final_out
+}

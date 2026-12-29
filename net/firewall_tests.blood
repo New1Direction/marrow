@@ -1,0 +1,214 @@
+/// Unit tests for Stage 2 / Pillar 4 Swarm Firewall (`net/firewall.blood`, `net/client.blood`,
+/// `net/exchange.blood`, `net/ws.blood`, `net/sse.blood`).
+namespace marrow.net
+
+test "CapabilityPolicy origin globs, deny-wins-over-allow, scheme safety, and fail-closed matching" {
+    // Subdomain globs & exact origins
+    assert origin_matches_pattern("https://*.example.com", "https://api.example.com/v1")
+    assert origin_matches_pattern("https://*.example.com", "https://a.b.example.com:443/v1")
+    assert !origin_matches_pattern("https://*.example.com", "https://example.com/v1")
+    assert !origin_matches_pattern("https://*.example.com", "https://evil-example.com/v1")
+    assert !origin_matches_pattern("https://*.example.com", "http://api.example.com/v1") // no TLS downgrade!
+    assert !origin_matches_pattern("https://*.example.com", "https://api.example.com:8443/v1") // strict port match
+    assert origin_matches_pattern("https://*.example.com", "wss://api.example.com/ws") // TLS WS equivalent
+    assert !origin_matches_pattern("https://*.example.com", "ws://api.example.com/ws") // insecure WS blocked
+
+    // Explicit loopback host+port matching
+    assert origin_matches_pattern("http://127.0.0.1:8080", "http://127.0.0.1:8080/ok")
+    assert origin_matches_pattern("http://127.0.0.1:8080", "ws://127.0.0.1:8080/stream")
+    assert !origin_matches_pattern("http://127.0.0.1:8080", "http://127.0.0.1:9999/evil")
+    assert !origin_matches_pattern("http://127.0.0.1:8080", "ws://127.0.0.1:9999/evil")
+
+    // Private IP explicit allowlist NEVER trusts wildcards
+    assert is_explicit_private_origin_allowed(["http://127.0.0.1:8080"], "http://127.0.0.1:8080/ok")
+    assert !is_explicit_private_origin_allowed(["http://127.0.0.1:8080"], "http://127.0.0.1:9999/evil")
+    assert !is_explicit_private_origin_allowed(["*"], "http://169.254.169.254/latest/meta-data/")
+    assert !is_explicit_private_origin_allowed(["http://*"], "http://127.0.0.1:8080/ok")
+    assert !is_explicit_private_origin_allowed(["http://*:8080"], "http://127.0.0.1:8080/ok")
+
+    // Policy evaluation: deny overrides allow, read-only methods, SSRF, third-party exfil
+    let pol: CapabilityPolicy = CapabilityPolicy {
+        active: true,
+        allowed_origins: ["https://*.example.com", "http://127.0.0.1:8080"],
+        denied_origins: ["https://evil.example.com"],
+        allowed_methods: ["GET", "HEAD"],
+        block_third_party_exfil: true,
+        block_private_ips: true,
+        dry_run: false,
+        require_approval_methods: [],
+        idempotency_window_ms: DEFAULT_IDEMPOTENCY_WINDOW_MS,
+    }
+    assert pol.check_request("GET", "https://app.example.com/page", "", "http") is .Allow
+    assert pol.check_request("HEAD", "http://127.0.0.1:8080/health", "", "http") is .Allow
+    assert pol.check_request("GET", "https://evil.example.com/steal", "", "http") is .Block { rule: "denied_origins", .. }
+    assert pol.check_request("GET", "https://attacker.test/exfil", "https://app.example.com", "fetch") is .Block { rule: "block_third_party_exfil", .. }
+    assert pol.check_request("GET", "http://127.0.0.1:9999/exfil", "http://127.0.0.1:8080", "img") is .Block { rule: "block_private_ips", .. }
+    let exfil_only: CapabilityPolicy = CapabilityPolicy { active: true, allowed_origins: ["http://127.0.0.1:8080"], block_third_party_exfil: true, block_private_ips: false }
+    assert exfil_only.check_request("GET", "http://127.0.0.1:9999/exfil", "http://127.0.0.1:8080", "img") is .Block { rule: "block_third_party_exfil", .. }
+    assert pol.check_request("POST", "https://app.example.com/pay", "", "http") is .Block { rule: "allowed_methods", .. }
+    assert pol.check_request("WS", "wss://app.example.com/ws", "https://app.example.com", "websocket") is .Block { rule: "allowed_methods", .. }
+    assert pol.check_request("GET", "http://169.254.169.254/latest/meta-data/", "", "http") is .Block { rule: "block_private_ips", .. }
+    assert pol.check_request("GET", "ftp://app.example.com/file", "", "http") is .Block { rule: "invalid_origin", .. }
+
+    // DNS-resolved private IP SSRF guard
+    let ssrf_only: CapabilityPolicy = CapabilityPolicy { active: true, block_private_ips: true }
+    assert ssrf_only.check_resolved_ip("https://rebind.evil.test/", "169.254.169.254").is_some()
+    assert ssrf_only.check_resolved_ip("https://rebind.evil.test/", "10.0.0.5").is_some()
+    assert ssrf_only.check_resolved_ip("https://rebind.evil.test/", "127.0.0.1").is_some()
+    assert ssrf_only.check_resolved_ip("https://rebind.evil.test/", "::ffff:169.254.169.254").is_some()
+    assert ssrf_only.check_resolved_ip("https://rebind.evil.test/", "93.184.216.34").is_none()
+}
+
+test "Exchange, Client, WsClient, and SseClient enforce CapabilityPolicy fail-closed BEFORE any DNS/TCP" {
+    provide { Sys } {
+        let pol: CapabilityPolicy = CapabilityPolicy {
+            active: true,
+            allowed_origins: ["https://allowed.test"],
+            denied_origins: ["https://denied.allowed.test"],
+            allowed_methods: [],
+            block_third_party_exfil: true,
+            block_private_ips: true,
+            dry_run: true,
+            require_approval_methods: default_mutation_methods(),
+            idempotency_window_ms: DEFAULT_IDEMPOTENCY_WINDOW_MS,
+        }
+
+        // Exchange.new_with_policy blocks disallowed origin, SSRF, and unapproved POST.
+        let r_evil: Request = Request { method: "GET", url: "https://evil.test/exfil", headers: [], body: [] }
+        assert (try Exchange.new_with_policy(r_evil, .None, 1000, .Some(pol.clone_full()), "https://allowed.test", false)).is_err()
+
+        let r_ssrf: Request = Request { method: "GET", url: "http://169.254.169.254/latest/meta-data/", headers: [], body: [] }
+        assert (try Exchange.new_with_policy(r_ssrf, .None, 1000, .Some(pol.clone_full()), "", false)).is_err()
+
+        let r_post: Request = Request { method: "POST", url: "https://allowed.test/checkout", headers: [], body: std.bytes.of_str("amt=99") }
+        assert (try Exchange.new_with_policy(r_post.clone(), .None, 1000, .Some(pol.clone_full()), "", false)).is_err()
+        // Explicit bypass_approval=true (used by firewall.approve single-shot replay) allows allowed origin.
+        assert (try Exchange.new_with_policy(r_post, .None, 1000, .Some(pol.clone_full()), "", true)).is_ok()
+
+        // Client with armed firewall blocks before DNS/TCP.
+        let c: Client = Client.new()
+        defer c.close()
+        c.set_firewall(.Some(pol.clone_full()), "https://allowed.test")
+        let res_c: Result<u64, NetError> = try c.send(Request { method: "GET", url: "http://127.0.0.1:1/exfil", headers: [], body: [] }, .None, 1000)
+        assert res_c is .Err(.PolicyBlocked(_, _, _))
+
+        // WsClient blocks third-party WS exfil before DNS/TCP.
+        let who: Identity = Identity { proxy: .None, accept_language: "en-US" }
+        let jar: marrow.vault.Jar = marrow.vault.Jar.new()
+        let ws: WsClient = WsClient.connect_with_firewall(1, "ws://127.0.0.1:1/exfil", "https://allowed.test", [], who, jar, 0, 1000, false, [], .Some(pol.clone_full()))
+        assert ws.is_closed() && !ws.policy_blocked_rule.is_empty()
+        ws.close_now()
+
+        // SseClient blocks third-party SSE exfil before DNS/TCP.
+        let sse: SseClient = SseClient.connect_with_firewall(2, "http://127.0.0.1:1/events", "https://allowed.test/", "https://allowed.test", false, who, jar, 0, 1000, false, [], [], .Some(pol.clone_full()))
+        assert sse.is_closed() && !sse.policy_blocked_rule.is_empty()
+        sse.close_now()
+    }
+}
+
+test "FirewallStore transactional dry-run, secret redaction, reject, approve-once, and SHA-256 idempotency guard" {
+    provide { Sys } {
+        let store: FirewallStore = FirewallStore.new()
+        let pol_json: str = """
+            {
+              "allowed_origins": ["http://127.0.0.1:8080"],
+              "block_third_party_exfil": true,
+              "block_private_ips": true,
+              "dry_run": true
+            }
+            """
+        let pol_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(pol_json), 64)?
+        let pol: CapabilityPolicy = match parse_capability_policy(pol_v) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        assert pol.active && pol.dry_run && pol.require_approval_methods.len() == 4
+        store.set_profile(1, pol)
+        assert store.is_active()
+
+        let url: str = "http://user:pw123@127.0.0.1:8080/checkout?token=topsecret_tok&item=book"
+        let hdrs: Vec<(str, str)> = [("Authorization", "Bearer eyJ01234567.abcdefghij.klmnopqrst"), ("Cookie", "sid=secret_cookie"), ("Content-Type", "application/json")]
+        let body: Vec<u8> = std.bytes.of_str("{\"item\":\"book\",\"password\":\"hunter2\",\"api_key\":\"sk-ant-0123456789abcdefghij\"}")
+
+        // SHA-256 idempotency_key is deterministic over (profile, method, url, body) and distinct on changes.
+        let k1: str = firewall_idempotency_key("p1", "POST", url, body)
+        let k1_same: str = firewall_idempotency_key("p1", "post", url, body)
+        let k_diff_body: str = firewall_idempotency_key("p1", "POST", url, std.bytes.of_str("{\"item\":\"pen\"}"))
+        let k_diff_prof: str = firewall_idempotency_key("p2", "POST", url, body)
+        assert k1.len() == 64 && k1 == k1_same && k1 != k_diff_body && k1 != k_diff_prof
+
+        // 1. First POST freezes cleanly into PendingMutation with secrets redacted in preview.
+        let m1_id: str = ""
+        match store.stage_mutation(1, "POST", url, hdrs, body, k1, "fetch", 1000) {
+            .Staged(pm) => {
+                m1_id = pm.mutation_id.clone()
+                let j: str = blocked_for_approval_json(pm, false)
+                assert j.contains("\"blocked_for_approval\":true") && j.contains(k1)
+                assert !j.contains("pw123") && !j.contains("topsecret_tok") && !j.contains("secret_cookie")
+                assert !j.contains("hunter2") && !j.contains("sk-ant-") && !j.contains("eyJ01234567")
+                assert j.contains("item=book")
+            },
+            _ => assert false,
+        }
+
+        // 2. Duplicate retry while pending returns DuplicatePending (deduplicated=true, 0 extra queue entries).
+        match store.stage_mutation(1, "POST", url, hdrs, body, k1, "fetch", 1050) {
+            .DuplicatePending(pm) => {
+                assert pm.mutation_id == m1_id
+                let dj: str = blocked_for_approval_json(pm, true)
+                assert dj.contains("\"deduplicated\":true") && dj.contains("\"blocked_for_approval\":true")
+            },
+            _ => assert false,
+        }
+        assert store.pending.len() == 1
+
+        // 3. Reject discards pending mutation cleanly with 0 network traffic and records audit entry.
+        assert store.reject_mutation(m1_id, 1100).is_ok()
+        assert store.pending.is_empty()
+        assert store.claim_for_approve(m1_id, 1150) is .AlreadyRejected(_)
+
+        // 4. Second request creates fresh pending mutation, approve claims it ONCE, commit records receipt.
+        let m2_id: str = ""
+        match store.stage_mutation(1, "POST", url, hdrs, body, k1, "fetch", 1200) {
+            .Staged(pm) => {
+                m2_id = pm.mutation_id.clone()
+                assert m2_id != m1_id
+            },
+            _ => assert false,
+        }
+        match store.claim_for_approve(m2_id, 1250) {
+            .Claimed(pm) => {
+                assert pm.mutation_id == m2_id && pm.body == body && pm.url == url
+            },
+            _ => assert false,
+        }
+        // Concurrent second approve while in-flight is rejected cleanly.
+        assert store.claim_for_approve(m2_id, 1260) is .InFlight(_)
+
+        // Commit receipt after single-shot replay succeeds.
+        let rec: IdempotencyReceipt = store.commit_receipt(m2_id, k1, 1, "POST", url, "fetch", 200, 19, "{\"charged\":true}", "{\"status\":200}", 1300)
+        assert rec.http_status == 200 && !rec.redacted_url.contains("topsecret_tok")
+
+        // 5. Re-approving m2 returns AlreadyCommitted (0 network hits!).
+        match store.claim_for_approve(m2_id, 1350) {
+            .AlreadyCommitted(orig) => {
+                assert orig.mutation_id == m2_id && orig.idempotency_key == k1 && orig.http_status == 200
+                let dj: str = deduplicated_receipt_json(orig, true)
+                assert dj.contains("\"deduplicated\":true") && dj.contains("\"already_committed\":true")
+            },
+            _ => assert false,
+        }
+
+        // 6. Retrying the same POST after commit returns AlreadyCommitted (deduplicated=true, 0 hits!).
+        match store.stage_mutation(1, "POST", url, hdrs, body, k1, "fetch", 1400) {
+            .AlreadyCommitted(orig) => assert orig.mutation_id == m2_id && orig.http_status == 200,
+            _ => assert false,
+        }
+
+        // 7. Ledger JSON reports committed + rejected + blocked counts cleanly with zero leaked secrets.
+        store.record_block(1, "GET", "http://127.0.0.1:9999/exfil?token=leak99", "block_third_party_exfil", "fetch", 1450)
+        let ljson: str = store.ledger_json(.Some(1), 50)
+        let lv: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ljson), 64)?
+        assert ((lv.get_view("committed") ?? { assert false; return }).as_u64() ?? 0) == 1
+        assert ((lv.get_view("rejected") ?? { assert false; return }).as_u64() ?? 0) == 1
+        assert ((lv.get_view("blocked") ?? { assert false; return }).as_u64() ?? 0) == 1
+        assert !ljson.contains("leak99") && !ljson.contains("topsecret_tok") && !ljson.contains("pw123")
+    }
+}

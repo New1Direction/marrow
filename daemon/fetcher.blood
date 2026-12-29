@@ -15,12 +15,60 @@ priv struct Live {
     until: i64
     hops: u32
     req_count: u64 = 0
+    fw_idem_key: str = ""
 }
 
 priv struct FetchOutcome {
     job: Fetch
     result: Result<(str, marrow.dom.EffectDelta), Failure>
     got: Vec<(str, marrow.vault.Target)>
+    raw_json: bool = false
+}
+
+priv enum FwPreflight {
+    Proceed(str)
+    Reply(str)
+    Fail(Failure)
+}
+
+priv fn fw_preflight_fetch(hub: Hub, f: Fetch) -> FwPreflight needs { marrow.net.Sys } {
+    if f.fw_bypass_approval || hub.firewall_active.with({ a => a.load(.Acquire) }) == 0 {
+        return .Proceed("")
+    }
+    let .Some(fw) = hub.firewall.with_mutex { mut st => st.effective_for(f.profile) } else {
+        return .Proceed("")
+    }
+    if !fw.active { return .Proceed("") }
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    match fw.check_request(f.req.method, f.req.url, "", "fetch") {
+        .Block { rule, detail } => {
+            hub.firewall.with_mutex { mut st => st.record_block(f.profile, f.req.method, f.req.url, rule, "fetch", now_ms) }
+            .Fail(policy_blocked_failure(rule, f.req.method, f.req.url, detail))
+        },
+        .RequireApproval { .. } => {
+            let ikey: str = marrow.net.firewall_idempotency_key("p${f.profile}", f.req.method, f.req.url, f.req.body)
+            let staged: marrow.net.StageResult = hub.firewall.with_mutex { mut st =>
+                st.stage_mutation(f.profile, f.req.method, f.req.url, f.req.headers, f.req.body, ikey, "fetch", now_ms)
+            }
+            match staged {
+                .Staged(pm) => .Reply(marrow.net.blocked_for_approval_json(pm, false)),
+                .DuplicatePending(pm) => .Reply(marrow.net.blocked_for_approval_json(pm, true)),
+                .AlreadyCommitted(rec) => .Reply(marrow.net.deduplicated_receipt_json(rec, false)),
+                .InFlight(_) => .Fail(Failure { code: -32018, message: "matching mutation approval is already in progress" }),
+            }
+        },
+        .Allow => {
+            if !marrow.net.is_mutating_method(f.req.method) { return .Proceed("") }
+            let ikey: str = marrow.net.firewall_idempotency_key("p${f.profile}", f.req.method, f.req.url, f.req.body)
+            let dup: Option<marrow.net.IdempotencyReceipt> = hub.firewall.with_mutex { mut st =>
+                st.lookup_receipt(f.profile, ikey, now_ms)
+            }
+            if dup is .Some(rec) {
+                return .Reply(marrow.net.deduplicated_receipt_json(rec, false))
+            }
+            .Proceed(ikey)
+        },
+    }
 }
 
 pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
@@ -54,12 +102,35 @@ pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         }
         for f in move incoming_jobs {
             if !cancels.is_empty() && cancel_matches(cancels, f.conn, f.id) {
+                if !f.fw_approve_mut_id.is_empty() {
+                    hub.firewall.with_mutex { mut st => st.abort_approve(f.fw_approve_mut_id, f.fw_approve_idem_key) }
+                }
                 outcomes.push(FetchOutcome { job: f, result: .Err(cancelled_failure()), got: [] })
                 continue
             }
+            // Swarm Firewall pre-flight: egress policy, transactional dry-run / approval freeze,
+            // and automatic SHA-256 idempotency deduplication BEFORE any socket or DNS work.
+            let fw_ikey: str = ""
+            match fw_preflight_fetch(hub, f) {
+                .Proceed(k) => { fw_ikey = k },
+                .Reply(raw_body) => {
+                    let empty_d: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty(f.req.url, f.req.url, 0)
+                    outcomes.push(FetchOutcome { job: f, result: .Ok((raw_body, empty_d)), got: [], raw_json: true })
+                    continue
+                },
+                .Fail(err) => {
+                    outcomes.push(FetchOutcome { job: f, result: .Err(err), got: [] })
+                    continue
+                },
+            }
             let who: Result<(marrow.net.Identity, marrow.vault.Jar), Failure> = try identity(reader, hub, f.profile)
             match who {
-                .Err(e) => outcomes.push(FetchOutcome { job: f, result: .Err(e), got: [] }),
+                .Err(e) => {
+                    if !f.fw_approve_mut_id.is_empty() {
+                        hub.firewall.with_mutex { mut st => st.abort_approve(f.fw_approve_mut_id, f.fw_approve_idem_key) }
+                    }
+                    outcomes.push(FetchOutcome { job: f, result: .Err(e), got: [] })
+                },
                 .Ok(pair) => {
                     let orig_url: str = f.req.url.clone()
                     let l: Live = Live {
@@ -67,8 +138,12 @@ pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                         who: marrow.net.Identity { proxy: pair.0.proxy.clone(), accept_language: pair.0.accept_language.clone() },
                         jar: pair.1.clone(), got: [], eff: marrow.dom.EffectLog.new(),
                         until: marrow.net.Sys.now_ms() + f.timeout_ms, hops: 0, job: f,
+                        fw_idem_key: fw_ikey,
                     }
                     if start(mut c, hub, mut l) is .Some(e) {
+                        if !l.job.fw_approve_mut_id.is_empty() {
+                            hub.firewall.with_mutex { mut st => st.abort_approve(l.job.fw_approve_mut_id, l.job.fw_approve_idem_key) }
+                        }
                         outcomes.push(FetchOutcome { job: l.job, result: .Err(e), got: [] })
                     } else {
                         live.push(l)
@@ -139,6 +214,31 @@ priv fn start(mut c: marrow.net.Client, hub: Hub, mut l: Live) -> Option<Failure
     }
     let block_priv: bool = false
     let allow_priv: Vec<str> = []
+    let fw_opt: Option<marrow.net.CapabilityPolicy> = .None
+    let fw_po: str = if l.hops > 0 { marrow.net.canonical_origin(l.from_url) } else { "" }
+    let fw_ch: str = if l.hops > 0 { "redirect" } else { "fetch" }
+    if hub.firewall_active.with({ a => a.load(.Acquire) }) != 0 {
+        fw_opt = hub.firewall.with_mutex { mut st => st.effective_for(l.job.profile) }
+        if fw_opt is .Some(fw) {
+            if fw.active {
+                match fw.check_request(l.req.method, l.req.url, fw_po, fw_ch) {
+                    .Allow => {},
+                    .Block { rule, detail } => {
+                        let now_ms: i64 = marrow.net.Sys.now_ms()
+                        hub.firewall.with_mutex { mut st => st.record_block(l.job.profile, l.req.method, l.req.url, rule, fw_ch, now_ms) }
+                        return .Some(policy_blocked_failure(rule, l.req.method, l.req.url, detail))
+                    },
+                    .RequireApproval { rule } => {
+                        if !l.job.fw_bypass_approval {
+                            let now_ms: i64 = marrow.net.Sys.now_ms()
+                            hub.firewall.with_mutex { mut st => st.record_block(l.job.profile, l.req.method, l.req.url, "approval_required:$rule", fw_ch, now_ms) }
+                            return .Some(policy_blocked_failure("approval_required:$rule", l.req.method, l.req.url, "mutation requires firewall approval"))
+                        }
+                    },
+                }
+            }
+        }
+    }
     if hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
         let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(l.job.profile) }
         if eff_pol is .Some(sp) {
@@ -163,6 +263,24 @@ priv fn start(mut c: marrow.net.Client, hub: Hub, mut l: Live) -> Option<Failure
     }
     l.req_count += 1
     marrow.net.dress(mut l.req, l.who, l.jar, marrow.net.Sys.det_unix_ms() / 1000)
+    // SECURITY ORDERING: CapabilityPolicy (including DNS-resolved SSRF) + Client.check_ssrf
+    // MUST run STRICTLY BEFORE SharedAssetCache.lookup and OriginScheduler delay so a public
+    // asset cached by an unrestricted profile can NEVER bypass another profile's egress firewall.
+    let has_fw: bool = fw_opt.is_some()
+    if has_fw { c.set_firewall(fw_opt, fw_po) }
+    defer c.clear_firewall()
+    if has_fw {
+        c.check_firewall(l.req, l.who.proxy, l.job.fw_bypass_approval) catch { e => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                if hub.firewall_active.with({ a => a.load(.Acquire) }) != 0 {
+                    let now_ms: i64 = marrow.net.Sys.now_ms()
+                    hub.firewall.with_mutex { mut st => st.record_block(l.job.profile, pm, pu, rule, fw_ch, now_ms) }
+                }
+                return .Some(policy_blocked_failure(rule, pm, pu, "blocked by network policy ($rule)"))
+            }
+            return .Some(Failure { code: -32010, message: "network: ${net_text(e)}" })
+        } }
+    }
     if block_priv {
         c.check_ssrf(l.req, l.who.proxy, true, allow_priv) catch { e => {
             if e is .PolicyBlocked(rule, pm, pu) {
@@ -183,22 +301,35 @@ priv fn start(mut c: marrow.net.Client, hub: Hub, mut l: Live) -> Option<Failure
         let now_ms: i64 = marrow.net.Sys.now_ms()
         let wait_ms: i64 = hub.swarm.state.with_mutex { mut sw => sw.origin_sched.check_or_acquire(l.req.url, now_ms) }
         if wait_ms > 0 {
-            l.id = c.send_delayed(wait_ms, l.req.clone(), l.who.proxy, std.num.max(l.until - now_ms, 1), block_priv, allow_priv)
+            l.id = c.send_delayed_ex(wait_ms, l.req.clone(), l.who.proxy, std.num.max(l.until - now_ms, 1), block_priv, allow_priv, l.job.fw_bypass_approval)
             return .None
         }
     }
-    l.id = c.send_checked(l.req.clone(), l.who.proxy, std.num.max(l.until - marrow.net.Sys.now_ms(), 1), block_priv, allow_priv) catch { e => {
-        if e is .PolicyBlocked(rule, pm, pu) {
-            return .Some(policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy"))
-        }
-        return .Some(Failure { code: -32010, message: "network: ${net_text(e)}" })
-    } }
-    .None
+    let send_res: Result<u64, marrow.net.NetError> = try c.send_with_firewall(l.req.clone(), l.who.proxy, std.num.max(l.until - marrow.net.Sys.now_ms(), 1), block_priv, allow_priv, l.job.fw_bypass_approval)
+    match send_res {
+        .Ok(rid) => {
+            l.id = rid
+            .None
+        },
+        .Err(e) => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                if hub.firewall_active.with({ a => a.load(.Acquire) }) != 0 {
+                    let now_ms: i64 = marrow.net.Sys.now_ms()
+                    hub.firewall.with_mutex { mut st => st.record_block(l.job.profile, pm, pu, rule, fw_ch, now_ms) }
+                }
+                return .Some(policy_blocked_failure(rule, pm, pu, "blocked by network policy ($rule)"))
+            }
+            .Some(Failure { code: -32010, message: "network: ${net_text(e)}" })
+        },
+    }
 }
 
 priv fn step(mut c: marrow.net.Client, hub: Hub, move l0: Live, id: u64, mut live: Vec<Live>, mut outcomes: Vec<FetchOutcome>) needs { marrow.net.Sys, marrow.vault.Sys } {
     let l: Live = l0
     let (r, from_cache) = c.take_ex(id) catch { e => {
+        if !l.job.fw_approve_mut_id.is_empty() {
+            hub.firewall.with_mutex { mut st => st.abort_approve(l.job.fw_approve_mut_id, l.job.fw_approve_idem_key) }
+        }
         outcomes.push(FetchOutcome { job: l.job, result: .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }), got: l.got })
         return
     } }
@@ -247,15 +378,42 @@ priv fn step(mut c: marrow.net.Client, hub: Hub, move l0: Live, id: u64, mut liv
         l.eff.record_nav_hop()
         l.req = next.clone()
         let e: Option<Failure> = if l.hops > 20 { .Some(Failure { code: -32010, message: "network: too many redirects" }) } else { start(mut c, hub, mut l) }
-        if e is .Some(f) { outcomes.push(FetchOutcome { job: l.job, result: .Err(f), got: l.got }) } else { live.push(l) }
+        if e is .Some(f) {
+            if !l.job.fw_approve_mut_id.is_empty() {
+                hub.firewall.with_mutex { mut st => st.abort_approve(l.job.fw_approve_mut_id, l.job.fw_approve_idem_key) }
+            }
+            outcomes.push(FetchOutcome { job: l.job, result: .Err(f), got: l.got })
+        } else { live.push(l) }
         return
     }
     marrow.net.decompress(mut r) catch { e => {
+        if !l.job.fw_approve_mut_id.is_empty() {
+            hub.firewall.with_mutex { mut st => st.abort_approve(l.job.fw_approve_mut_id, l.job.fw_approve_idem_key) }
+        }
         outcomes.push(FetchOutcome { job: l.job, result: .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }), got: l.got })
         return
     } }
     let delta: marrow.dom.EffectDelta = build_fetch_delta(l.from_url, r.url, r.status, l.hops, l.eff)
-    outcomes.push(FetchOutcome { job: l.job, result: .Ok((render_result(l.job, r), delta)), got: l.got })
+    let rendered: str = render_result(l.job, r)
+    if !l.job.fw_approve_mut_id.is_empty() {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let body_prev: str = marrow.net.redact_fw_body_preview(r.body, 256)
+        let rec: marrow.net.IdempotencyReceipt = hub.firewall.with_mutex { mut st =>
+            st.commit_receipt(l.job.fw_approve_mut_id, l.job.fw_approve_idem_key, l.job.profile, l.job.req.method, l.from_url, "approved_replay", r.status, r.body.len(), body_prev, rendered, now_ms)
+        }
+        let body_txt: str = std.text.from_utf8_lossy(r.body)
+        let approve_out: str = "{\"ok\":true,\"approved\":true,\"committed\":true,\"mutation_id\":${quoted(l.job.fw_approve_mut_id)},\"idempotency_key\":${quoted(l.job.fw_approve_idem_key)},\"status\":${r.status},\"url\":${quoted(marrow.dom.scrub_nav_url(r.url))},\"bytes\":${r.body.len()},\"body\":${quoted(body_txt)},\"receipt\":${rec.to_json()}}"
+        outcomes.push(FetchOutcome { job: l.job, result: .Ok((approve_out, delta)), got: l.got, raw_json: true })
+        return
+    }
+    if !l.fw_idem_key.is_empty() && marrow.net.is_mutating_method(l.job.req.method) {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let body_prev: str = marrow.net.redact_fw_body_preview(r.body, 256)
+        let _ = hub.firewall.with_mutex { mut st =>
+            st.commit_receipt("", l.fw_idem_key, l.job.profile, l.job.req.method, l.from_url, "fetch", r.status, r.body.len(), body_prev, rendered, now_ms)
+        }
+    }
+    outcomes.push(FetchOutcome { job: l.job, result: .Ok((rendered, delta)), got: l.got })
 }
 
 priv fn build_fetch_delta(from_url: str, to_url: str, status: u32, hops: u32, log: marrow.dom.EffectLog) -> marrow.dom.EffectDelta {
@@ -311,7 +469,7 @@ priv fn render_result(f: Fetch, r: marrow.net.Response) -> str {
 priv fn settle(reader: marrow.vault.Vault, hub: Hub, cfg: Config, move o: FetchOutcome, mut direct: Vec<(u64, str)>) needs { marrow.net.Sys, marrow.vault.Sys } {
     hub.tier1.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
     hub.in_flight.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
-    let FetchOutcome { job, result, got } = move o
+    let FetchOutcome { job, result, got, raw_json } = move o
     hub.observe_duration(cfg, job.started_ms)
     match result {
         .Err(err) => {
@@ -329,7 +487,7 @@ priv fn settle(reader: marrow.vault.Vault, hub: Hub, cfg: Config, move o: FetchO
             let inow: i64 = if want_dur_idem { marrow.net.Sys.unix_ms() } else { 0 }
             if !cookies_dirty {
                 // Clean fetch! Zero crypto and zero SQLite writes unless --idempotency-key requests durable receipt.
-                let final_res: str = format_result_with_effects(base_json, eff, false, false, 0, true)
+                let final_res: str = if raw_json { base_json } else { format_result_with_effects(base_json, eff, false, false, 0, true) }
                 if want_dur_idem && final_res.len() <= MAX_IDEM_REPLY_BYTES {
                     let err_wire: str = if job.conn == 0 { "" } else { error_text(job.id, Failure { code: -32001, message: "idempotency persistence failed" }, false) }
                     let (seq, res2) = hub.enqueue_wal_split_idem(cfg, .None, job.conn, job.id, false, "", final_res, "", err_wire, pid, job.idem_key, ikh, im_f, ih_f, inow)
