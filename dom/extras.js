@@ -897,10 +897,10 @@ handlers(FrameWindow.prototype, [...EVENTS, 'message', 'hashchange', 'popstate',
 // (without leaking arbitrary user-defined globals from the parent window).
 for (const k of (
   'Object Function Array String Number Boolean Symbol BigInt Math Date RegExp Error TypeError RangeError SyntaxError ReferenceError URIError EvalError AggregateError JSON Promise Map Set WeakMap WeakSet WeakRef FinalizationRegistry Proxy Reflect Intl WebAssembly ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array parseInt parseFloat isNaN isFinite encodeURI decodeURI encodeURIComponent decodeURIComponent atob btoa structuredClone queueMicrotask ' +
-  'Window EventTarget Event UIEvent MouseEvent PointerEvent KeyboardEvent FocusEvent InputEvent CustomEvent MessageEvent PopStateEvent HashChangeEvent ErrorEvent PromiseRejectionEvent SubmitEvent ProgressEvent StorageEvent CloseEvent ToggleEvent FormDataEvent MediaQueryListEvent DragEvent ClipboardEvent ' +
-  'Node NodeList HTMLCollection CharacterData Text Comment DocumentType DocumentFragment ShadowRoot Document HTMLDocument Element HTMLElement HTMLUnknownElement SVGElement SVGSVGElement SVGAnimatedString MathMLElement DOMTokenList DOMException NodeFilter Attr ' +
-  'HTMLDivElement HTMLSpanElement HTMLParagraphElement HTMLHeadingElement HTMLUListElement HTMLOListElement HTMLLIElement HTMLDListElement HTMLBRElement HTMLHRElement HTMLPreElement HTMLQuoteElement HTMLBodyElement HTMLHeadElement HTMLHtmlElement HTMLTitleElement HTMLTableCaptionElement HTMLTableColElement HTMLPictureElement HTMLMapElement HTMLDataListElement HTMLModElement HTMLMenuElement HTMLSlotElement HTMLAnchorElement HTMLAreaElement HTMLImageElement HTMLInputElement HTMLTextAreaElement HTMLOptionElement HTMLOptGroupElement HTMLSelectElement HTMLButtonElement HTMLFormElement HTMLLabelElement HTMLFieldSetElement HTMLLegendElement HTMLOutputElement HTMLTemplateElement HTMLScriptElement HTMLLinkElement HTMLStyleElement HTMLMetaElement HTMLBaseElement HTMLIFrameElement HTMLMediaElement HTMLVideoElement HTMLAudioElement HTMLSourceElement HTMLCanvasElement HTMLDialogElement HTMLDetailsElement HTMLTableElement HTMLTableSectionElement HTMLTableRowElement HTMLTableCellElement HTMLProgressElement HTMLMeterElement HTMLTimeElement HTMLDataElement HTMLObjectElement HTMLEmbedElement ' +
-  'CSS CSSStyleDeclaration CSSStyleSheet CSSRule CSSStyleRule CSSRuleList DOMRect DOMRectReadOnly Storage History Navigator Location Screen Crypto CustomElementRegistry ElementInternals CustomStateSet URL URLSearchParams URLPattern Headers Request Response FormData Blob File FileList DataTransfer DataTransferItem DataTransferItemList TextEncoder TextDecoder TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream WritableStream TransformStream ByteLengthQueuingStrategy CountQueuingStrategy AbortController AbortSignal XMLHttpRequest DOMImplementation DOMParser XMLSerializer Range Selection TreeWalker NodeIterator XPathEvaluator XPathResult MutationObserver MutationRecord IntersectionObserver IntersectionObserverEntry ResizeObserver ResizeObserverEntry MediaQueryList Lock LockManager WebSocket EventSource Worker BroadcastChannel MessageChannel MessagePort FontFace FontFaceSet PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceObserver ImageData CanvasRenderingContext2D OffscreenCanvas Path2D CanvasGradient CanvasPattern TextMetrics Image Audio Option'
+  'Window EventTarget Event UIEvent MouseEvent PointerEvent KeyboardEvent FocusEvent InputEvent CustomEvent MessageEvent PopStateEvent HashChangeEvent ErrorEvent PromiseRejectionEvent SubmitEvent ProgressEvent StorageEvent CloseEvent ToggleEvent FormDataEvent MediaQueryListEvent DragEvent ClipboardEvent SecurityPolicyViolationEvent ' +
+  'Node NodeList HTMLCollection CharacterData Text Comment DocumentType DocumentFragment ShadowRoot Document HTMLDocument DocumentTimeline Element HTMLElement HTMLUnknownElement SVGElement SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGAElement SVGPathElement SVGGElement SVGCircleElement SVGRectElement SVGLineElement SVGPolygonElement SVGPolylineElement SVGTextElement SVGTSpanElement SVGDefsElement SVGUseElement SVGSymbolElement SVGClipPathElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGFilterElement SVGImageElement SVGScriptElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGMaskElement SVGPatternElement SVGMarkerElement SVGAnimatedString MathMLElement DOMTokenList DOMException NodeFilter Attr NamedNodeMap ValidityState ' +
+  'HTMLDivElement HTMLSpanElement HTMLParagraphElement HTMLHeadingElement HTMLUListElement HTMLOListElement HTMLLIElement HTMLDListElement HTMLBRElement HTMLHRElement HTMLPreElement HTMLQuoteElement HTMLBodyElement HTMLHeadElement HTMLHtmlElement HTMLTitleElement HTMLTableCaptionElement HTMLTableColElement HTMLPictureElement HTMLMapElement HTMLDataListElement HTMLModElement HTMLMenuElement HTMLSlotElement HTMLAnchorElement HTMLAreaElement HTMLImageElement HTMLInputElement HTMLTextAreaElement HTMLOptionElement HTMLOptGroupElement HTMLSelectElement HTMLButtonElement HTMLFormElement HTMLLabelElement HTMLFieldSetElement HTMLLegendElement HTMLOutputElement HTMLTemplateElement HTMLScriptElement HTMLLinkElement HTMLStyleElement HTMLMetaElement HTMLBaseElement HTMLIFrameElement HTMLFrameElement HTMLMediaElement HTMLVideoElement HTMLAudioElement HTMLSourceElement HTMLTrackElement TextTrackList HTMLCanvasElement HTMLDialogElement HTMLDetailsElement HTMLTableElement HTMLTableSectionElement HTMLTableRowElement HTMLTableCellElement HTMLProgressElement HTMLMeterElement HTMLTimeElement HTMLDataElement HTMLObjectElement HTMLEmbedElement ' +
+  'CSS CSSStyleDeclaration StyleSheet StyleSheetList MediaList CSSStyleSheet CSSRule CSSStyleRule CSSRuleList CSSGroupingRule CSSConditionRule CSSMediaRule CSSSupportsRule CSSLayerBlockRule CSSLayerStatementRule CSSKeyframesRule CSSKeyframeRule CSSFontFaceRule CSSImportRule Highlight HighlightRegistry DOMRect DOMRectReadOnly DOMPoint DOMPointReadOnly DOMQuad DOMMatrix DOMMatrixReadOnly WebKitCSSMatrix Storage History Navigator Location Screen ScreenOrientation VisualViewport Navigation ServiceWorkerContainer Crypto SubtleCrypto CustomElementRegistry ElementInternals CustomStateSet URL URLSearchParams URLPattern Headers Request Response FormData Blob File FileList DataTransfer DataTransferItem DataTransferItemList TextEncoder TextDecoder TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream WritableStream TransformStream ByteLengthQueuingStrategy CountQueuingStrategy AbortController AbortSignal XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload DOMImplementation DOMParser XMLSerializer Range Selection TreeWalker NodeIterator XPathEvaluator XPathResult MutationObserver MutationRecord IntersectionObserver IntersectionObserverEntry ResizeObserver ResizeObserverEntry MediaQueryList Lock LockManager WebSocket EventSource Worker BroadcastChannel MessageChannel MessagePort FontFace FontFaceSet Performance PerformanceNavigation PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceEventTiming PerformanceObserver PerformanceObserverEntryList ImageData CanvasRenderingContext2D OffscreenCanvas Path2D CanvasGradient CanvasPattern TextMetrics Image Audio Option'
 ).split(' ')) {
   Object.defineProperty(FrameWindow.prototype, k, {
     configurable: true, enumerable: false,
@@ -1116,6 +1116,26 @@ class Worker extends EventTarget {
 }
 handlers(Worker.prototype, ['message', 'messageerror', 'error']);
 
+class WorkerGlobalScope extends EventTarget {
+  get [Symbol.toStringTag]() { return 'WorkerGlobalScope'; }
+}
+class DedicatedWorkerGlobalScope extends WorkerGlobalScope {
+  get [Symbol.toStringTag]() { return 'DedicatedWorkerGlobalScope'; }
+}
+class WorkerNavigator extends W.Navigator {
+  get [Symbol.toStringTag]() { return 'WorkerNavigator'; }
+}
+const WORKER_WINDOW_EXPORTS = [
+  'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
+  'XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload', 'CloseEvent', 'FileList', 'Lock', 'LockManager',
+  'WebSocket', 'EventSource', 'Worker', 'BroadcastChannel', 'MessageChannel', 'MessagePort', 'SecurityPolicyViolationEvent',
+  'OffscreenCanvas', 'ImageData', 'CanvasRenderingContext2D', 'Path2D', 'CanvasGradient', 'CanvasPattern', 'TextMetrics',
+  'indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBIndex', 'IDBTransaction', 'IDBRequest', 'IDBOpenDBRequest', 'IDBCursor', 'IDBCursorWithValue', 'IDBKeyRange', 'IDBVersionChangeEvent',
+  'CompressionStream', 'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream', 'URLPattern',
+  'FontFace', 'FontFaceSet', 'scheduler', 'TaskController', 'TaskSignal',
+  'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceResourceTiming', 'PerformanceObserver', 'PerformanceObserverEntryList',
+  'DOMPointReadOnly', 'DOMPoint', 'DOMQuad', 'DOMMatrixReadOnly', 'DOMMatrix', 'SubtleCrypto'
+];
 let _workerOrigin = '';
 const initWorkerScope = (wid, name, isMod, orig) => {
   _workerOrigin = String(orig || '');
@@ -1127,11 +1147,30 @@ const initWorkerScope = (wid, name, isMod, orig) => {
     origin: { enumerable: true, configurable: true, get: () => _workerOrigin || (new URL(locUrl()).origin) },
     toString: { value: locUrl, configurable: true }
   });
+  const winProto = Object.getPrototypeOf(W);
+  const lazyProto = winProto ? Object.getPrototypeOf(winProto) : null;
+  if (winProto) {
+    for (const k of WORKER_WINDOW_EXPORTS) {
+      if (k in WorkerGlobalScope.prototype) continue;
+      const desc = Object.getOwnPropertyDescriptor(winProto, k);
+      if (desc) { Object.defineProperty(WorkerGlobalScope.prototype, k, desc); continue; }
+      if (lazyProto && k in lazyProto) {
+        Object.defineProperty(WorkerGlobalScope.prototype, k, {
+          configurable: true, enumerable: false,
+          get() { const v = lazyProto[k]; Object.defineProperty(W, k, { value: v, writable: true, enumerable: false, configurable: true }); return v; },
+          set(v) { Object.defineProperty(W, k, { value: v, writable: true, enumerable: false, configurable: true }); }
+        });
+      }
+    }
+  }
   for (const k of ['window', 'document', 'localStorage', 'sessionStorage', 'history', 'screen', 'frames', 'parent', 'top', 'frameElement', 'opener']) { try { delete W[k]; } catch {} }
+  Object.setPrototypeOf(W, DedicatedWorkerGlobalScope.prototype);
+  if (W.navigator) Object.setPrototypeOf(W.navigator, WorkerNavigator.prototype);
   Object.defineProperty(W, 'location', { get: () => wloc, configurable: true, enumerable: true });
   Object.defineProperty(W, 'origin', { get: () => _workerOrigin, configurable: true, enumerable: true });
   def(W, {
     self: W,
+    WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator,
     name: String(name || ''),
     postMessage(data, transfer) { void transfer; $.worker(3, pmEncode(data)); },
     close() { $.worker(4); },
@@ -1281,13 +1320,27 @@ const sendForm = (f, b) => {
   if (f.enctype === 'multipart/form-data') { const m = multipart(fd); goTo(url.href, 'POST', $.abIs(m.body) ? new TextDecoder().decode(m.body) : m.body, m.type); return; }
   goTo(url.href, 'POST', new URLSearchParams(pairs).toString(), 'application/x-www-form-urlencoded');
 };
-class XMLHttpRequest extends EventTarget {
-  constructor() { super(); def(this, { _h: new Headers(), _r: null, _raw: null, _id: 0 }); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.responseType = ''; this.responseURL = ''; this.timeout = 0; this.withCredentials = false; this.upload = new EventTarget(); }
-  open(m, u) { def(this, { _q: { m: String(m).toUpperCase(), u: new URL(u, document.baseURI).href } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); } overrideMimeType() {} _s(n) { this.readyState = n; fire(this, new Event('readystatechange')); }
-  send(b) { const o = { method: this._q.m, headers: this._h, credentials: this.withCredentials ? 'include' : 'same-origin' }; if (b !== undefined && b !== null && !/^(GET|HEAD)$/.test(o.method)) o.body = b; const end = t => { fire(this, new ProgressEvent(t)); fire(this, new ProgressEvent('loadend')); }; fire(this, new ProgressEvent('loadstart'));
-    def(this, { _id: start(new Request(this._q.u, o), x => { if (this.timeout) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this.status = x.status; this.statusText = x.text || ''; this.responseURL = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); this.responseText = x.body; this._s(3); this._s(4); end('load'); }) }); if (this.timeout) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this.timeout) }); }
-  abort() { if (this._id && calls.delete(this._id)) { $.abort(this._id); this._s(4); fire(this, new ProgressEvent('abort')); fire(this, new ProgressEvent('loadend')); } this.readyState = 0; }
-  get response() { return this.responseType === 'json' ? (() => { try { return JSON.parse(this.responseText); } catch { return null; } })() : this.responseType === 'arraybuffer' ? (this._raw ? this._raw.slice(0) : $.utf8Buf(this.responseText, ArrayBuffer.prototype)) : this.responseType === 'blob' ? new Blob([this._raw || this.responseText]) : this.responseText; } get responseXML() { return null; }
+class XMLHttpRequestEventTarget extends EventTarget {}
+handlers(XMLHttpRequestEventTarget.prototype, ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
+class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {
+  get [Symbol.toStringTag]() { return 'XMLHttpRequestUpload'; }
+}
+class XMLHttpRequest extends XMLHttpRequestEventTarget {
+  constructor() { super(); def(this, { _h: new Headers(), _r: null, _raw: null, _id: 0, _rs: 0, _st: 0, _stt: '', _rt: '', _rtype: '', _rurl: '', _to: 0, _wc: false, _up: new XMLHttpRequestUpload() }); }
+  get readyState() { return this._rs; }
+  get status() { return this._st; }
+  get statusText() { return this._stt; }
+  get responseText() { return this._rt; }
+  get responseURL() { return this._rurl; }
+  get responseType() { return this._rtype; } set responseType(v) { this._rtype = String(v); }
+  get timeout() { return this._to; } set timeout(v) { this._to = Number(v) || 0; }
+  get withCredentials() { return this._wc; } set withCredentials(v) { this._wc = !!v; }
+  get upload() { return this._up; }
+  open(m, u) { def(this, { _q: { m: String(m).toUpperCase(), u: new URL(u, document.baseURI).href } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); } overrideMimeType() {} _s(n) { this._rs = n; fire(this, new Event('readystatechange')); }
+  send(b) { const o = { method: this._q.m, headers: this._h, credentials: this._wc ? 'include' : 'same-origin' }; if (b !== undefined && b !== null && !/^(GET|HEAD)$/.test(o.method)) o.body = b; const end = t => { fire(this, new ProgressEvent(t)); fire(this, new ProgressEvent('loadend')); }; fire(this, new ProgressEvent('loadstart'));
+    def(this, { _id: start(new Request(this._q.u, o), x => { if (this._to) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this._st = x.status; this._stt = x.text || ''; this._rurl = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); this._rt = x.body; this._s(3); this._s(4); end('load'); }) }); if (this._to) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this._to) }); }
+  abort() { if (this._id && calls.delete(this._id)) { $.abort(this._id); this._s(4); fire(this, new ProgressEvent('abort')); fire(this, new ProgressEvent('loadend')); } this._rs = 0; }
+  get response() { return this._rtype === 'json' ? (() => { try { return JSON.parse(this._rt); } catch { return null; } })() : this._rtype === 'arraybuffer' ? (this._raw ? this._raw.slice(0) : $.utf8Buf(this._rt, ArrayBuffer.prototype)) : this._rtype === 'blob' ? new Blob([this._raw || this._rt]) : this._rt; } get responseXML() { return null; }
   getResponseHeader(k) { k = String(k).toLowerCase(); const l = this._r || [], v = []; for (let i = 0; i < l.length; i += 2) if (l[i] === k) v.push(l[i + 1]); return v.length ? v.join(', ') : null; } getAllResponseHeaders() { const l = this._r || []; let s = ''; for (let i = 0; i < l.length; i += 2) s += `${l[i]}: ${l[i + 1]}\r\n`; return s; }
 }
 handlers(XMLHttpRequest.prototype, ['readystatechange', 'load', 'loadend', 'loadstart', 'error', 'abort', 'timeout', 'progress']); def(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 });
@@ -1692,15 +1745,17 @@ const matchMedia = q => { const s = String(q); return new MediaQueryList(s, eval
 // ---- Lazy <dialog>, HTML Popover API, Attr/NamedNodeMap, DOMTokenList.supports & Iterator helpers ----
 const ToggleEvent = sub('ToggleEvent', Event, { oldState: '', newState: '' });
 class Attr {
-  constructor(e, n, v = '') { def(this, { ownerElement: e || null, _v: String(v) }); this.name = String(n); }
+  constructor(e, n, v = '') { def(this, { _el: e || null, _n: String(n), _v: String(v) }); }
+  get ownerElement() { return this._el; }
+  get name() { return this._n; }
   get nodeType() { return 2; }
-  _info() { return this.ownerElement ? $.hyd(18, this.ownerElement[ID], this.name) : null; }
+  _info() { return this._el ? $.hyd(18, this._el[ID], this._n) : null; }
   get namespaceURI() { const i = this._info(); return i ? i[0] : null; }
   get prefix() { const i = this._info(); return i ? i[1] : null; }
-  get localName() { const i = this._info(); return i ? i[2] : this.name; }
-  get nodeName() { return this.name; }
-  get value() { return this.ownerElement ? (this.ownerElement.getAttribute(this.name) || '') : this._v; }
-  set value(v) { v = String(v); if (this.ownerElement) this.ownerElement.setAttribute(this.name, v); else def(this, { _v: v }); }
+  get localName() { const i = this._info(); return i ? i[2] : this._n; }
+  get nodeName() { return this._n; }
+  get value() { return this._el ? (this._el.getAttribute(this._n) || '') : this._v; }
+  set value(v) { v = String(v); if (this._el) this._el.setAttribute(this._n, v); else def(this, { _v: v }); }
   get nodeValue() { return this.value; } set nodeValue(v) { this.value = v; }
   get textContent() { return this.value; } set textContent(v) { this.value = v; }
   get specified() { return true; }
@@ -1710,7 +1765,7 @@ const setAttrNode = (el, a) => {
   const prev = el.hasAttribute(a.name) ? new Attr(null, a.name, el.getAttribute(a.name)) : null;
   const val = a.value;
   el.setAttribute(a.name, val);
-  def(a, { ownerElement: el, _v: val });
+  def(a, { _el: el, _v: val });
   return prev;
 };
 const removeAttrNode = (el, a) => {
@@ -1718,24 +1773,37 @@ const removeAttrNode = (el, a) => {
   if (a.ownerElement !== el || !el.hasAttribute(a.name)) throw new DOMException('The node provided is not owned by this element.', 'NotFoundError');
   const val = el.getAttribute(a.name) || '';
   el.removeAttribute(a.name);
-  def(a, { ownerElement: null, _v: val });
+  def(a, { _el: null, _v: val });
   return a;
 };
+class NamedNodeMap {
+  constructor(el) {
+    if (!(el instanceof Element)) throw new TypeError('Illegal constructor');
+    def(this, { _el: el });
+  }
+  get length() { return this._el.getAttributeNames().length; }
+  item(i) { const ns = this._el.getAttributeNames(), n = ns[Math.trunc(Number(i))]; return n === undefined ? null : new Attr(this._el, n); }
+  getNamedItem(n) { return this._el.getAttributeNode(n); }
+  getNamedItemNS(ns, n) { void ns; return this._el.getAttributeNode(n); }
+  setNamedItem(a) { return this._el.setAttributeNode(a); }
+  setNamedItemNS(a) { return this._el.setAttributeNode(a); }
+  removeNamedItem(n) { const a = this._el.getAttributeNode(n); if (!a) throw new DOMException(`No attribute named '${n}'.`, 'NotFoundError'); return this._el.removeAttributeNode(a); }
+  removeNamedItemNS(ns, n) { void ns; return this.removeNamedItem(n); }
+  [Symbol.iterator]() {
+    const el = this._el, ns = el.getAttributeNames();
+    let i = 0;
+    return {
+      next() { return i < ns.length ? { value: new Attr(el, ns[i++]), done: false } : { value: undefined, done: true }; },
+      [Symbol.iterator]() { return this; }
+    };
+  }
+  get [Symbol.toStringTag]() { return 'NamedNodeMap'; }
+}
 const makeAttrsMap = el => {
-  const api = {
-    get length() { return el.getAttributeNames().length; },
-    item(i) { const ns = el.getAttributeNames(), n = ns[Math.trunc(Number(i))]; return n === undefined ? null : new Attr(el, n); },
-    getNamedItem(n) { return el.getAttributeNode(n); },
-    getNamedItemNS(ns, n) { void ns; return el.getAttributeNode(n); },
-    setNamedItem(a) { return el.setAttributeNode(a); },
-    setNamedItemNS(a) { return el.setAttributeNode(a); },
-    removeNamedItem(n) { const a = el.getAttributeNode(n); if (!a) throw new DOMException(`No attribute named '${n}'.`, 'NotFoundError'); return el.removeAttributeNode(a); },
-    removeNamedItemNS(ns, n) { void ns; return this.removeNamedItem(n); },
-    *[Symbol.iterator]() { for (const n of el.getAttributeNames()) yield new Attr(el, n); }
-  };
+  const api = new NamedNodeMap(el);
   return new Proxy(api, {
     get(t, k, r) {
-      if (k in t) return typeof t[k] === 'function' ? t[k].bind(t) : Reflect.get(t, k, r);
+      if (k in t) return Reflect.get(t, k, t);
       if (typeof k === 'string') {
         if (/^\d+$/.test(k)) { const ns = el.getAttributeNames(), i = +k; return i < ns.length ? new Attr(el, ns[i]) : undefined; }
         const a = el.getAttributeNode(k);
@@ -2102,14 +2170,152 @@ class MathMLElement extends Element {
 }
 handlers(MathMLElement.prototype, EVENTS);
 
+// ---- Lazy SVG subclasses & Tier-2 Web Platform classes (zero BootSnap cost) ----
+const SVGElement = W.SVGElement;
+class SVGGraphicsElement extends SVGElement { getCTM() { return new W.DOMMatrix(); } getScreenCTM() { return new W.DOMMatrix(); } }
+class SVGGeometryElement extends SVGGraphicsElement { getTotalLength() { return 0; } getPointAtLength() { return new W.DOMPoint(); } isPointInFill() { return false; } isPointInStroke() { return false; } }
+class SVGSVGElement extends SVGGraphicsElement { createSVGPoint() { return new W.DOMPoint(); } createSVGMatrix() { return new W.DOMMatrix(); } createSVGRect() { return rect(); } }
+const SVG_TAGS = { svg: SVGSVGElement };
+const svgExport = { SVGGraphicsElement, SVGGeometryElement, SVGSVGElement };
+const mkSvg = (name, base, ...tags) => { const C = class extends base {}; Object.defineProperty(C, 'name', { value: name }); svgExport[name] = C; for (const t of tags) SVG_TAGS[t] = C; return C; };
+mkSvg('SVGAElement', SVGGraphicsElement, 'a');
+mkSvg('SVGGElement', SVGGraphicsElement, 'g');
+mkSvg('SVGDefsElement', SVGGraphicsElement, 'defs');
+mkSvg('SVGUseElement', SVGGraphicsElement, 'use');
+mkSvg('SVGImageElement', SVGGraphicsElement, 'image');
+mkSvg('SVGTextElement', SVGGraphicsElement, 'text');
+mkSvg('SVGTSpanElement', SVGGraphicsElement, 'tspan');
+mkSvg('SVGForeignObjectElement', SVGGraphicsElement, 'foreignobject');
+mkSvg('SVGPathElement', SVGGeometryElement, 'path');
+mkSvg('SVGCircleElement', SVGGeometryElement, 'circle');
+mkSvg('SVGRectElement', SVGGeometryElement, 'rect');
+mkSvg('SVGLineElement', SVGGeometryElement, 'line');
+mkSvg('SVGPolygonElement', SVGGeometryElement, 'polygon');
+mkSvg('SVGPolylineElement', SVGGeometryElement, 'polyline');
+mkSvg('SVGSymbolElement', SVGElement, 'symbol');
+mkSvg('SVGClipPathElement', SVGElement, 'clippath');
+mkSvg('SVGLinearGradientElement', SVGElement, 'lineargradient');
+mkSvg('SVGRadialGradientElement', SVGElement, 'radialgradient');
+mkSvg('SVGStopElement', SVGElement, 'stop');
+mkSvg('SVGFilterElement', SVGElement, 'filter');
+mkSvg('SVGScriptElement', SVGElement, 'script');
+mkSvg('SVGTitleElement', SVGElement, 'title');
+mkSvg('SVGDescElement', SVGElement, 'desc');
+mkSvg('SVGStyleElement', SVGElement, 'style');
+mkSvg('SVGMaskElement', SVGElement, 'mask');
+mkSvg('SVGPatternElement', SVGElement, 'pattern');
+mkSvg('SVGMarkerElement', SVGElement, 'marker');
+const svgCtor = sn => SVG_TAGS[sn] || SVGElement;
+
+class ScreenOrientation extends EventTarget {
+  get type() { const v = getView(); return v[0] >= v[1] ? 'landscape-primary' : 'portrait-primary'; }
+  get angle() { return 0; }
+  lock() { return Promise.resolve(); }
+  unlock() {}
+  get [Symbol.toStringTag]() { return 'ScreenOrientation'; }
+}
+handlers(ScreenOrientation.prototype, ['change']);
+class VisualViewport extends EventTarget {
+  get offsetLeft() { return 0; } get offsetTop() { return 0; } get pageLeft() { return 0; } get pageTop() { return 0; }
+  get width() { return getView()[0]; } get height() { return getView()[1]; } get scale() { return 1; }
+  get [Symbol.toStringTag]() { return 'VisualViewport'; }
+}
+handlers(VisualViewport.prototype, ['resize', 'scroll', 'scrollend']);
+class Navigation extends EventTarget {
+  constructor() { super(); this.transition = null; }
+  get currentEntry() { const u = $.url(); return { url: u, key: 'k0', id: 'id0', index: Math.max(0, (W.history ? W.history.length : 1) - 1), sameDocument: true, getState: () => W.history ? W.history.state : null }; }
+  entries() { return [this.currentEntry]; }
+  get canGoBack() { return W.history ? W.history.length > 1 : false; }
+  get canGoForward() { return false; }
+  navigate(url, o = {}) { if (W.location) { if (o && o.history === 'replace') W.location.replace(String(url)); else W.location.assign(String(url)); } const ce = this.currentEntry; return { committed: Promise.resolve(ce), finished: Promise.resolve(ce) }; }
+  reload() { if (W.location) W.location.reload(); const ce = this.currentEntry; return { committed: Promise.resolve(ce), finished: Promise.resolve(ce) }; }
+  back() { if (W.history) W.history.back(); const ce = this.currentEntry; return { committed: Promise.resolve(ce), finished: Promise.resolve(ce) }; }
+  forward() { if (W.history) W.history.forward(); const ce = this.currentEntry; return { committed: Promise.resolve(ce), finished: Promise.resolve(ce) }; }
+  get [Symbol.toStringTag]() { return 'Navigation'; }
+}
+handlers(Navigation.prototype, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']);
+class ServiceWorkerContainer extends EventTarget {
+  constructor() { super(); this.controller = null; }
+  get ready() { return this._rdy || (def(this, { _rdy: new Promise(() => {}) }), this._rdy); }
+  register(url, o) {
+    const scope = new URL((o && o.scope) || '/', document.baseURI).href;
+    const reg = Object.assign(new EventTarget(), { scope, active: null, installing: null, waiting: null, updateViaCache: 'imports', update: () => Promise.resolve(), unregister: () => Promise.resolve(true) });
+    void url;
+    return Promise.resolve(reg);
+  }
+  getRegistration() { return Promise.resolve(undefined); }
+  getRegistrations() { return Promise.resolve([]); }
+  startMessages() {}
+  get [Symbol.toStringTag]() { return 'ServiceWorkerContainer'; }
+}
+handlers(ServiceWorkerContainer.prototype, ['controllerchange', 'message', 'messageerror']);
+class DocumentTimeline {
+  constructor(o = {}) { def(this, { _o: Number((o && o.originTime) || 0) }); }
+  get currentTime() { return Math.max(0, W.performance.now() - this._o); }
+  get [Symbol.toStringTag]() { return 'DocumentTimeline'; }
+}
+class TextTrackList extends EventTarget {
+  constructor() { super(); def(this, { _l: [] }); }
+  get length() { return this._l.length; }
+  getTrackById(id) { return this._l.find(t => t.id === String(id)) || null; }
+  [Symbol.iterator]() { return this._l[Symbol.iterator](); }
+  get [Symbol.toStringTag]() { return 'TextTrackList'; }
+}
+handlers(TextTrackList.prototype, ['change', 'addtrack', 'removetrack']);
+class PerformanceNavigation {
+  constructor() { this.type = 0; this.redirectCount = 0; }
+  toJSON() { return { type: this.type, redirectCount: this.redirectCount }; }
+  get [Symbol.toStringTag]() { return 'PerformanceNavigation'; }
+}
+const PERF_NAV_CONSTS = { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 };
+Object.assign(PerformanceNavigation, PERF_NAV_CONSTS); def(PerformanceNavigation.prototype, PERF_NAV_CONSTS);
+const getPerfTiming = origFn => {
+  const tm = {};
+  for (const k of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd']) Object.defineProperty(tm, k, { get: origFn, enumerable: true, configurable: true });
+  for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd']) Object.defineProperty(tm, k, { value: 0, enumerable: true, configurable: true });
+  return tm;
+};
+const SecurityPolicyViolationEvent = sub('SecurityPolicyViolationEvent', Event, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+class ValidityState {
+  constructor(v) { def(this, { _v: v || {} }); }
+  get valid() { return !!this._v.valid; }
+  get valueMissing() { return !!this._v.valueMissing; }
+  get typeMismatch() { return !!this._v.typeMismatch; }
+  get patternMismatch() { return !!this._v.patternMismatch; }
+  get customError() { return !!this._v.customError; }
+  get badInput() { return !!this._v.badInput; }
+  get rangeOverflow() { return !!this._v.rangeOverflow; }
+  get rangeUnderflow() { return !!this._v.rangeUnderflow; }
+  get stepMismatch() { return !!this._v.stepMismatch; }
+  get tooLong() { return !!this._v.tooLong; }
+  get tooShort() { return !!this._v.tooShort; }
+  get [Symbol.toStringTag]() { return 'ValidityState'; }
+}
+let _navInst = null, _vvInst = null;
+const navProp = (nav, k) => {
+  const ck = '_np_' + k;
+  if (nav[ck]) return nav[ck];
+  let v;
+  if (k === 'clipboard') v = { writeText: () => Promise.resolve(), readText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) };
+  else if (k === 'permissions') v = { query: d => Promise.resolve(Object.assign(new EventTarget(), { name: String((d && d.name) || ''), state: 'prompt', onchange: null })) };
+  else if (k === 'mediaDevices') v = Object.assign(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getSupportedConstraints: () => ({}), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) });
+  else if (k === 'storage') v = { estimate: () => Promise.resolve({ quota: 1073741824, usage: 0 }), persisted: () => Promise.resolve(false), persist: () => Promise.resolve(false) };
+  else v = Object.assign(new EventTarget(), { effectiveType: '4g', type: 'unknown', rtt: 50, downlink: 10, saveData: false, onchange: null });
+  Object.defineProperty(nav, ck, { value: v, writable: true, configurable: true });
+  return v;
+};
+
 return {
+  ...svgExport, svgCtor, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, getPerfTiming, SecurityPolicyViolationEvent, ValidityState, navProp,
+  get navigation() { return _navInst || (_navInst = new Navigation()); },
+  get visualViewport() { return _vvInst || (_vvInst = new VisualViewport()); },
   DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement,
   XPathEvaluator, XPathResult, XPathExpression,
   ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy,
-  XMLHttpRequest, MutationObserver, MutationRecord, mutated, sendForm,
+  XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, mutated, sendForm,
   IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, MediaQueryListEvent, matchMedia,
   FileList, makeFileList, DataTransfer, DataTransferItem, DataTransferItemList, DragEvent, ClipboardEvent, Lock, LockManager, getLocks,
-  CloseEvent, ToggleEvent, Attr, WebSocket, EventSource, Worker, BroadcastChannel, MessageChannel, MessagePort, ext,
+  CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
   cdpMouse, cdpKey, cdpInsertText,

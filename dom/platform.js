@@ -184,7 +184,31 @@ const ceUpgrade = root => {
   ceUpgradeTree(root[ID]);
 };
 
-// ---- Native CSSOM: CSSStyleSheet, CSSRule, CSSRuleList & adoptedStyleSheets ----
+// ---- Native CSSOM: StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule & adoptedStyleSheets ----
+class StyleSheet {
+  constructor() { this.type = 'text/css'; this.href = null; this.ownerNode = null; this.parentStyleSheet = null; this.title = null; }
+  get [Symbol.toStringTag]() { return 'StyleSheet'; }
+}
+class StyleSheetList extends Array {
+  static get [Symbol.species]() { return Array; }
+  item(i) { const n = Math.trunc(Number(i)); return (n >= 0 && n < this.length) ? this[n] : null; }
+  get [Symbol.toStringTag]() { return 'StyleSheetList'; }
+}
+class MediaList {
+  constructor(sheet, initMedia) {
+    def(this, { _sh: sheet, _mt: String(initMedia || '') });
+  }
+  _list() { return this._mt ? this._mt.split(',').map(s => s.trim()).filter(Boolean) : []; }
+  get mediaText() { return this._mt; }
+  set mediaText(v) { this._mt = String(v ?? ''); if (this._sh) $.plat(109, this._sh._sid, this._mt); }
+  get length() { return this._list().length; }
+  item(i) { return this._list()[i] ?? null; }
+  appendMedium(m) { const l = this._list(); m = String(m).trim(); if (m && !l.includes(m)) { l.push(m); this.mediaText = l.join(', '); } }
+  deleteMedium(m) { const l = this._list().filter(x => x !== String(m).trim()); this.mediaText = l.join(', '); }
+  toString() { return this._mt; }
+  [Symbol.iterator]() { return this._list()[Symbol.iterator](); }
+  get [Symbol.toStringTag]() { return 'MediaList'; }
+}
 class CSSRule {
   constructor(type, cssText, sheet) {
     this.type = type;
@@ -195,10 +219,123 @@ class CSSRule {
 }
 const CSS_RULE_CONSTS = { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12 };
 Object.assign(CSSRule, CSS_RULE_CONSTS); def(CSSRule.prototype, CSS_RULE_CONSTS);
+const splitAtRuleBlock = raw => {
+  const s = String(raw || '').trim(), bi = s.indexOf('{'), ei = s.lastIndexOf('}');
+  if (bi < 0 || ei <= bi) return [s, ''];
+  return [s.slice(0, bi).trim(), s.slice(bi + 1, ei).trim()];
+};
+class CSSGroupingRule extends CSSRule {
+  constructor(type, cssText, innerBody, sheet) {
+    super(type, cssText, sheet);
+    const inner = new CSSStyleSheet();
+    if (innerBody) inner.replaceSync(innerBody);
+    def(this, { _in: inner });
+  }
+  get cssRules() { return this._in.cssRules; }
+  insertRule(rule, index = 0) { return this._in.insertRule(rule, index); }
+  deleteRule(index) { this._in.deleteRule(index); }
+}
+class CSSConditionRule extends CSSGroupingRule {
+  constructor(type, cssText, cond, innerBody, sheet) {
+    super(type, cssText, innerBody, sheet);
+    this.conditionText = String(cond || '');
+  }
+}
+class CSSMediaRule extends CSSConditionRule {
+  constructor(cssText, sheet) {
+    const [head, body] = splitAtRuleBlock(cssText);
+    const cond = head.replace(/^@media\b/i, '').trim();
+    super(4, cssText, cond, body, sheet);
+    def(this, { _ml: new MediaList(null, cond) });
+  }
+  get media() { return this._ml; }
+  get [Symbol.toStringTag]() { return 'CSSMediaRule'; }
+}
+class CSSSupportsRule extends CSSConditionRule {
+  constructor(cssText, sheet) {
+    const [head, body] = splitAtRuleBlock(cssText);
+    const cond = head.replace(/^@supports\b/i, '').trim();
+    super(12, cssText, cond, body, sheet);
+  }
+  get [Symbol.toStringTag]() { return 'CSSSupportsRule'; }
+}
+class CSSLayerBlockRule extends CSSGroupingRule {
+  constructor(cssText, sheet) {
+    const [head, body] = splitAtRuleBlock(cssText);
+    super(0, cssText, body, sheet);
+    this.name = head.replace(/^@layer\b/i, '').trim();
+  }
+  get [Symbol.toStringTag]() { return 'CSSLayerBlockRule'; }
+}
+class CSSLayerStatementRule extends CSSRule {
+  constructor(cssText, sheet) {
+    super(0, cssText, sheet);
+    const names = String(cssText || '').replace(/^@layer\b/i, '').replace(/;\s*$/, '').split(',').map(s => s.trim()).filter(Boolean);
+    this.nameList = Object.freeze(names);
+  }
+  get [Symbol.toStringTag]() { return 'CSSLayerStatementRule'; }
+}
+class CSSKeyframeRule extends CSSRule {
+  constructor(cssText, keyText, styleText, sheet) {
+    super(8, cssText, sheet);
+    this.keyText = String(keyText || '');
+    def(this, { _st: styleText || '' });
+  }
+  get [Symbol.toStringTag]() { return 'CSSKeyframeRule'; }
+}
+class CSSKeyframesRule extends CSSRule {
+  constructor(cssText, sheet) {
+    const [head, body] = splitAtRuleBlock(cssText);
+    super(7, cssText, sheet);
+    this.name = head.replace(/^@(?:-webkit-)?keyframes\b/i, '').trim();
+    const inner = new CSSStyleSheet();
+    if (body) inner.replaceSync(body);
+    def(this, { _in: inner });
+  }
+  get cssRules() { return this._in.cssRules; }
+  appendRule(r) { try { this._in.insertRule(String(r), this._in.cssRules.length); } catch {} }
+  deleteRule(key) {
+    const k = String(key).trim(), len = this._in.cssRules.length;
+    for (let i = len - 1; i >= 0; i--) {
+      const rl = this._in.cssRules[i];
+      if (rl && (rl.selectorText === k || rl.keyText === k)) { this._in.deleteRule(i); return; }
+    }
+  }
+  findRule(key) {
+    const k = String(key).trim(), len = this._in.cssRules.length;
+    for (let i = len - 1; i >= 0; i--) {
+      const rl = this._in.cssRules[i];
+      if (rl && (rl.selectorText === k || rl.keyText === k)) return rl;
+    }
+    return null;
+  }
+  get [Symbol.toStringTag]() { return 'CSSKeyframesRule'; }
+}
+class CSSFontFaceRule extends CSSRule {
+  constructor(cssText, sheet) {
+    const [, body] = splitAtRuleBlock(cssText);
+    super(5, cssText, sheet);
+    def(this, { _st: makeRuleStyle(sheet, -1, body, this) });
+  }
+  get style() { return this._st; }
+  get [Symbol.toStringTag]() { return 'CSSFontFaceRule'; }
+}
+class CSSImportRule extends CSSRule {
+  constructor(cssText, sheet) {
+    super(3, cssText, sheet);
+    const m = /url\(\s*['"]?([^'")]+)['"]?\s*\)|['"]([^'"]+)['"]/.exec(String(cssText || ''));
+    this.href = m ? (m[1] || m[2] || '') : '';
+    this.media = new MediaList(null, '');
+    this.styleSheet = null;
+    this.layerName = null;
+    this.supportsText = null;
+  }
+  get [Symbol.toStringTag]() { return 'CSSImportRule'; }
+}
 const makeRuleStyle = (sheet, idx, initialText, ownerRule) => {
   let curText = initialText || '';
   const read = () => { const o = {}; for (const d of curText.split(/;(?![^(]*\))/)) { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); } return o; };
-  const write = o => { curText = Object.entries(o).map(([k, v]) => `${k}: ${v};`).join(' '); $.plat(112, sheet._sid, idx, curText); };
+  const write = o => { curText = Object.entries(o).map(([k, v]) => `${k}: ${v};`).join(' '); if (sheet && idx >= 0) $.plat(112, sheet._sid, idx, curText); };
   const dash = s => s.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
   const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-');
   const api = Object.create(W.CSSStyleDeclaration.prototype);
@@ -212,7 +349,7 @@ const makeRuleStyle = (sheet, idx, initialText, ownerRule) => {
   });
   return new Proxy(api, {
     get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? curText : k === 'length' ? Object.keys(read()).length : k === 'parentRule' ? (ownerRule || null) : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : /^\d+$/.test(k) ? t.item(+k) : t.getPropertyValue(key(k)),
-    set: (t, k, v) => { if (typeof k === 'symbol') { t[k] = v; return true; } if (k === 'cssText') { curText = String(v || ''); $.plat(112, sheet._sid, idx, curText); } else t.setProperty(key(k), v); return true; },
+    set: (t, k, v) => { if (typeof k === 'symbol') { t[k] = v; return true; } if (k === 'cssText') { curText = String(v || ''); if (sheet && idx >= 0) $.plat(112, sheet._sid, idx, curText); } else t.setProperty(key(k), v); return true; },
     has: (t, k) => typeof k === 'symbol' ? k in t : true
   });
 };
@@ -229,26 +366,31 @@ class CSSRuleList extends Array {
   static get [Symbol.species]() { return Array; }
   item(i) { return this[i] || null; }
 }
-const makeMediaList = (sheet, initMedia) => {
-  let mt = String(initMedia || '');
-  const list = () => mt ? mt.split(',').map(s => s.trim()).filter(Boolean) : [];
-  return {
-    get mediaText() { return mt; },
-    set mediaText(v) { mt = String(v ?? ''); $.plat(109, sheet._sid, mt); },
-    get length() { return list().length; },
-    item(i) { return list()[i] ?? null; },
-    appendMedium(m) { const l = list(); m = String(m).trim(); if (m && !l.includes(m)) { l.push(m); this.mediaText = l.join(', '); } },
-    deleteMedium(m) { const l = list().filter(x => x !== String(m).trim()); this.mediaText = l.join(', '); },
-    toString() { return mt; },
-    [Symbol.iterator]() { return list()[Symbol.iterator](); }
-  };
-};
+const makeMediaList = (sheet, initMedia) => new MediaList(sheet, initMedia);
 const makeRuleList = sheet => {
   const sid = sheet._sid;
   const at = idx => {
     const row = $.plat(115, sid, idx);
     if (!row) return undefined;
-    return row[0] === 1 ? new CSSStyleRule(row[1], row[2], row[3], sheet, idx) : new CSSRule(row[0], row[1], sheet);
+    const rt = row[0], txt = row[1];
+    if (rt === 1) return new CSSStyleRule(txt, row[2], row[3], sheet, idx);
+    if (sheet._gmap && sheet._gmap.has(idx)) {
+      const cached = sheet._gmap.get(idx);
+      if (cached._raw === txt) return cached.rule;
+    }
+    let rule;
+    if (rt === 4) rule = new CSSMediaRule(txt, sheet);
+    else if (rt === 12) rule = new CSSSupportsRule(txt, sheet);
+    else if (rt === 7) rule = new CSSKeyframesRule(txt, sheet);
+    else if (rt === 5) rule = new CSSFontFaceRule(txt, sheet);
+    else if (rt === 3) rule = new CSSImportRule(txt, sheet);
+    else if (/^@layer\b/i.test(txt)) rule = txt.includes('{') ? new CSSLayerBlockRule(txt, sheet) : new CSSLayerStatementRule(txt, sheet);
+    else rule = new CSSRule(rt, txt, sheet);
+    if (rule instanceof CSSGroupingRule || rule instanceof CSSKeyframesRule) {
+      if (!sheet._gmap) def(sheet, { _gmap: new Map() });
+      sheet._gmap.set(idx, { _raw: txt, rule });
+    }
+    return rule;
   };
   const base = Object.create(CSSRuleList.prototype);
   def(base, {
@@ -281,13 +423,14 @@ const makeRuleList = sheet => {
     }
   });
 };
-class CSSStyleSheet {
+class CSSStyleSheet extends StyleSheet {
   constructor(o = {}, _existingSid = 0, _owner = null) {
+    super();
     const media = o && o.media !== undefined ? (typeof o.media === 'string' ? o.media : String(o.media.mediaText || o.media || '')) : '';
     const disabled = !!(o && o.disabled);
     const baseURL = o && o.baseURL !== undefined ? String(o.baseURL) : document.baseURI;
     const sid = _existingSid || $.plat(103, media, disabled, baseURL);
-    def(this, { _sid: sid, _dis: disabled, _med: makeMediaList(this, media), _rl: null });
+    def(this, { _sid: sid, _dis: disabled, _med: makeMediaList(this, media), _rl: null, _gmap: null });
     this.title = null; this.ownerNode = _owner || null; this.href = null; this.type = 'text/css'; this.parentStyleSheet = null;
   }
   get disabled() { return this._dis; }
@@ -296,23 +439,33 @@ class CSSStyleSheet {
   set media(v) { this._med.mediaText = typeof v === 'string' ? v : String(v && v.mediaText !== undefined ? v.mediaText : (v || '')); }
   get cssRules() { return this._rl || (this._rl = makeRuleList(this)); }
   get rules() { return this.cssRules; }
-  replaceSync(text) { $.plat(104, this._sid, String(text ?? '')); }
+  replaceSync(text) { if (this._gmap) this._gmap.clear(); $.plat(104, this._sid, String(text ?? '')); }
   replace(text) { this.replaceSync(text); return Promise.resolve(this); }
   insertRule(rule, index = 0) {
     const idx = Math.trunc(Number(index) || 0);
     const rc = $.plat(105, this._sid, String(rule), idx);
     if (rc === -1) throw new DOMException(`Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (${idx}) is larger than the maximum index.`, 'IndexSizeError');
     if (rc === -2) throw new DOMException(`Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '${rule}'.`, 'SyntaxError');
+    if (this._gmap && this._gmap.size > 0) this._gmap.clear();
     return rc;
   }
   deleteRule(index) {
     const idx = Math.trunc(Number(index) || 0);
     if (!$.plat(106, this._sid, idx)) throw new DOMException(`Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (${idx}) is larger than the maximum index.`, 'IndexSizeError');
+    if (this._gmap && this._gmap.size > 0) this._gmap.clear();
   }
   addRule(sel = 'undefined', style = '', idx) { return this.insertRule(`${sel} { ${style} }`, idx === undefined ? this.cssRules.length : idx); }
   removeRule(idx = 0) { this.deleteRule(idx); }
   get [Symbol.toStringTag]() { return 'CSSStyleSheet'; }
 }
+const getStyleSheets = doc => {
+  const out = new StyleSheetList();
+  for (const el of doc.querySelectorAll('style')) {
+    const sh = el.sheet;
+    if (sh) out.push(sh);
+  }
+  return out;
+};
 const styleSheetFor = el => {
   const media = el.getAttribute('media') || '', disabled = el.hasAttribute('disabled');
   const sid = $.plat(113, el[ID], el.textContent || '', media, disabled, document.baseURI);
@@ -736,9 +889,7 @@ class CanvasRenderingContext2D {
   }
   resetTransform() { this._st.mat = [1, 0, 0, 1, 0, 0]; }
   getTransform() {
-    const m = this._st.mat;
-    const id = m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
-    return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], m11: m[0], m12: m[1], m21: m[2], m22: m[3], m41: m[4], m42: m[5], is2D: true, isIdentity: id };
+    return new DOMMatrix(this._st.mat);
   }
   setLineDash(segs) {
     if (!segs || typeof segs[Symbol.iterator] !== 'function') return;
@@ -995,7 +1146,11 @@ class PerformanceResourceTiming extends PerformanceEntry {
   constructor(name, initType, start, dur, xfer, status) {
     super(name, 'resource', start, dur);
     this.initiatorType = initType || 'fetch';
-    this.fetchStart = start; this.responseStart = start + dur; this.responseEnd = start + dur;
+    this.nextHopProtocol = 'h2'; this.deliveryType = ''; this.serverTiming = [];
+    this.workerStart = 0; this.redirectStart = 0; this.redirectEnd = 0;
+    this.fetchStart = start; this.domainLookupStart = start; this.domainLookupEnd = start;
+    this.connectStart = start; this.connectEnd = start; this.secureConnectionStart = start;
+    this.requestStart = start; this.responseStart = start + dur; this.responseEnd = start + dur;
     this.transferSize = xfer || 0; this.encodedBodySize = xfer || 0; this.decodedBodySize = xfer || 0;
     this.responseStatus = status || 0;
   }
@@ -1054,11 +1209,321 @@ const perfGetByType = t => {
 const perfGetByName = (n, t) => { const name = String(n); return (t !== undefined ? perfGetByType(t) : perfGetEntries()).filter(e => e.name === name); };
 const perfClearMarks = n => { if (!perfEntries) return; perfEntries = n === undefined ? perfEntries.filter(e => e.entryType !== 'mark') : perfEntries.filter(e => !(e.entryType === 'mark' && e.name === String(n))); };
 const perfClearMeasures = n => { if (!perfEntries) return; perfEntries = n === undefined ? perfEntries.filter(e => e.entryType !== 'measure') : perfEntries.filter(e => !(e.entryType === 'measure' && e.name === String(n))); };
-const makePerfList = list => ({
-  getEntries: () => list.slice(),
-  getEntriesByType: t => list.filter(e => e.entryType === String(t)),
-  getEntriesByName: (n, t) => list.filter(e => e.name === String(n) && (t === undefined || e.entryType === String(t)))
-});
+class PerformanceObserverEntryList {
+  constructor(list) { def(this, { _l: Array.isArray(list) ? list.slice() : [] }); }
+  getEntries() { return this._l.slice(); }
+  getEntriesByType(t) { return this._l.filter(e => e.entryType === String(t)); }
+  getEntriesByName(n, t) { return this._l.filter(e => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
+  get [Symbol.toStringTag]() { return 'PerformanceObserverEntryList'; }
+}
+class PerformanceEventTiming extends PerformanceEntry {
+  constructor(n = '', s = 0, d = 0) { super(n, 'event', s, d); this.processingStart = s; this.processingEnd = s + d; this.cancelable = false; this.target = null; this.interactionId = 0; }
+  get [Symbol.toStringTag]() { return 'PerformanceEventTiming'; }
+}
+const makePerfList = list => new PerformanceObserverEntryList(list);
+
+// ---- Geometry Interfaces: DOMPoint, DOMQuad, DOMMatrix / WebKitCSSMatrix ----
+class DOMPointReadOnly {
+  constructor(x = 0, y = 0, z = 0, w = 1) {
+    def(this, { _x: Number(x), _y: Number(y), _z: Number(z), _w: Number(w) });
+  }
+  get x() { return this._x; } get y() { return this._y; } get z() { return this._z; } get w() { return this._w; }
+  matrixTransform(m) {
+    const mx = m instanceof DOMMatrixReadOnly ? m : new DOMMatrixReadOnly(m);
+    const x = this._x, y = this._y, z = this._z, w = this._w;
+    return new DOMPoint(
+      mx.m11 * x + mx.m21 * y + mx.m31 * z + mx.m41 * w,
+      mx.m12 * x + mx.m22 * y + mx.m32 * z + mx.m42 * w,
+      mx.m13 * x + mx.m23 * y + mx.m33 * z + mx.m43 * w,
+      mx.m14 * x + mx.m24 * y + mx.m34 * z + mx.m44 * w
+    );
+  }
+  toJSON() { return { x: this._x, y: this._y, z: this._z, w: this._w }; }
+  static fromPoint(o = {}) { return new this(o.x ?? 0, o.y ?? 0, o.z ?? 0, o.w ?? 1); }
+  get [Symbol.toStringTag]() { return 'DOMPointReadOnly'; }
+}
+class DOMPoint extends DOMPointReadOnly {
+  get x() { return this._x; } set x(v) { this._x = Number(v); }
+  get y() { return this._y; } set y(v) { this._y = Number(v); }
+  get z() { return this._z; } set z(v) { this._z = Number(v); }
+  get w() { return this._w; } set w(v) { this._w = Number(v); }
+  get [Symbol.toStringTag]() { return 'DOMPoint'; }
+}
+class DOMQuad {
+  constructor(p1 = {}, p2 = {}, p3 = {}, p4 = {}) {
+    this.p1 = DOMPoint.fromPoint(p1); this.p2 = DOMPoint.fromPoint(p2);
+    this.p3 = DOMPoint.fromPoint(p3); this.p4 = DOMPoint.fromPoint(p4);
+  }
+  getBounds() {
+    const xs = [this.p1.x, this.p2.x, this.p3.x, this.p4.x], ys = [this.p1.y, this.p2.y, this.p3.y, this.p4.y];
+    const minX = Math.min(...xs), minY = Math.min(...ys);
+    return new W.DOMRect(minX, minY, Math.max(...xs) - minX, Math.max(...ys) - minY);
+  }
+  toJSON() { return { p1: this.p1.toJSON(), p2: this.p2.toJSON(), p3: this.p3.toJSON(), p4: this.p4.toJSON() }; }
+  static fromRect(o = {}) { const x = Number(o.x || 0), y = Number(o.y || 0), w = Number(o.width || 0), h = Number(o.height || 0); return new DOMQuad({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }); }
+  static fromQuad(o = {}) { return new DOMQuad(o.p1, o.p2, o.p3, o.p4); }
+  get [Symbol.toStringTag]() { return 'DOMQuad'; }
+}
+const matIdent = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const matMul = (A, B) => {
+  const O = new Array(16);
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      O[col * 4 + row] = A[row] * B[col * 4] + A[4 + row] * B[col * 4 + 1] + A[8 + row] * B[col * 4 + 2] + A[12 + row] * B[col * 4 + 3];
+    }
+  }
+  return O;
+};
+const parseAngleRad = s => {
+  const m = /^(-?\d+(?:\.\d+)?|\.\d+)(deg|rad|grad|turn)?$/i.exec(String(s).trim());
+  if (!m) return 0;
+  const v = +m[1], u = (m[2] || 'deg').toLowerCase();
+  return u === 'rad' ? v : u === 'grad' ? v * Math.PI / 200 : u === 'turn' ? v * Math.PI * 2 : v * Math.PI / 180;
+};
+const parseCssLen = s => {
+  const m = /^(-?\d+(?:\.\d+)?|\.\d+)(px|em|rem)?$/i.exec(String(s).trim());
+  if (!m) return Number.parseFloat(s) || 0;
+  const v = +m[1], u = (m[2] || 'px').toLowerCase();
+  return (u === 'em' || u === 'rem') ? v * 16 : v;
+};
+const parseTransformStr = raw => {
+  const s = String(raw || '').trim();
+  if (!s || s === 'none') return { m: matIdent(), is2D: true };
+  let cur = matIdent(), is2D = true;
+  const re = /([a-zA-Z0-9]+)\(([^)]*)\)/g;
+  let match, any = false;
+  while ((match = re.exec(s))) {
+    any = true;
+    const fn = match[1].toLowerCase(), args = match[2].split(',').map(x => x.trim()).filter(Boolean);
+    let step = matIdent();
+    if (fn === 'matrix' && args.length === 6) {
+      const n = args.map(Number);
+      if (n.some(Number.isNaN)) throw new DOMException(`Failed to parse '${raw}'`, 'SyntaxError');
+      step = [n[0], n[1], 0, 0, n[2], n[3], 0, 0, 0, 0, 1, 0, n[4], n[5], 0, 1];
+    } else if (fn === 'matrix3d' && args.length === 16) {
+      const n = args.map(Number);
+      if (n.some(Number.isNaN)) throw new DOMException(`Failed to parse '${raw}'`, 'SyntaxError');
+      step = n; is2D = false;
+    } else if (fn === 'translate' || fn === 'translatex' || fn === 'translatey') {
+      const tx = fn === 'translatey' ? 0 : parseCssLen(args[0] || '0');
+      const ty = fn === 'translatey' ? parseCssLen(args[0] || '0') : parseCssLen(args[1] || '0');
+      step[12] = tx; step[13] = ty;
+    } else if (fn === 'translate3d') {
+      step[12] = parseCssLen(args[0] || '0'); step[13] = parseCssLen(args[1] || '0'); step[14] = parseCssLen(args[2] || '0');
+      if (step[14] !== 0) is2D = false;
+    } else if (fn === 'translatez') {
+      step[14] = parseCssLen(args[0] || '0'); is2D = false;
+    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley') {
+      const sx = fn === 'scaley' ? 1 : (Number(args[0]) || 0);
+      const sy = fn === 'scalex' ? 1 : (args[1] !== undefined ? Number(args[1]) : (fn === 'scaley' ? Number(args[0]) : sx));
+      step[0] = sx; step[5] = sy;
+    } else if (fn === 'scale3d') {
+      step[0] = Number(args[0] ?? 1); step[5] = Number(args[1] ?? 1); step[10] = Number(args[2] ?? 1); is2D = false;
+    } else if (fn === 'rotate' || fn === 'rotatez') {
+      const rad = parseAngleRad(args[0] || '0'), c = Math.cos(rad), sn = Math.sin(rad);
+      step[0] = c; step[1] = sn; step[4] = -sn; step[5] = c;
+    } else if (fn === 'skewx' || fn === 'skewy' || fn === 'skew') {
+      const ax = fn === 'skewy' ? 0 : parseAngleRad(args[0] || '0');
+      const ay = fn === 'skewy' ? parseAngleRad(args[0] || '0') : parseAngleRad(args[1] || '0');
+      step[4] = Math.tan(ax); step[1] = Math.tan(ay);
+    }
+    cur = matMul(cur, step);
+  }
+  if (!any) throw new DOMException(`Failed to parse '${raw}'`, 'SyntaxError');
+  return { m: cur, is2D };
+};
+const initMatrix = init => {
+  if (init === undefined) return { m: matIdent(), is2D: true };
+  if (typeof init === 'string') return parseTransformStr(init);
+  if (Array.isArray(init) || $.taKind(init) >= 0) {
+    const a = Array.from(init, Number);
+    if (a.length === 6) return { m: [a[0], a[1], 0, 0, a[2], a[3], 0, 0, 0, 0, 1, 0, a[4], a[5], 0, 1], is2D: true };
+    if (a.length === 16) return { m: a, is2D: false };
+    throw new TypeError(`Failed to construct 'DOMMatrix': Sequence must contain 6 or 16 elements, got ${a.length}.`);
+  }
+  if (init && typeof init === 'object') {
+    const m = matIdent();
+    m[0] = Number(init.m11 ?? init.a ?? 1); m[1] = Number(init.m12 ?? init.b ?? 0);
+    m[2] = Number(init.m13 ?? 0); m[3] = Number(init.m14 ?? 0);
+    m[4] = Number(init.m21 ?? init.c ?? 0); m[5] = Number(init.m22 ?? init.d ?? 1);
+    m[6] = Number(init.m23 ?? 0); m[7] = Number(init.m24 ?? 0);
+    m[8] = Number(init.m31 ?? 0); m[9] = Number(init.m32 ?? 0);
+    m[10] = Number(init.m33 ?? 1); m[11] = Number(init.m34 ?? 0);
+    m[12] = Number(init.m41 ?? init.e ?? 0); m[13] = Number(init.m42 ?? init.f ?? 0);
+    m[14] = Number(init.m43 ?? 0); m[15] = Number(init.m44 ?? 1);
+    const has3d = m[2] !== 0 || m[3] !== 0 || m[6] !== 0 || m[7] !== 0 || m[8] !== 0 || m[9] !== 0 || m[10] !== 1 || m[11] !== 0 || m[14] !== 0 || m[15] !== 1;
+    const is2D = init.is2D !== undefined ? (!!init.is2D && !has3d) : !has3d;
+    return { m, is2D };
+  }
+  throw new TypeError("Failed to construct 'DOMMatrix': invalid argument.");
+};
+class DOMMatrixReadOnly {
+  constructor(init) {
+    const { m, is2D } = initMatrix(init);
+    def(this, { _m: m, _2d: is2D });
+  }
+  get a() { return this._m[0]; } get b() { return this._m[1]; }
+  get c() { return this._m[4]; } get d() { return this._m[5]; }
+  get e() { return this._m[12]; } get f() { return this._m[13]; }
+  get m11() { return this._m[0]; } get m12() { return this._m[1]; } get m13() { return this._m[2]; } get m14() { return this._m[3]; }
+  get m21() { return this._m[4]; } get m22() { return this._m[5]; } get m23() { return this._m[6]; } get m24() { return this._m[7]; }
+  get m31() { return this._m[8]; } get m32() { return this._m[9]; } get m33() { return this._m[10]; } get m34() { return this._m[11]; }
+  get m41() { return this._m[12]; } get m42() { return this._m[13]; } get m43() { return this._m[14]; } get m44() { return this._m[15]; }
+  get is2D() { return this._2d; }
+  get isIdentity() {
+    const m = this._m;
+    return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 && m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 && m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 && m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1;
+  }
+  _clone() { const d = new DOMMatrix(); d._m = this._m.slice(); d._2d = this._2d; return d; }
+  translate(tx = 0, ty = 0, tz = 0) { return this._clone().translateSelf(tx, ty, tz); }
+  scale(sx = 1, sy, sz = 1, ox = 0, oy = 0, oz = 0) { return this._clone().scaleSelf(sx, sy, sz, ox, oy, oz); }
+  scale3d(s = 1, ox = 0, oy = 0, oz = 0) { return this._clone().scaleSelf(s, s, s, ox, oy, oz); }
+  rotate(rx = 0, ry, rz) { return this._clone().rotateSelf(rx, ry, rz); }
+  multiply(other) { return this._clone().multiplySelf(other); }
+  inverse() { return this._clone().invertSelf(); }
+  flipX() { return this.multiply(new DOMMatrix([-1, 0, 0, 1, 0, 0])); }
+  flipY() { return this.multiply(new DOMMatrix([1, 0, 0, -1, 0, 0])); }
+  transformPoint(p = {}) { return DOMPointReadOnly.fromPoint(p).matrixTransform(this); }
+  toFloat32Array() { return new W.Float32Array(this._m); }
+  toFloat64Array() { return new W.Float64Array(this._m); }
+  toJSON() {
+    const m = this._m;
+    return { a: m[0], b: m[1], c: m[4], d: m[5], e: m[12], f: m[13], m11: m[0], m12: m[1], m13: m[2], m14: m[3], m21: m[4], m22: m[5], m23: m[6], m24: m[7], m31: m[8], m32: m[9], m33: m[10], m34: m[11], m41: m[12], m42: m[13], m43: m[14], m44: m[15], is2D: this._2d, isIdentity: this.isIdentity };
+  }
+  toString() {
+    const m = this._m;
+    return this._2d ? `matrix(${m[0]}, ${m[1]}, ${m[4]}, ${m[5]}, ${m[12]}, ${m[13]})` : `matrix3d(${m.join(', ')})`;
+  }
+  static fromMatrix(o) { return new this(o); }
+  static fromFloat32Array(a) { return new this(a); }
+  static fromFloat64Array(a) { return new this(a); }
+  get [Symbol.toStringTag]() { return 'DOMMatrixReadOnly'; }
+}
+class DOMMatrix extends DOMMatrixReadOnly {
+  get a() { return this._m[0]; } set a(v) { this._m[0] = Number(v); }
+  get b() { return this._m[1]; } set b(v) { this._m[1] = Number(v); }
+  get c() { return this._m[4]; } set c(v) { this._m[4] = Number(v); }
+  get d() { return this._m[5]; } set d(v) { this._m[5] = Number(v); }
+  get e() { return this._m[12]; } set e(v) { this._m[12] = Number(v); }
+  get f() { return this._m[13]; } set f(v) { this._m[13] = Number(v); }
+  get m11() { return this._m[0]; } set m11(v) { this._m[0] = Number(v); }
+  get m12() { return this._m[1]; } set m12(v) { this._m[1] = Number(v); }
+  get m13() { return this._m[2]; } set m13(v) { this._m[2] = Number(v); if (this._m[2] !== 0) this._2d = false; }
+  get m14() { return this._m[3]; } set m14(v) { this._m[3] = Number(v); if (this._m[3] !== 0) this._2d = false; }
+  get m21() { return this._m[4]; } set m21(v) { this._m[4] = Number(v); }
+  get m22() { return this._m[5]; } set m22(v) { this._m[5] = Number(v); }
+  get m23() { return this._m[6]; } set m23(v) { this._m[6] = Number(v); if (this._m[6] !== 0) this._2d = false; }
+  get m24() { return this._m[7]; } set m24(v) { this._m[7] = Number(v); if (this._m[7] !== 0) this._2d = false; }
+  get m31() { return this._m[8]; } set m31(v) { this._m[8] = Number(v); if (this._m[8] !== 0) this._2d = false; }
+  get m32() { return this._m[9]; } set m32(v) { this._m[9] = Number(v); if (this._m[9] !== 0) this._2d = false; }
+  get m33() { return this._m[10]; } set m33(v) { this._m[10] = Number(v); if (this._m[10] !== 1) this._2d = false; }
+  get m34() { return this._m[11]; } set m34(v) { this._m[11] = Number(v); if (this._m[11] !== 0) this._2d = false; }
+  get m41() { return this._m[12]; } set m41(v) { this._m[12] = Number(v); }
+  get m42() { return this._m[13]; } set m42(v) { this._m[13] = Number(v); }
+  get m43() { return this._m[14]; } set m43(v) { this._m[14] = Number(v); if (this._m[14] !== 0) this._2d = false; }
+  get m44() { return this._m[15]; } set m44(v) { this._m[15] = Number(v); if (this._m[15] !== 1) this._2d = false; }
+  multiplySelf(other) { const o = other instanceof DOMMatrixReadOnly ? other : new DOMMatrixReadOnly(other); this._m = matMul(this._m, o._m); if (!o._2d) this._2d = false; return this; }
+  preMultiplySelf(other) { const o = other instanceof DOMMatrixReadOnly ? other : new DOMMatrixReadOnly(other); this._m = matMul(o._m, this._m); if (!o._2d) this._2d = false; return this; }
+  translateSelf(tx = 0, ty = 0, tz = 0) { const t = matIdent(); t[12] = Number(tx); t[13] = Number(ty); t[14] = Number(tz); this._m = matMul(this._m, t); if (t[14] !== 0) this._2d = false; return this; }
+  scaleSelf(sx = 1, sy, sz = 1, ox = 0, oy = 0, oz = 0) {
+    const x = Number(sx), y = sy === undefined ? x : Number(sy), z = Number(sz);
+    if (ox || oy || oz) this.translateSelf(ox, oy, oz);
+    const s = matIdent(); s[0] = x; s[5] = y; s[10] = z;
+    this._m = matMul(this._m, s); if (z !== 1 || oz !== 0) this._2d = false;
+    if (ox || oy || oz) this.translateSelf(-ox, -oy, -oz);
+    return this;
+  }
+  rotateSelf(rx = 0, ry, rz) {
+    let ax = 0, ay = 0, az = 0;
+    if (ry === undefined && rz === undefined) az = Number(rx);
+    else { ax = Number(rx); ay = Number(ry || 0); az = Number(rz || 0); }
+    const d2r = Math.PI / 180;
+    if (az) { const c = Math.cos(az * d2r), s = Math.sin(az * d2r); const r = matIdent(); r[0] = c; r[1] = s; r[4] = -s; r[5] = c; this._m = matMul(this._m, r); }
+    if (ay) { const c = Math.cos(ay * d2r), s = Math.sin(ay * d2r); const r = matIdent(); r[0] = c; r[2] = -s; r[8] = s; r[10] = c; this._m = matMul(this._m, r); this._2d = false; }
+    if (ax) { const c = Math.cos(ax * d2r), s = Math.sin(ax * d2r); const r = matIdent(); r[5] = c; r[6] = s; r[9] = -s; r[10] = c; this._m = matMul(this._m, r); this._2d = false; }
+    return this;
+  }
+  invertSelf() {
+    const m = this._m;
+    if (this._2d) {
+      const det = m[0] * m[5] - m[1] * m[4];
+      if (!det || !Number.isFinite(det)) { this._m = new Array(16).fill(NaN); this._2d = false; return this; }
+      const a = m[5] / det, b = -m[1] / det, c = -m[4] / det, d = m[0] / det;
+      const e = (m[4] * m[13] - m[5] * m[12]) / det, f = (m[1] * m[12] - m[0] * m[13]) / det;
+      this._m = [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
+      return this;
+    }
+    const inv = new Array(16);
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+    const det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (!det || !Number.isFinite(det)) { this._m = new Array(16).fill(NaN); return this; }
+    for (let i = 0; i < 16; i++) inv[i] /= det;
+    this._m = inv;
+    return this;
+  }
+  get [Symbol.toStringTag]() { return 'DOMMatrix'; }
+}
+
+// ---- CSS Custom Highlight API (`Highlight` / `CSS.highlights`) ----
+class Highlight {
+  constructor(...ranges) {
+    def(this, { _s: new Set(ranges) });
+    this.priority = 0;
+    this.type = 'highlight';
+  }
+  get size() { return this._s.size; }
+  add(r) { this._s.add(r); return this; }
+  delete(r) { return this._s.delete(r); }
+  has(r) { return this._s.has(r); }
+  clear() { this._s.clear(); }
+  forEach(f, t) { this._s.forEach((v, k) => f.call(t, v, k, this)); }
+  entries() { return this._s.entries(); }
+  keys() { return this._s.keys(); }
+  values() { return this._s.values(); }
+  [Symbol.iterator]() { return this._s.values(); }
+  get [Symbol.toStringTag]() { return 'Highlight'; }
+}
+class HighlightRegistry extends Map {
+  get [Symbol.toStringTag]() { return 'HighlightRegistry'; }
+}
+let _highlights = null;
+const getHighlights = () => _highlights || (_highlights = new HighlightRegistry());
+
+// ---- WebCrypto SubtleCrypto (Real BoringSSL SHA-1/256/384/512 via `$.plat(430)`) ----
+const DIGEST_ALGS = { 'SHA-1': 1, 'SHA-256': 2, 'SHA-384': 3, 'SHA-512': 4 };
+const SUBTLE_TOK = Symbol('subtle');
+class SubtleCrypto {
+  constructor(tok) { if (tok !== SUBTLE_TOK) throw new TypeError('Illegal constructor'); }
+  digest(alg, data) {
+    const name = String(typeof alg === 'string' ? alg : (alg && alg.name) || '').toUpperCase();
+    if (!isBufSrc(data)) return Promise.reject(new TypeError("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type 'BufferSource'."));
+    const id = DIGEST_ALGS[name];
+    if (!id) return Promise.reject(new DOMException(`Algorithm '${name}' is not supported.`, 'NotSupportedError'));
+    try {
+      return Promise.resolve($.plat(430, id, data, ArrayBuffer.prototype));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  get [Symbol.toStringTag]() { return 'SubtleCrypto'; }
+}
+let _subtle = null;
+const getSubtle = () => _subtle || (_subtle = new SubtleCrypto(SUBTLE_TOK));
 class PerformanceObserver {
   constructor(f) {
     if (typeof f !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'.");
@@ -1094,12 +1559,14 @@ class PerformanceObserver {
 return {
   ceDefine, ceGet, ceGetName, ceWhenDefined, ceUpgrade, ceNew, ceWatch, ceAttr, ceUpgradeOne, ceConnect, ceDisconnect, ceUpgradeTree, ceAdopt,
   formElems, formReset, formEntries, ric, blobStream, readStream,
-  CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, styleSheetFor, getAdopted, setAdopted,
+  StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, styleSheetFor, getStyleSheets, getAdopted, setAdopted,
   ElementInternals, CustomStateSet, attachInternals,
   URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream,
   ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, makeCtx2d,
   FontFace, FontFaceSet, makeFonts, scheduler, TaskController, TaskSignal,
-  PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceObserver,
-  perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures, perfNotifyResource
+  PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceEventTiming, PerformanceObserver, PerformanceObserverEntryList,
+  perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures, perfNotifyResource,
+  DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix,
+  Highlight, HighlightRegistry, getHighlights, SubtleCrypto, getSubtle
 };
 })

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Honest automated 100-site real-world open-web compatibility audit for Marrow.
-// Preserves the original 50 public sites (#1..#50) intact for exact apples-to-apples comparison
-// and adds 50 more diverse public sites (#51..#100).
+// Honest automated 250-site real-world open-web compatibility audit for Marrow.
+// Preserves the original 50 public sites (#1..#50) and Phase 8 cohort (#51..#100) intact
+// for exact apples-to-apples comparison, and adds 150 diverse public sites (#101..#250).
 // Uses Marrow's honest default `Marrow/0.1` User-Agent (zero UA spoofing, zero CAPTCHA/challenge bypasses).
 // Records HTTP status, challenge flags, DOM readiness, console errors, and missing Web API buckets.
 import { spawn } from 'node:child_process';
@@ -148,14 +148,186 @@ const SITES = [
   { category: 'Frameworks', url: 'https://preactjs.com/' },
   { category: 'Frameworks', url: 'https://alpinejs.dev/' },
   { category: 'Frameworks', url: 'https://qwik.dev/' },
+
+  // ---- Expanded Cohort C (#101..#250) ----
+
+  // 16. Developer Docs & Registries (15)
+  { category: 'Developer Docs & Registries', url: 'https://docs.rs/' },
+  { category: 'Developer Docs & Registries', url: 'https://hex.pm/' },
+  { category: 'Developer Docs & Registries', url: 'https://www.nuget.org/' },
+  { category: 'Developer Docs & Registries', url: 'https://central.sonatype.com/' },
+  { category: 'Developer Docs & Registries', url: 'https://pub.dev/' },
+  { category: 'Developer Docs & Registries', url: 'https://jsr.io/' },
+  { category: 'Developer Docs & Registries', url: 'https://hub.docker.com/' },
+  { category: 'Developer Docs & Registries', url: 'https://docs.npmjs.com/' },
+  { category: 'Developer Docs & Registries', url: 'https://git-scm.com/doc' },
+  { category: 'Developer Docs & Registries', url: 'https://llvm.org/docs/' },
+  { category: 'Developer Docs & Registries', url: 'https://duckdb.org/docs/' },
+  { category: 'Developer Docs & Registries', url: 'https://clickhouse.com/docs' },
+  { category: 'Developer Docs & Registries', url: 'https://graphql.org/learn/' },
+  { category: 'Developer Docs & Registries', url: 'https://opentelemetry.io/docs/' },
+  { category: 'Developer Docs & Registries', url: 'https://cmake.org/documentation/' },
+
+  // 17. Cloud & AI Platforms (15)
+  { category: 'Cloud & AI', url: 'https://huggingface.co/' },
+  { category: 'Cloud & AI', url: 'https://openai.com/' },
+  { category: 'Cloud & AI', url: 'https://www.anthropic.com/' },
+  { category: 'Cloud & AI', url: 'https://deepmind.google/' },
+  { category: 'Cloud & AI', url: 'https://aws.amazon.com/' },
+  { category: 'Cloud & AI', url: 'https://cloud.google.com/' },
+  { category: 'Cloud & AI', url: 'https://azure.microsoft.com/en-us/' },
+  { category: 'Cloud & AI', url: 'https://www.digitalocean.com/' },
+  { category: 'Cloud & AI', url: 'https://www.hetzner.com/' },
+  { category: 'Cloud & AI', url: 'https://modal.com/' },
+  { category: 'Cloud & AI', url: 'https://replicate.com/' },
+  { category: 'Cloud & AI', url: 'https://ollama.com/' },
+  { category: 'Cloud & AI', url: 'https://www.databricks.com/' },
+  { category: 'Cloud & AI', url: 'https://www.snowflake.com/en/' },
+  { category: 'Cloud & AI', url: 'https://www.netlify.com/' },
+
+  // 18. SaaS Marketing & Apps (15)
+  { category: 'SaaS & Marketing', url: 'https://slack.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.dropbox.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.atlassian.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.datadoghq.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.twilio.com/en-us' },
+  { category: 'SaaS & Marketing', url: 'https://www.postman.com/' },
+  { category: 'SaaS & Marketing', url: 'https://posthog.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.raycast.com/' },
+  { category: 'SaaS & Marketing', url: 'https://resend.com/' },
+  { category: 'SaaS & Marketing', url: 'https://clerk.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.airtable.com/' },
+  { category: 'SaaS & Marketing', url: 'https://miro.com/' },
+  { category: 'SaaS & Marketing', url: 'https://www.canva.com/' },
+  { category: 'SaaS & Marketing', url: 'https://calendly.com/' },
+  { category: 'SaaS & Marketing', url: 'https://1password.com/' },
+
+  // 19. Web Frameworks & Tooling (15)
+  { category: 'Frameworks', url: 'https://angular.dev/' },
+  { category: 'Frameworks', url: 'https://nuxt.com/' },
+  { category: 'Frameworks', url: 'https://remix.run/' },
+  { category: 'Frameworks', url: 'https://emberjs.com/' },
+  { category: 'Frameworks', url: 'https://www.djangoproject.com/' },
+  { category: 'Frameworks', url: 'https://rubyonrails.org/' },
+  { category: 'Frameworks', url: 'https://laravel.com/' },
+  { category: 'Frameworks', url: 'https://fastapi.tiangolo.com/' },
+  { category: 'Frameworks', url: 'https://spring.io/' },
+  { category: 'Frameworks', url: 'https://phoenixframework.org/' },
+  { category: 'Frameworks', url: 'https://playwright.dev/' },
+  { category: 'Frameworks', url: 'https://vitest.dev/' },
+  { category: 'Frameworks', url: 'https://storybook.js.org/' },
+  { category: 'Frameworks', url: 'https://threejs.org/' },
+  { category: 'Frameworks', url: 'https://d3js.org/' },
+
+  // 20. E-Commerce & Catalogs (15)
+  { category: 'E-Commerce & Retail', url: 'https://www.amazon.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.walmart.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.bestbuy.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.newegg.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.adafruit.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.sparkfun.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.bhphotovideo.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.rei.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.patagonia.com/home/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.nike.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.lego.com/en-us' },
+  { category: 'E-Commerce & Retail', url: 'https://www.apple.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://store.steampowered.com/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.gog.com/en/' },
+  { category: 'E-Commerce & Retail', url: 'https://www.microcenter.com/' },
+
+  // 21. News & Publishing (15)
+  { category: 'News & Media', url: 'https://www.nytimes.com/' },
+  { category: 'News & Media', url: 'https://www.washingtonpost.com/' },
+  { category: 'News & Media', url: 'https://www.cnn.com/' },
+  { category: 'News & Media', url: 'https://www.bloomberg.com/' },
+  { category: 'News & Media', url: 'https://www.ft.com/' },
+  { category: 'News & Media', url: 'https://www.theatlantic.com/' },
+  { category: 'News & Media', url: 'https://www.newyorker.com/' },
+  { category: 'News & Media', url: 'https://www.scientificamerican.com/' },
+  { category: 'News & Media', url: 'https://www.quantamagazine.org/' },
+  { category: 'News & Media', url: 'https://spectrum.ieee.org/' },
+  { category: 'News & Media', url: 'https://www.technologyreview.com/' },
+  { category: 'News & Media', url: 'https://www.dw.com/en/top-stories/s-9097' },
+  { category: 'News & Media', url: 'https://www.abc.net.au/news' },
+  { category: 'News & Media', url: 'https://www.cbc.ca/news' },
+  { category: 'News & Media', url: 'https://www.propublica.org/' },
+
+  // 22. Reference & Encyclopedias (15)
+  { category: 'Reference & Encyclopedias', url: 'https://en.wiktionary.org/wiki/Wiktionary:Main_Page' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.wikidata.org/wiki/Wikidata:Main_Page' },
+  { category: 'Reference & Encyclopedias', url: 'https://commons.wikimedia.org/wiki/Main_Page' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.britannica.com/' },
+  { category: 'Reference & Encyclopedias', url: 'https://plato.stanford.edu/' },
+  { category: 'Reference & Encyclopedias', url: 'https://mathworld.wolfram.com/' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.merriam-webster.com/' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.oed.com/' },
+  { category: 'Reference & Encyclopedias', url: 'https://caniuse.com/' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.unicode.org/' },
+  { category: 'Reference & Encyclopedias', url: 'https://tc39.es/' },
+  { category: 'Reference & Encyclopedias', url: 'https://whatwg.org/' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.openstreetmap.org/' },
+  { category: 'Reference & Encyclopedias', url: 'https://openlibrary.org/' },
+  { category: 'Reference & Encyclopedias', url: 'https://www.gutenberg.org/' },
+
+  // 23. Tech Blogs & Forums (15)
+  { category: 'Blogs & Community', url: 'https://lwn.net/' },
+  { category: 'Blogs & Community', url: 'https://slashdot.org/' },
+  { category: 'Blogs & Community', url: 'https://www.reddit.com/' },
+  { category: 'Blogs & Community', url: 'https://lemmy.world/' },
+  { category: 'Blogs & Community', url: 'https://mastodon.social/explore' },
+  { category: 'Blogs & Community', url: 'https://medium.com/' },
+  { category: 'Blogs & Community', url: 'https://substack.com/' },
+  { category: 'Blogs & Community', url: 'https://hashnode.com/' },
+  { category: 'Blogs & Community', url: 'https://css-tricks.com/' },
+  { category: 'Blogs & Community', url: 'https://www.smashingmagazine.com/' },
+  { category: 'Blogs & Community', url: 'https://overreacted.io/' },
+  { category: 'Blogs & Community', url: 'https://rachelbythebay.com/w/' },
+  { category: 'Blogs & Community', url: 'https://antirez.com/latest/0' },
+  { category: 'Blogs & Community', url: 'https://paulgraham.com/articles.html' },
+  { category: 'Blogs & Community', url: 'https://www.joelonsoftware.com/' },
+
+  // 24. Open-Source Project Portals (15)
+  { category: 'OSS Communities', url: 'https://www.linuxfoundation.org/' },
+  { category: 'OSS Communities', url: 'https://www.apache.org/' },
+  { category: 'OSS Communities', url: 'https://www.cncf.io/' },
+  { category: 'OSS Communities', url: 'https://www.freebsd.org/' },
+  { category: 'OSS Communities', url: 'https://www.openbsd.org/' },
+  { category: 'OSS Communities', url: 'https://fedoraproject.org/' },
+  { category: 'OSS Communities', url: 'https://ubuntu.com/' },
+  { category: 'OSS Communities', url: 'https://nixos.org/' },
+  { category: 'OSS Communities', url: 'https://ziglang.org/' },
+  { category: 'OSS Communities', url: 'https://www.haskell.org/' },
+  { category: 'OSS Communities', url: 'https://elixir-lang.org/' },
+  { category: 'OSS Communities', url: 'https://www.ruby-lang.org/en/' },
+  { category: 'OSS Communities', url: 'https://www.blender.org/' },
+  { category: 'OSS Communities', url: 'https://www.videolan.org/' },
+  { category: 'OSS Communities', url: 'https://www.ffmpeg.org/' },
+
+  // 25. Government & Education (15)
+  { category: 'Gov & Education', url: 'https://www.usa.gov/' },
+  { category: 'Gov & Education', url: 'https://www.gov.uk/' },
+  { category: 'Gov & Education', url: 'https://www.cdc.gov/' },
+  { category: 'Gov & Education', url: 'https://www.fda.gov/' },
+  { category: 'Gov & Education', url: 'https://www.sec.gov/' },
+  { category: 'Gov & Education', url: 'https://www.nist.gov/' },
+  { category: 'Gov & Education', url: 'https://www.nsf.gov/' },
+  { category: 'Gov & Education', url: 'https://www.mit.edu/' },
+  { category: 'Gov & Education', url: 'https://www.stanford.edu/' },
+  { category: 'Gov & Education', url: 'https://www.harvard.edu/' },
+  { category: 'Gov & Education', url: 'https://www.berkeley.edu/' },
+  { category: 'Gov & Education', url: 'https://www.ox.ac.uk/' },
+  { category: 'Gov & Education', url: 'https://www.cam.ac.uk/' },
+  { category: 'Gov & Education', url: 'https://ethz.ch/en.html' },
+  { category: 'Gov & Education', url: 'https://www.coursera.org/' },
 ];
 
 function parseArgs(argv) {
-  const opts = { out: '', concurrency: 4, timeoutMs: 22000, limit: SITES.length };
+  const opts = { out: '', concurrency: 2, timeoutMs: 30000, limit: SITES.length };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--out' && argv[i + 1]) opts.out = argv[++i];
-    else if (argv[i] === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(1, Math.min(12, Number(argv[++i]) || 6));
-    else if (argv[i] === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Math.max(5000, Number(argv[++i]) || 22000);
+    else if (argv[i] === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(1, Math.min(12, Number(argv[++i]) || 2));
+    else if (argv[i] === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Math.max(5000, Number(argv[++i]) || 30000);
     else if (argv[i] === '--limit' && argv[i + 1]) opts.limit = Math.max(1, Math.min(SITES.length, Number(argv[++i]) || SITES.length));
   }
   return opts;
@@ -403,25 +575,40 @@ async function main() {
   const sock = path.join(dir, 'marrowd.sock');
   const vault = path.join(dir, 'vault.db');
   const logFile = path.join(dir, 'marrowd.log');
-  const logFd = fs.openSync(logFile, 'w', 0o600);
 
-  const proc = spawn(DAEMON_BIN, [
-    '--socket', sock, '--vault', vault,
-    '--threads', '4', '--max-workers', '16', '--settle-ms', '1500',
-  ], {
-    env: { ...process.env, MARROW_MASTER_KEY: MASTER_KEY },
-    stdio: ['ignore', logFd, logFd],
-  });
+  let proc = null;
+  let logFd = null;
+  let shuttingDown = false;
+  let daemonAlive = false;
+  let restartPromise = null;
+  const daemonCrashes = [];
+  const targets = SITES.slice(0, opts.limit);
+  const workers = Math.min(opts.concurrency, targets.length);
 
-  const cleanup = async () => {
-    try { proc.kill('SIGTERM'); } catch {}
-    await sleep(200);
-    try { proc.kill('SIGKILL'); } catch {}
-    try { fs.closeSync(logFd); } catch {}
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
-  };
-
-  try {
+  const startDaemon = async () => {
+    try { fs.rmSync(sock, { force: true }); } catch {}
+    try { fs.rmSync(vault, { force: true }); } catch {}
+    try { fs.rmSync(`${vault}-wal`, { force: true }); } catch {}
+    try { fs.rmSync(`${vault}-shm`, { force: true }); } catch {}
+    if (logFd !== null) { try { fs.closeSync(logFd); } catch {} logFd = null; }
+    logFd = fs.openSync(logFile, 'w', 0o600);
+    proc = spawn(DAEMON_BIN, [
+      '--socket', sock, '--vault', vault,
+      '--threads', '4', '--max-workers', '16', '--settle-ms', '1500',
+    ], {
+      env: { ...process.env, MARROW_MASTER_KEY: MASTER_KEY },
+      stdio: ['ignore', logFd, logFd],
+    });
+    const myProc = proc;
+    myProc.on('exit', (code, sig) => {
+      if (myProc === proc) daemonAlive = false;
+      if (!shuttingDown) {
+        let logTail = '';
+        try { logTail = fs.readFileSync(logFile, 'utf8').trim().split('\n').slice(-40).join('\n'); } catch {}
+        daemonCrashes.push({ exit_code: code, signal: sig, log_tail: logTail });
+        console.error(`[DAEMON CRASH #${daemonCrashes.length}] code=${code} sig=${sig}\n${logTail}`);
+      }
+    });
     let ready = false;
     for (let i = 0; i < 120; i++) {
       if (fs.existsSync(sock)) { ready = true; break; }
@@ -429,11 +616,36 @@ async function main() {
     }
     if (!ready) throw new Error(`marrowd failed to start: ${fs.readFileSync(logFile, 'utf8')}`);
     await sleep(50);
-
-    const targets = SITES.slice(0, opts.limit);
-    const workers = Math.min(opts.concurrency, targets.length);
     const cr = await runCli(sock, ['profile', 'create', '--count', String(workers)], 10000);
     if (cr.code !== 0) throw new Error(`profile create failed: ${cr.err}`);
+    daemonAlive = true;
+  };
+
+  const ensureDaemon = async () => {
+    if (daemonAlive) return true;
+    if (daemonCrashes.length >= 15) return false;
+    if (!restartPromise) {
+      restartPromise = (async () => {
+        try { await startDaemon(); return true; }
+        finally { restartPromise = null; }
+      })();
+    }
+    return restartPromise;
+  };
+
+  const cleanup = async () => {
+    shuttingDown = true;
+    if (proc) {
+      try { proc.kill('SIGTERM'); } catch {}
+      await sleep(200);
+      try { proc.kill('SIGKILL'); } catch {}
+    }
+    if (logFd !== null) { try { fs.closeSync(logFd); } catch {} }
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  };
+
+  try {
+    await startDaemon();
 
     const results = new Array(targets.length);
     let cursor = 0;
@@ -444,29 +656,35 @@ async function main() {
         const idx = cursor++;
         if (idx >= targets.length) break;
         const site = targets[idx];
+        await ensureDaemon();
         const r = await auditSite(sock, profile, site, opts.timeoutMs);
         results[idx] = r;
         const tag = !r.ok ? `FAIL(${r.open_error})` : `HTTP ${r.http_status}${r.challenge ? ' [CHALLENGE]' : ''}${r.scripts_stopped ? ' [HALTED]' : ''} errs=${r.error_count} nodes=${r.snap_nodes} (${r.elapsed_ms}ms)`;
-        console.error(`[${String(idx + 1).padStart(2)}/${targets.length}] ${site.url} -> ${tag}`);
+        console.error(`[${String(idx + 1).padStart(3)}/${targets.length}] ${site.url} -> ${tag}`);
       }
     };
 
     await Promise.all(Array.from({ length: workers }, (_, i) => runWorker(i)));
     const summary = summarize(results);
     const baseline50 = results.length >= 50 ? summarize(results.slice(0, 50)) : null;
+    const baseline100 = results.length >= 100 ? summarize(results.slice(0, 100)) : null;
     const report = {
       timestamp: new Date().toISOString(),
       user_agent: 'Marrow/0.1',
       tier: 2,
+      daemon_crashes: daemonCrashes.length,
+      daemon_crash_logs: daemonCrashes,
       baseline_50_summary: baseline50,
+      baseline_100_summary: baseline100,
       summary,
       results,
     };
 
     if (opts.out) {
+      fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
       fs.writeFileSync(opts.out, JSON.stringify(report, null, 2) + '\n', 'utf8');
     }
-    console.log(JSON.stringify({ baseline_50_summary: baseline50, summary }, null, 2));
+    console.log(JSON.stringify({ daemon_crashes: daemonCrashes.length, baseline_50_summary: baseline50, baseline_100_summary: baseline100, summary }, null, 2));
   } finally {
     await cleanup();
   }
