@@ -845,7 +845,7 @@ const getCrossProxy = (fid, isParent) => {
   return p;
 };
 class FrameWindow extends EventTarget {
-  get window() { return this; } get self() { return this; }
+  get window() { return this; } get self() { return this; } get globalThis() { return this; }
   get frames() { return this._fp || (this._fp = makeFramesProxyFor(this, this._fid)); }
   get parent() { const pd = this._el ? (this._el[ID] >>> 22) : 0; return pd > 0 ? subWin(pd) : W; }
   get top() { return W; }
@@ -859,9 +859,21 @@ class FrameWindow extends EventTarget {
   get location() { return this._loc; }
   set location(v) { this._loc.href = v; }
   get localStorage() { return W.localStorage; } get sessionStorage() { return W.sessionStorage; } get indexedDB() { return W.indexedDB; }
+  get history() { return W.history; } get customElements() { return W.customElements; }
   get navigator() { return W.navigator; } get screen() { return W.screen; } get performance() { return W.performance; } get crypto() { return W.crypto; }
   get console() { return W.console; } get innerWidth() { return W.innerWidth; } get innerHeight() { return W.innerHeight; }
+  get outerWidth() { return W.outerWidth; } get outerHeight() { return W.outerHeight; }
+  get devicePixelRatio() { return W.devicePixelRatio; } get scrollX() { return 0; } get scrollY() { return 0; } get pageXOffset() { return 0; } get pageYOffset() { return 0; }
+  get isSecureContext() { return W.isSecureContext; }
   getComputedStyle(e) { return W.getComputedStyle(e); }
+  matchMedia(q) { return W.matchMedia(q); }
+  getSelection() { return W.getSelection(); }
+  requestAnimationFrame(f) { return W.requestAnimationFrame(f); }
+  cancelAnimationFrame(id) { W.cancelAnimationFrame(id); }
+  requestIdleCallback(f, o) { return W.requestIdleCallback(f, o); }
+  cancelIdleCallback(id) { W.cancelIdleCallback(id); }
+  scrollTo() {} scrollBy() {} scroll() {} focus() {} blur() {} close() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
+  reportError(e) { report(e); }
   setTimeout(f, ms, ...a) { const fw = this; return setTimeout(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
   setInterval(f, ms, ...a) { const fw = this; return setInterval(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
   clearTimeout(id) { clearTimeout(id); } clearInterval(id) { clearInterval(id); }
@@ -879,6 +891,21 @@ class FrameWindow extends EventTarget {
   get [Symbol.toStringTag]() { return 'Window'; }
 }
 handlers(FrameWindow.prototype, [...EVENTS, 'message', 'hashchange', 'popstate', 'beforeunload', 'unload', 'storage', 'DOMContentLoaded']);
+// Expose standard JS built-in intrinsics & Web Platform constructors on same-origin FrameWindow
+// (without leaking arbitrary user-defined globals from the parent window).
+for (const k of (
+  'Object Function Array String Number Boolean Symbol BigInt Math Date RegExp Error TypeError RangeError SyntaxError ReferenceError URIError EvalError AggregateError JSON Promise Map Set WeakMap WeakSet WeakRef FinalizationRegistry Proxy Reflect Intl WebAssembly ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array parseInt parseFloat isNaN isFinite encodeURI decodeURI encodeURIComponent decodeURIComponent atob btoa structuredClone queueMicrotask ' +
+  'Window EventTarget Event UIEvent MouseEvent PointerEvent KeyboardEvent FocusEvent InputEvent CustomEvent MessageEvent PopStateEvent HashChangeEvent ErrorEvent PromiseRejectionEvent SubmitEvent ProgressEvent StorageEvent CloseEvent ToggleEvent FormDataEvent MediaQueryListEvent DragEvent ClipboardEvent ' +
+  'Node NodeList HTMLCollection CharacterData Text Comment DocumentType DocumentFragment ShadowRoot Document HTMLDocument Element HTMLElement HTMLUnknownElement SVGElement SVGSVGElement SVGAnimatedString MathMLElement DOMTokenList DOMException NodeFilter Attr ' +
+  'HTMLDivElement HTMLSpanElement HTMLParagraphElement HTMLHeadingElement HTMLUListElement HTMLOListElement HTMLLIElement HTMLDListElement HTMLBRElement HTMLHRElement HTMLPreElement HTMLQuoteElement HTMLBodyElement HTMLHeadElement HTMLHtmlElement HTMLTitleElement HTMLTableCaptionElement HTMLTableColElement HTMLPictureElement HTMLMapElement HTMLDataListElement HTMLModElement HTMLMenuElement HTMLSlotElement HTMLAnchorElement HTMLAreaElement HTMLImageElement HTMLInputElement HTMLTextAreaElement HTMLOptionElement HTMLOptGroupElement HTMLSelectElement HTMLButtonElement HTMLFormElement HTMLLabelElement HTMLFieldSetElement HTMLLegendElement HTMLOutputElement HTMLTemplateElement HTMLScriptElement HTMLLinkElement HTMLStyleElement HTMLMetaElement HTMLBaseElement HTMLIFrameElement HTMLMediaElement HTMLVideoElement HTMLAudioElement HTMLSourceElement HTMLCanvasElement HTMLDialogElement HTMLDetailsElement HTMLTableElement HTMLTableSectionElement HTMLTableRowElement HTMLTableCellElement HTMLProgressElement HTMLMeterElement HTMLTimeElement HTMLDataElement HTMLObjectElement HTMLEmbedElement ' +
+  'CSS CSSStyleDeclaration CSSStyleSheet CSSRule CSSStyleRule CSSRuleList DOMRect DOMRectReadOnly Storage History Navigator Location Screen Crypto CustomElementRegistry ElementInternals CustomStateSet URL URLSearchParams URLPattern Headers Request Response FormData Blob File FileList DataTransfer DataTransferItem DataTransferItemList TextEncoder TextDecoder TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream WritableStream TransformStream ByteLengthQueuingStrategy CountQueuingStrategy AbortController AbortSignal XMLHttpRequest DOMImplementation DOMParser XMLSerializer Range Selection TreeWalker NodeIterator XPathEvaluator XPathResult MutationObserver MutationRecord IntersectionObserver IntersectionObserverEntry ResizeObserver ResizeObserverEntry MediaQueryList Lock LockManager WebSocket EventSource Worker BroadcastChannel MessageChannel MessagePort FontFace FontFaceSet PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceObserver ImageData CanvasRenderingContext2D OffscreenCanvas Path2D CanvasGradient CanvasPattern TextMetrics Image Audio Option'
+).split(' ')) {
+  Object.defineProperty(FrameWindow.prototype, k, {
+    configurable: true, enumerable: false,
+    get() { return W[k]; },
+    set(v) { Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true }); }
+  });
+}
 const makeFrameLocation = (fid, subDoc) => {
   const goFrame = u => { $.frame(7, fid, new URL(String(u), subDoc.baseURI).href, 'GET', '', ''); };
   const loc = {};
@@ -1235,6 +1262,23 @@ class XMLHttpRequest extends EventTarget {
   getResponseHeader(k) { k = String(k).toLowerCase(); const l = this._r || [], v = []; for (let i = 0; i < l.length; i += 2) if (l[i] === k) v.push(l[i + 1]); return v.length ? v.join(', ') : null; } getAllResponseHeaders() { const l = this._r || []; let s = ''; for (let i = 0; i < l.length; i += 2) s += `${l[i]}: ${l[i + 1]}\r\n`; return s; }
 }
 handlers(XMLHttpRequest.prototype, ['readystatechange', 'load', 'loadend', 'loadstart', 'error', 'abort', 'timeout', 'progress']); def(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 });
+const ENTRY_TOK = Symbol('entry');
+class MutationRecord {
+  constructor(tok, rec) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    def(this, { _r: rec });
+  }
+  get type() { return this._r.type; }
+  get target() { return this._r.target; }
+  get addedNodes() { return this._r.addedNodes; }
+  get removedNodes() { return this._r.removedNodes; }
+  get previousSibling() { return this._r.previousSibling; }
+  get nextSibling() { return this._r.nextSibling; }
+  get attributeName() { return this._r.attributeName; }
+  get attributeNamespace() { return this._r.attributeNamespace; }
+  get oldValue() { return this._r.oldValue; }
+  get [Symbol.toStringTag]() { return 'MutationRecord'; }
+}
 const obsSet = new Set();
 const mutated = (target, rec) => { for (const o of obsSet) o._see(target, rec); };
 class MutationObserver {
@@ -1253,7 +1297,7 @@ class MutationObserver {
     for (const [n, o] of this._t) {
       if ((n === target || (o.subtree && n.contains(target))) && o[r.type] && !(o.attributeFilter && r.type === 'attributes' && !o.attributeFilter.includes(r.attributeName))) {
         const oldVal = r.type === 'attributes' ? (o.attributeOldValue ? r.oldValue : null) : r.type === 'characterData' ? (o.characterDataOldValue ? r.oldValue : null) : null;
-        this._q.push({ target, addedNodes: listOf([]), removedNodes: listOf([]), attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null, ...r, oldValue: oldVal });
+        this._q.push(new MutationRecord(ENTRY_TOK, { target, addedNodes: listOf([]), removedNodes: listOf([]), attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null, ...r, oldValue: oldVal }));
         if (!this._w) { this._w = true; queueMicrotask(() => { this._w = false; const q = this.takeRecords(); if (q.length) try { this._f(q, this); } catch (e) { report(e); } }); }
         return;
       }
@@ -1262,6 +1306,30 @@ class MutationObserver {
 }
 
 // ---- Lazy Observers & Media Queries ----
+class IntersectionObserverEntry {
+  constructor(init) {
+    if (!init || typeof init !== 'object') throw new TypeError("Failed to construct 'IntersectionObserverEntry': 1 argument required.");
+    def(this, {
+      _e: {
+        time: Number(init.time || 0),
+        rootBounds: init.rootBounds ?? null,
+        boundingClientRect: init.boundingClientRect || rect(),
+        intersectionRect: init.intersectionRect || rect(),
+        isIntersecting: !!init.isIntersecting,
+        intersectionRatio: Number(init.intersectionRatio || 0),
+        target: init.target || null
+      }
+    });
+  }
+  get time() { return this._e.time; }
+  get rootBounds() { return this._e.rootBounds; }
+  get boundingClientRect() { return this._e.boundingClientRect; }
+  get intersectionRect() { return this._e.intersectionRect; }
+  get isIntersecting() { return this._e.isIntersecting; }
+  get intersectionRatio() { return this._e.intersectionRatio; }
+  get target() { return this._e.target; }
+  get [Symbol.toStringTag]() { return 'IntersectionObserverEntry'; }
+}
 class IntersectionObserver {
   constructor(f, o = {}) {
     if (typeof f !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'.");
@@ -1275,8 +1343,8 @@ class IntersectionObserver {
   }
   _entry(e) {
     const v = e.isConnected && $.visible(e[ID]), br = e.getBoundingClientRect(), vw = getView()[0], vh = getView()[1];
-    const rb = this.root && this.root.getBoundingClientRect ? this.root.getBoundingClientRect() : { x: 0, y: 0, top: 0, left: 0, right: vw, bottom: vh, width: vw, height: vh };
-    return { target: e, isIntersecting: v, intersectionRatio: v ? 1 : 0, boundingClientRect: br, intersectionRect: v ? br : rect(), rootBounds: rb, time: $.now() - $.started() };
+    const rb = this.root && this.root.getBoundingClientRect ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, vw, vh);
+    return new IntersectionObserverEntry({ target: e, isIntersecting: v, intersectionRatio: v ? 1 : 0, boundingClientRect: br, intersectionRect: v ? br : rect(), rootBounds: rb, time: $.now() - $.started() });
   }
   observe(e) {
     if (!(e instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
@@ -1286,6 +1354,18 @@ class IntersectionObserver {
   unobserve(e) { this._t.delete(e); this._p.delete(e); }
   disconnect() { this._t.clear(); this._p.clear(); if (this._tm) { clear(this._tm, 0); this._tm = 0; } }
   takeRecords() { const out = []; for (const e of this._p) if (this._t.has(e)) out.push(this._entry(e)); this._p.clear(); return out; }
+}
+class ResizeObserverEntry {
+  constructor(tok, init) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    def(this, { _e: init });
+  }
+  get target() { return this._e.target; }
+  get contentRect() { return this._e.contentRect; }
+  get borderBoxSize() { return this._e.borderBoxSize; }
+  get contentBoxSize() { return this._e.contentBoxSize; }
+  get devicePixelContentBoxSize() { return this._e.devicePixelContentBoxSize; }
+  get [Symbol.toStringTag]() { return 'ResizeObserverEntry'; }
 }
 class ResizeObserver {
   constructor(f) {
@@ -1304,7 +1384,7 @@ class ResizeObserver {
         const borderBox = Object.freeze([{ inlineSize: bw, blockSize: bh }]);
         const contentBox = Object.freeze([{ inlineSize: cw, blockSize: ch }]);
         const contentRect = new DOMRectReadOnly(pl, pt, cw, ch);
-        out.push({ target: el, contentRect, borderBoxSize: borderBox, contentBoxSize: contentBox, devicePixelContentBoxSize: contentBox });
+        out.push(new ResizeObserverEntry(ENTRY_TOK, { target: el, contentRect, borderBoxSize: borderBox, contentBoxSize: contentBox, devicePixelContentBoxSize: contentBox }));
       }
       this._p.clear();
       if (out.length) try { this._f(out, this); } catch (x) { report(x); }
@@ -1313,6 +1393,215 @@ class ResizeObserver {
   unobserve(e) { this._t.delete(e); this._p.delete(e); }
   disconnect() { this._t.clear(); this._p.clear(); if (this._tm) { clear(this._tm, 0); this._tm = 0; } }
 }
+
+// ---- FileList, DataTransfer, DragEvent & ClipboardEvent ----
+class FileList {
+  constructor(tok, items) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    const arr = Array.isArray(items) ? items : [];
+    def(this, { _a: arr });
+    for (let i = 0; i < arr.length; i++) Object.defineProperty(this, i, { value: arr[i], enumerable: true, configurable: true, writable: false });
+  }
+  get length() { return this._a.length; }
+  item(i) { const k = Math.trunc(Number(i)); return (k >= 0 && k < this._a.length) ? this._a[k] : null; }
+  [Symbol.iterator]() { return this._a[Symbol.iterator](); }
+  get [Symbol.toStringTag]() { return 'FileList'; }
+}
+const makeFileList = arr => new FileList(ENTRY_TOK, arr);
+class DataTransferItem {
+  constructor(tok, kind, type, val) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    def(this, { _k: kind, _t: String(type || ''), _v: val });
+  }
+  get kind() { return this._k; }
+  get type() { return this._t; }
+  getAsFile() { return this._k === 'file' ? this._v : null; }
+  getAsString(cb) { if (this._k === 'string' && typeof cb === 'function') setTimeout(() => cb(String(this._v)), 0); }
+  webkitGetAsEntry() { return null; }
+  get [Symbol.toStringTag]() { return 'DataTransferItem'; }
+}
+class DataTransferItemList {
+  constructor(tok, dt) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    def(this, { _dt: dt, _l: [] });
+    return new Proxy(this, {
+      get: (t, k) => typeof k === 'string' && /^\d+$/.test(k) ? t._l[+k] : (typeof t[k] === 'function' ? t[k].bind(t) : Reflect.get(t, k, t)),
+      has: (t, k) => (typeof k === 'string' && /^\d+$/.test(k) && +k < t._l.length) || (k in t)
+    });
+  }
+  get length() { return this._l.length; }
+  add(data, type) {
+    if (data instanceof File) {
+      const it = new DataTransferItem(ENTRY_TOK, 'file', data.type || '', data);
+      this._l.push(it);
+      return it;
+    }
+    if (arguments.length < 2) throw new TypeError("Failed to execute 'add' on 'DataTransferItemList': 2 arguments required for string data.");
+    const t = String(type).toLowerCase();
+    for (let i = 0; i < this._l.length; i++) {
+      if (this._l[i].kind === 'string' && this._l[i].type === t) throw new DOMException(`An item already exists for type '${t}'.`, 'NotSupportedError');
+    }
+    const it = new DataTransferItem(ENTRY_TOK, 'string', t, String(data));
+    this._l.push(it);
+    this._dt._d.set(t, String(data));
+    return it;
+  }
+  remove(idx) {
+    const i = Math.trunc(Number(idx));
+    if (i < 0 || i >= this._l.length) return;
+    const [it] = this._l.splice(i, 1);
+    if (it && it.kind === 'string') this._dt._d.delete(it.type);
+  }
+  clear() { this._l.length = 0; this._dt._d.clear(); }
+  [Symbol.iterator]() { return this._l[Symbol.iterator](); }
+  get [Symbol.toStringTag]() { return 'DataTransferItemList'; }
+}
+const normDtFmt = f => { const s = String(f).toLowerCase(); return s === 'text' ? 'text/plain' : s === 'url' ? 'text/uri-list' : s; };
+class DataTransfer {
+  constructor() {
+    def(this, { _d: new Map() });
+    def(this, { _items: new DataTransferItemList(ENTRY_TOK, this) });
+    this.dropEffect = 'none';
+    this.effectAllowed = 'uninitialized';
+  }
+  get items() { return this._items; }
+  get files() {
+    const fs = [];
+    for (const it of this._items._l) if (it.kind === 'file') fs.push(it._v);
+    return makeFileList(fs);
+  }
+  get types() {
+    const out = [];
+    let hasFile = false;
+    for (const it of this._items._l) {
+      if (it.kind === 'file') hasFile = true;
+      else if (!out.includes(it.type)) out.push(it.type);
+    }
+    if (hasFile) out.push('Files');
+    return Object.freeze(out);
+  }
+  getData(format) { return this._d.get(normDtFmt(format)) || ''; }
+  setData(format, data) {
+    const t = normDtFmt(format), val = String(data);
+    this._d.set(t, val);
+    const list = this._items._l;
+    for (let i = 0; i < list.length; i++) if (list[i].kind === 'string' && list[i].type === t) { list.splice(i, 1); break; }
+    list.push(new DataTransferItem(ENTRY_TOK, 'string', t, val));
+  }
+  clearData(format) {
+    const list = this._items._l;
+    if (format === undefined) {
+      this._d.clear();
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === 'string') list.splice(i, 1);
+      return;
+    }
+    const t = normDtFmt(format);
+    this._d.delete(t);
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === 'string' && list[i].type === t) list.splice(i, 1);
+  }
+  setDragImage() {}
+  get [Symbol.toStringTag]() { return 'DataTransfer'; }
+}
+class DragEvent extends W.MouseEvent {
+  constructor(type, o = {}) { super(type, o); this.dataTransfer = (o && o.dataTransfer) || null; }
+}
+class ClipboardEvent extends Event {
+  constructor(type, o = {}) { super(type, o); this.clipboardData = (o && o.clipboardData) || null; }
+}
+// ---- Web Locks API (`navigator.locks`) ----
+class Lock {
+  constructor(tok, name, mode) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    def(this, { _n: name, _m: mode });
+  }
+  get name() { return this._n; }
+  get mode() { return this._m; }
+  get [Symbol.toStringTag]() { return 'Lock'; }
+}
+class LockManager {
+  constructor(tok) {
+    if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
+    def(this, { _held: new Map(), _pending: [] });
+  }
+  _canGrant(name, mode) {
+    const h = this._held.get(name);
+    if (!h || h.length === 0) return true;
+    return mode === 'shared' && h.every(x => x.mode === 'shared');
+  }
+  _drain() {
+    for (let i = 0; i < this._pending.length;) {
+      const req = this._pending[i];
+      if (req.done) { this._pending.splice(i, 1); continue; }
+      if (this._canGrant(req.name, req.mode)) {
+        this._pending.splice(i, 1);
+        this._grant(req);
+      } else {
+        i++;
+      }
+    }
+  }
+  _grant(req) {
+    req.done = true;
+    const lock = new Lock(ENTRY_TOK, req.name, req.mode);
+    const rec = { name: req.name, mode: req.mode, lock };
+    let h = this._held.get(req.name);
+    if (!h) { h = []; this._held.set(req.name, h); }
+    h.push(rec);
+    const release = () => {
+      const cur = this._held.get(req.name);
+      if (cur) {
+        const idx = cur.indexOf(rec);
+        if (idx >= 0) cur.splice(idx, 1);
+        if (cur.length === 0) this._held.delete(req.name);
+      }
+      this._drain();
+    };
+    Promise.resolve().then(() => req.cb(lock)).then(
+      v => { release(); req.ok(v); },
+      e => { release(); req.no(e); }
+    );
+  }
+  request(name, optsOrCb, maybeCb) {
+    let opts = {}, cb = optsOrCb;
+    if (typeof optsOrCb !== 'function') { opts = optsOrCb || {}; cb = maybeCb; }
+    if (typeof cb !== 'function') return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': callback must be a function."));
+    const lname = String(name);
+    if (lname.startsWith('-')) return Promise.reject(new DOMException("Names cannot start with '-'.", 'NotSupportedError'));
+    const mode = opts.mode === undefined ? 'exclusive' : String(opts.mode);
+    if (mode !== 'exclusive' && mode !== 'shared') return Promise.reject(new TypeError(`Invalid lock mode '${mode}'.`));
+    const steal = !!opts.steal, ifAvail = !!opts.ifAvailable, sig = opts.signal;
+    if (steal && ifAvail) return Promise.reject(new DOMException("The 'steal' and 'ifAvailable' options cannot be used together.", 'NotSupportedError'));
+    if (steal && mode !== 'exclusive') return Promise.reject(new DOMException("The 'steal' option may only be used with 'exclusive' locks.", 'NotSupportedError'));
+    if (sig && (steal || ifAvail)) return Promise.reject(new DOMException("The 'signal' option cannot be used with 'steal' or 'ifAvailable'.", 'NotSupportedError'));
+    if (sig && sig.aborted) return Promise.reject(sig.reason !== undefined ? sig.reason : new DOMException('The lock request was aborted.', 'AbortError'));
+    if (steal) this._held.delete(lname);
+    if (ifAvail && !this._canGrant(lname, mode)) return Promise.resolve().then(() => cb(null));
+    return new Promise((ok, no) => {
+      const req = { name: lname, mode, cb, ok, no, done: false };
+      if (sig) {
+        const onAbort = () => {
+          if (req.done) return;
+          req.done = true;
+          const idx = this._pending.indexOf(req);
+          if (idx >= 0) this._pending.splice(idx, 1);
+          no(sig.reason !== undefined ? sig.reason : new DOMException('The lock request was aborted.', 'AbortError'));
+        };
+        sig.addEventListener('abort', onAbort, { once: true });
+      }
+      if (this._canGrant(lname, mode)) this._grant(req);
+      else this._pending.push(req);
+    });
+  }
+  query() {
+    const held = [], pending = [];
+    for (const arr of this._held.values()) for (const r of arr) held.push({ name: r.name, mode: r.mode, clientId: 'marrow' });
+    for (const r of this._pending) if (!r.done) pending.push({ name: r.name, mode: r.mode, clientId: 'marrow' });
+    return Promise.resolve({ held, pending });
+  }
+  get [Symbol.toStringTag]() { return 'LockManager'; }
+}
+let _locks = null;
+const getLocks = () => _locks || (_locks = new LockManager(ENTRY_TOK));
 const MediaQueryListEvent = sub('MediaQueryListEvent', Event, { media: '', matches: false });
 class MediaQueryList extends EventTarget {
   constructor(q, m) { super(); this.media = q; this.matches = m; }
@@ -1788,8 +2077,9 @@ return {
   DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement,
   XPathEvaluator, XPathResult, XPathExpression,
   ReadableStream, WritableStream, TransformStream, ByteLengthQueuingStrategy, CountQueuingStrategy,
-  XMLHttpRequest, MutationObserver, mutated, sendForm,
-  IntersectionObserver, ResizeObserver, MediaQueryList, MediaQueryListEvent, matchMedia,
+  XMLHttpRequest, MutationObserver, MutationRecord, mutated, sendForm,
+  IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, MediaQueryListEvent, matchMedia,
+  FileList, makeFileList, DataTransfer, DataTransferItem, DataTransferItemList, DragEvent, ClipboardEvent, Lock, LockManager, getLocks,
   CloseEvent, ToggleEvent, Attr, WebSocket, EventSource, Worker, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,

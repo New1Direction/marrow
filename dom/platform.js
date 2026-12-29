@@ -195,29 +195,31 @@ class CSSRule {
 }
 const CSS_RULE_CONSTS = { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12 };
 Object.assign(CSSRule, CSS_RULE_CONSTS); def(CSSRule.prototype, CSS_RULE_CONSTS);
-const makeRuleStyle = (sheet, idx, initialText) => {
+const makeRuleStyle = (sheet, idx, initialText, ownerRule) => {
   let curText = initialText || '';
   const read = () => { const o = {}; for (const d of curText.split(/;(?![^(]*\))/)) { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); } return o; };
   const write = o => { curText = Object.entries(o).map(([k, v]) => `${k}: ${v};`).join(' '); $.plat(112, sheet._sid, idx, curText); };
   const dash = s => s.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
   const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-');
-  const api = {
-    getPropertyValue: k => (read()[k] || '').replace(/\s*!important$/i, ''),
-    getPropertyPriority: k => /!important$/i.test(read()[k] || '') ? 'important' : '',
-    setProperty(k, v, p) { const o = read(); if (v === '' || v === null || v === undefined) delete o[k]; else o[k] = String(v) + (p ? ' !important' : ''); write(o); },
-    removeProperty(k) { const o = read(), v = o[k] || ''; delete o[k]; write(o); return v; },
-    item: i => Object.keys(read())[i] || ''
-  };
+  const api = Object.create(W.CSSStyleDeclaration.prototype);
+  Object.assign(api, {
+    getPropertyValue: k => (read()[String(k).toLowerCase()] || '').replace(/\s*!important$/i, ''),
+    getPropertyPriority: k => /!important$/i.test(read()[String(k).toLowerCase()] || '') ? 'important' : '',
+    setProperty(k, v, p) { k = String(k); const nm = k.startsWith('--') ? k : k.toLowerCase(); const o = read(); if (v === '' || v === null || v === undefined) delete o[nm]; else o[nm] = String(v) + (p ? ' !important' : ''); write(o); },
+    removeProperty(k) { k = String(k); const nm = k.startsWith('--') ? k : k.toLowerCase(); const o = read(), v = o[nm] || ''; delete o[nm]; write(o); return v; },
+    item: i => Object.keys(read())[i] || '',
+    [Symbol.iterator]() { return Object.keys(read())[Symbol.iterator](); }
+  });
   return new Proxy(api, {
-    get: (t, k) => typeof k === 'symbol' ? undefined : k in t ? t[k] : k === 'cssText' ? curText : k === 'length' ? Object.keys(read()).length : t.getPropertyValue(key(k)),
-    set: (t, k, v) => { if (k === 'cssText') { curText = String(v || ''); $.plat(112, sheet._sid, idx, curText); } else t.setProperty(key(k), v); return true; },
-    has: () => true
+    get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? curText : k === 'length' ? Object.keys(read()).length : k === 'parentRule' ? (ownerRule || null) : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : /^\d+$/.test(k) ? t.item(+k) : t.getPropertyValue(key(k)),
+    set: (t, k, v) => { if (typeof k === 'symbol') { t[k] = v; return true; } if (k === 'cssText') { curText = String(v || ''); $.plat(112, sheet._sid, idx, curText); } else t.setProperty(key(k), v); return true; },
+    has: (t, k) => typeof k === 'symbol' ? k in t : true
   });
 };
 class CSSStyleRule extends CSSRule {
   constructor(cssText, selector, styleText, sheet, idx) {
     super(1, cssText, sheet);
-    def(this, { _sel: selector, _idx: idx, _st: makeRuleStyle(sheet, idx, styleText) });
+    def(this, { _sel: selector, _idx: idx, _st: makeRuleStyle(sheet, idx, styleText, this) });
   }
   get selectorText() { return this._sel; }
   set selectorText(v) { const s = String(v || '').trim(); if (s && $.plat(111, this.parentStyleSheet._sid, this._idx, s)) { this._sel = s; this.cssText = `${s} { ${this._st.cssText} }`; } }
@@ -241,28 +243,58 @@ const makeMediaList = (sheet, initMedia) => {
     [Symbol.iterator]() { return list()[Symbol.iterator](); }
   };
 };
+const makeRuleList = sheet => {
+  const sid = sheet._sid;
+  const at = idx => {
+    const row = $.plat(115, sid, idx);
+    if (!row) return undefined;
+    return row[0] === 1 ? new CSSStyleRule(row[1], row[2], row[3], sheet, idx) : new CSSRule(row[0], row[1], sheet);
+  };
+  const base = Object.create(CSSRuleList.prototype);
+  def(base, {
+    item(i) { const n = Math.trunc(Number(i)); return n >= 0 ? (at(n) || null) : null; },
+    *[Symbol.iterator]() { const len = $.plat(114, sid); for (let i = 0; i < len; i++) yield at(i); }
+  });
+  return new Proxy(base, {
+    get(t, k, r) {
+      if (k === 'length') return $.plat(114, sid);
+      if (typeof k === 'string' && /^\d+$/.test(k)) return at(+k);
+      const v = Reflect.get(t, k, r);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+    has(t, k) {
+      if (k === 'length') return true;
+      if (typeof k === 'string' && /^\d+$/.test(k)) return +k < $.plat(114, sid);
+      return k in t;
+    },
+    ownKeys() {
+      const len = $.plat(114, sid), keys = [];
+      for (let i = 0; i < len; i++) keys.push(String(i));
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, k) {
+      if (typeof k === 'string' && /^\d+$/.test(k)) {
+        const i = +k;
+        if (i < $.plat(114, sid)) return { value: at(i), enumerable: true, configurable: true, writable: false };
+      }
+      return undefined;
+    }
+  });
+};
 class CSSStyleSheet {
-  constructor(o = {}) {
+  constructor(o = {}, _existingSid = 0, _owner = null) {
     const media = o && o.media !== undefined ? (typeof o.media === 'string' ? o.media : String(o.media.mediaText || o.media || '')) : '';
     const disabled = !!(o && o.disabled);
     const baseURL = o && o.baseURL !== undefined ? String(o.baseURL) : document.baseURI;
-    const sid = $.plat(103, media, disabled, baseURL);
-    def(this, { _sid: sid, _dis: disabled, _med: makeMediaList(this, media) });
-    this.title = null; this.ownerNode = null; this.href = null; this.type = 'text/css'; this.parentStyleSheet = null;
+    const sid = _existingSid || $.plat(103, media, disabled, baseURL);
+    def(this, { _sid: sid, _dis: disabled, _med: makeMediaList(this, media), _rl: null });
+    this.title = null; this.ownerNode = _owner || null; this.href = null; this.type = 'text/css'; this.parentStyleSheet = null;
   }
   get disabled() { return this._dis; }
   set disabled(v) { this._dis = !!v; $.plat(108, this._sid, this._dis); }
   get media() { return this._med; }
   set media(v) { this._med.mediaText = typeof v === 'string' ? v : String(v && v.mediaText !== undefined ? v.mediaText : (v || '')); }
-  get cssRules() {
-    const flat = $.plat(107, this._sid), out = [];
-    for (let i = 0; i < flat.length; i += 4) {
-      const tp = flat[i], txt = flat[i + 1], sel = flat[i + 2], st = flat[i + 3], idx = i / 4;
-      out.push(tp === 1 ? new CSSStyleRule(txt, sel, st, this, idx) : new CSSRule(tp, txt, this));
-    }
-    Object.setPrototypeOf(out, CSSRuleList.prototype);
-    return out;
-  }
+  get cssRules() { return this._rl || (this._rl = makeRuleList(this)); }
   get rules() { return this.cssRules; }
   replaceSync(text) { $.plat(104, this._sid, String(text ?? '')); }
   replace(text) { this.replaceSync(text); return Promise.resolve(this); }
@@ -281,6 +313,11 @@ class CSSStyleSheet {
   removeRule(idx = 0) { this.deleteRule(idx); }
   get [Symbol.toStringTag]() { return 'CSSStyleSheet'; }
 }
+const styleSheetFor = el => {
+  const media = el.getAttribute('media') || '', disabled = el.hasAttribute('disabled');
+  const sid = $.plat(113, el[ID], el.textContent || '', media, disabled, document.baseURI);
+  return new CSSStyleSheet({ media, disabled }, sid, el);
+};
 const syncAdopted = (root, arr) => {
   const sids = [];
   for (let i = 0; i < arr.length; i++) {
@@ -494,6 +531,289 @@ class DecompressionStream {
   get [Symbol.toStringTag]() { return 'DecompressionStream'; }
 }
 
+// ---- Streaming TextEncoderStream & TextDecoderStream (backed by TransformStream + Pure-Blood TextEncoder/TextDecoder) ----
+class TextEncoderStream {
+  constructor() {
+    const enc = new W.TextEncoder(), TransformStream = getExtras().TransformStream;
+    let lead = '';
+    const ts = new TransformStream({
+      transform(chunk, ctrl) {
+        let s = String(chunk);
+        if (lead) {
+          if (s.length > 0) {
+            const c0 = s.charCodeAt(0);
+            s = (c0 >= 0xDC00 && c0 <= 0xDFFF) ? (lead + s) : ('\uFFFD' + s);
+            lead = '';
+          } else {
+            return;
+          }
+        }
+        if (s.length > 0) {
+          const last = s.charCodeAt(s.length - 1);
+          if (last >= 0xD800 && last <= 0xDBFF) {
+            lead = s.slice(-1);
+            s = s.slice(0, -1);
+          }
+        }
+        if (s.length > 0) {
+          const out = enc.encode(s);
+          if (out.byteLength > 0) ctrl.enqueue(out);
+        }
+      },
+      flush(ctrl) {
+        if (lead) {
+          lead = '';
+          ctrl.enqueue(enc.encode('\uFFFD'));
+        }
+      }
+    });
+    this.readable = ts.readable;
+    this.writable = ts.writable;
+  }
+  get encoding() { return 'utf-8'; }
+  get [Symbol.toStringTag]() { return 'TextEncoderStream'; }
+}
+class TextDecoderStream {
+  constructor(label = 'utf-8', options = {}) {
+    const dec = new W.TextDecoder(label, options), TransformStream = getExtras().TransformStream;
+    def(this, { _dec: dec });
+    const ts = new TransformStream({
+      transform(chunk, ctrl) {
+        if (!isBufSrc(chunk)) throw new TypeError("The provided chunk is not of type '(ArrayBuffer or ArrayBufferView)'");
+        const out = dec.decode(chunk, { stream: true });
+        if (out.length > 0) ctrl.enqueue(out);
+      },
+      flush(ctrl) {
+        const out = dec.decode();
+        if (out.length > 0) ctrl.enqueue(out);
+      }
+    });
+    this.readable = ts.readable;
+    this.writable = ts.writable;
+  }
+  get encoding() { return this._dec.encoding; }
+  get fatal() { return this._dec.fatal; }
+  get ignoreBOM() { return this._dec.ignoreBOM; }
+  get [Symbol.toStringTag]() { return 'TextDecoderStream'; }
+}
+
+// ---- Headless Canvas 2D Metrics/No-Op Context & ImageData (zero framebuffer allocation; Pure-Blood measureText) ----
+const MAX_IMGDATA_DIM = 16384;
+const MAX_IMGDATA_BYTES = 67108864;
+const CANVAS_TOK = Symbol('canvas');
+class ImageData {
+  constructor(a, b, c) {
+    let w, h, data, colorSpace = 'srgb';
+    if (a instanceof W.Uint8ClampedArray) {
+      if (arguments.length < 2) throw new TypeError("Failed to construct 'ImageData': 2 arguments required.");
+      w = Math.trunc(Number(b));
+      if (!Number.isFinite(w) || w <= 0 || w > MAX_IMGDATA_DIM) throw new DOMException('The source width is zero or invalid.', 'IndexSizeError');
+      if (a.length === 0 || (a.length % 4) !== 0) throw new DOMException('The input data byte length is not a multiple of 4.', 'InvalidStateError');
+      const pixels = a.length / 4;
+      if ((pixels % w) !== 0) throw new DOMException('The input data byte length is not a multiple of (4 * width).', 'IndexSizeError');
+      const derivedH = pixels / w;
+      if (c !== undefined && typeof c !== 'object') {
+        h = Math.trunc(Number(c));
+        if (h !== derivedH) throw new DOMException('The input data height does not match the array length.', 'IndexSizeError');
+      } else {
+        h = derivedH;
+        if (c && typeof c === 'object' && c.colorSpace) colorSpace = String(c.colorSpace);
+      }
+      data = a;
+    } else {
+      if (arguments.length < 2) throw new TypeError("Failed to construct 'ImageData': 2 arguments required.");
+      w = Math.trunc(Number(a));
+      h = Math.trunc(Number(b));
+      if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0) throw new DOMException('The source width or height is zero or not a number.', 'IndexSizeError');
+      if (w > MAX_IMGDATA_DIM || h > MAX_IMGDATA_DIM || w * h * 4 > MAX_IMGDATA_BYTES) throw new RangeError('ImageData dimensions exceed maximum allowed size');
+      if (c && typeof c === 'object' && c.colorSpace) colorSpace = String(c.colorSpace);
+      data = new W.Uint8ClampedArray(w * h * 4);
+    }
+    def(this, { _w: w, _h: h, _d: data, _cs: colorSpace });
+  }
+  get width() { return this._w; }
+  get height() { return this._h; }
+  get data() { return this._d; }
+  get colorSpace() { return this._cs; }
+  get [Symbol.toStringTag]() { return 'ImageData'; }
+}
+class TextMetrics {
+  constructor(tok, m) {
+    if (tok !== CANVAS_TOK) throw new TypeError('Illegal constructor');
+    this.width = m[0];
+    this.fontBoundingBoxAscent = m[1];
+    this.fontBoundingBoxDescent = m[2];
+    this.actualBoundingBoxAscent = m[3];
+    this.actualBoundingBoxDescent = m[4];
+    this.actualBoundingBoxLeft = m[5];
+    this.actualBoundingBoxRight = m[6];
+    this.emHeightAscent = m[1];
+    this.emHeightDescent = m[2];
+    this.hangingBaseline = m[1] * 0.8;
+    this.alphabeticBaseline = 0;
+    this.ideographicBaseline = -m[2];
+  }
+  get [Symbol.toStringTag]() { return 'TextMetrics'; }
+}
+class CanvasGradient {
+  constructor() { def(this, { _stops: [] }); }
+  addColorStop(offset, color) {
+    const o = Number(offset);
+    if (!Number.isFinite(o) || o < 0 || o > 1) throw new DOMException('The provided offset is outside the range [0, 1].', 'IndexSizeError');
+    this._stops.push([o, String(color)]);
+  }
+  get [Symbol.toStringTag]() { return 'CanvasGradient'; }
+}
+class CanvasPattern {
+  setTransform() {}
+  get [Symbol.toStringTag]() { return 'CanvasPattern'; }
+}
+class Path2D {
+  constructor(p) { void p; }
+  addPath() {} closePath() {} moveTo() {} lineTo() {} bezierCurveTo() {} quadraticCurveTo() {} arc() {} arcTo() {} ellipse() {} rect() {} roundRect() {}
+  get [Symbol.toStringTag]() { return 'Path2D'; }
+}
+const defaultC2dState = () => ({
+  fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, globalCompositeOperation: 'source-over',
+  lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDashOffset: 0, dash: [],
+  shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0,
+  font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit',
+  filter: 'none', imageSmoothingEnabled: true, imageSmoothingQuality: 'low', letterSpacing: '0px', wordSpacing: '0px',
+  mat: [1, 0, 0, 1, 0, 0]
+});
+class CanvasRenderingContext2D {
+  constructor(tok, canvas, opts) {
+    if (tok !== CANVAS_TOK) throw new TypeError('Illegal constructor');
+    def(this, {
+      _cv: canvas,
+      _st: defaultC2dState(),
+      _stack: [],
+      _attrs: {
+        alpha: !(opts && opts.alpha === false),
+        desynchronized: !!(opts && opts.desynchronized),
+        colorSpace: (opts && opts.colorSpace) || 'srgb',
+        willReadFrequently: !!(opts && opts.willReadFrequently)
+      }
+    });
+  }
+  get canvas() { return this._cv; }
+  getContextAttributes() { return { ...this._attrs }; }
+  save() {
+    if (this._stack.length < 256) {
+      const s = this._st;
+      this._stack.push({ ...s, dash: s.dash.slice(), mat: s.mat.slice() });
+    }
+  }
+  restore() { if (this._stack.length > 0) this._st = this._stack.pop(); }
+  reset() { this._st = defaultC2dState(); this._stack.length = 0; }
+  _mul(a, b, c, d, e, f) {
+    const m = this._st.mat;
+    const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5];
+    m[0] = m0 * a + m2 * b;
+    m[1] = m1 * a + m3 * b;
+    m[2] = m0 * c + m2 * d;
+    m[3] = m1 * c + m3 * d;
+    m[4] = m0 * e + m2 * f + m4;
+    m[5] = m1 * e + m3 * f + m5;
+  }
+  scale(x, y) { const sx = Number(x), sy = Number(y); if (Number.isFinite(sx) && Number.isFinite(sy)) this._mul(sx, 0, 0, sy, 0, 0); }
+  translate(x, y) { const tx = Number(x), ty = Number(y); if (Number.isFinite(tx) && Number.isFinite(ty)) this._mul(1, 0, 0, 1, tx, ty); }
+  rotate(angle) { const a = Number(angle); if (!Number.isFinite(a)) return; const c = Math.cos(a), s = Math.sin(a); this._mul(c, s, -s, c, 0, 0); }
+  transform(a, b, c, d, e, f) {
+    const n = [Number(a), Number(b), Number(c), Number(d), Number(e), Number(f)];
+    if (n.every(Number.isFinite)) this._mul(n[0], n[1], n[2], n[3], n[4], n[5]);
+  }
+  setTransform(a, b, c, d, e, f) {
+    if (a && typeof a === 'object') {
+      const n = [Number(a.a ?? a.m11 ?? 1), Number(a.b ?? a.m12 ?? 0), Number(a.c ?? a.m21 ?? 0), Number(a.d ?? a.m22 ?? 1), Number(a.e ?? a.m41 ?? 0), Number(a.f ?? a.m42 ?? 0)];
+      if (n.every(Number.isFinite)) this._st.mat = n;
+      return;
+    }
+    if (arguments.length === 0) { this._st.mat = [1, 0, 0, 1, 0, 0]; return; }
+    const n = [Number(a), Number(b), Number(c), Number(d), Number(e), Number(f)];
+    if (n.every(Number.isFinite)) this._st.mat = n;
+  }
+  resetTransform() { this._st.mat = [1, 0, 0, 1, 0, 0]; }
+  getTransform() {
+    const m = this._st.mat;
+    const id = m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+    return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], m11: m[0], m12: m[1], m21: m[2], m22: m[3], m41: m[4], m42: m[5], is2D: true, isIdentity: id };
+  }
+  setLineDash(segs) {
+    if (!segs || typeof segs[Symbol.iterator] !== 'function') return;
+    const arr = [];
+    for (const v of segs) { const n = Number(v); if (!Number.isFinite(n) || n < 0) return; arr.push(n); }
+    this._st.dash = (arr.length % 2 === 1) ? arr.concat(arr) : arr;
+  }
+  getLineDash() { return this._st.dash.slice(); }
+  clearRect() {} fillRect() {} strokeRect() {}
+  beginPath() {} closePath() {} moveTo() {} lineTo() {} bezierCurveTo() {} quadraticCurveTo() {} arc() {} arcTo() {} ellipse() {} rect() {} roundRect() {}
+  fill() {} stroke() {} clip() {} drawFocusIfNeeded() {}
+  isPointInPath() { return false; } isPointInStroke() { return false; }
+  fillText() {} strokeText() {}
+  measureText(text) { return new TextMetrics(CANVAS_TOK, $.plat(420, this._st.font, String(text))); }
+  drawImage() {}
+  createLinearGradient() { return new CanvasGradient(); }
+  createRadialGradient() { return new CanvasGradient(); }
+  createConicGradient() { return new CanvasGradient(); }
+  createPattern() { return new CanvasPattern(); }
+  createImageData(w, h) {
+    if (w instanceof ImageData) return new ImageData(w.width, w.height);
+    return new ImageData(Math.abs(Math.trunc(Number(w))), Math.abs(Math.trunc(Number(h))));
+  }
+  getImageData(sx, sy, sw, sh) {
+    void sx; void sy;
+    const w = Math.abs(Math.trunc(Number(sw))), h = Math.abs(Math.trunc(Number(sh)));
+    return new ImageData(w, h);
+  }
+  putImageData(imgData) {
+    if (!(imgData instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
+  }
+  get [Symbol.toStringTag]() { return 'CanvasRenderingContext2D'; }
+}
+for (const k of ['fillStyle', 'strokeStyle', 'globalCompositeOperation', 'lineCap', 'lineJoin', 'shadowColor', 'font', 'textAlign', 'textBaseline', 'direction', 'filter', 'imageSmoothingQuality', 'letterSpacing', 'wordSpacing']) {
+  Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+    configurable: true, enumerable: true,
+    get() { return this._st[k]; },
+    set(v) { if (v !== null && v !== undefined && v !== '') this._st[k] = (k === 'fillStyle' || k === 'strokeStyle') && (v instanceof CanvasGradient || v instanceof CanvasPattern) ? v : String(v); }
+  });
+}
+for (const k of ['globalAlpha', 'lineWidth', 'miterLimit', 'lineDashOffset', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY']) {
+  Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+    configurable: true, enumerable: true,
+    get() { return this._st[k]; },
+    set(v) { const n = Number(v); if (Number.isFinite(n) && (k !== 'globalAlpha' || (n >= 0 && n <= 1)) && (k !== 'lineWidth' || n > 0) && (k !== 'miterLimit' || n > 0) && (k !== 'shadowBlur' || n >= 0)) this._st[k] = n; }
+  });
+}
+Object.defineProperty(CanvasRenderingContext2D.prototype, 'imageSmoothingEnabled', {
+  configurable: true, enumerable: true,
+  get() { return this._st.imageSmoothingEnabled; },
+  set(v) { this._st.imageSmoothingEnabled = !!v; }
+});
+const makeCtx2d = (canvas, opts) => new CanvasRenderingContext2D(CANVAS_TOK, canvas, opts);
+class OffscreenCanvas extends EventTarget {
+  constructor(width = 0, height = 0) {
+    super();
+    const w = Math.max(0, Math.trunc(Number(width) || 0)), h = Math.max(0, Math.trunc(Number(height) || 0));
+    def(this, { _w: w, _h: h, _c2d: null });
+  }
+  get width() { return this._w; }
+  set width(v) { this._w = Math.max(0, Math.trunc(Number(v) || 0)); if (this._c2d) this._c2d.reset(); }
+  get height() { return this._h; }
+  set height(v) { this._h = Math.max(0, Math.trunc(Number(v) || 0)); if (this._c2d) this._c2d.reset(); }
+  getContext(type, opts) {
+    const k = String(type || '').toLowerCase();
+    if (k === '2d') return this._c2d || (this._c2d = makeCtx2d(this, opts));
+    return null;
+  }
+  convertToBlob(opts = {}) {
+    const mime = (opts && opts.type) || 'image/png';
+    return Promise.resolve(new Blob([], { type: mime }));
+  }
+  transferToImageBitmap() { return { width: this._w, height: this._h, close() {} }; }
+  get [Symbol.toStringTag]() { return 'OffscreenCanvas'; }
+}
+
 // ---- FontFace & FontFaceSet (`document.fonts`) ----
 class FontFace {
   constructor(family, source, desc = {}) {
@@ -694,9 +1014,10 @@ class PerformanceObserver {
 return {
   ceDefine, ceGet, ceGetName, ceWhenDefined, ceUpgrade, ceNew, ceWatch, ceAttr, ceUpgradeOne, ceConnect, ceDisconnect, ceUpgradeTree, ceAdopt,
   formElems, formReset, formEntries, ric, blobStream, readStream,
-  CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, getAdopted, setAdopted,
+  CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, styleSheetFor, getAdopted, setAdopted,
   ElementInternals, CustomStateSet, attachInternals,
-  URLPattern, CompressionStream, DecompressionStream,
+  URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream,
+  ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, makeCtx2d,
   FontFace, FontFaceSet, makeFonts, scheduler, TaskController, TaskSignal,
   PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceObserver,
   perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures, perfNotifyResource
