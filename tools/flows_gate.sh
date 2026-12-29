@@ -689,6 +689,7 @@ const parseCookies = hdr => {
       ['non_http_scheme', { ...searchRecipe, name: 'bad-js-url', steps: [{ op: 'open', path_template: 'javascript:alert(1)' }] }],
       ['reserved_env', { ...loginRecipe, name: 'bad-env', steps: [{ op: 'open', path_template: '/login' }, { op: 'type', target: 'label="Password"', secret_env: 'MARROW_MASTER_KEY' }] }],
       ['unguarded_checkout', { ...checkoutRecipe, name: 'bad-ck', steps: [{ op: 'open', path_template: '/checkout' }, { op: 'click', target: 'role=button[name="Place Order"]' }] }],
+      ['guarded_submit_on_search', { ...checkoutRecipe, name: 'bad-search-submit', kind: 'search' }],
     ];
     let allBadRejected = true;
     for (const [label, rec] of badRecipes) {
@@ -698,9 +699,36 @@ const parseCookies = hdr => {
         console.error(`Expected -32602 rejection for ${label}, got code=${r.code} out=${r.out} err=${r.err}`);
       }
     }
-    check('4a. All 8 unsafe/secret/cross-origin/eval/unguarded recipes rejected (-32602, 0 canary bytes)', [
-      allBadRejected, canaryConns, canaryBytes,
-    ], [true, 0, 0]);
+    // Audit PoC 1 + PoC 2 regressions:
+    // - kind=search + submit_guarded MUST NOT fire a live order (0 extra orders)!
+    // - flow.test & flow.create with --approve on checkout MUST be rejected (-32602) with 0 extra orders!
+    const ordersBeforeAuditPocs = orders.length;
+    const rTestApprove1 = await cli([
+      'flow', 'test', 'p1', 'store-checkout',
+      '--param', 'item=mechanical-keyboard',
+      '--param', 'address=99 Pine Ave',
+      '--approve', '--idempotency-key', 'dup-test-1',
+    ]);
+    const rTestApprove2 = await cli([
+      'flow', 'test', 'p1', 'store-checkout',
+      '--param', 'item=mechanical-keyboard',
+      '--param', 'address=99 Pine Ave',
+      '--approve', '--idempotency-key', 'dup-test-1',
+    ]);
+    const rCreateApprove = await cli([
+      'flow', 'create', 'p1', '--file', checkoutFile,
+      '--param', 'item=mechanical-keyboard',
+      '--param', 'address=42 Market St',
+      '--approve', '--idempotency-key', 'dup-create-1',
+    ]);
+    check('4a. All 9 unsafe recipes + approved flow.test/flow.create on checkout rejected (-32602, 0 extra orders, 0 canary bytes)', [
+      allBadRejected,
+      rTestApprove1.code !== 0, errCode(rTestApprove1),
+      rTestApprove2.code !== 0, errCode(rTestApprove2),
+      rCreateApprove.code !== 0, errCode(rCreateApprove),
+      orders.length - ordersBeforeAuditPocs,
+      canaryConns, canaryBytes,
+    ], [true, true, -32602, true, -32602, true, -32602, 0, 0, 0]);
 
     // 4b. Cross-origin 302 redirect trap fails closed with 0 TCP bytes to canary!
     const trapRecipe = {
@@ -765,6 +793,28 @@ const parseCookies = hdr => {
       rSpecRun.code, rSpecRun.json && rSpecRun.json.ok,
       passBeforeSpec, passAfterSpec, passBeforeSpec === passAfterSpec,
     ], [true, -32015, true, -32015, 0, true, passBeforeSpec, passBeforeSpec, true]);
+
+    // 4e2. CoW worker isolation on flow.test & flow.create/delete (origin_scope enforced, 0 registry mutations)!
+    const frzCow = await cli(['session', 'freeze', 'p2', '--label', 'cow-isolation']);
+    const cowSeedId = frzCow.json && frzCow.json.seed_id ? frzCow.json.seed_id : '';
+    const cowOkFork = await cli(['session', 'fork', cowSeedId, '--name', 'cow_wf_ok', '--origin-scope', app.origin]);
+    const cowDenyFork = await cli(['session', 'fork', cowSeedId, '--name', 'cow_wf_deny', '--origin-scope', 'https://other-only.example']);
+    const passBeforeCow = passAfterSpec;
+    const rCowTestOk = await cli(['flow', 'test', 'cow_wf_ok', 'store-search', '--param', 'query=laptop']);
+    const rCowTestDeny = await cli(['flow', 'test', 'cow_wf_deny', 'store-search', '--param', 'query=laptop']);
+    const rCowCreate = await cli(['flow', 'create', 'cow_wf_ok', '--file', searchFile, '--param', 'query=laptop']);
+    const rCowDel = await cli(['flow', 'delete', 'store-search', '--profile', 'cow_wf_ok']);
+    const afterCowShow = await cli(['flow', 'show', 'store-search']);
+    const passAfterCow = afterCowShow.json && afterCowShow.json.flow ? afterCowShow.json.flow.pass_count : -3;
+    check('4e2. CoW worker enforces origin_scope on flow.test, blocks flow.create/delete (-32015), and never mutates pass_count', [
+      frzCow.code, Boolean(cowSeedId),
+      cowOkFork.code, cowDenyFork.code,
+      rCowTestOk.code, rCowTestOk.json && rCowTestOk.json.ok, rCowTestOk.json && rCowTestOk.json.saved_to_registry,
+      rCowTestDeny.code !== 0, errCode(rCowTestDeny),
+      rCowCreate.code !== 0, errCode(rCowCreate),
+      rCowDel.code !== 0, errCode(rCowDel),
+      passBeforeCow === passAfterCow,
+    ], [0, true, 0, 0, 0, true, false, true, -32015, true, -32015, true, -32015, true]);
 
     // 4f. MCP: marrow://flows/registry + on-demand flow_* tools + exact 31 full / 5 core tool counts!
     const mcpFull = new StdioMcp(sock);
