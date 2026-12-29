@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/marrow-logo.png" alt="Marrow" width="140" />
-</p>
-
-<h1 align="center">Marrow</h1>
+<h1 align="center">
+  <img src="assets/marrow-banner.webp" alt="Marrow" width="100%" />
+</h1>
 
 <p align="center">
   A headless browser built for AI agents and high-concurrency swarms, written in <a href="https://github.com/anomalyco/blood">Blood</a> &amp; C11. Marrow keeps 10,000 encrypted browser profiles in one vault, executes modern SPAs natively with zero Chromium in Tier 1 and Tier 2, and escalates to an opt-in Tier-3 browser only when full pixel rendering is required.
@@ -77,16 +75,31 @@ with Marrow() as m:
 ## Why AI Agents & Swarms Pick Marrow
 
 ### 1. Built for Agent Swarms
+
+<p align="center">
+  <img src="assets/agent-swarms.webp" alt="Agent Swarms — Marrow agents working in parallel at browser terminals" width="600" />
+</p>
+
 - **10,000 encrypted `0600` profiles** in one SQLite WAL vault (`vault.db`), mounted only while in use (zero-write clean reads).
 - **Copy-on-Write auth forking (`0.45 µs`/worker)** via `marrow session freeze|fork` with scoped HTTP verbs and origins.
 - **Shared public asset & compiled-JS `Unit` caches** (RFC 9111 SSRF-checked: `95%` asset hits, `92.7%` JS unit hits, `0` private leaks).
-- **Swarm coordination & durability:** atomic 128-bit fencing leases (`-32018`), 1-to-32 speculative lane forks, `SIGKILL`-safe AES-256-GCM durable checkpoints & idempotency, streaming JSONL batch, fail-closed TLS/mTLS remote RPC, and portable `.marrowprofile` bundles.
 
 ### 2. Token & Action Reliability
 - **Low-token reading:** `-i --diff` snapshots, zero-JS `--format markdown --main-only`, and `--format tables` cut prompt tokens dramatically.
 - **Deterministic settling & APIs:** `act --settled` waits natively for network/timer/microtask/DOM quiescence without `sleep` polling; `observe api` streams secret-redacted JSON API traffic directly to agents.
 - **Guarded actions, anti-stuck & visual grounding:** live DOM-verified `snap-ref:` staleness guards, semantic locators piercing Shadow DOM & iframes, CSS Flex/Grid occlusion checks (`--check-occlusion` / `--force`), auto-scroll, native popups/dialogs/downloads (`marrow tab`, `marrow dialog`, `--download-dir`), `contenteditable`, ARIA comboboxes, HTML5 validation diagnostics, and `<4 ms` zero-Chromium Tier-2 Visual Set-of-Marks SVG/PNG capture (`marrow visual`).
+
+<p align="center">
+  <img src="assets/toolsmith.webp" alt="Toolsmith — Marrow forging a tool on an anvil" width="600" />
+</p>
+
 - **Adaptive Toolsmith (`open --auto-adapt`, `marrow tool`):** when an honest-UA page returns an empty/blocked shell, probes bounded same-origin public feeds/APIs (JSON-LD, `Accept: application/json`, RSS/Atom, `/llms.txt`, sitemaps), self-tests declarative `GET`/`HEAD` recipes, and shares verified secret-free tools via an AES-256-GCM registry (`marrow://tools/registry`).
+
+<p align="center">
+  <img src="assets/checkpoint-replay.webp" alt="Checkpoint &amp; Replay — one checkpoint branches into three timelines" width="600" />
+</p>
+
+- **Swarm coordination & durability:** atomic 128-bit fencing leases (`-32018`), 1-to-32 speculative lane forks, `SIGKILL`-safe AES-256-GCM durable checkpoints & idempotency, streaming JSONL batch, fail-closed TLS/mTLS remote RPC, and portable `.marrowprofile` bundles.
 - **Offline multi-agent debugging:** `.marrowtrace` causal DAG merger, SHA-256 tamper verifier, byte-identical offline replay (`0` sockets), and self-contained HTML/SVG inspector.
 
 ### 3. Defense-in-Depth Security
