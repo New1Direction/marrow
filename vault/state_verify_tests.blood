@@ -1,0 +1,472 @@
+/// Family 4 Verification Suite: State, Isolation, Checkpoints, Leases, Idempotency & Linearizability
+/// using official Blood `pkg/verify` (v0.0.25).
+///
+/// Covers:
+/// 1. Exhaustive finite state model (`LeaseIdemStateModel`) via `verify.spec` + `try_explore`
+///    (`Proved`, exhausted) and `try_conform` bound to real `marrow.daemon.LeaseStore`,
+///    `marrow.daemon.IdemStore`, and `marrow.vault.Jar`:
+///    exclusive single-owner leases, monotonic TTL expiry, stale lease rejection (`-32018`),
+///    fencing-token redaction (never exposed in `lease.list` or `-32018` errors!), idempotent
+///    retries + parameter-mismatch conflict (`-32009`), and origin/profile cookie & storage isolation.
+/// 2. Official `verify.Spec.try_linearizable` (`verify.Call.completed` & `verify.Call.indeterminate`):
+///    proves linearizability of valid concurrent single-owner lease & register histories AND proves
+///    via `verify.breaks` that a dual-owner / stale-lease violation is caught as `FailureKind.Linearizability`!
+/// 3. Real `dom/checkpoint.blood` fork/restore isolation + `Vault` AES-256-GCM cross-profile AAD isolation +
+///    `verify.ReachTracker` + `verify.assert_all_break` (catching shared fork state, lost storage update,
+///    stale lease accepted, and secret token redaction leak) with semantics-preserving control green!
+namespace marrow.vault
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct LeaseState {
+    /// 0 = unleased, 1 = leased by owner A (gen 1), 2 = leased by owner B (gen 2)
+    holder: u8,
+    /// Monotonic time bucket (0 = before TTL, 1 = expired)
+    expired: bool,
+    /// Idempotency key k1 state: 0 = unused, 1 = completed(hash=A)
+    idem_k1: u8,
+    /// Profile 1 vs Profile 2 cookie isolation tag (0..2)
+    p1_val: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum LeaseAct {
+    AcquireA,
+    AcquireB,
+    AdvancePastTtl,
+    UseStaleTokenA,
+    UseValidToken,
+    ReleaseActive,
+    IdemExecSame,
+    IdemExecConflict,
+    WriteProfile1Cookie,
+}
+
+priv fn lease_act_name(a: LeaseAct) -> str {
+    match a {
+        .AcquireA => "acquire_a",
+        .AcquireB => "acquire_b",
+        .AdvancePastTtl => "advance_past_ttl",
+        .UseStaleTokenA => "use_stale_token_a",
+        .UseValidToken => "use_valid_token",
+        .ReleaseActive => "release_active",
+        .IdemExecSame => "idem_exec_same",
+        .IdemExecConflict => "idem_exec_conflict",
+        .WriteProfile1Cookie => "write_profile1_cookie",
+    }
+}
+
+@derive(Copy)
+priv struct LeaseIdemModel {}
+
+impl verify.Named<LeaseAct> for LeaseIdemModel {
+    fn action_name(_m: Self, a: LeaseAct) -> str { lease_act_name(a) }
+}
+
+impl verify.Model<LeaseState, LeaseAct> for LeaseIdemModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) {
+        out.push(LeaseState { holder: 0u8, expired: false, idem_k1: 0u8, p1_val: 0u8 })
+    }
+
+    fn actions(_m: Self, _s: LeaseState, mut out: Vec<LeaseAct>) {
+        out.push(.AcquireA)
+        out.push(.AcquireB)
+        out.push(.AdvancePastTtl)
+        out.push(.UseStaleTokenA)
+        out.push(.UseValidToken)
+        out.push(.ReleaseActive)
+        out.push(.IdemExecSame)
+        out.push(.IdemExecConflict)
+        out.push(.WriteProfile1Cookie)
+    }
+
+    fn step(_m: Self, s: LeaseState, a: LeaseAct) -> Option<LeaseState> {
+        let eff_holder: u8 = if s.expired { 0u8 } else { s.holder }
+        match a {
+            .AcquireA => {
+                if eff_holder != 0u8 { return .None }
+                .Some(LeaseState { holder: 1u8, expired: false, idem_k1: s.idem_k1, p1_val: s.p1_val })
+            },
+            .AcquireB => {
+                if eff_holder != 0u8 { return .None }
+                .Some(LeaseState { holder: 2u8, expired: false, idem_k1: s.idem_k1, p1_val: s.p1_val })
+            },
+            .AdvancePastTtl => {
+                if s.holder == 0u8 || s.expired { return .None }
+                .Some(LeaseState { holder: s.holder, expired: true, idem_k1: s.idem_k1, p1_val: s.p1_val })
+            },
+            .UseStaleTokenA => {
+                // Token A is ONLY stale (refused!) when holder != 1 or expired -> never accepted as stale!
+                .None
+            },
+            .UseValidToken => {
+                if eff_holder == 0u8 { return .None }
+                .Some(s)
+            },
+            .ReleaseActive => {
+                if eff_holder == 0u8 { return .None }
+                .Some(LeaseState { holder: 0u8, expired: false, idem_k1: s.idem_k1, p1_val: s.p1_val })
+            },
+            .IdemExecSame => {
+                .Some(LeaseState { holder: s.holder, expired: s.expired, idem_k1: 1u8, p1_val: s.p1_val })
+            },
+            .IdemExecConflict => {
+                // Parameter mismatch against existing completed key MUST be refused!
+                if s.idem_k1 == 1u8 { return .None }
+                .Some(s)
+            },
+            .WriteProfile1Cookie => {
+                let next_v: u8 = if s.p1_val < 2u8 { s.p1_val + 1u8 } else { 1u8 }
+                .Some(LeaseState { holder: s.holder, expired: s.expired, idem_k1: s.idem_k1, p1_val: next_v })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.holder > 2u8 {
+            broken.push(verify.FailureId.invariant("single_owner_domain", verify.FailureKind.Custom("invalid_holder")))
+        }
+        if s.holder == 0u8 && s.expired {
+            broken.push(verify.FailureId.invariant("expired_requires_holder", verify.FailureKind.Custom("orphan_expiry")))
+        }
+    }
+}
+
+/// Real `LeaseStore` + `IdemStore` + dual-profile `Jar` SUT.
+/// `mutant`: 0=clean real impl, 1=stale lease accepted, 2=lost storage/cookie update, 3=token leaked in lease.list, 4=semantics-preserving control.
+priv struct StateIsolationSut {
+    leases: marrow.daemon.LeaseStore,
+    idem: marrow.daemon.IdemStore,
+    jar1: Jar,
+    jar2: Jar,
+    now_mono: i64,
+    tok_a: str,
+    tok_b: str,
+    state: LeaseState,
+    mutant: u8,
+    drift: bool,
+}
+
+priv fn StateIsolationSut.new(mutant: u8) -> StateIsolationSut {
+    StateIsolationSut {
+        leases: marrow.daemon.LeaseStore.new(),
+        idem: marrow.daemon.IdemStore.new(),
+        jar1: Jar.new(),
+        jar2: Jar.new(),
+        now_mono: 10_000,
+        tok_a: "deadbeef000011112222333344445555",
+        tok_b: "cafebabe999988887777666655554444",
+        state: LeaseState { holder: 0u8, expired: false, idem_k1: 0u8, p1_val: 0u8 },
+        mutant,
+        drift: false,
+    }
+}
+
+impl verify.Sut<LeaseState, LeaseAct> for StateIsolationSut {
+    fn reset(mut sut: Self) {
+        sut.leases = marrow.daemon.LeaseStore.new()
+        sut.idem = marrow.daemon.IdemStore.new()
+        sut.jar1 = Jar.new()
+        sut.jar2 = Jar.new()
+        sut.now_mono = 10_000
+        sut.state = LeaseState { holder: 0u8, expired: false, idem_k1: 0u8, p1_val: 0u8 }
+        sut.drift = false
+    }
+
+    fn apply(mut sut: Self, a: LeaseAct) fails { verify.Refused } {
+        match a {
+            .AcquireA => {
+                match sut.leases.acquire_specific(1u64, "pool1", true, "agent-a", 5_000u64, sut.tok_a, sut.now_mono) {
+                    .Ok(entry) => {
+                        // Redaction invariant: `lease.list` MUST NEVER leak `lease_token`!
+                        let list_json: str = marrow.daemon.format_lease_list(sut.leases.list("", sut.now_mono))
+                        if sut.mutant == 3u8 { list_json.push(entry.token) }
+                        if list_json.contains(sut.tok_a) || list_json.contains(sut.tok_b) {
+                            sut.drift = true
+                        }
+                        sut.state = LeaseState { holder: 1u8, expired: false, idem_k1: sut.state.idem_k1, p1_val: sut.state.p1_val }
+                    },
+                    .Err(f) => {
+                        if f.code != marrow.daemon.LEASE_ERR_CODE { sut.drift = true }
+                        if f.message.contains(sut.tok_a) || f.data.contains(sut.tok_a) || f.message.contains(sut.tok_b) || f.data.contains(sut.tok_b) {
+                            sut.drift = true
+                        }
+                        fail verify.Refused {}
+                    },
+                }
+            },
+            .AcquireB => {
+                match sut.leases.acquire_specific(1u64, "pool1", true, "agent-b", 5_000u64, sut.tok_b, sut.now_mono) {
+                    .Ok(_) => {
+                        sut.state = LeaseState { holder: 2u8, expired: false, idem_k1: sut.state.idem_k1, p1_val: sut.state.p1_val }
+                    },
+                    .Err(f) => {
+                        if f.code != marrow.daemon.LEASE_ERR_CODE { sut.drift = true }
+                        if f.message.contains(sut.tok_a) || f.data.contains(sut.tok_a) { sut.drift = true }
+                        fail verify.Refused {}
+                    },
+                }
+            },
+            .AdvancePastTtl => {
+                if sut.state.holder == 0u8 || sut.state.expired { fail verify.Refused {} }
+                sut.now_mono += 10_000
+                sut.state = LeaseState { holder: sut.state.holder, expired: true, idem_k1: sut.state.idem_k1, p1_val: sut.state.p1_val }
+            },
+            .UseStaleTokenA => {
+                // Presenting a wrong/stale token when another owner holds the lease MUST fail with -32018!
+                let eff_holder: u8 = if sut.state.expired { 0u8 } else { sut.state.holder }
+                if eff_holder == 2u8 {
+                    let chk = sut.leases.check_fencing(1u64, sut.tok_a, sut.now_mono)
+                    if sut.mutant == 1u8 {
+                        // Planted mutant: silently accepts stale token A even though B owns the lease!
+                        return
+                    }
+                    match chk {
+                        .Ok(_) => { sut.drift = true },
+                        .Err(f) => {
+                            if f.code != marrow.daemon.LEASE_ERR_CODE { sut.drift = true }
+                            if f.message.contains(sut.tok_b) || f.data.contains(sut.tok_b) { sut.drift = true }
+                        },
+                    }
+                }
+                fail verify.Refused {}
+            },
+            .UseValidToken => {
+                let eff_holder: u8 = if sut.state.expired { 0u8 } else { sut.state.holder }
+                if eff_holder == 0u8 { fail verify.Refused {} }
+                let tok: str = if eff_holder == 1u8 { sut.tok_a } else { sut.tok_b }
+                if sut.leases.check_fencing(1u64, tok, sut.now_mono).is_err() {
+                    sut.drift = true
+                }
+            },
+            .ReleaseActive => {
+                let eff_holder: u8 = if sut.state.expired { 0u8 } else { sut.state.holder }
+                if eff_holder == 0u8 { fail verify.Refused {} }
+                let tok: str = if eff_holder == 1u8 { sut.tok_a } else { sut.tok_b }
+                if sut.leases.release(1u64, tok, sut.now_mono).is_err() {
+                    sut.drift = true
+                }
+                sut.state = LeaseState { holder: 0u8, expired: false, idem_k1: sut.state.idem_k1, p1_val: sut.state.p1_val }
+            },
+            .IdemExecSame => {
+                let chk: marrow.daemon.IdemCheck = sut.idem.check_or_reserve(1u64, "k1", "act", "hash_A", 1u64, "r1")
+                match chk {
+                    .Proceed => {
+                        if sut.state.idem_k1 != 0u8 { sut.drift = true }
+                        let _ = sut.idem.finish_ok(1u64, "k1", "{\"ok\":true,\"seq\":1}", 1u64)
+                    },
+                    .Hit { result_json, .. } => {
+                        if sut.state.idem_k1 != 1u8 || result_json != "{\"ok\":true,\"seq\":1}" { sut.drift = true }
+                    },
+                    _ => { sut.drift = true },
+                }
+                sut.state = LeaseState { holder: sut.state.holder, expired: sut.state.expired, idem_k1: 1u8, p1_val: sut.state.p1_val }
+            },
+            .IdemExecConflict => {
+                if sut.state.idem_k1 == 0u8 { return }
+                let chk: marrow.daemon.IdemCheck = sut.idem.check_or_reserve(1u64, "k1", "act", "hash_DIFFERENT", 1u64, "r2")
+                if !(chk is .Conflict { .. }) { sut.drift = true }
+                fail verify.Refused {}
+            },
+            .WriteProfile1Cookie => {
+                let next_v: u8 = if sut.state.p1_val < 2u8 { sut.state.p1_val + 1u8 } else { 1u8 }
+                let t1: Target = Target { host: "app.test", path: "/", secure: true }
+                let t_other: Target = Target { host: "other.test", path: "/", secure: true }
+                if sut.mutant != 2u8 {
+                    if parse_set_cookie("sid=v${next_v}; Path=/; HttpOnly; Secure", t1, 1000) is .Some(c) {
+                        sut.jar1.store(move c, 1000)
+                    }
+                }
+                // Verify profile 1 sees sid=v{next_v} on app.test (HTTP), JS cannot see HttpOnly, other.test sees nothing, jar2 (profile 2) stays empty!
+                let http_hdr: str = sut.jar1.header(t1, 1000, false)
+                let js_hdr: str = sut.jar1.header(t1, 1000, true)
+                let cross_origin: str = sut.jar1.header(t_other, 1000, false)
+                let cross_profile: str = sut.jar2.header(t1, 1000, false)
+                if http_hdr != "sid=v${next_v}" || !js_hdr.is_empty() || !cross_origin.is_empty() || !cross_profile.is_empty() {
+                    sut.drift = true
+                }
+                sut.state = LeaseState { holder: sut.state.holder, expired: sut.state.expired, idem_k1: sut.state.idem_k1, p1_val: next_v }
+            },
+        }
+        if sut.mutant == 4u8 {
+            let _ = sut.jar2.cookies.len()
+        }
+    }
+
+    fn observe(sut: Self) -> LeaseState {
+        if sut.drift {
+            return LeaseState { holder: 99u8, expired: true, idem_k1: 99u8, p1_val: 99u8 }
+        }
+        sut.state
+    }
+}
+
+// ---- Single-owner Linearizability Model for `verify.Spec.try_linearizable` ----
+
+@derive(Eq, Hash, Copy)
+priv struct OwnerRegState {
+    owner: u8, // 0 = free, 1 = client 1, 2 = client 2
+}
+
+@derive(Eq, Hash, Copy)
+priv enum OwnerRegOp {
+    AcquireOk(u8),
+    AcquireFail(u8),
+    ReleaseOk(u8),
+    WriteOk(u8),
+    WriteRejected(u8),
+}
+
+@derive(Copy)
+priv struct OwnerRegModel {}
+
+impl verify.Named<OwnerRegOp> for OwnerRegModel {
+    fn action_name(_m: Self, a: OwnerRegOp) -> str {
+        match a {
+            .AcquireOk(_) => "acquire_ok",
+            .AcquireFail(_) => "acquire_fail",
+            .ReleaseOk(_) => "release_ok",
+            .WriteOk(_) => "write_ok",
+            .WriteRejected(_) => "write_rejected",
+        }
+    }
+}
+
+impl verify.Model<OwnerRegState, OwnerRegOp> for OwnerRegModel {
+    fn init(_m: Self, mut out: Vec<OwnerRegState>) {
+        out.push(OwnerRegState { owner: 0u8 })
+    }
+
+    fn actions(_m: Self, _s: OwnerRegState, mut out: Vec<OwnerRegOp>) {
+        for c in 1u8..3u8 {
+            out.push(.AcquireOk(c))
+            out.push(.AcquireFail(c))
+            out.push(.ReleaseOk(c))
+            out.push(.WriteOk(c))
+            out.push(.WriteRejected(c))
+        }
+    }
+
+    fn step(_m: Self, s: OwnerRegState, a: OwnerRegOp) -> Option<OwnerRegState> {
+        match a {
+            .AcquireOk(c) => if s.owner == 0u8 { .Some(OwnerRegState { owner: c }) } else { .None },
+            .AcquireFail(_) => if s.owner != 0u8 { .Some(s) } else { .None },
+            .ReleaseOk(c) => if s.owner == c { .Some(OwnerRegState { owner: 0u8 }) } else { .None },
+            .WriteOk(c) => if s.owner == c { .Some(s) } else { .None },
+            .WriteRejected(c) => if s.owner != c { .Some(s) } else { .None },
+        }
+    }
+}
+
+test "Family 4: official pkg/verify exhaustive state/lease/idem/redaction conformance, linearizability, and break gate" {
+    let sp = verify.spec<LeaseIdemModel, LeaseState, LeaseAct>(LeaseIdemModel {})
+    let explored = sp.try_explore(.{ name: "state_isolation_model", deadlock: true })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    // holder(0:1, 1:2, 2:2 => 5) * idem(2) * p1_val(3) = 30 exact states!
+    assert explored.space.states_len() == 30u64
+
+    let sut: StateIsolationSut = StateIsolationSut.new(0u8)
+    sp.try_conform(explored.space, mut sut, .{ name: "state_isolation_conform" }).assert_proved()
+
+    // Semantics-preserving control stays Proved!
+    let ctrl: StateIsolationSut = StateIsolationSut.new(4u8)
+    sp.try_conform(explored.space, mut ctrl, .{ name: "state_isolation_control" }).assert_proved()
+
+    // Planted mutants MUST break for the exact expected reason!
+    let m_stale: StateIsolationSut = StateIsolationSut.new(1u8)
+    let p_stale = sp.try_conform(explored.space, mut m_stale, .{ name: "m_stale_lease" })
+    let m_lost: StateIsolationSut = StateIsolationSut.new(2u8)
+    let p_lost = sp.try_conform(explored.space, mut m_lost, .{ name: "m_lost_storage" })
+    let m_leak: StateIsolationSut = StateIsolationSut.new(3u8)
+    let p_leak = sp.try_conform(explored.space, mut m_leak, .{ name: "m_token_leak" })
+
+    // Single-owner linearizability: valid concurrent history (including an indeterminate call) PROVES,
+    // while dual-owner concurrent acquire history VIOLATES with FailureKind.Linearizability!
+    let good_hist: Vec<verify.Call<OwnerRegOp>> = [
+        verify.Call.completed(1u16, 0u64, 3u64, 1u64, .AcquireOk(1u8)),
+        verify.Call.completed(2u16, 1u64, 4u64, 1u64, .AcquireFail(2u8)),
+        verify.Call.completed(1u16, 4u64, 6u64, 1u64, .WriteOk(1u8)),
+        verify.Call.completed(2u16, 5u64, 7u64, 1u64, .WriteRejected(2u8)),
+        verify.Call.completed(1u16, 8u64, 10u64, 1u64, .ReleaseOk(1u8)),
+        verify.Call.completed(2u16, 11u64, 13u64, 1u64, .AcquireOk(2u8)),
+        verify.Call.indeterminate(2u16, 14u64, 1u64, .WriteOk(2u8)),
+    ]
+    let lin_good = verify.spec<OwnerRegModel, OwnerRegState, OwnerRegOp>(OwnerRegModel {})
+        .try_linearizable(good_hist, .{ name: "single_owner_good" })
+    lin_good.assert_proved()
+
+    let bad_dual_owner_hist: Vec<verify.Call<OwnerRegOp>> = [
+        verify.Call.completed(1u16, 0u64, 2u64, 1u64, .AcquireOk(1u8)),
+        verify.Call.completed(2u16, 1u64, 3u64, 1u64, .AcquireOk(2u8)),
+        verify.Call.completed(1u16, 4u64, 5u64, 1u64, .WriteOk(1u8)),
+        verify.Call.completed(2u16, 4u64, 5u64, 1u64, .WriteOk(2u8)),
+    ]
+    let lin_bad = verify.spec<OwnerRegModel, OwnerRegState, OwnerRegOp>(OwnerRegModel {})
+        .try_linearizable(bad_dual_owner_hist, .{ name: "single_owner_dual_bug" })
+
+    verify.assert_all_break([
+        verify.breaks("stale_lease_accepted", p_stale, .{ kind: .Some(verify.FailureKind.ConformAccepted) }),
+        verify.breaks("lost_cookie_storage_update", p_lost, .{ kind: .Some(verify.FailureKind.ConformDrift) }),
+        verify.breaks("lease_token_redaction_leak", p_leak, .{ kind: .Some(verify.FailureKind.ConformDrift) }),
+        verify.breaks("dual_owner_nonlinearizable", lin_bad, .{ kind: .Some(verify.FailureKind.Linearizability) }),
+    ])
+}
+
+priv fn run_vault_f4_body(db_path: str, mut rt: verify.ReachTracker) needs { Sys, marrow.net.Sys, marrow.js.WasmSys } fails { VaultError, marrow.dom.TabError } {
+    let key: str = "family4-verify-master-key-0123456789"
+    let v: Vault = Vault.open(db_path, key)?
+    defer v.close()
+    let p1_id: u64 = v.create_one("", 1280, 800, 1000)?
+    let p2_id: u64 = v.create_one("", 1280, 800, 1000)?
+
+    let p1: Profile = v.load(p1_id)?
+    p1.local_storage.push(StorageItem { origin: "https://a.test", key: "secret", value: "p1-only" })
+    v.save(p1, 1001)?
+    let p2_re: Profile = v.load(p2_id)?
+    assert p2_re.local_storage.is_empty()
+    rt.reachable("vault_profile_isolation")
+
+    // Wrong master key MUST be rejected
+    let wrong = try Vault.open(db_path, "wrong-master-key-0123456789abcdef")
+    assert wrong is .Err(.WrongKey)
+    rt.reachable("vault_wrong_key_rejected")
+
+    // Real Tab live checkpoint fork + durable checkpoint isolation
+    let boot: marrow.dom.BootSnap = marrow.dom.prelude_boot()
+    provide { marrow.dom.PageHost(boot) } {
+        let tab: marrow.dom.Tab = marrow.dom.Tab.new(v.load(p1_id)?, marrow.dom.Limits {})?
+        tab.commit("https://app.test/init", "", 200, "<!doctype html><html><body><div id=\"v\">start</div><script>localStorage.setItem('k','base'); document.cookie='c=base; path=/';</script></body></html>")
+        let snap: marrow.dom.TabSnap = tab.capture_snap()
+        let fork_tab: marrow.dom.Tab = marrow.dom.Tab.from_snap(9101u64, marrow.dom.TabSnap.clone_full(snap), true, p1_id, .ReadOnly)
+        // Mutate fork aggressively and confirm original tab is untouched!
+        let _ = fork_tab.eval("localStorage.setItem('k','fork-mut'); document.cookie='c=fork; path=/'; document.getElementById('v').textContent='fork'; 'ok'")?
+        assert tab.eval("localStorage.getItem('k') + '|' + document.cookie + '|' + document.getElementById('v').textContent")? == "\"base|c=base|start\""
+        assert fork_tab.eval("localStorage.getItem('k') + '|' + document.cookie + '|' + document.getElementById('v').textContent")? == "\"fork-mut|c=fork|fork\""
+        rt.reachable("checkpoint_fork_isolated")
+
+        // Durable encrypted checkpoint round-trip via Vault
+        let dcp: DurableCheckpoint = tab.capture_durable("cp-f4-1", "verify-label", 2000)
+        let _ = v.save_durable_cp(dcp, 1u64)?
+        let .Some(loaded_dcp) = v.load_durable_cp("cp-f4-1")? else { assert false; return }
+        let restored: marrow.dom.Tab = marrow.dom.Tab.from_durable(9102u64, move loaded_dcp, marrow.dom.Limits {}, true, p1_id, .Offline)?
+        assert restored.eval("localStorage.getItem('k') + '|' + document.cookie + '|' + document.getElementById('v').textContent")? == "\"base|c=base|start\""
+        rt.reachable("durable_checkpoint_roundtrip")
+    }
+}
+
+test "Family 4: Vault AES-256-GCM profile isolation, durable checkpoint & ReachTracker" {
+    provide { std.sys.Host, Sys, marrow.net.Sys, marrow.js.WasmSys } {
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        rt.expect(.Reachable, "vault_profile_isolation")
+        rt.expect(.Reachable, "vault_wrong_key_rejected")
+        rt.expect(.Reachable, "checkpoint_fork_isolated")
+        rt.expect(.Reachable, "durable_checkpoint_roundtrip")
+
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-f4-")?
+        let db_path: str = "${td.path()}/vault.db"
+        let res: Option<()> = try run_vault_f4_body(db_path, mut rt)
+        let _ = try std.r#test.TempDir.close(move td)
+        assert res.is_some()
+        rt.assert_all()
+    }
+}

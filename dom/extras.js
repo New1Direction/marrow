@@ -693,7 +693,8 @@ const fireShadow = (t, ev) => {
     if (!ev._stop) {
       ev.target = t; if (hasRel) ev.relatedTarget = origRel ? retarget(origRel, t) : ev.relatedTarget;
       ev.eventPhase = 2;
-      invoke(t, ev, 2);
+      invoke(t, ev, 1);
+      if (!ev._stop) invoke(t, ev, 3);
     }
     for (let i = 1; i < path.length && !ev._stop; i++) {
       const cur = path[i], rt = retarget(t, cur);
