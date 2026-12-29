@@ -462,6 +462,17 @@ priv fn act_failure(t: marrow.dom.Tab, action: str, target: str, e: marrow.dom.T
     }
 }
 
+/// Attaches compact, secret-redacted recovery diagnostics onto actionability `Failure.data`.
+@inline(never)
+priv fn attach_error_diagnostics(mut t: marrow.dom.Tab, f: Failure, before_dialog_seq: u64) -> Failure {
+    if (f.code != -32011 && f.code != -32012) || f.data.is_empty() || !f.data.ends_with("}") {
+        return Failure { code: f.code, message: f.message.clone(), data: f.data.clone() }
+    }
+    let diag: marrow.dom.ActDiagnostics = t.build_error_diagnostics(marrow.dom.NIL, before_dialog_seq)
+    let data2: str = marrow.dom.inject_json_field(f.data, "diagnostics", diag.to_json())
+    Failure { code: f.code, message: f.message.clone(), data: data2 }
+}
+
 priv fn reloaded_ref_failure(url: str, target: str) -> Failure {
     let data: str = "{\"reason\":\"stale_ref\",\"stale_ref\":true,\"reloaded\":true,\"ref\":"
     marrow.dom.json_str(mut data, target)
@@ -825,6 +836,18 @@ priv struct ActiveJob {
     pre_flushed_dirty: bool = false
     pre_suggest_reason: str = ""
     open_url: str = ""
+    before_dialog_seq: u64 = 0
+    before_download_seq: u64 = 0
+    before_val_seq: u64 = 0
+}
+
+priv const MAX_PROFILE_TABS: u64 = 16
+
+/// One tracked background tab belonging to a profile (`<a target="_blank">` / `window.open`).
+priv struct BgTab {
+    id: u64
+    opener_id: u64
+    tab: marrow.dom.Tab
 }
 
 /// Thread-local state for one mounted profile inside its owning lane.
@@ -840,6 +863,299 @@ priv struct LaneSlot {
     last_page_gen: u64 = 0
     last_cdp_url: str = ""
     last_cdp_title: str = ""
+    /// Active tab id on this profile (`t1` initially); `bg_tabs` stays 0-len (0 heap) when unused.
+    active_tab_id: u64 = 1
+    next_tab_id: u64 = 2
+    bg_tabs: Vec<BgTab> = []
+    /// Profile-level native JS dialog policy inherited by new tabs (`0 = accept`, `1 = dismiss`).
+    dialog_policy: u8 = marrow.dom.DIALOG_POLICY_ACCEPT
+    dialog_prompt_text: str = ""
+}
+
+priv fn LaneSlot.close_all_tabs(mut s: LaneSlot) needs { marrow.js.Host, marrow.net.Sys } {
+    s.tab.close()
+    let bts: Vec<BgTab> = std.mem.take(mut s.bg_tabs)
+    for bt in mut bts {
+        bt.tab.close()
+    }
+}
+
+priv fn parse_tab_id_param(raw: str) -> Option<u64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let num_s: str = if s.starts_with("t") || s.starts_with("T") { s[1..].clone() } else { s }
+    let n: u64 = (try std.num.parse_u64(num_s)).ok() ?? { return .None }
+    if n == 0 { return .None }
+    .Some(n)
+}
+
+/// Processes any queued `<a target="_blank">` / `window.open()` popup requests on `s.tab`,
+/// enforcing `CapabilityPolicy` egress firewall + SSRF checks on the `"popup"` channel (0 bytes on block).
+@inline(never)
+priv fn Lane.process_tab_popups(
+    mut lane: Lane, pid: u64, mut s: LaneSlot, job_params: std.json.Value, hub: Hub,
+) -> Result<Option<marrow.dom.PopupOpened>, Failure> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+    if s.tab.vm.page.popup_reqs.is_empty() { return .Ok(.None) }
+    let reqs: Vec<marrow.dom.PopupRequest> = std.mem.take(mut s.tab.vm.page.popup_reqs)
+    let opened: Option<marrow.dom.PopupOpened> = .None
+    for preq in reqs {
+        if 1 + s.bg_tabs.len() >= MAX_PROFILE_TABS { break }
+        let prof: marrow.vault.Profile = s.tab.to_profile()
+        let child_res: Result<marrow.dom.Tab, marrow.dom.TabError> = try marrow.dom.Tab.new(prof, s.tab.limits)
+        let child_tab: marrow.dom.Tab = match child_res {
+            .Ok(ct) => ct,
+            .Err(e) => return .Err(tab_failure(e)),
+        }
+        child_tab.net_policy = s.tab.net_policy
+        child_tab.speculative = s.tab.speculative
+        child_tab.parent_profile = s.tab.parent_profile
+        child_tab.cow_origin_scope = s.tab.cow_origin_scope.clone()
+        child_tab.download_dir = s.tab.download_dir.clone()
+        child_tab.set_dialog_policy(s.dialog_policy, s.dialog_prompt_text.clone())
+        arm_tab_policy(hub, pid, mut child_tab, job_params, false)
+        let open_res: Result<(), marrow.dom.TabError> = try child_tab.open_popup(preq.url, preq.referrer)
+        flush_tab_firewall_blocks(hub, pid, mut child_tab)
+        if open_res is .Err(e) {
+            child_tab.close()
+            return .Err(policy_or_tab_failure(hub, pid, e))
+        }
+        if !child_tab.downloads.is_empty() && child_tab.vm.page.url == "about:blank" {
+            for dl in child_tab.downloads {
+                s.tab.download_seq += 1
+                s.tab.downloads.push(marrow.dom.DownloadRecord {
+                    seq: s.tab.download_seq,
+                    filename: dl.filename.clone(),
+                    mime: dl.mime.clone(),
+                    bytes: dl.bytes,
+                    sha256: dl.sha256.clone(),
+                    url: dl.url.clone(),
+                    saved_path: dl.saved_path.clone(),
+                    truncated: dl.truncated,
+                })
+                while s.tab.downloads.len() > marrow.dom.MAX_DOWNLOAD_RECORDS {
+                    let _ = try s.tab.downloads.remove(0)
+                }
+            }
+            child_tab.close()
+            continue
+        }
+        s.tab.vm.page.jar = child_tab.vm.page.jar.clone()
+        s.tab.vm.page.local = child_tab.vm.page.local.clone()
+        if child_tab.vm.page.dirty { s.tab.vm.page.dirty = true }
+        let tid: u64 = s.next_tab_id
+        s.next_tab_id += 1
+        let pop_url: str = child_tab.vm.page.url.clone()
+        s.bg_tabs.push(BgTab { id: tid, opener_id: s.active_tab_id, tab: child_tab })
+        opened = .Some(marrow.dom.PopupOpened { tab_id: "t$tid", url: pop_url })
+    }
+    .Ok(opened)
+}
+
+/// Handles `dialog.policy` RPC on a mounted profile slot.
+@inline(never)
+priv fn handle_dialog_policy_rpc(mut s: LaneSlot, p: view std.json.Value) -> Result<str, Failure> {
+    let raw_pol: str = text_param(p, "policy")
+    let .Some(pol) = marrow.dom.parse_dialog_policy(raw_pol) else {
+        return .Err(Failure { code: -32602, message: "policy must be accept or dismiss" })
+    }
+    let prompt_txt: str = text_param(p, "prompt_text")
+    if prompt_txt.is_empty() { prompt_txt = text_param(p, "default_prompt") }
+    if prompt_txt.is_empty() { prompt_txt = text_param(p, "prompt") }
+    s.dialog_policy = pol
+    s.dialog_prompt_text = prompt_txt.clone()
+    s.tab.set_dialog_policy(pol, prompt_txt.clone())
+    for i in 0..s.bg_tabs.len() {
+        s.bg_tabs[i].tab.set_dialog_policy(pol, prompt_txt.clone())
+    }
+    let (safe_prompt, _) = marrow.dom.redact_sensitive_text(prompt_txt)
+    .Ok("{\"ok\":true,\"policy\":${quoted(marrow.dom.dialog_policy_name(pol))},\"prompt_text\":${quoted(safe_prompt)}}")
+}
+
+/// Handles `tab.list` RPC on a mounted profile slot.
+@inline(never)
+priv fn handle_tab_list_rpc(s: LaneSlot) -> str {
+    let entries: Vec<(u64, bool, u64, str, str)> = []
+    let (act_u0, _) = marrow.dom.sanitize_api_url(s.tab.vm.page.url)
+    let (act_u, _) = marrow.dom.redact_sensitive_text(act_u0)
+    let (act_t, _) = marrow.dom.redact_sensitive_text(s.tab.page_title())
+    entries.push((s.active_tab_id, true, 0u64, act_u, act_t))
+    for bt in s.bg_tabs {
+        let (bu0, _) = marrow.dom.sanitize_api_url(bt.tab.vm.page.url)
+        let (bu, _) = marrow.dom.redact_sensitive_text(bu0)
+        let (bti, _) = marrow.dom.redact_sensitive_text(bt.tab.page_title())
+        entries.push((bt.id, false, bt.opener_id, bu, bti))
+    }
+    for i in 1..entries.len() {
+        let j: u64 = i
+        while j > 0 && entries[j].0 < entries[j - 1].0 {
+            let a: (u64, bool, u64, str, str) = std.mem.replace(mut entries[j - 1], (0u64, false, 0u64, "", ""))
+            let b: (u64, bool, u64, str, str) = std.mem.replace(mut entries[j], (0u64, false, 0u64, "", ""))
+            entries[j - 1] = b
+            entries[j] = a
+            j -= 1
+        }
+    }
+    let out: str = "{\"ok\":true,\"active_tab\":\"t${s.active_tab_id}\",\"tabs\":["
+    for i in 0..entries.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"tab_id\":\"t${entries[i].0}\",\"active\":${if entries[i].1 { "true" } else { "false" }},\"url\":${quoted(entries[i].3)},\"title\":${quoted(entries[i].4)}")
+        if entries[i].2 > 0 { out.push(",\"opener\":\"t${entries[i].2}\"") }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Handles `tab.switch` RPC on a mounted profile slot.
+@inline(never)
+priv fn handle_tab_switch_rpc(mut s: LaneSlot, p: view std.json.Value) -> Result<str, Failure> {
+    let .Some(want_tid) = parse_tab_id_param(text_param(p, "tab_id")) else {
+        return .Err(Failure { code: -32602, message: "tab_id is required (e.g. t1, t2)" })
+    }
+    if want_tid != s.active_tab_id {
+        let idx_opt: Option<u64> = s.bg_tabs.find_index({ bt => bt.id == want_tid })
+        let .Some(idx) = idx_opt else {
+            return .Err(Failure { code: -32011, message: "no such tab: t$want_tid" })
+        }
+        let chosen: BgTab = s.bg_tabs.remove(idx) catch { _ => return .Err(Failure { code: -32011, message: "no such tab: t$want_tid" }) }
+        let prev_id: u64 = s.active_tab_id
+        let shared_jar: marrow.vault.Jar = s.tab.vm.page.jar.clone()
+        let shared_local: Vec<marrow.vault.StorageItem> = s.tab.vm.page.local.clone()
+        let prev_tab: marrow.dom.Tab = std.mem.replace(mut s.tab, move chosen.tab)
+        s.tab.vm.page.jar = shared_jar
+        s.tab.vm.page.local = shared_local
+        s.tab.set_dialog_policy(s.dialog_policy, s.dialog_prompt_text.clone())
+        s.bg_tabs.push(BgTab { id: prev_id, opener_id: 0, tab: prev_tab })
+        s.active_tab_id = chosen.id
+    }
+    let (u0, _) = marrow.dom.sanitize_api_url(s.tab.vm.page.url)
+    let (su, _) = marrow.dom.redact_sensitive_text(u0)
+    let (st, _) = marrow.dom.redact_sensitive_text(s.tab.page_title())
+    .Ok("{\"ok\":true,\"active_tab\":\"t${s.active_tab_id}\",\"tab_id\":\"t${s.active_tab_id}\",\"url\":${quoted(su)},\"title\":${quoted(st)}}")
+}
+
+/// Handles `tab.close` RPC on a mounted profile slot.
+@inline(never)
+priv fn handle_tab_close_rpc(mut s: LaneSlot, p: view std.json.Value) -> Result<str, Failure> needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(want_tid) = parse_tab_id_param(text_param(p, "tab_id")) else {
+        return .Err(Failure { code: -32602, message: "tab_id is required (e.g. t2)" })
+    }
+    if want_tid == s.active_tab_id {
+        if s.bg_tabs.is_empty() {
+            return .Err(Failure { code: -32602, message: "cannot close the last remaining tab on a profile" })
+        }
+        let next_bg: BgTab = s.bg_tabs.pop() ?? {
+            return .Err(Failure { code: -32602, message: "cannot close the last remaining tab on a profile" })
+        }
+        let shared_jar: marrow.vault.Jar = s.tab.vm.page.jar.clone()
+        let shared_local: Vec<marrow.vault.StorageItem> = s.tab.vm.page.local.clone()
+        let closed_tab: marrow.dom.Tab = std.mem.replace(mut s.tab, move next_bg.tab)
+        closed_tab.close()
+        s.tab.vm.page.jar = shared_jar
+        s.tab.vm.page.local = shared_local
+        s.active_tab_id = next_bg.id
+    } else {
+        let idx_opt: Option<u64> = s.bg_tabs.find_index({ bt => bt.id == want_tid })
+        let .Some(idx) = idx_opt else {
+            return .Err(Failure { code: -32011, message: "no such tab: t$want_tid" })
+        }
+        let closed_bg: BgTab = s.bg_tabs.remove(idx) catch { _ => return .Err(Failure { code: -32011, message: "no such tab: t$want_tid" }) }
+        closed_bg.tab.close()
+    }
+    .Ok("{\"ok\":true,\"closed\":\"t$want_tid\",\"active_tab\":\"t${s.active_tab_id}\",\"remaining_tabs\":${1 + s.bg_tabs.len()}}")
+}
+
+/// Attaches optional `popup_opened`, `dialogs`, `downloads`, and `diagnostics` fields onto an `open`/`act` JSON reply.
+@inline(never)
+priv fn decorate_open_act_json(
+    base_json: str,
+    popup_opened: Option<marrow.dom.PopupOpened>,
+    dialogs: Vec<marrow.dom.DialogRecord>,
+    downloads: Vec<marrow.dom.DownloadRecord>,
+    diagnostics: Option<marrow.dom.ActDiagnostics>,
+) -> str {
+    let out: str = base_json.clone()
+    if popup_opened is .Some(pop) {
+        out = marrow.dom.inject_json_field(out, "popup_opened", pop.to_json())
+    }
+    if !dialogs.is_empty() {
+        out = marrow.dom.inject_json_field(out, "dialogs", marrow.dom.format_dialogs_json(dialogs))
+    }
+    if !downloads.is_empty() {
+        out = marrow.dom.inject_json_field(out, "downloads", marrow.dom.format_downloads_json(downloads))
+    }
+    if diagnostics is .Some(diag) {
+        out = marrow.dom.inject_json_field(out, "diagnostics", diag.to_json())
+    }
+    out
+}
+
+/// Runs pre-action occlusion detection (with auto-scroll) for `act`, returning `.Ok(.Some(blocked_json))`
+/// when refused, `.Ok(.None)` when clear, or `.Err(Failure)` on target resolution failure.
+@inline(never)
+priv fn check_act_occlusion_pre(
+    mut s: LaneSlot, action: str, on: str, p: view std.json.Value,
+    before_log: u64, before_dialog_seq: u64, before_val_seq: u64,
+) -> Result<Option<str>, Failure> {
+    let explicit_occ: bool = bool_param(p, "check_occlusion", false)
+    let force_act: bool = bool_param(p, "force", false)
+    let auto_occ: bool = action == "click" && !force_act && marrow.dom.may_scroll_or_occlude(s.tab.vm.page)
+    if action == "eval" || (!explicit_occ && !auto_occ) { return .Ok(.None) }
+    let occ_res: Result<Option<marrow.dom.OcclusionInfo>, marrow.dom.TabError> = try s.tab.check_target_occlusion(on)
+    match occ_res {
+        .Err(e) => {
+            s.tab.download_dir = ""
+            .Err(attach_error_diagnostics(mut s.tab, act_failure(s.tab, action, on, e, before_log), before_dialog_seq))
+        },
+        .Ok(.Some(occ)) => {
+            s.tab.download_dir = ""
+            let blocked_base: str = occ.blocked_json(on)
+            let diag: marrow.dom.ActDiagnostics = s.tab.build_act_diagnostics(on, marrow.dom.NIL, action, before_dialog_seq, before_val_seq, .Some(occ))
+            .Ok(.Some(marrow.dom.inject_json_field(blocked_base, "diagnostics", diag.to_json())))
+        },
+        .Ok(.None) => .Ok(.None),
+    }
+}
+
+/// Processes queued `<a download>` and popup requests after `open`/`act`/`eval` settles,
+/// strictly enforcing Swarm Firewall + SSRF (0 bytes on block).
+@inline(never)
+priv fn Lane.drain_post_popups_downloads(
+    mut lane: Lane, pid: u64, mut s: LaneSlot, params: std.json.Value, hub: Hub,
+) -> Result<Option<marrow.dom.PopupOpened>, Failure> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+    let dl_res: Result<Vec<marrow.dom.DownloadRecord>, marrow.dom.TabError> = try s.tab.process_download_reqs(s.tab.download_dir)
+    flush_tab_firewall_blocks(hub, pid, mut s.tab)
+    if dl_res is .Err(e) {
+        s.tab.download_dir = ""
+        return .Err(policy_or_tab_failure(hub, pid, e))
+    }
+    let pop_res: Result<Option<marrow.dom.PopupOpened>, Failure> = lane.process_tab_popups(pid, mut s, params, hub)
+    s.tab.download_dir = ""
+    pop_res
+}
+
+/// Attaches `popup_opened`, `dialogs`, `downloads`, and (for zero-effect / validation-blocked `act`)
+/// anti-stuck `diagnostics` onto an `open`/`act`/`eval` JSON response.
+@inline(never)
+priv fn finalize_open_act_reply(
+    mut s: LaneSlot, aj: ActiveJob, popup: Option<marrow.dom.PopupOpened>,
+    base_json: str, is_act: bool, navigated: bool,
+) -> str {
+    let dlgs: Vec<marrow.dom.DialogRecord> = s.tab.dialogs_since(aj.before_dialog_seq)
+    let dls: Vec<marrow.dom.DownloadRecord> = s.tab.downloads_since(aj.before_download_seq)
+    let diag_opt: Option<marrow.dom.ActDiagnostics> = .None
+    if is_act {
+        let dom_ch: bool = navigated || s.tab.page_gen != aj.before_gen || s.tab.total_dom_version() != aj.before_ver || s.tab.vm.page.url != aj.before_url
+        let val_fail: bool = s.tab.vm.page.validation_seq > aj.before_val_seq && !s.tab.vm.page.last_validation_errors.is_empty()
+        let act_ch: bool = dom_ch || popup.is_some() || !dls.is_empty()
+        if !act_ch || val_fail {
+            diag_opt = .Some(s.tab.build_act_diagnostics(
+                text_param(aj.job.params, "ref"), marrow.dom.NIL, text_param(aj.job.params, "action"),
+                aj.before_dialog_seq, aj.before_val_seq, .None,
+            ))
+        }
+    }
+    decorate_open_act_json(base_json, popup, dlgs, dls, diag_opt)
 }
 
 priv struct Lane {
@@ -958,7 +1274,7 @@ priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js
         if lane.slots.remove(k) is .Some(found) {
             let s: LaneSlot = found
             lane.close_heavy(k)
-            s.tab.close()
+            s.close_all_tabs()
         }
     }
     if !dropped.is_empty() {
@@ -1540,7 +1856,7 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
     let t0: u64 = std.perf.now_ns()
     let _ = lane.flush_if_dirty(id, mut s.tab, hub, cfg, 0, move "", s.last_wal_seq, false)
     lane.close_heavy(id)
-    s.tab.close()
+    s.close_all_tabs()
     unregister_spec(hub, id)
     let dt: u64 = std.perf.now_ns() - t0
     if !force {
@@ -2304,7 +2620,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                     return
                 }
                 lane.close_heavy(pid)
-                s.tab.close()
+                s.close_all_tabs()
                 let live_n: u64 = hub.meta.with_mutex { mut m => {
                     let _ = m.live.remove(pid)
                     m.live.len()
@@ -2404,7 +2720,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                 hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, s.last_wal_seq)
             }
         }
-        s.tab.close()
+        s.close_all_tabs()
         unregister_spec(hub, pid)
         let dt: u64 = std.perf.now_ns() - t0
         let live_n: u64 = hub.meta.with_mutex { mut m => {
@@ -2774,6 +3090,9 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         }
 
         arm_tab_policy(hub, pid, mut s.tab, job.params, false)
+        s.tab.download_dir = text_param(p, "download_dir")
+        let open_before_dlg: u64 = s.tab.vm.page.dialog_seq
+        let open_before_dl: u64 = s.tab.download_seq
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
         lane.slots.insert(pid, s)
         match start_res {
@@ -2787,6 +3106,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                     eff_base, want_effects: want_eff,
                     auto_escalate: auto_esc_on, demoted, pre_flushed_dirty: pre_flushed,
                     pre_suggest_reason, open_url: full_url,
+                    before_dialog_seq: open_before_dlg, before_download_seq: open_before_dl, before_val_seq: 0,
                 }
                 if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
             },
@@ -2801,7 +3121,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     }
 
     // Resume an evicted profile at its `last_url` before running the actual method.
-    let skip_resume: bool = job.method == "cdp_init_nav" || job.method == "api.subscribe" || job.method == "api.clear" || (job.method == "cdp" && cdp_skips_resume(text_param(p, "method")))
+    let skip_resume: bool = job.method == "cdp_init_nav" || job.method == "api.subscribe" || job.method == "api.clear" || job.method == "dialog.policy" || job.method == "tab.list" || job.method == "tab.switch" || job.method == "tab.close" || (job.method == "cdp" && cdp_skips_resume(text_param(p, "method")))
     if !skip_resume && s.tab.vm.page.url == "about:blank" && !last_url.is_empty() {
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(last_url)
         lane.slots.insert(pid, s)
@@ -3059,7 +3379,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     return
                 }
                 lane.close_heavy(pid)
-                s.tab.close()
+                s.close_all_tabs()
                 let live_n: u64 = hub.meta.with_mutex { mut m => {
                     let _ = m.live.remove(pid)
                     m.live.len()
@@ -3162,6 +3482,26 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         return lane.complete_job_ex(job, res, .Some(eff_base), want_eff, has_changed, false, hub, cfg)
     }
     match job.method {
+        "dialog.policy" => {
+            let res: Result<str, Failure> = handle_dialog_policy_rpc(mut s, p)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, res, hub, cfg)
+        },
+        "tab.list" => {
+            let out: str = handle_tab_list_rpc(s)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, .Ok(out), hub, cfg)
+        },
+        "tab.switch" => {
+            let res: Result<str, Failure> = handle_tab_switch_rpc(mut s, p)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, res, hub, cfg)
+        },
+        "tab.close" => {
+            let res: Result<str, Failure> = handle_tab_close_rpc(mut s, p)
+            lane.slots.insert(pid, s)
+            lane.complete_job(job, res, hub, cfg)
+        },
         "page.visual" | "visual" => {
             s.tab.drain_live_streams()
             let fmt_raw: str = text_param(p, "format")
@@ -3453,21 +3793,20 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 }
             }
             arm_tab_policy(hub, pid, mut s.tab, job.params, false)
-            if action != "eval" && bool_param(p, "check_occlusion", false) {
-                let occ_res: Result<Option<marrow.dom.OcclusionInfo>, marrow.dom.TabError> = try s.tab.check_target_occlusion(on)
-                match occ_res {
-                    .Err(e) => {
-                        let fail_err: Failure = act_failure(s.tab, action, on, e, before_log)
-                        lane.slots.insert(pid, s)
-                        return lane.complete_job(job, .Err(fail_err), hub, cfg)
-                    },
-                    .Ok(.Some(occ)) => {
-                        let blocked: str = occ.blocked_json(on)
-                        lane.slots.insert(pid, s)
-                        return lane.complete_job(job, .Ok(blocked), hub, cfg)
-                    },
-                    .Ok(.None) => {},
-                }
+            s.tab.download_dir = text_param(p, "download_dir")
+            let before_dialog_seq: u64 = s.tab.vm.page.dialog_seq
+            let before_download_seq: u64 = s.tab.download_seq
+            let before_val_seq: u64 = s.tab.vm.page.validation_seq
+            match check_act_occlusion_pre(mut s, action, on, p, before_log, before_dialog_seq, before_val_seq) {
+                .Err(fail_err) => {
+                    lane.slots.insert(pid, s)
+                    return lane.complete_job(job, .Err(fail_err), hub, cfg)
+                },
+                .Ok(.Some(blocked)) => {
+                    lane.slots.insert(pid, s)
+                    return lane.complete_job(job, .Ok(blocked), hub, cfg)
+                },
+                .Ok(.None) => {},
             }
             let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             let want_settled: bool = bool_param(p, "settled", false)
@@ -3490,7 +3829,8 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 if action != "eval" {
                     let chk_res: Result<(u32, u32), marrow.dom.TabError> = try s.tab.target_in(on)
                     if chk_res is .Err(e) {
-                        let fail_err: Failure = act_failure(s.tab, action, on, e, before_log)
+                        s.tab.download_dir = ""
+                        let fail_err: Failure = attach_error_diagnostics(mut s.tab, act_failure(s.tab, action, on, e, before_log), before_dialog_seq)
                         lane.slots.insert(pid, s)
                         return lane.complete_job(job, .Err(fail_err), hub, cfg)
                     }
@@ -3504,6 +3844,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
                     match start_res {
                         .Err(e) => {
+                            s.tab.download_dir = ""
                             let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, "eval", "", e, before_log) }
                             lane.slots.insert(pid, s)
                             lane.complete_job(job, .Err(fail_err), hub, cfg)
@@ -3519,6 +3860,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                                 eval_keep: triple.1, eval_val: triple.2, before_ver, before_gen, before_url, before_log,
                                 settled_before_snap: before_snap, settled_before_api_seq: before_api_seq, settled_is_eval: true,
                                 eff_base, want_effects: want_eff,
+                                before_dialog_seq, before_download_seq, before_val_seq,
                             }
                             if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                         },
@@ -3528,7 +3870,8 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
                 match start_res {
                     .Err(e) => {
-                        let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, action, on, e, before_log) }
+                        s.tab.download_dir = ""
+                        let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { attach_error_diagnostics(mut s.tab, act_failure(s.tab, action, on, e, before_log), before_dialog_seq) }
                         lane.slots.insert(pid, s)
                         lane.complete_job(job, .Err(fail_err), hub, cfg)
                     },
@@ -3543,6 +3886,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                             eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
                             settled_before_snap: before_snap, settled_before_api_seq: before_api_seq, settled_is_eval: false,
                             eff_base, want_effects: want_eff,
+                            before_dialog_seq, before_download_seq, before_val_seq,
                         }
                         if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                     },
@@ -3554,6 +3898,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(on)
                 match start_res {
                     .Err(e) => {
+                        s.tab.download_dir = ""
                         let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, "eval", "", e, before_log) }
                         lane.slots.insert(pid, s)
                         lane.complete_job(job, .Err(fail_err), hub, cfg)
@@ -3566,6 +3911,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                             want_sanitize: want_san, want_boundaries: want_bounds,
                             eval_keep: triple.1, eval_val: triple.2, before_ver: 0, before_gen: 0, before_url: "", before_log,
                             eff_base, want_effects: want_eff,
+                            before_dialog_seq, before_download_seq, before_val_seq,
                         }
                         if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                     },
@@ -3577,13 +3923,14 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_diff: bool = bool_param(p, "diff", false)
             let trace_redact: bool = bool_param(p, "trace_redact", false)
             let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
-            let before_ver: u64 = s.tab.vm.page.dom.version
+            let before_ver: u64 = s.tab.total_dom_version()
             let before_gen: u64 = s.tab.page_gen
             let before_url: str = s.tab.vm.page.url.clone()
             let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(action, on, text_param(p, "value"))
             match start_res {
                 .Err(e) => {
-                    let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, action, on, e, before_log) }
+                    s.tab.download_dir = ""
+                    let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { attach_error_diagnostics(mut s.tab, act_failure(s.tab, action, on, e, before_log), before_dialog_seq) }
                     lane.slots.insert(pid, s)
                     lane.complete_job(job, .Err(fail_err), hub, cfg)
                 },
@@ -3596,6 +3943,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
                         eff_base, want_effects: want_eff,
                         auto_escalate: cfg.auto_escalate || bool_param(p, "auto_escalate", false),
+                        before_dialog_seq, before_download_seq, before_val_seq,
                     }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
@@ -4121,6 +4469,15 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 },
             }
         }
+        let pop11: Option<marrow.dom.PopupOpened> = match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
+            .Ok(po) => po,
+            .Err(pf) => {
+                if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(pf), hub, cfg)
+                return .None
+            },
+        }
         let bnonce: u64 = if aj.want_boundaries { next_boundary_nonce() } else { 0 }
         let out: str = marrow.dom.format_settled_act_diff(
             mut s.tab, aj.quiesce_run.report, aj.settled_before_snap,
@@ -4131,6 +4488,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         if aj.trace_redact && s.tab.last_typed_secret && out.ends_with("}") {
             out = "${out[0..out.len() - 1]},\"secret_input\":true}"
         }
+        out = finalize_open_act_reply(mut s, aj, pop11, out, !aj.settled_is_eval, aj.quiesce_run.navigated)
         lane.slots.insert(pid, s)
         lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
         return .None
@@ -4222,6 +4580,19 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         lane.complete_job(aj.job, .Err(pf), hub, cfg)
         return .None
     }
+    // Process any queued <a download> and popup requests (firewall + SSRF enforced, 0 bytes on block).
+    let job_popup: Option<marrow.dom.PopupOpened> = .None
+    if aj.kind == 0 || aj.kind == 1 || aj.kind == 2 {
+        match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
+            .Ok(po) => job_popup = po,
+            .Err(pf) => {
+                if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(pf), hub, cfg)
+                return .None
+            },
+        }
+    }
     let pre_flushed: bool = aj.pre_flushed_dirty
     let res: Result<str, Failure> = match aj.kind {
         0 => {
@@ -4262,12 +4633,13 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                         let out: str = format_suggested_json(if aj.demoted { format_demoted_json(base) } else { base }, wall.reason)
                         s.tab.vm.page.effects.record_escalation_suggestion(wall.reason)
                         hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                        .Ok(out)
+                        .Ok(finalize_open_act_reply(mut s, aj, job_popup, out, false, false))
                     }
                 },
                 .None => {
                     let base: str = summary_opts_ex(mut s.tab, aj.want_snap, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries, aj.want_taint_wrap, aj.snap_format, aj.main_only)
-                    .Ok(if aj.demoted { format_demoted_json(base) } else { base })
+                    let out: str = if aj.demoted { format_demoted_json(base) } else { base }
+                    .Ok(finalize_open_act_reply(mut s, aj, job_popup, out, false, false))
                 },
             }
         },
@@ -4304,7 +4676,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                     let base: str = if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries, aj.want_taint_wrap) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, aj.run.navigated) }
                     s.tab.vm.page.effects.record_escalation_suggestion(wall.reason)
                     hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                    .Ok(format_suggested_json(base, wall.reason))
+                    .Ok(finalize_open_act_reply(mut s, aj, job_popup, format_suggested_json(base, wall.reason), true, aj.run.navigated))
                 }
             } else {
                 if !aj.run.navigated {
@@ -4319,12 +4691,12 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 if aj.trace_redact && s.tab.last_typed_secret && base.ends_with("}") {
                     base = "${base[0..base.len() - 1]},\"secret_input\":true}"
                 }
-                .Ok(base)
+                .Ok(finalize_open_act_reply(mut s, aj, job_popup, base, true, aj.run.navigated))
             }
         },
         2 => {
             let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
-            match ev { .Ok(v) => .Ok("{\"value\":$v}"), .Err(e) => .Err(act_failure(s.tab, "eval", "", e, aj.before_log)) }
+            match ev { .Ok(v) => .Ok(finalize_open_act_reply(mut s, aj, job_popup, "{\"value\":$v}", false, false)), .Err(e) => .Err(act_failure(s.tab, "eval", "", e, aj.before_log)) }
         },
         5 => .Ok(if aj.cdp_empty { "{}" } else { "{\"frameId\":\"main\",\"loaderId\":${quoted(aj.cdp_loader_id)}}" }),
         6 => {
@@ -4533,7 +4905,7 @@ priv fn Lane.complete_job_ex(
         if !s.evict_when_idle && lane.evict_deficit > 0 { lane.evict_deficit -= 1 }
         let t0: u64 = std.perf.now_ns()
         lane.close_heavy(pid)
-        s.tab.close()
+        s.close_all_tabs()
         unregister_spec(hub, pid)
         let dt: u64 = std.perf.now_ns() - t0
         let live_n: u64 = hub.meta.with_mutex { mut m => {

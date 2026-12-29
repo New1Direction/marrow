@@ -214,6 +214,11 @@ pub struct Tab {
     pub fetch_completions: u64 = 0
     /// Bounded per-tab network-first JSON/API observation ring buffer (lazy 0-len Vec; 0 heap when unused).
     pub api_obs: Vec<ApiObserver> = []
+    /// Bounded intercepted file download metadata ring buffer (0-len Vec when unused; zero heap).
+    pub download_seq: u64 = 0
+    pub downloads: Vec<DownloadRecord> = []
+    /// Optional local directory for `0600` download persistence (always empty on remote TLS).
+    pub download_dir: str = ""
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -1173,6 +1178,11 @@ priv fn origin_of(url: str) -> str { if (try std.url.parse(url)).ok() is .Some(u
 
 /// Fetches a document, following redirects. `from` is the page that caused it, or empty.
 priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> marrow.net.Response needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    t.document_for_channel(move first, from, "navigation")?
+}
+
+/// Fetches a document/popup/download resource on a named firewall channel, following redirects.
+pub fn Tab.document_for_channel(mut t: Tab, move first: marrow.net.Request, from: str, initial_channel: str) -> marrow.net.Response needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     marrow.net.Sys.det_bind(t.profile_id)
     let req: marrow.net.Request = first
     let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
@@ -1180,7 +1190,7 @@ priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> m
     let first_origin: str = marrow.net.canonical_origin(req.url)
     for hop in 0..20u32 {
         let po: str = if hop > 0 { first_origin.clone() } else if !from.is_empty() { marrow.net.canonical_origin(from) } else { "" }
-        let ch: str = if hop > 0 { "redirect" } else { "navigation" }
+        let ch: str = if hop > 0 { "redirect" } else { initial_channel.clone() }
         if !t.check_net_nav_req(req, po, ch)? {
             return marrow.net.Response { status: 204, headers: [], body: [], url: req.url.clone(), http2: false }
         }
@@ -1235,6 +1245,57 @@ pub fn Tab.open(mut t: Tab, url: str) needs { marrow.js.Host, marrow.net.Sys } f
     t.follow()?
 }
 
+/// Opens a child popup tab (`<a target="_blank">` or `window.open(url)`), strictly enforcing
+/// `CapabilityPolicy` egress firewall + SSRF checks on the `"popup"` channel (0 bytes sent on block).
+pub fn Tab.open_popup(mut t: Tab, url: str, referrer: str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    marrow.net.Sys.det_bind(t.profile_id)
+    if url.is_empty() || url == "about:blank" {
+        t.commit("about:blank", referrer, 200, "<html><head></head><body></body></html>")
+        return
+    }
+    if url.starts_with("data:") {
+        let html: str = decode_data_html(url) ?? "<html><head></head><body></body></html>"
+        t.commit(url, referrer, 200, html)
+        return
+    }
+    let full: str = if url.contains("://") { url.clone() } else { "https://$url" }
+    if !full.starts_with("http://") && !full.starts_with("https://") {
+        fail .BadAction("unsupported popup URL scheme")
+    }
+    let req: marrow.net.Request = marrow.net.Request {
+        method: "GET",
+        url: full.clone(),
+        headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
+        body: [],
+    }
+    if !referrer.is_empty() {
+        req.headers.push(("Referer", if origin_of(referrer) == origin_of(full) { referrer.clone() } else { "${origin_of(referrer)}/" }))
+    }
+    let r: marrow.net.Response = t.document_for_channel(move req, referrer, "popup")?
+    if r.status == 204 { return }
+    if is_attachment_disposition(r.headers) {
+        let _ = t.capture_download(r.url, r.headers, r.body, "", t.download_dir)
+        return
+    }
+    let kind: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "text/html")
+    let mime: str = mime_of(kind, r.body)
+    let html_like: bool = kind.contains("html") || kind.contains("xml")
+    let text: str = if mime == "application/pdf" || mime == "application/x-pdf" {
+        "<html><head></head><body><pre>[application/pdf]</pre></body></html>"
+    } else if !html_like {
+        let raw_t: str = decode_text(r.body, kind)
+        "<html><head></head><body><pre>${raw_t.replace("&", "&amp;").replace("<", "&lt;")}</pre></body></html>"
+    } else {
+        decode_text(r.body, kind)
+    }
+    let final_url: str = r.url.clone()
+    let at: u64 = full.find("#") ?? full.len()
+    if at < full.len() && !final_url.contains("#") { final_url.push(full[at..]) }
+    let ref_hdr: str = if referrer.is_empty() { "" } else if origin_of(referrer) == origin_of(final_url) { referrer.clone() } else { "${origin_of(referrer)}/" }
+    t.commit_with_type(final_url, ref_hdr, r.status, text, mime)
+    t.follow()?
+}
+
 /// Performs navigations pages ask for, until one settles.
 priv fn Tab.follow(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     for _i in 0..10u32 {
@@ -1250,8 +1311,12 @@ priv fn Tab.navigate(mut t: Tab, n: Nav, from: str) needs { marrow.js.Host, marr
     if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
     if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
     let r: marrow.net.Response = t.document(move req, from)?
-    // 204 and downloads leave the current page in place.
-    if r.status == 204 || (marrow.net.header(r.headers, "content-disposition") ?? "").starts_with("attachment") { return }
+    // 204 leaves the current page in place; attachment downloads capture metadata without corrupting DOM.
+    if r.status == 204 { return }
+    if is_attachment_disposition(r.headers) {
+        let _ = t.capture_download(r.url, r.headers, r.body, "", t.download_dir)
+        return
+    }
     let kind: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "text/html")
     let mime: str = mime_of(kind, r.body)
     let html_like: bool = kind.contains("html") || kind.contains("xml")
@@ -1308,6 +1373,14 @@ priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: 
     page.timezone = std.mem.take(mut old.page.timezone)
     page.user_agent = std.mem.take(mut old.page.user_agent)
     page.viewport = old.page.viewport
+    page.dialog_policy = old.page.dialog_policy
+    page.dialog_prompt_text = std.mem.take(mut old.page.dialog_prompt_text)
+    page.dialog_seq = old.page.dialog_seq
+    page.dialogs = std.mem.take(mut old.page.dialogs)
+    page.popup_reqs = std.mem.take(mut old.page.popup_reqs)
+    page.download_reqs = std.mem.take(mut old.page.download_reqs)
+    page.validation_seq = old.page.validation_seq
+    page.last_validation_errors = std.mem.take(mut old.page.last_validation_errors)
     page.url = url.clone()
     page.referrer = referrer.clone()
     page.started = marrow.net.Sys.det_now_ms()
@@ -2886,6 +2959,8 @@ pub fn Tab.first_new_script_error(t: Tab, before_gen: u64, before_log: u64) -> O
 pub fn Tab.check_target_occlusion(mut t: Tab, name: str) -> Option<OcclusionInfo> fails { TabError } {
     let (fid, id) = t.target_in(name)?
     if fid != 0 { return .None }
+    if !t.vm.page.dom.visible(id) || t.vm.page.dom.is_inert(id) || t.vm.page.dom.is_disabled(id) { return .None }
+    let _ = t.auto_scroll_node(id)
     t.occlusion_info_for_node(id)
 }
 
@@ -2919,6 +2994,7 @@ pub fn Tab.act(mut t: Tab, action: str, name: str, value: str) needs { marrow.js
     if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
     if t.vm.page.dom.is_inert(id) { fail .NotInteractable("$name is inert") }
     if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
+    let _ = t.auto_scroll_node(id)
     t.wake()
     let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
     let ok: marrow.js.Val = match action {
@@ -2927,14 +3003,18 @@ pub fn Tab.act(mut t: Tab, action: str, name: str, value: str) needs { marrow.js
             marrow.js.TRUE
         },
         "type" => {
-            let editable: bool = t.vm.page.dom.is(id, "input") || t.vm.page.dom.is(id, "textarea") || t.vm.page.dom.has_attr(id, "contenteditable")
-            if !editable { fail .NotInteractable("$name does not accept text") }
-            if t.vm.page.dom.has_attr(id, "readonly") { fail .NotInteractable("$name is read-only") }
+            if !t.vm.page.dom.is_editable_control(id) { fail .NotInteractable("$name does not accept text") }
+            if t.vm.page.dom.has_attr(id, "readonly") || t.vm.page.dom.attr_eq(id, "aria-readonly", "true") { fail .NotInteractable("$name is read-only") }
             if t.vm.page.dom.is(id, "input") && std.text.eq_ignore_ascii_case(t.vm.page.dom.attr(id, "type") ?? "", "password") {
                 t.last_typed_secret = true
             }
             let v: marrow.js.Val = t.vm.h.str(value)
             t.hook("type", [node, v])
+        },
+        "clear" => {
+            if !t.vm.page.dom.is_editable_control(id) { fail .NotInteractable("$name does not accept text") }
+            if t.vm.page.dom.has_attr(id, "readonly") || t.vm.page.dom.attr_eq(id, "aria-readonly", "true") { fail .NotInteractable("$name is read-only") }
+            t.hook("clear", [node])
         },
         "select" => {
             let v: marrow.js.Val = t.vm.h.str(value)
@@ -2946,6 +3026,7 @@ pub fn Tab.act(mut t: Tab, action: str, name: str, value: str) needs { marrow.js
     if ok.same(marrow.js.FALSE) { fail .NotInteractable(if action == "select" { "$name has no option '$value'" } else { "$name is not part of a form" }) }
     t.settle()
     t.follow()?
+    let _ = t.process_download_reqs(t.download_dir)?
     if t.first_new_script_error(before_gen, before_log) is .Some(err) { fail .Script(err) }
 }
 
@@ -3174,6 +3255,7 @@ pub fn Tab.start_act(mut t: Tab, action: str, name: str, value: str) -> AsyncRun
     if !t.vm.page.dom.visible(id) { fail .NotInteractable("$name is hidden") }
     if t.vm.page.dom.is_inert(id) { fail .NotInteractable("$name is inert") }
     if t.vm.page.dom.is_disabled(id) { fail .NotInteractable("$name is disabled") }
+    let _ = t.auto_scroll_node(id)
     t.wake()
     let node: marrow.js.Val = marrow.js.Val.int(id.to_i64())
     let ok: marrow.js.Val = match action {
@@ -3182,14 +3264,18 @@ pub fn Tab.start_act(mut t: Tab, action: str, name: str, value: str) -> AsyncRun
             marrow.js.TRUE
         },
         "type" => {
-            let editable: bool = t.vm.page.dom.is(id, "input") || t.vm.page.dom.is(id, "textarea") || t.vm.page.dom.has_attr(id, "contenteditable")
-            if !editable { fail .NotInteractable("$name does not accept text") }
-            if t.vm.page.dom.has_attr(id, "readonly") { fail .NotInteractable("$name is read-only") }
+            if !t.vm.page.dom.is_editable_control(id) { fail .NotInteractable("$name does not accept text") }
+            if t.vm.page.dom.has_attr(id, "readonly") || t.vm.page.dom.attr_eq(id, "aria-readonly", "true") { fail .NotInteractable("$name is read-only") }
             if t.vm.page.dom.is(id, "input") && std.text.eq_ignore_ascii_case(t.vm.page.dom.attr(id, "type") ?? "", "password") {
                 t.last_typed_secret = true
             }
             let v: marrow.js.Val = t.vm.h.str(value)
             t.hook("type", [node, v])
+        },
+        "clear" => {
+            if !t.vm.page.dom.is_editable_control(id) { fail .NotInteractable("$name does not accept text") }
+            if t.vm.page.dom.has_attr(id, "readonly") || t.vm.page.dom.attr_eq(id, "aria-readonly", "true") { fail .NotInteractable("$name is read-only") }
+            t.hook("clear", [node])
         },
         "select" => {
             let v: marrow.js.Val = t.vm.h.str(value)
@@ -3370,7 +3456,12 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         t.vm.page.effects.record_nav_status(resp.status)
         marrow.net.decompress(mut resp) catch { e => fail .Net(e) }
         if !r.doc_cdp_req_id.is_empty() { t.emit_net_resp(r.doc_cdp_req_id, resp, "Document") }
-        if resp.status == 204 || (marrow.net.header(resp.headers, "content-disposition") ?? "").starts_with("attachment") {
+        if resp.status == 204 {
+            r.stage = 0
+            return .None
+        }
+        if is_attachment_disposition(resp.headers) {
+            let _ = t.capture_download(resp.url, resp.headers, resp.body, "", t.download_dir)
             r.stage = 0
             return .None
         }

@@ -475,7 +475,11 @@ class Element extends Node {
   matches(s) { const r = $.matches(this[ID], String(s)); if (r === null) throw new DOMException(`'${s}' is not a valid selector.`, 'SyntaxError'); return r; }
   closest(s) { for (let e = this; e; e = e.parentElement) if (e.matches(s)) return e; return null; }
   webkitMatchesSelector(s) { return this.matches(s); }
-  getBoundingClientRect() { const b = $.layoutRect(this[ID]); return b ? mkRect(b[0], b[1], b[2], b[3]) : rect(); } getClientRects() { const b = $.layoutRect(this[ID]); return b ? [mkRect(b[0], b[1], b[2], b[3])] : []; } scrollIntoView() {} scroll() {} scrollTo() {} scrollBy() {}
+  getBoundingClientRect() { const b = $.layoutRect(this[ID]); return b ? mkRect(b[0], b[1], b[2], b[3]) : rect(); } getClientRects() { const b = $.layoutRect(this[ID]); return b ? [mkRect(b[0], b[1], b[2], b[3])] : []; }
+  scrollIntoView() { if ($.actOp(5, 2, this[ID])) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } }
+  scroll(a, b) { this.scrollTo(a, b); }
+  scrollTo(a, b) { const x = typeof a === 'object' && a ? Number(a.left ?? this.scrollLeft) : Number(a ?? 0), y = typeof a === 'object' && a ? Number(a.top ?? this.scrollTop) : Number(b ?? 0); this.scrollLeft = x; this.scrollTop = y; }
+  scrollBy(a, b) { const dx = typeof a === 'object' && a ? Number(a.left ?? 0) : Number(a ?? 0), dy = typeof a === 'object' && a ? Number(a.top ?? 0) : Number(b ?? 0); this.scrollTo(this.scrollLeft + dx, this.scrollTop + dy); }
   attachShadow(o) { return getExtras().attachShadow(this, o); }
   attachInternals() { return getPlat().attachInternals(this); }
   animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {} }; } getAnimations() { return []; }
@@ -484,9 +488,8 @@ class Element extends Node {
   isObscured() { return $.isObscured(this[ID]); }
 }
 for (const [i, n] of ['clientWidth', 'clientHeight', 'clientTop', 'clientLeft', 'scrollWidth', 'scrollHeight'].entries()) Object.defineProperty(Element.prototype, n, { get() { return $.layoutMetric(this[ID], i + 4); }, configurable: true });
-let ZERO_DESC = { get() { return 0; }, set() {}, configurable: true };
-for (const n of ['scrollTop', 'scrollLeft']) Object.defineProperty(Element.prototype, n, ZERO_DESC);
-ZERO_DESC = null;
+Object.defineProperty(Element.prototype, 'scrollTop', { get() { return this === document.documentElement ? $.actOp(1, 1) : (this._st || 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, $.actOp(1, 0), n)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else def(this, { _st: Math.max(0, n) }); }, configurable: true });
+Object.defineProperty(Element.prototype, 'scrollLeft', { get() { return this === document.documentElement ? $.actOp(1, 0) : (this._sl || 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, n, $.actOp(1, 1))) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else def(this, { _sl: Math.max(0, n) }); }, configurable: true });
 def(Element.prototype, childNode); def(Element.prototype, parentNode);
 const inline = (e, n, code) => {
   if (code === null) { e['on' + n] = null; return; }
@@ -564,15 +567,72 @@ reflect(HTMLImageElement, ['alt', 'srcset', 'sizes', 'crossOrigin', 'loading', '
 expose({ Image: function Image(w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; } });
 let FORM_DESC = { get() { const f = this.getAttribute('form'); return f ? (this.ownerDocument || document).getElementById(f) : this.closest('form'); }, configurable: true };
 const formControl = C => Object.defineProperty(C.prototype, 'form', FORM_DESC);
-let VAL_PROPS = { get willValidate() { return !this.disabled; }, get validationMessage() { return this._msg || (this.validity.valid ? '' : 'Please fill out this field.'); }, setCustomValidity(m) { def(this, { _msg: String(m) }); }, checkValidity() { const ok = this.validity.valid; if (!ok) fire(this, new Event('invalid', { cancelable: true })); return ok; }, reportValidity() { return this.checkValidity(); },
-  get validity() { const v = String(this.value ?? ''), t = this.type, r = this.hasAttribute('required') && !this.disabled && (t === 'checkbox' ? !this.checked : t === 'radio' ? !this._group().some(x => x.checked) : v === ''), bad = v !== '' && (t === 'email' ? !/^[^\s@]+@[^\s@]+$/.test(v) : t === 'url' ? !URL.canParse(v) : false), p = this.getAttribute('pattern'), pm = !!p && v !== '' && !new RegExp(`^(?:${p})$`).test(v), s = !!this._msg; return { valid: !r && !bad && !pm && !s, valueMissing: r, typeMismatch: bad, patternMismatch: pm, customError: s, badInput: false, rangeOverflow: false, rangeUnderflow: false, stepMismatch: false, tooLong: false, tooShort: false }; },
-  get labels() { const id = this.id; return listOf([...(id ? document.querySelectorAll(`label[for="${CSS.escape(id)}"]`) : []), ...(this.closest('label') ? [this.closest('label')] : [])]); } };
+let VAL_PROPS = {
+  get willValidate() {
+    if (this.disabled || this.readOnly) return false;
+    if (this.localName === 'button') return false;
+    if (this.localName === 'input' && /^(hidden|submit|button|reset|image)$/.test(this.type)) return false;
+    let p = this.parentElement;
+    while (p) { if (p.localName === 'fieldset' && p.hasAttribute('disabled')) return false; p = p.parentElement; }
+    return true;
+  },
+  get validationMessage() {
+    if (this._msg) return this._msg;
+    if (!this.willValidate) return '';
+    const st = this.validity;
+    if (st.valid) return '';
+    if (st.valueMissing) return this.localName === 'select' ? 'Please select an item in the list.' : (this.type === 'checkbox' ? 'Please check this box if you want to proceed.' : 'Please fill out this field.');
+    if (st.badInput) return 'Please enter a number.';
+    if (st.typeMismatch) return this.type === 'email' ? 'Please enter an email address.' : (this.type === 'url' ? 'Please enter a URL.' : 'Please enter a valid value.');
+    if (st.rangeUnderflow) return `Value must be greater than or equal to ${this.getAttribute('min')}.`;
+    if (st.rangeOverflow) return `Value must be less than or equal to ${this.getAttribute('max')}.`;
+    if (st.tooShort) return `Please lengthen this text to ${this.getAttribute('minlength')} characters or more (you are currently using ${String(this.value ?? '').length} characters).`;
+    if (st.tooLong) return `Please shorten this text to ${this.getAttribute('maxlength')} characters or less (you are currently using ${String(this.value ?? '').length} characters).`;
+    if (st.patternMismatch) return 'Please match the requested format.';
+    return 'Please fill out this field.';
+  },
+  setCustomValidity(m) { def(this, { _msg: String(m) }); },
+  checkValidity() { if (!this.willValidate) return true; const ok = this.validity.valid; if (!ok) fire(this, new Event('invalid', { cancelable: true })); return ok; },
+  reportValidity() { return this.checkValidity(); },
+  get validity() {
+    const wv = this.willValidate;
+    const v = String(this.value ?? ''), t = this.type || '';
+    const bi = wv && t === 'number' && !!this._badNum;
+    const r = wv && !bi && this.hasAttribute('required') && (t === 'checkbox' ? !this.checked : t === 'radio' ? !this._group().some(x => x.checked) : v === '');
+    const bad = wv && v !== '' && (t === 'email' ? !/^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(v) : t === 'url' ? !URL.canParse(v) : false);
+    let ru = false, ro = false;
+    if (wv && (t === 'number' || t === 'range') && v !== '' && !bi) {
+      const nv = Number(v);
+      if (Number.isFinite(nv)) {
+        const mn = this.getAttribute('min'), mx = this.getAttribute('max');
+        if (mn !== null && mn !== '' && Number.isFinite(Number(mn)) && nv < Number(mn)) ru = true;
+        if (mx !== null && mx !== '' && Number.isFinite(Number(mx)) && nv > Number(mx)) ro = true;
+      }
+    }
+    let ts = false, tl = false;
+    const isText = this.localName === 'textarea' || (this.localName === 'input' && /^(text|search|url|tel|email|password)$/.test(t));
+    if (wv && isText && v !== '') {
+      const minL = parseInt(this.getAttribute('minlength'), 10);
+      if (Number.isFinite(minL) && minL >= 0 && v.length < minL) ts = true;
+      const maxL = parseInt(this.getAttribute('maxlength'), 10);
+      if (Number.isFinite(maxL) && maxL >= 0 && v.length > maxL) tl = true;
+    }
+    let pm = false;
+    const p = this.getAttribute('pattern');
+    if (wv && p !== null && p !== '' && v !== '') {
+      try { pm = !new RegExp(`^(?:${p})$`).test(v); } catch {}
+    }
+    const s = !!this._msg;
+    return { valid: !r && !bad && !pm && !s && !bi && !ru && !ro && !ts && !tl, valueMissing: r, typeMismatch: bad, patternMismatch: pm, customError: s, badInput: bi, rangeOverflow: ro, rangeUnderflow: ru, stepMismatch: false, tooLong: tl, tooShort: ts };
+  },
+  get labels() { const id = this.id; return listOf([...(id ? document.querySelectorAll(`label[for="${CSS.escape(id)}"]`) : []), ...(this.closest('label') ? [this.closest('label')] : [])]); }
+};
 const validity = C => def(C.prototype, VAL_PROPS);
 let RO_DESC = { get() { return this.hasAttribute('readonly'); }, set(v) { this.toggleAttribute('readonly', !!v); }, configurable: true };
 const HTMLInputElement = tag('HTMLInputElement', class extends HTMLElement {
   get type() { const t = (this.getAttribute('type') || 'text').toLowerCase(); return /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/.test(t) ? t : 'text'; } set type(v) { this.setAttribute('type', v); }
   get value() { const t = this.type; if (t === 'checkbox' || t === 'radio') return this.getAttribute('value') ?? 'on'; if (/^(hidden|submit|image|reset|button)$/.test(t)) return this.getAttribute('value') || ''; if (t === 'file') return this._fl && this._fl.length > 0 ? 'C:\\fakepath\\' + this._fl[0].name : ''; return $.value(this[ID]) ?? (this.getAttribute('value') || ''); }
-  set value(v) { v = str(v); if (/^(checkbox|radio|hidden|submit|image|reset|button)$/.test(this.type)) this.setAttribute('value', v); else if (this.type === 'file') { if (v === '') def(this, { _fl: getExtras().makeFileList([]) }); } else $.setValue(this[ID], this.type === 'number' && v !== '' && isNaN(Number(v)) ? '' : v.replace(/[\r\n]/g, '')); }
+  set value(v) { v = str(v); if (this._badNum) def(this, { _badNum: false }); if (/^(checkbox|radio|hidden|submit|image|reset|button)$/.test(this.type)) this.setAttribute('value', v); else if (this.type === 'file') { if (v === '') def(this, { _fl: getExtras().makeFileList([]) }); } else $.setValue(this[ID], this.type === 'number' && v !== '' && isNaN(Number(v)) ? '' : v.replace(/[\r\n]/g, '')); }
   get checked() { return $.checked(this[ID]); } set checked(v) { if (v && this.type === 'radio') for (const r of this._group()) if (r !== this) $.setChecked(r[ID], false); $.setChecked(this[ID], !!v); }
   _group() { const n = this.name; if (!n) return [this]; const root = this.form || this.getRootNode(); return [...root.querySelectorAll('input')].filter(r => r.type === 'radio' && r.name === n && r.form === this.form); }
   get defaultValue() { return this.getAttribute('value') || ''; } set defaultValue(v) { this.setAttribute('value', v); }
@@ -587,7 +647,7 @@ const HTMLInputElement = tag('HTMLInputElement', class extends HTMLElement {
 reflect(HTMLInputElement, ['name', 'placeholder', 'autocomplete', 'min', 'max', 'step', 'pattern', 'accept', 'alt', 'formAction', 'formMethod', 'inputMode'], ['disabled', 'required', 'multiple', 'indeterminate'], [['maxLength', -1], ['minLength', -1], ['size', 20]]); urls(HTMLInputElement, ['src']); formControl(HTMLInputElement); validity(HTMLInputElement);
 Object.defineProperty(HTMLInputElement.prototype, 'readOnly', RO_DESC);
 const HTMLTextAreaElement = tag('HTMLTextAreaElement', class extends HTMLElement { get type() { return 'textarea'; } get value() { return $.value(this[ID]) ?? this.textContent; } set value(v) { $.setValue(this[ID], str(v)); } get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; } get textLength() { return this.value.length; } get selectionStart() { return this.value.length; } get selectionEnd() { return this.value.length; } setSelectionRange() {} select() {} }, 'textarea');
-reflect(HTMLTextAreaElement, ['name', 'placeholder', 'autocomplete', 'wrap'], ['disabled', 'required'], [['rows', 2], ['cols', 20], ['maxLength', -1]]); formControl(HTMLTextAreaElement); validity(HTMLTextAreaElement);
+reflect(HTMLTextAreaElement, ['name', 'placeholder', 'autocomplete', 'wrap'], ['disabled', 'required'], [['rows', 2], ['cols', 20], ['maxLength', -1], ['minLength', -1]]); formControl(HTMLTextAreaElement); validity(HTMLTextAreaElement);
 Object.defineProperty(HTMLTextAreaElement.prototype, 'readOnly', RO_DESC); RO_DESC = null;
 const HTMLOptionElement = tag('HTMLOptionElement', class extends HTMLElement { get value() { return this.getAttribute('value') ?? this.text; } set value(v) { this.setAttribute('value', v); } get text() { return this.textContent.replace(/\s+/g, ' ').trim(); } set text(v) { this.textContent = v; } get label() { return this.getAttribute('label') || this.text; } get index() { const s = this.closest('select'); return s ? s.options.indexOf(this) : 0; } get form() { const s = this.closest('select'); return s && s.form; }
   get selected() { const s = this.closest('select'); return s && !s.multiple ? s.selectedOptions[0] === this : $.checked(this[ID]); } set selected(v) { const s = this.closest('select'); if (v && s && !s.multiple) for (const o of s.options) $.setChecked(o[ID], false); $.setChecked(this[ID], !!v); } get defaultSelected() { return this.hasAttribute('selected'); } set defaultSelected(v) { this.toggleAttribute('selected', !!v); } }, 'option');
@@ -621,9 +681,19 @@ const HTMLFormElement = tag('HTMLFormElement', class extends HTMLElement {
   get length() { return this.elements.length; } get action() { const doc = this.ownerDocument || document, a = this.getAttribute('action'); try { return new URL(a || doc.URL, doc.baseURI).href; } catch { return a; } } set action(v) { this.setAttribute('action', v); }
   get method() { const m = (this.getAttribute('method') || 'get').toLowerCase(); return m === 'post' || m === 'dialog' ? m : 'get'; } set method(v) { this.setAttribute('method', v); }
   get enctype() { const e = (this.getAttribute('enctype') || '').toLowerCase(); return e === 'multipart/form-data' || e === 'text/plain' ? e : 'application/x-www-form-urlencoded'; } set enctype(v) { this.setAttribute('enctype', v); }
-  checkValidity() { return this.elements.every(e => e[INT] ? e[INT].checkValidity() : (!e.checkValidity || e.checkValidity())); } reportValidity() { return this.checkValidity(); }
+  checkValidity() { let ok = true; for (const e of this.elements) { const v = e[INT] ? e[INT].checkValidity() : (!e.checkValidity || e.checkValidity()); if (!v) ok = false; } return ok; } reportValidity() { return this.checkValidity(); }
   submit() { sendForm(this, null); }
-  requestSubmit(b = null) { if (!this.noValidate && !this.checkValidity()) return; if (fire(this, new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: b }))) sendForm(this, b); }
+  requestSubmit(b = null) {
+    if (!this.noValidate && !(b && b.hasAttribute && b.hasAttribute('formnovalidate'))) {
+      const bad = [];
+      for (const e of this.elements) {
+        const ok = e[INT] ? e[INT].checkValidity() : (!e.checkValidity || e.checkValidity());
+        if (!ok) bad.push(e[ID], (e[INT] ? e[INT].validationMessage : e.validationMessage) || 'Please fill out this field.');
+      }
+      if (bad.length > 0) { $.actOp(4, bad); return; }
+    }
+    if (fire(this, new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: b }))) sendForm(this, b);
+  }
   reset() { if (!fire(this, new Event('reset', { bubbles: true, cancelable: true }))) return; for (const e of this.elements) { if (ceActive && _plat.formReset(e)) continue; $.setValue(e[ID], null); $.setChecked(e[ID], null); if (e.options) for (const o of e.options) $.setChecked(o[ID], null); } }
 }, 'form');
 reflect(HTMLFormElement, ['name', 'target', 'acceptCharset', 'autocomplete']); Object.defineProperty(HTMLFormElement.prototype, 'noValidate', { get() { return this.hasAttribute('novalidate'); }, set(v) { this.toggleAttribute('novalidate', !!v); }, configurable: true });
@@ -719,7 +789,25 @@ const activate = (e, ev) => {
   if (undo) { if (box.isConnected) { fire(box, new InputEvent('input', { bubbles: true })); fire(box, new Event('change', { bubbles: true })); } return true; }
   for (let n = e; n; n = n.parentElement) {
     const t = n.localName;
-    if (t === 'a' && n.hasAttribute('href')) { const h = n.href, di = n[ID] >>> 22; if (/^javascript:/i.test(h)) { try { (0, eval)(decodeURIComponent(h.slice(11))); } catch (x) { report(x); } } else if (di > 0 && _ex) { _ex.navSubDoc(di, new URL(n.getAttribute('href'), n.ownerDocument.baseURI).href, 'GET', '', ''); } else go(h, false); break; }
+    if (t === 'a' && n.hasAttribute('href')) {
+      const h = n.href, di = n[ID] >>> 22;
+      if (/^javascript:/i.test(h)) { try { (0, eval)(decodeURIComponent(h.slice(11))); } catch (x) { report(x); } }
+      else if (n.hasAttribute('download')) {
+        let dlUrl = h;
+        if (/^blob:/i.test(dlUrl)) {
+          const b = blobUrls && blobUrls.get(dlUrl);
+          if (b) {
+            const rawTxt = b._ab ? new TextDecoder().decode(b._ab) : String(b._t || '');
+            dlUrl = `data:${b.type || 'application/octet-stream'},${encodeURIComponent(rawTxt)}`;
+          }
+        }
+        $.actOp(3, dlUrl, n.getAttribute('download') || '');
+      }
+      else if ((n.getAttribute('target') || '').toLowerCase() === '_blank') { $.actOp(2, h, '_blank'); }
+      else if (di > 0 && _ex) { _ex.navSubDoc(di, new URL(n.getAttribute('href'), n.ownerDocument.baseURI).href, 'GET', '', ''); }
+      else go(h, false);
+      break;
+    }
     if ((t === 'button' || t === 'input') && !n.disabled) {
       if (n.hasAttribute('popovertarget') || n._pte) { getExtras().popoverInvoke(n); break; }
       const f = n.form; if (f && (n.type === 'submit' || n.type === 'image')) f.requestSubmit(n); else if (f && n.type === 'reset') f.reset(); break;
@@ -1292,13 +1380,32 @@ expose({ window: W, self: W,
   get name() { return $.frame(2); }, set name(v) { $.frame(3, String(v)); },
   closed: false, document, navigator, history: new History(),
   localStorage: storage(0), sessionStorage: storage(1),
-  customElements: new CustomElementRegistry(), screen, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, get isSecureContext() { return location.protocol === 'https:'; }, get origin() { return location.origin; },
+  customElements: new CustomElementRegistry(), screen, devicePixelRatio: 1,
+  get scrollX() { return $.actOp(1, 0); }, get scrollY() { return $.actOp(1, 1); }, get pageXOffset() { return $.actOp(1, 0); }, get pageYOffset() { return $.actOp(1, 1); },
+  get isSecureContext() { return location.protocol === 'https:'; }, get origin() { return location.origin; },
   performance, crypto: new Crypto(), Crypto,
   fetch, Headers, Request, Response, AbortController, AbortSignal, DOMRect, DOMRectReadOnly, atob, btoa, CSS, CSSStyleDeclaration, DOMException, Storage, History, Navigator, Location, Screen, CustomElementRegistry,
   Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGSVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window, event: undefined,
   getComputedStyle: e => { const id = idOf(e); const api = Object.create(CSSStyleDeclaration.prototype); Object.assign(api, { getPropertyValue(k) { const s = String(k); return $.computedStyle(id, s.startsWith('--') ? s : s.toLowerCase()); }, getPropertyPriority() { return ''; }, setProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, removeProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, item() { return ''; }, [Symbol.iterator]: function* () {} }); const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-'); return new Proxy(api, { get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? '' : k === 'length' ? 0 : k === 'parentRule' ? null : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : t.getPropertyValue(key(k)) }); },
   matchMedia: q => getExtras().matchMedia(q), getSelection: () => getSel(),
-  alert(m) { console.log('alert:', String(m)); }, confirm: m => { console.log('confirm:', String(m)); return true; }, prompt: _retNull, print: _noop, open: _retNull, close: _noop, stop: _noop, focus: _noop, blur: _noop, scrollTo: _noop, scrollBy: _noop, scroll: _noop, moveTo: _noop, resizeTo: _noop, reportError: report,
+  alert(m) { $.actOp(0, 0, m === undefined ? '' : String(m), ''); },
+  confirm(m) { return !!$.actOp(0, 1, m === undefined ? '' : String(m), ''); },
+  prompt(m, d) { return $.actOp(0, 2, m === undefined ? '' : String(m), d === undefined ? '' : String(d)); },
+  print: _noop,
+  open(u, t) {
+    let resolved = 'about:blank';
+    if (u !== undefined && u !== null && String(u) !== '') {
+      try { resolved = new URL(String(u), document.baseURI).href; } catch { resolved = String(u); }
+    }
+    const ok = $.actOp(2, resolved, t === undefined ? '_blank' : String(t));
+    if (!ok) return null;
+    const h = { closed: false, location: { href: resolved }, close() { h.closed = true; }, focus: _noop, blur: _noop, postMessage: _noop };
+    return h;
+  },
+  close: _noop, stop: _noop, focus: _noop, blur: _noop,
+  scrollTo(a, b) { const x = typeof a === 'object' && a ? Number(a.left ?? $.actOp(1, 0)) : Number(a ?? 0), y = typeof a === 'object' && a ? Number(a.top ?? $.actOp(1, 1)) : Number(b ?? 0); if ($.actOp(5, 0, x, y)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } },
+  scrollBy(a, b) { const dx = typeof a === 'object' && a ? Number(a.left ?? 0) : Number(a ?? 0), dy = typeof a === 'object' && a ? Number(a.top ?? 0) : Number(b ?? 0); if ($.actOp(5, 1, dx, dy)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } },
+  scroll(a, b) { W.scrollTo(a, b); }, moveTo: _noop, resizeTo: _noop, reportError: report,
   postMessage(d, o) { if (_ex) return _ex.postMessageW(d, o); const data = structuredClone(d), to = o === undefined ? '/' : (typeof o === 'string' ? o : o && o.targetOrigin); if (to && to !== '*' && to !== '/' && to !== location.origin) return; setTimeout(() => fire(W, new MessageEvent('message', { data, origin: location.origin, source: W })), 0); } });
 { const wD = { get: _vw, enumerable: false, configurable: true }, hD = { get: _vh, enumerable: false, configurable: true }; Object.defineProperties(W, { innerWidth: wD, innerHeight: hD, outerWidth: wD, outerHeight: hD }); }
 _vwD = _vhD = null;
@@ -1308,7 +1415,56 @@ if (IterProto && !IterProto.find) for (const m of ['map', 'filter', 'take', 'dro
 HD = RS = RB = RU = FORM_DESC = VAL_PROPS = null;
 
 // ---- What the engine calls ----
-const type = (e, v) => { e.focus(); const key = { bubbles: true, cancelable: true, key: v.slice(-1), composed: true }; fire(e, new KeyboardEvent('keydown', key)); if (e.isContentEditable && !('value' in e)) e.textContent = v; else { const P = e.localName === 'textarea' ? HTMLTextAreaElement : HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, v); } fire(e, new InputEvent('input', { bubbles: true, data: v, inputType: 'insertText', composed: true })); fire(e, new KeyboardEvent('keyup', key)); fire(e, new Event('change', { bubbles: true })); return true; };
+const type = (e, v, isClear = false) => {
+  e.focus();
+  const strV = String(v ?? '');
+  const key = { bubbles: true, cancelable: true, key: isClear ? 'Backspace' : strV.slice(-1), composed: true };
+  fire(e, new KeyboardEvent('keydown', key));
+  const inputType = isClear || strV === '' ? 'deleteContentBackward' : 'insertText';
+  const evData = isClear || strV === '' ? null : strV;
+  const biOk = fire(e, new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: evData, inputType, composed: true }));
+  if (biOk) {
+    if (e.localName === 'input' || e.localName === 'textarea') {
+      const P = e.localName === 'textarea' ? HTMLTextAreaElement : HTMLInputElement;
+      const badNum = e.localName === 'input' && e.type === 'number' && strV !== '' && isNaN(Number(strV));
+      Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, strV);
+      if (e.localName === 'input' && e.type === 'number') def(e, { _badNum: badNum });
+    } else {
+      e.textContent = strV;
+    }
+  }
+  fire(e, new InputEvent('input', { bubbles: true, data: evData, inputType, composed: true }));
+  fire(e, new KeyboardEvent('keyup', key));
+  fire(e, new Event('change', { bubbles: true }));
+  return true;
+};
+const clickEl = e => {
+  const o = { bubbles: true, cancelable: true, composed: true, view: W, detail: 1 };
+  for (const t of ['pointerdown', 'mousedown']) fire(e, new (t[0] === 'p' ? PointerEvent : MouseEvent)(t, o));
+  const f = e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable],[role="textbox"],[role="combobox"]');
+  if (f && !f.disabled) focusTo(f);
+  for (const t of ['pointerup', 'mouseup']) fire(e, new (t[0] === 'p' ? PointerEvent : MouseEvent)(t, o));
+  return activate(e, new PointerEvent('click', o));
+};
+const isVisEl = el => !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !/display\s*:\s*none|visibility\s*:\s*hidden/i.test(el.getAttribute('style') || '');
+const ariaOptionsFor = e => {
+  const found = [];
+  const seen = new Set();
+  const addFrom = root => {
+    if (!root) return;
+    for (const o of root.querySelectorAll('[role="option"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],option')) {
+      if (!seen.has(o) && isVisEl(o)) { seen.add(o); found.push(o); }
+    }
+  };
+  const ids = ((e.getAttribute('aria-controls') || '') + ' ' + (e.getAttribute('aria-owns') || '')).trim().split(/\s+/).filter(Boolean);
+  const rootNode = e.getRootNode && e.getRootNode();
+  for (const cid of ids) {
+    const c = (rootNode && rootNode.getElementById ? rootNode.getElementById(cid) : null) || document.getElementById(cid);
+    if (isVisEl(c)) addFrom(c);
+  }
+  if (found.length === 0) addFrom(e);
+  return found;
+};
 return {
   onTimer, onFetch,
   ext(op, a, b, c, d, e, f) {
@@ -1319,9 +1475,40 @@ return {
   ready(s) { ready = s; fire(document, new Event('readystatechange')); if (s === 'interactive') fire(document, new Event('DOMContentLoaded', { bubbles: true })); if (s === 'complete') { fire(W, new Event('load')); fire(W, new Event('pageshow')); } },
   current(id) { current = id < 0 ? null : wrap(id); }, scriptEvent(id, ok) { fire(wrap(id), new Event(ok ? 'load' : 'error')); },
   rejected(p, r) { const ev = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(W, ev)) console.error('Uncaught (in promise)', r); },
-  click(id) { const e = wrap(id), o = { bubbles: true, cancelable: true, composed: true, view: W, detail: 1 }; for (const t of ['pointerdown', 'mousedown']) fire(e, new (t[0] === 'p' ? PointerEvent : MouseEvent)(t, o)); const f = e.closest('a[href],button,input,select,textarea,[tabindex]'); if (f && !f.disabled) focusTo(f); for (const t of ['pointerup', 'mouseup']) fire(e, new (t[0] === 'p' ? PointerEvent : MouseEvent)(t, o)); return activate(e, new PointerEvent('click', o)); },
-  type(id, v) { return type(wrap(id), v); },
-  select(id, v) { const e = wrap(id), all = e.options || [], hit = all.find(o => o.value === v) || all.find(o => o.text === v); if (!hit) return false; e.focus(); hit.selected = true; fire(e, new InputEvent('input', { bubbles: true })); fire(e, new Event('change', { bubbles: true })); return true; },
+  click(id) { return clickEl(wrap(id)); },
+  type(id, v) { return type(wrap(id), v, false); },
+  clear(id) { return type(wrap(id), '', true); },
+  select(id, v) {
+    const e = wrap(id);
+    if (e.localName === 'select') {
+      const all = e.options || [], hit = all.find(o => o.value === v) || all.find(o => o.text === v);
+      if (!hit) return false;
+      e.focus(); hit.selected = true; fire(e, new InputEvent('input', { bubbles: true })); fire(e, new Event('change', { bubbles: true }));
+      return true;
+    }
+    const role = (e.getAttribute('role') || '').toLowerCase();
+    if (role === 'combobox' || role === 'listbox' || role === 'menu' || e.hasAttribute('aria-controls') || e.hasAttribute('aria-owns')) {
+      let opts = ariaOptionsFor(e);
+      if (opts.length === 0 && e.getAttribute('aria-expanded') !== 'true') {
+        clickEl(e);
+        opts = ariaOptionsFor(e);
+        if (opts.length === 0) {
+          for (const box of document.querySelectorAll('[role="listbox"],[role="menu"]')) {
+            if (isVisEl(box)) {
+              for (const o of box.querySelectorAll('[role="option"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"]')) if (isVisEl(o)) opts.push(o);
+            }
+          }
+        }
+      }
+      const want = String(v);
+      const hit = opts.find(o => o.getAttribute('data-value') === want || o.getAttribute('value') === want)
+        || opts.find(o => o.textContent.replace(/\s+/g, ' ').trim() === want || (o.getAttribute('aria-label') || '').trim() === want);
+      if (!hit || hit.disabled || hit.getAttribute('aria-disabled') === 'true') return false;
+      clickEl(hit);
+      return true;
+    }
+    return false;
+  },
   submit(id) { const e = wrap(id), f = e.localName === 'form' ? e : e.form || e.closest('form'); if (!f) return false; f.requestSubmit(e !== f && e.type === 'submit' ? e : f.querySelector('button:not([type]),button[type=submit],input[type=submit]')); return true; },
   value(id) { const e = wrap(id); return 'value' in e ? String(e.value) : null; },
   wrap(id) { return wrap(id); },

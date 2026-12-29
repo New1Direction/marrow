@@ -216,6 +216,21 @@ pub struct Page {
     pub perf_nav_load_end: i64 = 0
     pub perf_nav_transfer: u64 = 0
     pub perf_resources: Vec<PerfResource> = []
+    /// Viewport scroll offset in CSS pixels (`(0, 0)` at rest; zero heap).
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    /// Native JS dialog policy & secret-redacted dialog records (empty at rest -> 0 heap allocs).
+    pub dialog_policy: u8 = DIALOG_POLICY_ACCEPT
+    pub dialog_prompt_text: str = ""
+    pub dialog_seq: u64 = 0
+    pub dialogs: Vec<DialogRecord> = []
+    /// Pending popup requests from `<a target="_blank">` or `window.open(url)` (empty at rest -> 0 heap).
+    pub popup_reqs: Vec<PopupRequest> = []
+    /// Pending download requests from `<a download>` (empty at rest -> 0 heap).
+    pub download_reqs: Vec<DownloadRequest> = []
+    /// Most recent HTML5 constraint validation failures from blocked `requestSubmit` (empty at rest -> 0 heap).
+    pub validation_seq: u64 = 0
+    pub last_validation_errors: Vec<ValidationErrorRecord> = []
 }
 
 pub fn Page.is_long_timer(p: Page, id: u64) -> bool {
@@ -729,6 +744,7 @@ pub fn bridge(mut vm: marrow.js.Vm) -> marrow.js.Val {
     vm.install(o.id(), FNS_DOM)
     vm.install(o.id(), FNS_LAYOUT)
     vm.install(o.id(), FNS_HYDRATION)
+    vm.install(o.id(), FNS_ACTION)
     o
 }
 
@@ -1115,6 +1131,7 @@ const FNS_DOM: [(str, u32, u32); 91] = [
 priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args: marrow.js.Args) -> marrow.js.Val needs { marrow.net.Sys, marrow.vault.Sys } fails { marrow.js.Throw } {
     if id >= 10100 && id < 10200 { return layout_native(mut vm, id, args)? }
     if id >= 10200 && id < 10300 { return hydration_native(mut vm, id, args)? }
+    if id >= 10400 && id < 10500 { return action_native(mut vm, id, args)? }
     match id {
         N_DOM_KIND => {
             let (di, li) = node_at_doc(mut vm, args, 0)?
@@ -2684,5 +2701,121 @@ priv fn hydration_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -
             marrow.js.NULL
         },
         _ => fail vm.abort("unknown hydration builtin"),
+    }
+}
+
+// ---- Track 1A: Actionability, Dialogs, Popups, Downloads, Scroll & Validation Bridge (10400) ----
+
+const N_ACT_OP: u32 = 10400
+const FNS_ACTION: [(str, u32, u32); 1] = [("actOp", 5, N_ACT_OP)]
+
+@inline(never)
+priv fn action_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let op: u32 = num_at(vm, args, 0).to_u32()
+    match op {
+        // 0: native JS dialog (sub: 0=alert, 1=confirm, 2=prompt; arg2=message, arg3=default)
+        0 => {
+            let sub: u32 = num_at(vm, args, 1).to_u32()
+            let raw_msg: str = text_at(mut vm, args, 2)
+            let (safe_msg, _) = redact_sensitive_text(raw_msg)
+            vm.page.dialog_seq += 1
+            let seq: u64 = vm.page.dialog_seq
+            if sub == 0 {
+                vm.page.dialogs.push(DialogRecord { seq, kind: "alert", message: safe_msg, accepted: true, response: .None })
+                while vm.page.dialogs.len() > MAX_DIALOG_RECORDS { let _ = try vm.page.dialogs.remove(0) }
+                return marrow.js.UNDEF
+            }
+            let accept: bool = vm.page.dialog_policy == DIALOG_POLICY_ACCEPT
+            if sub == 1 {
+                vm.page.dialogs.push(DialogRecord { seq, kind: "confirm", message: safe_msg, accepted: accept, response: .None })
+                while vm.page.dialogs.len() > MAX_DIALOG_RECORDS { let _ = try vm.page.dialogs.remove(0) }
+                return marrow.js.Val.of_bool(accept)
+            }
+            // prompt
+            if accept {
+                let raw_resp: str = vm.page.dialog_prompt_text.clone()
+                let (safe_resp, _) = redact_sensitive_text(raw_resp)
+                vm.page.dialogs.push(DialogRecord { seq, kind: "prompt", message: safe_msg, accepted: true, response: .Some(safe_resp) })
+                while vm.page.dialogs.len() > MAX_DIALOG_RECORDS { let _ = try vm.page.dialogs.remove(0) }
+                return vm.h.str(raw_resp)
+            }
+            vm.page.dialogs.push(DialogRecord { seq, kind: "prompt", message: safe_msg, accepted: false, response: .None })
+            while vm.page.dialogs.len() > MAX_DIALOG_RECORDS { let _ = try vm.page.dialogs.remove(0) }
+            marrow.js.NULL
+        },
+        // 1: scroll get (sub: 0=scrollX, 1=scrollY)
+        1 => {
+            let sub: u32 = num_at(vm, args, 1).to_u32()
+            marrow.js.Val.num(if sub == 0 { vm.page.scroll_x } else { vm.page.scroll_y })
+        },
+        // 2: queue popup request (arg1=url, arg2=target)
+        2 => {
+            let url: str = text_at(mut vm, args, 1).trim().clone()
+            let target: str = text_at(mut vm, args, 2)
+            if url.is_empty() { url = "about:blank" }
+            if vm.page.popup_reqs.len() < MAX_POPUP_REQS {
+                vm.page.popup_reqs.push(PopupRequest {
+                    url,
+                    target,
+                    referrer: vm.page.url.clone(),
+                })
+                return marrow.js.TRUE
+            }
+            marrow.js.FALSE
+        },
+        // 3: queue <a download> request (arg1=url, arg2=filename)
+        3 => {
+            let url: str = text_at(mut vm, args, 1).trim().clone()
+            let fname: str = text_at(mut vm, args, 2)
+            if !url.is_empty() && vm.page.download_reqs.len() < MAX_DOWNLOAD_REQS {
+                vm.page.download_reqs.push(DownloadRequest {
+                    url,
+                    filename: fname,
+                    referrer: vm.page.url.clone(),
+                })
+                return marrow.js.TRUE
+            }
+            marrow.js.FALSE
+        },
+        // 4: record HTML5 validation errors from blocked requestSubmit (arg1=flat [nodeId, msg, ...])
+        4 => {
+            vm.page.last_validation_errors.clear()
+            vm.page.validation_seq += 1
+            let arr_v: marrow.js.Val = vm.arg(args, 1)
+            let flat: Vec<marrow.js.Val> = if arr_v.is_obj() { vm.h.objs[arr_v.id().to_u64()].elems.clone() } else { [] }
+            let i: u64 = 0
+            while i + 1 < flat.len() && vm.page.last_validation_errors.len() < MAX_VALIDATION_ERRORS {
+                let id_v: marrow.js.Val = flat[i]
+                let nid_f: f64 = if id_v.is_num() { id_v.f() } else { -1.0 }
+                let raw_m: str = vm.show(flat[i + 1])
+                let (safe_m, _) = redact_sensitive_text(raw_m)
+                if nid_f >= 0.0 {
+                    vm.page.last_validation_errors.push(ValidationErrorRecord {
+                        node_id: nid_f.to_u32(),
+                        message: safe_m,
+                    })
+                }
+                i += 2
+            }
+            marrow.js.UNDEF
+        },
+        // 5: scroll set (sub: 0=scrollTo(x,y), 1=scrollBy(dx,dy), 2=scrollIntoView(nodeId))
+        5 => {
+            let sub: u32 = num_at(vm, args, 1).to_u32()
+            if sub == 2 {
+                let (di, li) = node_at_doc(mut vm, args, 2)?
+                if di != 0 { return marrow.js.FALSE }
+                return marrow.js.Val.of_bool(vm.page.scroll_into_view_node(li))
+            }
+            let a: f64 = num_at(vm, args, 2)
+            let b: f64 = num_at(vm, args, 3)
+            let changed: bool = if sub == 0 {
+                vm.page.set_scroll(a, b)
+            } else {
+                vm.page.set_scroll(vm.page.scroll_x + a, vm.page.scroll_y + b)
+            }
+            marrow.js.Val.of_bool(changed)
+        },
+        _ => fail vm.abort("unknown action builtin"),
     }
 }
