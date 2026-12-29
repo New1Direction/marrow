@@ -188,9 +188,14 @@ pub struct Tab {
     priv frame_flights: Vec<FrameFlight>
     priv frame_refs: Option<Map<u64, u32>>
     priv by_ref_frame: Vec<u32>
+    priv next_frame_gen: u64 = 1
     /// Live cooperative Web Workers and in-flight worker requests (empty when unused -> zero idle overhead).
     pub workers: Vec<WorkerSlot>
     priv worker_flights: Vec<WorkerFlight>
+    /// Per-tab unique id & `BroadcastChannel` cross-tab cursor/outbox (0-len Vec when unused).
+    pub tab_uid: u64 = 0
+    pub bc_cursor: u64 = 0
+    pub bc_outbox: Vec<BroadcastMsg> = []
     /// Optional per-worker CoW origin scope (empty = unrestricted; zero heap when unused).
     pub cow_origin_scope: Vec<str> = []
     /// Optional declarative session policy & dry-run interception (boxed in 0-len Vec; 0 heap when unused).
@@ -271,8 +276,10 @@ pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { mar
         cdp_events: [],
         net_policy: .Live, speculative: false, parent_profile: 0, blocked_requests: 0, blocked_fetches: [],
         ws_list: [], sse_list: [], stream_rbuf: [],
-        frames: [], frame_flights: [], frame_refs: .None, by_ref_frame: [],
+        frames: [], frame_flights: [], frame_refs: .None, by_ref_frame: [], next_frame_gen: 1,
         workers: [], worker_flights: [],
+        tab_uid: ((profile.id << 16) ^ (marrow.net.Sys.now_ms().to_u64() & 0xFFFF) ^ (std.perf.now_ns() & 0xFFFF_FFFF)) | 1,
+        bc_cursor: 0, bc_outbox: [],
     }
     t.vm.page.jar = profile.jar.clone()
     t.vm.page.local = profile.local_storage.clone()
@@ -349,6 +356,7 @@ pub fn Tab.arm_firewall(mut t: Tab, fw: Option<marrow.net.CapabilityPolicy>) {
             t.guard[0].fw_pending_req = .None
             if t.guard[0].policy.is_none() && !t.guard[0].dry_run { t.guard.clear() }
         }
+        t.sync_worker_firewalls()
         return
     }
     if t.guard.is_empty() {
@@ -358,12 +366,14 @@ pub fn Tab.arm_firewall(mut t: Tab, fw: Option<marrow.net.CapabilityPolicy>) {
     t.guard[0].fw_blocks.clear()
     t.guard[0].fw_pending_req = .None
     t.client.set_firewall(active_fw, t.vm.page.origin())
+    t.sync_worker_firewalls()
 }
 
 /// Clears transient per-action policy/firewall/dry-run state after a job finishes.
 pub fn Tab.clear_policy(mut t: Tab) {
     if !t.guard.is_empty() { t.guard.clear() }
     t.client.clear_firewall()
+    t.sync_worker_firewalls()
 }
 
 pub fn Tab.take_fw_blocks(mut t: Tab) -> Vec<FwBlockRecord> {
@@ -376,7 +386,7 @@ pub fn Tab.take_fw_pending(mut t: Tab) -> Option<FwPendingCapture> {
     std.mem.replace(mut t.guard[0].fw_pending_req, .None)
 }
 
-priv fn Tab.record_fw_block(mut t: Tab, method: str, url: str, rule: str, channel: str) {
+pub fn Tab.record_fw_block(mut t: Tab, method: str, url: str, rule: str, channel: str) {
     t.blocked_requests += 1
     let m: str = std.text.ascii_upper_str(method)
     t.vm.page.effects.record_net_blocked(m, url, "firewall_blocked")
@@ -494,10 +504,14 @@ pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms:
     t.client.send(move req, t.who.proxy, timeout_ms)?
 }
 
-/// Checks `t.net_policy` and `t.guard` policy for in-page sub-requests (WebSocket, EventSource, iframes).
+/// Checks `t.net_policy` and `t.guard` policy for in-page sub-requests (WebSocket, EventSource, iframes, workers).
 /// Returns `.None` when allowed, or `.Some(reason_message)` when blocked (recording dry-run intercepts or
 /// `PolicyViolation` for `-32016`/`-32017` surfacing).
 pub fn Tab.check_guard_subreq(mut t: Tab, method: str, url: str, is_ws: bool) -> Option<str> {
+    t.check_guard_subreq_chan(method, url, is_ws, if is_ws { "websocket" } else { "subresource" })
+}
+
+pub fn Tab.check_guard_subreq_chan(mut t: Tab, method: str, url: str, is_ws: bool, chan: str) -> Option<str> {
     let m: str = std.text.ascii_upper_str(method)
     let scrubbed: str = scrub_origin_path(url)
     if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, url) {
@@ -521,7 +535,6 @@ pub fn Tab.check_guard_subreq(mut t: Tab, method: str, url: str, is_ws: bool) ->
     }
     if t.guard[0].firewall is .Some(fw) {
         if fw.active {
-            let chan: str = if is_ws { "websocket" } else { "subresource" }
             match fw.check_request(m, url, t.vm.page.origin(), chan) {
                 .Allow => {},
                 .Block { rule, detail } => {
@@ -2577,6 +2590,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         if t.pump_frames() { continue }
         t.land_worker_flights()
         if t.pump_workers() { continue }
+        if t.pump_broadcast() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
@@ -2614,6 +2628,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         t.deliver_stream_events()
         let _ = t.pump_frames()
         let _ = t.pump_workers()
+        let _ = t.pump_broadcast()
     }
 }
 
@@ -2735,11 +2750,19 @@ pub fn Tab.target_in(mut t: Tab, name: str) -> (u32, u32) fails { TabError } {
             return (0, id)
         }
         let .Some(idx) = t.frame_index(fid) else { fail .StaleRef(name.clone()) }
-        if !t.frame_owner_connected(t.frames[idx].owner_node) { fail .StaleRef(name.clone()) }
+        if !t.frame_connected(fid) { fail .StaleRef(name.clone()) }
         if t.frames[idx].same_origin {
             let sd: u32 = t.frames[idx].sub_doc
-            if sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id) { fail .StaleRef(name.clone()) }
-            return (fid, id)
+            let oh: u32 = t.frames[idx].owner_host_frame_id
+            if oh == 0 {
+                if sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id) { fail .StaleRef(name.clone()) }
+                return (fid, id)
+            }
+            let .Some(hidx) = t.frame_index(oh) else { fail .StaleRef(name.clone()) }
+            if t.frames[hidx].child_vm is .Some(hvm) {
+                if sd > 0 && (sd - 1).to_u64() < hvm.page.sub_doms.len() && hvm.page.sub_doms[(sd - 1).to_u64()].connected(id) { return (fid, id) }
+            }
+            fail .StaleRef(name.clone())
         }
         if t.frames[idx].child_vm is .Some(cvm) {
             if cvm.page.dom.connected(id) { return (fid, id) }
@@ -2765,10 +2788,18 @@ pub fn Tab.was_detached_ref(t: Tab, name: str) -> bool {
     let fid: u32 = if n - 1 < t.by_ref_frame.len() { t.by_ref_frame[n - 1] } else { 0 }
     if fid == 0 { return !t.vm.page.dom.connected(id) }
     let .Some(idx) = t.frame_index(fid) else { return true }
-    if !t.frame_owner_connected(t.frames[idx].owner_node) { return true }
+    if !t.frame_connected(fid) { return true }
     if t.frames[idx].same_origin {
         let sd: u32 = t.frames[idx].sub_doc
-        return sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id)
+        let oh: u32 = t.frames[idx].owner_host_frame_id
+        if oh == 0 {
+            return sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() || !t.vm.page.sub_doms[(sd - 1).to_u64()].connected(id)
+        }
+        let .Some(hidx) = t.frame_index(oh) else { return true }
+        if t.frames[hidx].child_vm is .Some(hvm) {
+            return sd == 0 || (sd - 1).to_u64() >= hvm.page.sub_doms.len() || !hvm.page.sub_doms[(sd - 1).to_u64()].connected(id)
+        }
+        return true
     }
     if t.frames[idx].child_vm is .Some(cvm) { return !cvm.page.dom.connected(id) }
     true
@@ -3410,6 +3441,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         t.deliver_stream_events()
         if t.pump_frames() { continue }
         if t.pump_workers() { continue }
+        if t.pump_broadcast() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
@@ -3525,13 +3557,28 @@ priv fn Tab.has_visible_match(t: Tab, sel: Selector) -> bool {
         n = d.following(n, 0)
     }
     for fr in t.frames {
-        if !fr.loaded || !t.frame_owner_visible(fr.owner_node) { continue }
-        if fr.same_origin && fr.sub_doc > 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
-            let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
-            let m: u32 = sd.following(0, 0)
-            while m != NIL {
-                if sd.at(m).kind == ELEMENT && sel.matches(sd, m, 0) && sd.visible(m) { return true }
-                m = sd.following(m, 0)
+        if !fr.loaded || !t.frame_visible(fr.frame_id) { continue }
+        if fr.same_origin && fr.sub_doc > 0 {
+            if fr.owner_host_frame_id == 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
+                let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
+                let m: u32 = sd.following(0, 0)
+                while m != NIL {
+                    if sd.at(m).kind == ELEMENT && sel.matches(sd, m, 0) && sd.visible(m) { return true }
+                    m = sd.following(m, 0)
+                }
+            } else if fr.owner_host_frame_id > 0 {
+                if t.frame_index(fr.owner_host_frame_id) is .Some(hi) {
+                    if t.frames[hi].child_vm is .Some(hvm) {
+                        if (fr.sub_doc - 1).to_u64() < hvm.page.sub_doms.len() {
+                            let sd: view Dom = hvm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
+                            let m: u32 = sd.following(0, 0)
+                            while m != NIL {
+                                if sd.at(m).kind == ELEMENT && sel.matches(sd, m, 0) && sd.visible(m) { return true }
+                                m = sd.following(m, 0)
+                            }
+                        }
+                    }
+                }
             }
         } else if fr.child_vm is .Some(cvm) {
             let cd: view Dom = cvm.page.dom
@@ -3597,12 +3644,25 @@ pub fn Tab.visible_text(t: Tab) -> str {
     let out: str = ""
     collect_visible_text(d, root, mut out, 0, false)
     for fr in t.frames {
-        if !fr.loaded || !t.frame_owner_visible(fr.owner_node) { continue }
-        if fr.same_origin && fr.sub_doc > 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
-            let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
-            let sb: u32 = sd.find_body()
-            push_flow(mut out, " ")
-            collect_visible_text(sd, if sb != NIL { sb } else { 0 }, mut out, 0, false)
+        if !fr.loaded || !t.frame_visible(fr.frame_id) { continue }
+        if fr.same_origin && fr.sub_doc > 0 {
+            if fr.owner_host_frame_id == 0 && (fr.sub_doc - 1).to_u64() < t.vm.page.sub_doms.len() {
+                let sd: view Dom = t.vm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
+                let sb: u32 = sd.find_body()
+                push_flow(mut out, " ")
+                collect_visible_text(sd, if sb != NIL { sb } else { 0 }, mut out, 0, false)
+            } else if fr.owner_host_frame_id > 0 {
+                if t.frame_index(fr.owner_host_frame_id) is .Some(hi) {
+                    if t.frames[hi].child_vm is .Some(hvm) {
+                        if (fr.sub_doc - 1).to_u64() < hvm.page.sub_doms.len() {
+                            let sd: view Dom = hvm.page.sub_doms[(fr.sub_doc - 1).to_u64()]
+                            let sb: u32 = sd.find_body()
+                            push_flow(mut out, " ")
+                            collect_visible_text(sd, if sb != NIL { sb } else { 0 }, mut out, 0, false)
+                        }
+                    }
+                }
+            }
         } else if fr.child_vm is .Some(cvm) {
             let cd: view Dom = cvm.page.dom
             let cb: u32 = cd.find_body()
@@ -3688,6 +3748,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
         t.deliver_stream_events()
         if t.pump_frames() { continue }
         if t.pump_workers() { continue }
+        if t.pump_broadcast() { continue }
         if std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
             if w.nav_run.nav_hops > 0 {
                 w.nav_run.nav_hops -= 1
@@ -3810,5 +3871,6 @@ pub fn Tab.quiesce_drain_io(mut t: Tab, mut bodies: Map<u32, str>) -> bool needs
     t.deliver_stream_events()
     if t.pump_frames() { did_work = true }
     if t.pump_workers() { did_work = true }
+    if t.pump_broadcast() { did_work = true }
     did_work
 }

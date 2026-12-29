@@ -725,7 +725,7 @@ const composedPath = ev => {
 };
 
 // ---- Lazy Iframes, Same-Origin FrameWindow & Cross-Origin Window Proxy ----
-let subDocs = null, subWins = null, frameWins = null, crossProxies = null, parentCrossProxy = null, framesProxy = null, activeFrameWin = null;
+let subDocs = null, subWins = null, frameWins = null, crossProxies = null, parentCrossProxy = null, topCrossProxy = null, framesProxy = null, activeFrameWin = null, _childParentFid = 0;
 const secErr = m => new DOMException(m || `Blocked a frame with origin "${$.frame(4)}" from accessing a cross-origin frame.`, 'SecurityError');
 const checkTargetOrigin = o => {
   let to = o === undefined ? '/' : (o && typeof o === 'object' ? (o.targetOrigin === undefined ? '/' : String(o.targetOrigin)) : String(o));
@@ -830,7 +830,8 @@ const getCrossProxy = (fid, isParent) => {
       if (k === 'postMessage' || k === 'focus' || k === 'blur' || k === 'close') return t[k];
       if (k === 'closed') return false;
       if (k === 'window' || k === 'self' || k === 'frames') return p;
-      if (k === 'parent' || k === 'top') return isParent ? p : W;
+      if (k === 'top') return $.frame(1) === 0 ? W : (topCrossProxy || p);
+      if (k === 'parent') return isParent ? (topCrossProxy || p) : W;
       if (k === 'length') return isParent ? 1 : 0;
       if (k === 'location') return loc;
       if (k === 'then') return undefined;
@@ -849,7 +850,7 @@ class FrameWindow extends EventTarget {
   get window() { return this; } get self() { return this; } get globalThis() { return this; }
   get frames() { return this._fp || (this._fp = makeFramesProxyFor(this, this._fid)); }
   get parent() { const pd = this._el ? (this._el[ID] >>> 22) : 0; return pd > 0 ? subWin(pd) : W; }
-  get top() { return W; }
+  get top() { return $.frame(1) === 0 ? W : (topCrossProxy || (topCrossProxy = getCrossProxy(0, true))); }
   get length() { return $.frame(10, this._fid); }
   get closed() { return !this._el || !this._el.isConnected; }
   get frameElement() { return this._el; }
@@ -954,11 +955,10 @@ const makeFramesProxyFor = (targetWin, parentFid) => new Proxy(targetWin, {
     if (k === 'length') return $.frame(10, parentFid);
     if (typeof k === 'string') {
       if (/^\d+$/.test(k)) {
-        if ($.frame(1) !== 0) return undefined;
         const list = $.frame(9, parentFid), idx = +k * 7;
         return idx >= list.length ? undefined : frameWinFromEntry(list[idx], list[idx + 1], list[idx + 2], list[idx + 3]);
       }
-      if (!(k in t) && $.frame(1) === 0) {
+      if (!(k in t)) {
         const list = $.frame(9, parentFid);
         for (let i = 0; i < list.length; i += 7) if (list[i + 4] === k) return frameWinFromEntry(list[i], list[i + 1], list[i + 2], list[i + 3]);
       }
@@ -966,7 +966,7 @@ const makeFramesProxyFor = (targetWin, parentFid) => new Proxy(targetWin, {
     return Reflect.get(t, k, t);
   },
   has(t, k) {
-    if (typeof k === 'string' && $.frame(1) === 0) {
+    if (typeof k === 'string') {
       const list = $.frame(9, parentFid);
       if (/^\d+$/.test(k) && +k * 7 < list.length) return true;
       for (let i = 0; i < list.length; i += 7) if (list[i + 4] === k) return true;
@@ -974,7 +974,7 @@ const makeFramesProxyFor = (targetWin, parentFid) => new Proxy(targetWin, {
     return k in t;
   }
 });
-const getFramesProxy = () => framesProxy || (framesProxy = makeFramesProxyFor(W, 0));
+const getFramesProxy = () => framesProxy || (framesProxy = makeFramesProxyFor(W, $.frame(1)));
 const iframeWin = el => {
   if (!el.isConnected) return null;
   let info = $.frame(8, el[ID]);
@@ -1043,15 +1043,14 @@ const frameReady = (fid, state) => {
 };
 const onPostMessage = (fromFrame, senderOrigin, payloadJson, toFrame) => {
   const data = pmDecode(payloadJson);
+  const myFid = $.frame(1);
   let src = null;
-  if ($.frame(1) === 0) {
-    if (fromFrame === 0) src = W;
-    else if (frameWins && frameWins.has(fromFrame)) src = frameWins.get(fromFrame);
-    else src = getCrossProxy(fromFrame, false);
-  } else {
-    src = fromFrame === 0 ? getParentProxy() : getCrossProxy(fromFrame, false);
-  }
-  if (toFrame === 0 || $.frame(1) > 0) {
+  if (fromFrame === myFid) src = W;
+  else if (frameWins && frameWins.has(fromFrame)) src = frameWins.get(fromFrame);
+  else if (myFid > 0 && fromFrame === _childParentFid) src = parentCrossProxy || getCrossProxy(_childParentFid, true);
+  else if (myFid > 0 && fromFrame === 0) src = topCrossProxy || getCrossProxy(0, true);
+  else src = getCrossProxy(fromFrame, false);
+  if (toFrame === myFid) {
     fire(W, new MessageEvent('message', { data, origin: senderOrigin, source: src }));
   } else if (frameWins && frameWins.has(toFrame)) {
     const fw = frameWins.get(toFrame), prev = activeFrameWin;
@@ -1059,9 +1058,13 @@ const onPostMessage = (fromFrame, senderOrigin, payloadJson, toFrame) => {
     try { fire(fw, new MessageEvent('message', { data, origin: senderOrigin, source: src })); } finally { activeFrameWin = prev; }
   }
 };
-const initChildFrame = opaque => {
-  const pp = getParentProxy();
-  def(W, { parent: pp, top: pp, frames: W, length: 0 });
+const initChildFrame = (opaque, parentFid) => {
+  const pfid = typeof parentFid === 'number' && parentFid > 0 ? parentFid : $.frame(13);
+  _childParentFid = pfid;
+  parentCrossProxy = getCrossProxy(pfid, true);
+  topCrossProxy = pfid === 0 ? parentCrossProxy : getCrossProxy(0, true);
+  def(W, { parent: parentCrossProxy, top: topCrossProxy, frames: getFramesProxy() });
+  Object.defineProperty(W, 'length', { get: () => $.frame(10, $.frame(1)), configurable: true });
   if (opaque) {
     const deny = what => () => { throw new DOMException(`Failed to access '${what}': The document is sandboxed and lacks the 'allow-same-origin' flag.`, 'SecurityError'); };
     Object.defineProperty(W, 'origin', { get: () => 'null', configurable: true });
@@ -1160,13 +1163,15 @@ const deliverToWorker = payloadJson => {
 };
 
 let bcRegistry = null;
+const bcOrigin = () => _workerOrigin || $.frame(4);
 class BroadcastChannel extends EventTarget {
   constructor(name) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required");
     super();
     this.name = String(name);
-    const key = $.frame(4) + '\0' + this.name;
-    def(this, { _k: key, _closed: false });
+    const orig = bcOrigin();
+    const key = orig + '\0' + this.name;
+    def(this, { _k: key, _orig: orig, _fw: activeFrameWin, _closed: false });
     if (!bcRegistry) bcRegistry = new Map();
     let set = bcRegistry.get(key);
     if (!set) { set = new Set(); bcRegistry.set(key, set); }
@@ -1174,12 +1179,22 @@ class BroadcastChannel extends EventTarget {
   }
   postMessage(data) {
     if (this._closed) throw new DOMException('Channel is closed', 'InvalidStateError');
-    const encoded = pmEncode(data), orig = $.frame(4), self = this;
+    const encoded = pmEncode(data), orig = this._orig, self = this;
     const set = bcRegistry && bcRegistry.get(this._k);
-    if (!set) return;
-    for (const peer of [...set]) {
-      if (peer === self || peer._closed) continue;
-      setTimeout(() => { if (!peer._closed) fire(peer, new MessageEvent('message', { data: pmDecode(encoded), origin: orig })); }, 0);
+    if (set) {
+      for (const peer of [...set]) {
+        if (peer === self || peer._closed) continue;
+        setTimeout(() => {
+          if (peer._closed) return;
+          const prev = activeFrameWin;
+          if (peer._fw) activeFrameWin = peer._fw;
+          try { fire(peer, new MessageEvent('message', { data: pmDecode(encoded), origin: orig })); }
+          finally { activeFrameWin = prev; }
+        }, 0);
+      }
+    }
+    if (orig && orig !== 'null') {
+      $.frame(12, this.name, encoded);
     }
   }
   close() {
@@ -1191,6 +1206,18 @@ class BroadcastChannel extends EventTarget {
   get [Symbol.toStringTag]() { return 'BroadcastChannel'; }
 }
 handlers(BroadcastChannel.prototype, ['message', 'messageerror']);
+const onBroadcastMsg = (channel, senderOrig, payloadJson) => {
+  if (!bcRegistry || !senderOrig || senderOrig === 'null') return;
+  const set = bcRegistry.get(senderOrig + '\0' + String(channel));
+  if (!set) return;
+  for (const peer of [...set]) {
+    if (peer._closed) continue;
+    const prev = activeFrameWin;
+    if (peer._fw) activeFrameWin = peer._fw;
+    try { fire(peer, new MessageEvent('message', { data: pmDecode(payloadJson), origin: senderOrig })); }
+    finally { activeFrameWin = prev; }
+  }
+};
 
 class MessagePort extends EventTarget {
   constructor() { super(); def(this, { _peer: null, _closed: false, _started: false, _q: [] }); }
@@ -1230,11 +1257,12 @@ const ext = (op, a, b, c, d, e, f) => {
   else if (op === 3) runFrameScript(a, b, c, d, e);
   else if (op === 4) frameReady(a, b);
   else if (op === 6) onPostMessage(a, b, c, d);
-  else if (op === 7) initChildFrame(a);
+  else if (op === 7) initChildFrame(a, b);
   else if (op === 8) initWorkerScope(a, b, c, d);
   else if (op === 9) onWorkerMsg(a, b);
   else if (op === 10) onWorkerErr(a, b);
   else if (op === 11) deliverToWorker(a);
+  else if (op === 12) onBroadcastMsg(a, b, c);
 };
 
 // ---- Lazy Form Submission, XHR & Observers ----

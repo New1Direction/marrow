@@ -9,7 +9,7 @@ namespace marrow.dom
 
 pub const MAX_WORKERS: u64 = 8
 const MAX_WORKER_HEAP: u64 = 16_777_216
-const MAX_WORKER_FUEL: u64 = 100_000_000
+const MAX_WORKER_FUEL: u64 = 25_000_000
 
 /// WorkerFlight kinds.
 const WF_SCRIPT: u8 = 0
@@ -23,6 +23,7 @@ pub struct WorkerNetCtx {
     pub who: marrow.net.Identity
     pub net_policy: NetPolicy
     pub policy: Option<TabPolicy>
+    pub firewall: Option<marrow.net.CapabilityPolicy> = .None
     pub dry_run: bool
     pub extra_headers: Vec<(str, str)>
     pub load_ms: i64
@@ -124,6 +125,12 @@ priv fn Tab.build_worker_net_ctx(t: Tab, move blobs: Vec<(str, str)>, base_origi
             .None => .None,
         }
     } else { .None }
+    let fw: Option<marrow.net.CapabilityPolicy> = if !t.guard.is_empty() {
+        match t.guard[0].firewall {
+            .Some(f) => if f.active { .Some(f.clone_full()) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
     let dry: bool = t.is_dry_run()
     let hdrs: Vec<(str, str)> = []
     for h in t.extra_headers { hdrs.push((h.0.clone(), h.1.clone())) }
@@ -135,11 +142,37 @@ priv fn Tab.build_worker_net_ctx(t: Tab, move blobs: Vec<(str, str)>, base_origi
         },
         net_policy: t.net_policy,
         policy: pol,
+        firewall: fw,
         dry_run: dry,
         extra_headers: hdrs,
         load_ms: t.subresource_timeout(),
         blobs,
         base_origin: base_origin.clone(),
+    }
+}
+
+/// Propagates the tab's currently armed `CapabilityPolicy` firewall to every live worker VM
+/// so synchronous `importScripts(...)` enforces live firewall updates immediately.
+pub fn Tab.sync_worker_firewalls(mut t: Tab) {
+    if t.workers.is_empty() { return }
+    let fw: Option<marrow.net.CapabilityPolicy> = if !t.guard.is_empty() {
+        match t.guard[0].firewall {
+            .Some(f) => if f.active { .Some(f.clone_full()) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    for i in 0..t.workers.len() {
+        if t.workers[i].terminated { continue }
+        if std.mem.replace(mut t.workers[i].vm, .None) is .Some(m) {
+            let wvm: marrow.js.Vm = m
+            if !wvm.page.worker_net.is_empty() {
+                wvm.page.worker_net[0].firewall = match fw {
+                    .Some(f) => .Some(f.clone_full()),
+                    .None => .None,
+                }
+            }
+            t.workers[i].vm = .Some(wvm)
+        }
     }
 }
 
@@ -321,8 +354,8 @@ priv fn Tab.spawn_worker(mut t: Tab, id: u32, url: str, is_module: bool, name: s
         return
     }
 
-    // Fetch HTTP(S) worker script via Tab.client (enforcing NetPolicy, Guardian, SSRF, proxy, replay).
-    if t.check_guard_subreq("GET", url, false) is .Some(msg) {
+    // Fetch HTTP(S) worker script via Tab.client (enforcing CapabilityPolicy, NetPolicy, Guardian, SSRF, proxy, replay).
+    if t.check_guard_subreq_chan("GET", url, false, "worker") is .Some(msg) {
         t.dispatch_worker_error(id, msg)
         t.terminate_worker(id)
         return
@@ -348,7 +381,11 @@ priv fn Tab.spawn_worker(mut t: Tab, id: u32, url: str, is_module: bool, name: s
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, .Same, true)
     let net_id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
         if e is .PolicyBlocked(rule, pm, pu) {
-            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                t.record_fw_block(pm, pu, rule.clone(), "worker")
+            } else {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
             t.dispatch_worker_error(id, "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}")
         } else {
             t.vm.page.effects.record_net("GET", url, 0, true)
@@ -371,6 +408,7 @@ priv fn Tab.run_worker_classic_source(mut t: Tab, wid: u32, url: str, source: st
     let fuel: u64 = t.worker_fuel_cap()
     let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
     let errs: Vec<str> = []
+    let w_fw_blocks: Vec<FwBlockRecord> = []
     if opt_vm is .Some(m) {
         let wvm: marrow.js.Vm = m
         wvm.fuel = fuel
@@ -389,6 +427,9 @@ priv fn Tab.run_worker_classic_source(mut t: Tab, wid: u32, url: str, source: st
         } }
         if !halted { worker_microtasks(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs) }
         for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+        if !wvm.page.worker_fw_blocks.is_empty() {
+            w_fw_blocks = std.mem.take(mut wvm.page.worker_fw_blocks)
+        }
         if t.worker_index(wid) is .Some(i2) {
             t.workers[i2].vm = .Some(wvm)
             t.workers[i2].halted = halted
@@ -396,6 +437,7 @@ priv fn Tab.run_worker_classic_source(mut t: Tab, wid: u32, url: str, source: st
         }
     }
     for err in errs { t.dispatch_worker_error(wid, err) }
+    for fb in w_fw_blocks { t.record_fw_block(fb.method, fb.url, fb.rule, fb.channel) }
     if halted { t.terminate_worker(wid); return }
     t.flush_worker_inbox(wid)
 }
@@ -464,7 +506,7 @@ priv fn Tab.worker_fetch_module_url(mut t: Tab, wid: u32, url: str) -> u32 needs
         return mod_id
     }
     if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
-    if t.check_guard_subreq("GET", url, false) is .Some(msg) {
+    if t.check_guard_subreq_chan("GET", url, false, "worker") is .Some(msg) {
         if t.worker_index(wid) is .Some(i3) {
             if std.mem.replace(mut t.workers[i3].vm, .None) is .Some(m2) {
                 let w2: marrow.js.Vm = m2
@@ -482,7 +524,11 @@ priv fn Tab.worker_fetch_module_url(mut t: Tab, wid: u32, url: str) -> u32 needs
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, if same { .Same } else { .CrossResource }, same)
     let net_id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
         let msg: str = if e is .PolicyBlocked(rule, pm, pu) {
-            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                t.record_fw_block(pm, pu, rule.clone(), "worker")
+            } else {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
             "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}"
         } else {
             t.vm.page.effects.record_net("GET", url, 0, true)
@@ -564,15 +610,20 @@ priv fn Tab.try_finish_worker_module(mut t: Tab, wid: u32) needs { marrow.js.Hos
         return
     }
     let errs: Vec<str> = []
+    let w_fw_blocks: Vec<FwBlockRecord> = []
     if ready == 2 {
         let (_k, msg) = wvm.module_graph_error(root_id)
         t.vm.log.push("Uncaught (worker #$wid) $msg")
         errs.push(msg)
+        if !wvm.page.worker_fw_blocks.is_empty() {
+            w_fw_blocks = std.mem.take(mut wvm.page.worker_fw_blocks)
+        }
         if t.worker_index(wid) is .Some(i2) {
             t.workers[i2].vm = .Some(wvm)
             t.workers[i2].loaded = true
         }
         for err in errs { t.dispatch_worker_error(wid, err) }
+        for fb in w_fw_blocks { t.record_fw_block(fb.method, fb.url, fb.rule, fb.channel) }
         t.terminate_worker(wid)
         return
     }
@@ -598,12 +649,16 @@ priv fn Tab.try_finish_worker_module(mut t: Tab, wid: u32) needs { marrow.js.Hos
         }
     }
     for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+    if !wvm.page.worker_fw_blocks.is_empty() {
+        w_fw_blocks = std.mem.take(mut wvm.page.worker_fw_blocks)
+    }
     if t.worker_index(wid) is .Some(i2) {
         t.workers[i2].vm = .Some(wvm)
         t.workers[i2].halted = halted
         t.workers[i2].loaded = true
     }
     for err in errs { t.dispatch_worker_error(wid, err) }
+    for fb in w_fw_blocks { t.record_fw_block(fb.method, fb.url, fb.rule, fb.channel) }
     if halted { t.terminate_worker(wid); return }
     t.flush_worker_inbox(wid)
 }
@@ -620,6 +675,7 @@ priv fn Tab.deliver_to_worker(mut t: Tab, wid: u32, payload_json: str) needs { m
     let fuel: u64 = t.worker_fuel_cap()
     let opt_vm: Option<marrow.js.Vm> = std.mem.replace(mut t.workers[idx].vm, .None)
     let errs: Vec<str> = []
+    let w_fw_blocks: Vec<FwBlockRecord> = []
     if opt_vm is .Some(m) {
         let wvm: marrow.js.Vm = m
         let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "ext", [
@@ -627,13 +683,56 @@ priv fn Tab.deliver_to_worker(mut t: Tab, wid: u32, payload_json: str) needs { m
             wvm.h.str(payload_json),
         ])
         for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+        if !wvm.page.worker_fw_blocks.is_empty() {
+            w_fw_blocks = std.mem.take(mut wvm.page.worker_fw_blocks)
+        }
         if t.worker_index(wid) is .Some(i2) {
             t.workers[i2].vm = .Some(wvm)
             t.workers[i2].halted = halted
         }
     }
     for err in errs { t.dispatch_worker_error(wid, err) }
+    for fb in w_fw_blocks { t.record_fw_block(fb.method, fb.url, fb.rule, fb.channel) }
     if halted { t.terminate_worker(wid) }
+}
+
+/// Delivers a `BroadcastChannel` message to every live Web Worker matching `origin` (excluding `exclude_vm`).
+pub fn Tab.deliver_broadcast_to_workers(mut t: Tab, channel: str, origin: str, payload_json: str, exclude_vm: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let wids: Vec<u32> = []
+    for w in t.workers {
+        if !w.terminated && !w.halted && w.loaded && w.origin == origin && (0x8000_0000u32 | w.id) != exclude_vm {
+            wids.push(w.id)
+        }
+    }
+    for wid in wids {
+        let .Some(idx) = t.worker_index(wid) else { continue }
+        if t.workers[idx].terminated || t.workers[idx].halted { continue }
+        let hooks: marrow.js.Val = t.workers[idx].hooks
+        let halted: bool = t.workers[idx].halted
+        let fuel: u64 = t.worker_fuel_cap()
+        let errs: Vec<str> = []
+        let w_fw_blocks: Vec<FwBlockRecord> = []
+        if std.mem.replace(mut t.workers[idx].vm, .None) is .Some(m) {
+            let wvm: marrow.js.Vm = m
+            let _ = worker_hook_call(mut wvm, hooks, fuel, mut halted, wid, mut t.vm.log, mut errs, "ext", [
+                marrow.js.Val.int(12),
+                wvm.h.str(channel),
+                wvm.h.str(origin),
+                wvm.h.str(payload_json),
+            ])
+            for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
+            if !wvm.page.worker_fw_blocks.is_empty() {
+                w_fw_blocks = std.mem.take(mut wvm.page.worker_fw_blocks)
+            }
+            if t.worker_index(wid) is .Some(i2) {
+                t.workers[i2].vm = .Some(wvm)
+                t.workers[i2].halted = halted
+            }
+        }
+        for err in errs { t.dispatch_worker_error(wid, err) }
+        for fb in w_fw_blocks { t.record_fw_block(fb.method, fb.url, fb.rule, fb.channel) }
+        if halted { t.terminate_worker(wid) }
+    }
 }
 
 priv fn Tab.flush_worker_inbox(mut t: Tab, wid: u32) needs { marrow.js.Host, marrow.net.Sys } {
@@ -649,7 +748,7 @@ priv fn Tab.flush_worker_inbox(mut t: Tab, wid: u32) needs { marrow.js.Host, mar
 priv fn Tab.launch_worker_fetch(mut t: Tab, wid: u32, call: Call) needs { marrow.js.Host, marrow.net.Sys } {
     let .Some(idx) = t.worker_index(wid) else { return }
     if t.workers[idx].terminated { return }
-    if t.check_guard_subreq(call.method, call.url, false) is .Some(msg) {
+    if t.check_guard_subreq_chan(call.method, call.url, false, "worker") is .Some(msg) {
         t.workers[idx].blocked_fetches.push((call.id, msg))
         return
     }
@@ -687,7 +786,11 @@ priv fn Tab.dispatch_worker_fetch(mut t: Tab, wid: u32, call: Call, move req: ma
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, call.credentials && kind == WF_FETCH)
     let net_id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
         if e is .PolicyBlocked(rule, pm, pu) {
-            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                t.record_fw_block(pm, pu, rule.clone(), "worker")
+            } else {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
             t.workers[idx].blocked_fetches.push((call.id, "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}"))
             return
         }
@@ -790,7 +893,7 @@ pub fn Tab.land_worker_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sy
             t.vm.page.effects.record_net(wf.req.method, wf.req.url, r.status, false)
             t.absorb_cookies(r, now_s)
             if marrow.net.redirect(r, wf.req) is .Some(next) {
-                if wf.hops >= 20 || origin_of(next.url) != t.vm.page.origin() || t.check_guard_subreq(next.method, next.url, false).is_some() {
+                if wf.hops >= 20 || origin_of(next.url) != t.vm.page.origin() || t.check_guard_subreq_chan(next.method, next.url, false, "worker").is_some() {
                     t.dispatch_worker_error(wf.worker_id, "Blocked worker script redirect")
                     t.terminate_worker(wf.worker_id)
                     continue
@@ -800,6 +903,13 @@ pub fn Tab.land_worker_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sy
                 marrow.net.dress_for(mut nreq, t.who, t.vm.page.jar, now_s, .Same, true)
                 match try t.send_client_req(nreq.clone(), t.subresource_timeout()) {
                     .Ok(nid) => t.worker_flights.push(WorkerFlight { net_id: nid, worker_id: wf.worker_id, kind: WF_SCRIPT, call: wf.call, req: nreq, hops: wf.hops + 1, mod_id: marrow.js.NONE, crossed: false }),
+                    .Err(.PolicyBlocked(rule, pm, pu)) => {
+                        if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                            t.record_fw_block(pm, pu, rule.clone(), "worker")
+                        }
+                        t.dispatch_worker_error(wf.worker_id, "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}")
+                        t.terminate_worker(wf.worker_id)
+                    },
                     .Err(_) => { t.dispatch_worker_error(wf.worker_id, "Failed to load worker script"); t.terminate_worker(wf.worker_id) },
                 }
                 continue
@@ -869,7 +979,7 @@ pub fn Tab.land_worker_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sy
         if wf.call.credentials { t.absorb_cookies(r, now_s) }
         let readable: bool = wf.call.mode == 2 || !wf.crossed || allowed(r, worig, wf.call.credentials)
         if marrow.net.redirect(r, wf.req) is .Some(next) {
-            if t.check_guard_subreq(next.method, next.url, false) is .Some(msg) {
+            if t.check_guard_subreq_chan(next.method, next.url, false, "worker") is .Some(msg) {
                 t.deliver_worker_fetch_err(wf.worker_id, wf.call.id, msg)
                 continue
             }
@@ -940,6 +1050,7 @@ pub fn Tab.pump_workers(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.S
         let w_calls: Vec<Call> = []
         let w_aborted: Vec<u64> = []
         let w_dyn_urls: Vec<(u64, str)> = []
+        let w_fw_blocks: Vec<FwBlockRecord> = []
         let errs: Vec<str> = []
 
         if opt_vm is .Some(m) {
@@ -1010,6 +1121,9 @@ pub fn Tab.pump_workers(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.S
                 worked = true
                 w_aborted = std.mem.take(mut wvm.page.aborted)
             }
+            if !wvm.page.worker_fw_blocks.is_empty() {
+                w_fw_blocks = std.mem.take(mut wvm.page.worker_fw_blocks)
+            }
             for line in std.mem.take(mut wvm.log) { t.vm.log.push("[worker] $line") }
             if t.worker_index(wid) is .Some(i3) {
                 t.workers[i3].vm = .Some(wvm)
@@ -1028,6 +1142,7 @@ pub fn Tab.pump_workers(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.S
             }
         }
         for err in errs { t.dispatch_worker_error(wid, err) }
+        for fb in w_fw_blocks { t.record_fw_block(fb.method, fb.url, fb.rule, fb.channel) }
         let want_close: bool = halted
         for cmd in move w_cmds {
             match cmd {
@@ -1136,6 +1251,22 @@ pub fn worker_import_script(mut vm: marrow.js.Vm, raw_url: str) -> str needs { m
         if ctx.dry_run {
             fail vm.type_error("DryRunBlocked: dry-run blocked importScripts GET $cur_url")
         }
+        if ctx.firewall is .Some(fw) {
+            if fw.active {
+                match fw.check_request("GET", cur_url, ctx.base_origin, "worker") {
+                    .Allow => {},
+                    .Block { rule, detail } => {
+                        vm.page.worker_fw_blocks.push(FwBlockRecord { method: "GET", url: cur_url.clone(), rule: rule.clone(), channel: "worker" })
+                        fail vm.type_error("FirewallBlocked: $rule blocked GET $cur_url ($detail)")
+                    },
+                    .RequireApproval { rule } => {
+                        vm.page.worker_fw_blocks.push(FwBlockRecord { method: "GET", url: cur_url.clone(), rule: "approval_required:$rule", channel: "worker" })
+                        fail vm.type_error("FirewallApprovalRequired: $rule blocked GET $cur_url")
+                    },
+                }
+                cl.set_firewall(.Some(fw.clone_full()), ctx.base_origin)
+            }
+        }
         let block_priv: bool = false
         let allow_doms: Vec<str> = []
         if ctx.policy is .Some(pol) {
@@ -1149,6 +1280,17 @@ pub fn worker_import_script(mut vm: marrow.js.Vm, raw_url: str) -> str needs { m
         for h in ctx.extra_headers {
             let low: str = marrow.vault.ascii_lower(h.0)
             if low != "cookie" && low != "user-agent" { req.headers.push((h.0.clone(), h.1.clone())) }
+        }
+        if ctx.firewall is .Some(fw2) {
+            if fw2.active {
+                cl.check_firewall(req, ctx.who.proxy, false) catch { e => {
+                    if e is .PolicyBlocked(rule, pm, pu) {
+                        vm.page.worker_fw_blocks.push(FwBlockRecord { method: pm.clone(), url: pu.clone(), rule: rule.clone(), channel: "worker" })
+                    }
+                    let emsg: str = "$e"
+                    fail vm.type_error("Failed to execute 'importScripts': $emsg")
+                } }
+            }
         }
         let same: bool = site_between(ctx.base_origin, cur_url)
         let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000

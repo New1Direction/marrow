@@ -58,6 +58,69 @@ pub struct FrameLinkInfo {
     pub loaded: bool
 }
 
+/// One structured-cloned `BroadcastChannel` message scoped strictly to `(profile_id, origin, channel)`.
+pub struct BroadcastMsg {
+    pub seq: u64 = 0
+    pub profile_id: u64 = 0
+    pub origin: str
+    pub channel: str
+    pub payload_json: str
+    pub sender_tab: u64 = 0
+    pub sender_vm: u32 = 0
+}
+
+pub const MAX_BROADCAST_MSGS: u64 = 256
+
+/// Bounded per-daemon / multi-tab `BroadcastChannel` bus strictly isolated by `(profile_id, origin)`.
+/// Zero heap allocation while unused.
+pub struct BroadcastBus {
+    pub next_seq: u64 = 1
+    pub msgs: Vec<BroadcastMsg> = []
+}
+
+pub fn BroadcastBus.new() -> BroadcastBus {
+    BroadcastBus { next_seq: 1, msgs: [] }
+}
+
+pub fn BroadcastBus.publish(mut bus: BroadcastBus, profile_id: u64, origin: str, channel: str, payload_json: str, sender_tab: u64, sender_vm: u32) -> u64 {
+    if origin.is_empty() || origin == "null" || channel.is_empty() { return 0 }
+    let seq: u64 = bus.next_seq
+    bus.next_seq += 1
+    bus.msgs.push(BroadcastMsg {
+        seq,
+        profile_id,
+        origin: origin.clone(),
+        channel: channel.clone(),
+        payload_json: payload_json.clone(),
+        sender_tab,
+        sender_vm,
+    })
+    while bus.msgs.len() > MAX_BROADCAST_MSGS {
+        let _ = try bus.msgs.remove(0)
+    }
+    seq
+}
+
+pub fn BroadcastBus.drain_for(bus: BroadcastBus, profile_id: u64, tab_uid: u64, since_seq: u64) -> (Vec<BroadcastMsg>, u64) {
+    let head: u64 = if bus.next_seq > 0 { bus.next_seq - 1 } else { 0 }
+    if bus.msgs.is_empty() || head <= since_seq { return ([], head) }
+    let out: Vec<BroadcastMsg> = []
+    for m in bus.msgs {
+        if m.seq > since_seq && m.profile_id == profile_id && m.sender_tab != tab_uid {
+            out.push(BroadcastMsg {
+                seq: m.seq,
+                profile_id: m.profile_id,
+                origin: m.origin.clone(),
+                channel: m.channel.clone(),
+                payload_json: m.payload_json.clone(),
+                sender_tab: m.sender_tab,
+                sender_vm: m.sender_vm,
+            })
+        }
+    }
+    (out, head)
+}
+
 /// Packed node id bit layout: `(doc_idx << 22) | local_id` (`doc_idx == 0` is the main document).
 pub const DOC_SHIFT: u32 = 22
 pub const NODE_MASK: u32 = 0x003F_FFFF
@@ -98,10 +161,13 @@ pub struct Page {
     pub next_frame_id: u32
     pub frame_id: u32
     pub parent_frame_id: u32
+    pub frame_depth: u32 = 0
     pub frame_name: str
     pub opaque_origin: bool
     pub allow_scripts: bool
     pub allow_forms: bool
+    pub bc_outbox: Vec<BroadcastMsg> = []
+    pub worker_fw_blocks: Vec<FwBlockRecord> = []
     pub url: str
     pub referrer: str
     pub jar: marrow.vault.Jar
@@ -270,6 +336,7 @@ pub struct SwarmCacheState {
     pub asset_cache: marrow.net.SharedAssetCache
     pub origin_sched: marrow.net.OriginScheduler
     pub unit_cache: marrow.js.UnitCache
+    pub broadcast_bus: BroadcastBus = BroadcastBus.new()
 }
 
 pub fn SwarmCacheState.new() -> SwarmCacheState {
@@ -278,6 +345,7 @@ pub fn SwarmCacheState.new() -> SwarmCacheState {
         asset_cache: marrow.net.SharedAssetCache.default_new(),
         origin_sched: marrow.net.OriginScheduler.default_new(),
         unit_cache: marrow.js.UnitCache.default_new(),
+        broadcast_bus: BroadcastBus.new(),
     }
 }
 
@@ -285,8 +353,17 @@ pub fn swarm_pack_flags(cow_workers: u64, rl_active: bool) -> u64 {
     (cow_workers & 0xFFFF_FFFF) | (if rl_active { 1u64 << 63 } else { 0u64 })
 }
 
+pub fn swarm_pack_flags_ex(cow_workers: u64, rl_active: bool, bc_active: bool) -> u64 {
+    (cow_workers & 0xFFFF_FFFF) | (if rl_active { 1u64 << 63 } else { 0u64 }) | (if bc_active { 1u64 << 62 } else { 0u64 })
+}
+
+pub fn SwarmCacheState.pack_flags(sw: SwarmCacheState) -> u64 {
+    swarm_pack_flags_ex(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active(), !sw.broadcast_bus.msgs.is_empty())
+}
+
 pub fn swarm_cow_count(flags: u64) -> u64 { flags & 0xFFFF_FFFF }
 pub fn swarm_rl_active(flags: u64) -> bool { (flags >> 63) != 0 }
+pub fn swarm_bc_active(flags: u64) -> bool { ((flags >> 62) & 1) != 0 }
 
 /// Daemon-wide `Host` layer combining `PageHost` with shared content-addressed compiled-JS `Unit` cache,
 /// strictly isolated public static asset cache (`<= 16 MiB`), and per-origin adaptive rate-limiter.
@@ -349,7 +426,7 @@ pub layer SwarmPageHost(
         let ent: u64 = random_u64()
         let next_fl: u64 = swarm_state.with_mutex { mut sw => {
             let _ = sw.origin_sched.on_response(url, status, retry_after, now_ms, now_unix_ms, ent)
-            swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+            sw.pack_flags()
         } }
         swarm_flags.with { a => a.store(next_fl, .Release) }
     }
@@ -1909,8 +1986,8 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                     let (di, li) = node_at_doc(mut vm, args, 1)?
                     let valid_doc: bool = di == 0 || (di - 1).to_u64() < vm.page.sub_doms.len()
                     if valid_doc && dom_view(vm.page, di).is(li, "iframe") && dom_view(vm.page, di).connected(li) {
-                        let parent_fid: u32 = 0
-                        let parent_depth: u32 = 0
+                        let parent_fid: u32 = vm.page.frame_id
+                        let parent_depth: u32 = vm.page.frame_depth
                         if di > 0 {
                             for fl in vm.page.frame_links {
                                 if fl.same_origin && fl.sub_doc == di {
@@ -1924,46 +2001,48 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                         if child_depth <= 4 {
                             let packed_owner: u32 = pack_node(di, li)
                             vm.page.frame_cmds.push(.Sync { owner_node: packed_owner })
-                            let existing: Option<u64> = vm.page.frame_links.find_index({ fl => fl.owner_node == packed_owner })
-                            let fname: str = dom_view(vm.page, di).attr(li, "name") ?? ""
-                            let has_sb: bool = dom_view(vm.page, di).has_attr(li, "sandbox")
-                            let (_as, allow_so, _af) = parse_sandbox_attr(has_sb, dom_view(vm.page, di).attr(li, "sandbox") ?? "")
-                            let has_srcdoc: bool = dom_view(vm.page, di).has_attr(li, "srcdoc")
-                            let src_attr: str = (dom_view(vm.page, di).attr(li, "src") ?? "").trim().clone()
-                            let parent_orig: str = vm.page.origin()
-                            let base_u: str = if di == 0 { vm.page.url.clone() } else {
-                                let su: str = vm.page.sub_urls[(di - 1).to_u64()].clone()
-                                if su == "about:srcdoc" || su == "about:blank" { vm.page.url.clone() } else { su }
-                            }
-                            let is_blank: bool = !has_srcdoc && (src_attr.is_empty() || src_attr == "about:blank")
-                            let pred_url: str = if has_srcdoc { "about:srcdoc" } else if is_blank { "about:blank" } else if src_attr.starts_with("data:") { src_attr.clone() } else {
-                                if (try std.url.resolve(base_u, src_attr)).ok() is .Some(u) { u.text.clone() } else { "about:blank" }
-                            }
-                            let opaque: bool = !allow_so || pred_url.starts_with("data:")
-                            let is_inherited: bool = has_srcdoc || pred_url == "about:blank"
-                            let pred_orig: str = if opaque { "null" } else if is_inherited { parent_orig.clone() } else { origin_of(pred_url) }
-                            let pred_same: bool = !opaque && (is_inherited || (pred_orig == parent_orig && parent_orig != "null"))
-                            match existing {
-                                .Some(idx) => { vm.page.frame_links[idx].name = fname },
-                                .None => {
-                                    if vm.page.frame_links.len() < 64 {
-                                        let fid: u32 = vm.page.next_frame_id
-                                        vm.page.next_frame_id += 1
-                                        let sub_doc: u32 = 0
-                                        let loaded: bool = false
-                                        if pred_same && is_blank && vm.page.sub_doms.len() < 64 {
-                                            vm.page.sub_doms.push(parse("<html><head></head><body></body></html>", true))
-                                            vm.page.sub_urls.push("about:blank")
-                                            sub_doc = vm.page.sub_doms.len().to_u32()
-                                            loaded = true
+                            if vm.page.frame_id == 0 {
+                                let existing: Option<u64> = vm.page.frame_links.find_index({ fl => fl.owner_node == packed_owner })
+                                let fname: str = dom_view(vm.page, di).attr(li, "name") ?? ""
+                                let has_sb: bool = dom_view(vm.page, di).has_attr(li, "sandbox")
+                                let (_as, allow_so, _af) = parse_sandbox_attr(has_sb, dom_view(vm.page, di).attr(li, "sandbox") ?? "")
+                                let has_srcdoc: bool = dom_view(vm.page, di).has_attr(li, "srcdoc")
+                                let src_attr: str = (dom_view(vm.page, di).attr(li, "src") ?? "").trim().clone()
+                                let parent_orig: str = vm.page.origin()
+                                let base_u: str = if di == 0 { vm.page.url.clone() } else {
+                                    let su: str = vm.page.sub_urls[(di - 1).to_u64()].clone()
+                                    if su == "about:srcdoc" || su == "about:blank" { vm.page.url.clone() } else { su }
+                                }
+                                let is_blank: bool = !has_srcdoc && (src_attr.is_empty() || src_attr == "about:blank")
+                                let pred_url: str = if has_srcdoc { "about:srcdoc" } else if is_blank { "about:blank" } else if src_attr.starts_with("data:") { src_attr.clone() } else {
+                                    if (try std.url.resolve(base_u, src_attr)).ok() is .Some(u) { u.text.clone() } else { "about:blank" }
+                                }
+                                let opaque: bool = !allow_so || pred_url.starts_with("data:")
+                                let is_inherited: bool = has_srcdoc || pred_url == "about:blank"
+                                let pred_orig: str = if opaque { "null" } else if is_inherited { parent_orig.clone() } else { origin_of(pred_url) }
+                                let pred_same: bool = !opaque && (is_inherited || (pred_orig == parent_orig && parent_orig != "null"))
+                                match existing {
+                                    .Some(idx) => { vm.page.frame_links[idx].name = fname },
+                                    .None => {
+                                        if vm.page.frame_links.len() < 64 {
+                                            let fid: u32 = vm.page.next_frame_id
+                                            vm.page.next_frame_id += 1
+                                            let sub_doc: u32 = 0
+                                            let loaded: bool = false
+                                            if pred_same && is_blank && vm.page.sub_doms.len() < 64 {
+                                                vm.page.sub_doms.push(parse("<html><head></head><body></body></html>", true))
+                                                vm.page.sub_urls.push("about:blank")
+                                                sub_doc = vm.page.sub_doms.len().to_u32()
+                                                loaded = true
+                                            }
+                                            vm.page.frame_links.push(FrameLinkInfo {
+                                                frame_id: fid, owner_node: packed_owner, parent_frame_id: parent_fid, depth: child_depth,
+                                                name: fname, url: pred_url, origin: pred_orig,
+                                                same_origin: pred_same, sub_doc, loaded,
+                                            })
                                         }
-                                        vm.page.frame_links.push(FrameLinkInfo {
-                                            frame_id: fid, owner_node: packed_owner, parent_frame_id: parent_fid, depth: child_depth,
-                                            name: fname, url: pred_url, origin: pred_orig,
-                                            same_origin: pred_same, sub_doc, loaded,
-                                        })
-                                    }
-                                },
+                                    },
+                                }
                             }
                         }
                     }
@@ -2012,7 +2091,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                     marrow.js.NULL
                 },
                 9 => {
-                    let parent_fid: u32 = if vm.arg(args, 1).is_nullish() { 0 } else { num_at(vm, args, 1).to_u32() }
+                    let parent_fid: u32 = if vm.arg(args, 1).is_nullish() { vm.page.frame_id } else { num_at(vm, args, 1).to_u32() }
                     let out: Vec<marrow.js.Val> = []
                     let copy_links: Vec<FrameLinkInfo> = []
                     for fl in vm.page.frame_links {
@@ -2041,16 +2120,14 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                     vm.new_array(out)
                 },
                 10 => {
-                    let parent_fid: u32 = if vm.arg(args, 1).is_nullish() { 0 } else { num_at(vm, args, 1).to_u32() }
+                    let parent_fid: u32 = if vm.arg(args, 1).is_nullish() { vm.page.frame_id } else { num_at(vm, args, 1).to_u32() }
                     let cnt: i64 = 0
-                    if vm.page.frame_id == 0 {
-                        for fl in vm.page.frame_links {
-                            if fl.parent_frame_id != parent_fid { continue }
-                            let od: u32 = node_doc(fl.owner_node)
-                            let ol: u32 = node_local(fl.owner_node)
-                            let ok_doc: bool = od == 0 || (od - 1).to_u64() < vm.page.sub_doms.len()
-                            if ok_doc && dom_view(vm.page, od).connected(ol) { cnt += 1 }
-                        }
+                    for fl in vm.page.frame_links {
+                        if fl.parent_frame_id != parent_fid { continue }
+                        let od: u32 = node_doc(fl.owner_node)
+                        let ol: u32 = node_local(fl.owner_node)
+                        let ok_doc: bool = od == 0 || (od - 1).to_u64() < vm.page.sub_doms.len()
+                        if ok_doc && dom_view(vm.page, od).connected(ol) { cnt += 1 }
                     }
                     marrow.js.Val.int(cnt)
                 },
@@ -2062,6 +2139,28 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                     if dh == 0 { vm.page.dom.attach_shadow(host, root, closed) } else { vm.page.sub_doms[(dh - 1).to_u64()].attach_shadow(host, root, closed) }
                     marrow.js.UNDEF
                 },
+                12 => {
+                    let ch_name: str = text_at(mut vm, args, 1)
+                    let payload: str = text_at(mut vm, args, 2)
+                    let orig: str = if vm.page.worker_id != 0 && !vm.page.worker_net.is_empty() {
+                        vm.page.worker_net[0].base_origin.clone()
+                    } else {
+                        vm.page.origin()
+                    }
+                    if !vm.page.opaque_origin && !orig.is_empty() && orig != "null" && !ch_name.is_empty() {
+                        vm.page.bc_outbox.push(BroadcastMsg {
+                            seq: 0,
+                            profile_id: 0,
+                            origin: orig,
+                            channel: ch_name,
+                            payload_json: payload,
+                            sender_tab: 0,
+                            sender_vm: 0,
+                        })
+                    }
+                    marrow.js.UNDEF
+                },
+                13 => marrow.js.Val.int(vm.page.parent_frame_id.to_i64()),
                 _ => marrow.js.UNDEF,
             }
         },

@@ -694,11 +694,13 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         let max_seq: u64 = 0
         // Coalesce duplicate profile writes in the same batch, keeping the newest blob per profile.
         let latest: Map<u64, u64> = Map.new()
+        let latest_idb: Map<u64, u64> = Map.new()
         let write_count: u64 = cp_writes.len() + idem_writes.len()
         for i in 0..items.len() {
             if items[i].seq > max_seq { max_seq = items[i].seq }
             if items[i].write is .Some(w) {
                 latest.insert(w.id, i)
+                if w.sync_idb { latest_idb.insert(w.id, i) }
                 write_count += 1
             }
         }
@@ -710,6 +712,14 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 for idx in latest.values_view() {
                     if items[idx].write is .Some(w) {
                         vault.save_sealed(w.id, w.accept_language, w.timezone, w.viewport_w, w.viewport_h, w.now, w.sealed) catch { _ => { ok = false } }
+                        if !ok { break }
+                    }
+                }
+            }
+            if ok {
+                for idx in latest_idb.values_view() {
+                    if items[idx].write is .Some(w) {
+                        vault.idb_sync_profile_sealed(w.id, w.idb_entries, w.now * 1000) catch { _ => { ok = false } }
                         if !ok { break }
                     }
                 }
@@ -1244,13 +1254,14 @@ priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub:
     if t.is_dirty() {
         let p: marrow.vault.Profile = t.to_profile()
         let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
-        let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, p)
+        let sealed_res: Result<(Vec<u8>, Vec<marrow.vault.SealedIdbEntry>), marrow.vault.VaultError> = try marrow.vault.seal_profile_split(cfg.vault_key, p)
         match sealed_res {
-            .Ok(sealed) => {
+            .Ok((sealed, idb_entries)) => {
                 t.mark_clean()
                 let w: WalWrite = WalWrite {
                     id, accept_language: t.who.accept_language.clone(), timezone: t.timezone.clone(),
                     viewport_w: t.vm.page.viewport.0, viewport_h: t.vm.page.viewport.1, now: now_s, sealed,
+                    sync_idb: true, idb_entries,
                 }
                 return hub.enqueue_wal_ex(cfg, .Some(w), conn, move reply, cdp)
             },
@@ -1629,7 +1640,7 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
                 let ra: Option<str> = marrow.net.header(r.headers, "retry-after")
                 let next_fl: u64 = hub.swarm.state.with_mutex { mut sw => {
                     let _ = sw.origin_sched.on_response(req.url, r.status, ra, now_ms_o, now_unix_o, ent)
-                    marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+                    sw.pack_flags()
                 } }
                 hub.swarm.flags.with { a => a.store(next_fl, .Release) }
             }
@@ -2221,13 +2232,14 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             if dirty_before {
                 let prof: marrow.vault.Profile = s.tab.to_profile()
                 let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
-                let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+                let sealed_res: Result<(Vec<u8>, Vec<marrow.vault.SealedIdbEntry>), marrow.vault.VaultError> = try marrow.vault.seal_profile_split(cfg.vault_key, prof)
                 match sealed_res {
-                    .Ok(sealed) => {
+                    .Ok((sealed, idb_entries)) => {
                         s.tab.mark_clean()
                         let w: WalWrite = WalWrite {
                             id: pid, accept_language: s.tab.who.accept_language.clone(), timezone: s.tab.timezone.clone(),
                             viewport_w: s.tab.vm.page.viewport.0, viewport_h: s.tab.vm.page.viewport.1, now: now_s, sealed,
+                            sync_idb: true, idb_entries,
                         }
                         let (head, tail) = format_result_with_effects_split("{\"evicted\":true}", eff, true, true, true)
                         let err_wire: str = reply_error(job, Failure { code: -32001, message: "vault persistence failed" })
@@ -2766,13 +2778,14 @@ priv fn Lane.flush_dirty_to_vault(mut lane: Lane, id: u64, mut t: marrow.dom.Tab
     if !t.is_dirty() { return (last_seq, false) }
     let prof: marrow.vault.Profile = t.to_profile()
     let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
-    let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+    let sealed_res: Result<(Vec<u8>, Vec<marrow.vault.SealedIdbEntry>), marrow.vault.VaultError> = try marrow.vault.seal_profile_split(cfg.vault_key, prof)
     match sealed_res {
-        .Ok(sealed) => {
+        .Ok((sealed, idb_entries)) => {
             t.mark_clean()
             let w: WalWrite = WalWrite {
                 id, accept_language: t.who.accept_language.clone(), timezone: t.timezone.clone(),
                 viewport_w: t.vm.page.viewport.0, viewport_h: t.vm.page.viewport.1, now: now_s, sealed,
+                sync_idb: true, idb_entries,
             }
             let seq: u64 = hub.enqueue_wal_ex(cfg, .Some(w), 0, move "", false)
             (seq, true)
@@ -2842,11 +2855,37 @@ priv fn Lane.run_heavy_screenshot(mut lane: Lane, pid: u64, mut tab: marrow.dom.
     shot_res
 }
 
+/// Synchronizes cross-tab `BroadcastChannel` traffic through the daemon `BroadcastBus` strictly scoped
+/// to `(tab.profile_id, origin)`. Zero mutex lock when neither the tab nor the bus has pending traffic.
+priv fn sync_tab_broadcast(hub: Hub, mut t: marrow.dom.Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    let fl: u64 = hub.swarm.flags.with { a => a.load(.Acquire) }
+    if t.bc_outbox.is_empty() && t.vm.page.bc_outbox.is_empty() && !marrow.dom.swarm_bc_active(fl) { return }
+    let _ = t.pump_broadcast()
+    let out: Vec<marrow.dom.BroadcastMsg> = std.mem.take(mut t.bc_outbox)
+    let pid: u64 = t.profile_id
+    let uid: u64 = t.tab_uid
+    let cur: u64 = t.bc_cursor
+    let (incoming, head, next_fl) = hub.swarm.state.with_mutex { mut sw => {
+        for m in move out {
+            let _ = sw.broadcast_bus.publish(m.profile_id, m.origin, m.channel, m.payload_json, m.sender_tab, m.sender_vm)
+        }
+        let (inc, h) = sw.broadcast_bus.drain_for(pid, uid, cur)
+        (inc, h, sw.pack_flags())
+    } }
+    hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+    t.bc_cursor = head
+    if !incoming.is_empty() {
+        for m in move incoming { t.deliver_external_broadcast(m) }
+        t.settle()
+    }
+}
+
 priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
     s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
+    sync_tab_broadcast(hub, mut s.tab)
     let p: view std.json.Value = job.params
 
     // Freeze a currently mounted profile's freshest in-memory auth state into an immutable SessionSeed.
@@ -4141,6 +4180,7 @@ priv fn Lane.complete_job_ex(
         return
     }
     let s: LaneSlot = found
+    sync_tab_broadcast(hub, mut s.tab)
     flush_tab_firewall_blocks(hub, pid, mut s.tab)
     if s.tab.guard_approval_consumed() {
         let tok: str = text_param(job.params, "approval_token")
@@ -4186,13 +4226,14 @@ priv fn Lane.complete_job_ex(
             if dirty_before {
                 let prof: marrow.vault.Profile = s.tab.to_profile()
                 let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
-                let sealed_res: Result<Vec<u8>, marrow.vault.VaultError> = try marrow.vault.seal_profile(cfg.vault_key, prof)
+                let sealed_res: Result<(Vec<u8>, Vec<marrow.vault.SealedIdbEntry>), marrow.vault.VaultError> = try marrow.vault.seal_profile_split(cfg.vault_key, prof)
                 match sealed_res {
-                    .Ok(sealed) => {
+                    .Ok((sealed, idb_entries)) => {
                         s.tab.mark_clean()
                         let w: WalWrite = WalWrite {
                             id: pid, accept_language: s.tab.who.accept_language.clone(), timezone: s.tab.timezone.clone(),
                             viewport_w: s.tab.vm.page.viewport.0, viewport_h: s.tab.vm.page.viewport.1, now: now_s, sealed,
+                            sync_idb: true, idb_entries,
                         }
                         let err_wire: str = if job.conn == 0 { "" } else { reply_error(job, Failure { code: -32001, message: "vault persistence failed" }) }
                         let (head, tail) = if eff_opt is .Some(eff) {
