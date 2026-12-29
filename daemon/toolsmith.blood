@@ -335,15 +335,19 @@ priv fn ts_try_post_open_adapt(
     .None
 }
 
-/// Stage 1 saved-tool execution + automatic Stage 5 auto-repair for `open --auto-adapt` and `tool.adapt`.
+/// Stage 1 saved-tool execution + scope/relevance verification + automatic Stage 5 auto-repair
+/// for `open --auto-adapt` and `tool.adapt`.
+/// Strictly orders candidates: `exact_path` -> `parameterized_path` (longest prefix) -> `site_index`.
+/// NEVER returns a generic `site_index` as a fake success on a leaf path mismatch, and NEVER
+/// increments `pass_count` unless `verify_tool_run_relevance` succeeds (`exact` or `matched_entry`).
 priv fn ts_try_open_saved_tool(
     mut lane: Lane, job: Job, full_url: str, hub: Hub, cfg: Config, mounted_slot: bool,
 ) -> bool needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let origin: str = marrow.net.canonical_origin(full_url)
     if origin.is_empty() { return false }
     let norm_path: str = marrow.vault.url_normalized_path(full_url)
-    let saved_opt: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.lookup(origin, norm_path) }
-    let .Some(saved) = saved_opt else { return false }
+    let candidates: Vec<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.lookup_candidates(origin, norm_path, true) }
+    if candidates.is_empty() { return false }
 
     let pid: u64 = job.profile
     let is_spec: bool = is_spec_id(pid)
@@ -360,80 +364,120 @@ priv fn ts_try_open_saved_tool(
     }
     let pol: marrow.dom.ToolsmithPolicy = build_toolsmith_policy(hub, pid)
     let now_ms: u64 = marrow.net.Sys.unix_ms().to_u64()
+    let is_root_req: bool = marrow.vault.is_root_or_index_path(norm_path)
     let client: marrow.net.Client = ts_take_tool_client(mut lane)
-    let exec_res: Result<marrow.dom.ToolRunResult, marrow.dom.ToolsmithFetchErr> = marrow.dom.execute_domain_tool(mut client, saved, full_url, who, pol)
-    match exec_res {
-        .Ok(run) => {
-            ts_put_tool_client(mut lane, move client)
-            let updated: marrow.vault.DomainTool = if is_spec {
-                saved
-            } else {
-                hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(saved.id, now_ms) } ?? saved
-            }
-            let body: str = marrow.dom.format_tool_run_json(updated, run, true, true, false, false, "", 0, !is_spec)
-            ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
-            if !is_spec { persist_tool_stats_async(hub, cfg, updated) }
-            true
+
+    let broken_repair: Option<marrow.vault.DomainTool> = .None
+
+    for cand in candidates {
+        match marrow.dom.execute_domain_tool(mut client, cand, full_url, who, pol) {
+            .Ok(run0) => {
+                match marrow.dom.verify_tool_run_relevance(mut client, cand, full_url, run0, who, pol) {
+                    .Ok((run, rel)) => {
+                        if rel.relevance != "mismatch" {
+                            ts_put_tool_client(mut lane, move client)
+                            let updated: marrow.vault.DomainTool = if is_spec {
+                                cand
+                            } else {
+                                hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(cand.id, now_ms) } ?? cand
+                            }
+                            let body: str = marrow.dom.format_tool_run_json(updated, run, true, true, false, false, "", 0, !is_spec)
+                            ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
+                            if !is_spec { persist_tool_stats_async(hub, cfg, updated) }
+                            return true
+                        }
+                        // Relevance mismatch: NEVER increment `pass_count`!
+                        // For `site_index` (leaf has no matching entry) or `parameterized_path`, do NOT degrade
+                        // the tool — fall through cleanly to the next candidate or path-specific discovery.
+                        if cand.scope == "exact_path" && broken_repair.is_none() {
+                            broken_repair = .Some(cand.clone_full())
+                        }
+                    },
+                    .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
+                        ts_put_tool_client(mut lane, move client)
+                        record_toolsmith_fw_block(hub, pid, rule, method, burl)
+                        ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), mounted_slot, hub, cfg)
+                        return true
+                    },
+                    .Err(_) => {
+                        if (cand.scope == "exact_path" || (cand.scope == "site_index" && is_root_req)) && broken_repair.is_none() {
+                            broken_repair = .Some(cand.clone_full())
+                        }
+                    },
+                }
+            },
+            .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
+                ts_put_tool_client(mut lane, move client)
+                record_toolsmith_fw_block(hub, pid, rule, method, burl)
+                ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), mounted_slot, hub, cfg)
+                return true
+            },
+            .Err(_) => {
+                if (cand.scope == "exact_path" || (cand.scope == "site_index" && is_root_req)) && broken_repair.is_none() {
+                    broken_repair = .Some(cand.clone_full())
+                }
+            },
+        }
+    }
+
+    // Only auto-repair an exact-path (or root site-index) tool that genuinely broke.
+    // A `site_index` leaf mismatch falls through (`return false`) so `open --auto-adapt` discovers a
+    // dedicated path/parameterized tool (or opens normal HTML / returns honest `blocked_human_required`).
+    let .Some(saved) = broken_repair else {
+        ts_put_tool_client(mut lane, move client)
+        return false
+    }
+
+    if !is_spec {
+        let degraded_tool: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.record_fail(saved.id) }
+        if degraded_tool is .Some(dt) { persist_tool_stats_async(hub, cfg, dt) }
+    }
+    let init_status: u32 = 403
+    let init_html: str = ""
+    match marrow.dom.toolsmith_http_fetch(
+        mut client, origin, "GET", full_url, "text/html,application/xhtml+xml,*/*;q=0.8",
+        who, pol, marrow.dom.TOOLSMITH_PROBE_TIMEOUT_MS,
+    ) {
+        .Ok(r0) => {
+            init_status = r0.status
+            init_html = std.text.from_utf8_lossy(r0.body)
         },
         .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
             ts_put_tool_client(mut lane, move client)
             record_toolsmith_fw_block(hub, pid, rule, method, burl)
             ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), mounted_slot, hub, cfg)
-            true
+            return true
         },
-        .Err(_) => {
-            if !is_spec {
-                let degraded_tool: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.record_fail(saved.id) }
-                if degraded_tool is .Some(dt) { persist_tool_stats_async(hub, cfg, dt) }
+        .Err(_) => {},
+    }
+    let outcome: marrow.dom.AdaptOutcome = marrow.dom.adapt_with_toolsmith(
+        mut client, full_url, init_status, init_html, who, pol, now_ms,
+        true, saved.id, saved.endpoint_template, saved.accept_header,
+    )
+    ts_put_tool_client(mut lane, move client)
+    match outcome {
+        .Adapted { tool, run, probes_tried, repaired, previous_tool_id } => {
+            let save_reg: bool = !is_spec && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+            let body: str = marrow.dom.format_tool_run_json(tool, run, true, false, false, repaired, previous_tool_id, probes_tried, save_reg)
+            if save_reg {
+                match persist_tool_wal_reply(hub, cfg, job, tool, body) {
+                    .Ok(seq) => ts_finish_tool_wal_persisted(mut lane, job, seq, mounted_slot, hub, cfg),
+                    .Err(f) => ts_finish_tool_direct(mut lane, job, .Err(f), mounted_slot, hub, cfg),
+                }
+            } else {
+                ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
             }
-            let init_status: u32 = 403
-            let init_html: str = ""
-            match marrow.dom.toolsmith_http_fetch(
-                mut client, origin, "GET", full_url, "text/html,application/xhtml+xml,*/*;q=0.8",
-                who, pol, marrow.dom.TOOLSMITH_PROBE_TIMEOUT_MS,
-            ) {
-                .Ok(r0) => {
-                    init_status = r0.status
-                    init_html = std.text.from_utf8_lossy(r0.body)
-                },
-                .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
-                    ts_put_tool_client(mut lane, move client)
-                    record_toolsmith_fw_block(hub, pid, rule, method, burl)
-                    ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), mounted_slot, hub, cfg)
-                    return true
-                },
-                .Err(_) => {},
-            }
-            let outcome: marrow.dom.AdaptOutcome = marrow.dom.adapt_with_toolsmith(
-                mut client, full_url, init_status, init_html, who, pol, now_ms,
-                true, saved.id, saved.endpoint_template, saved.accept_header,
-            )
-            ts_put_tool_client(mut lane, move client)
-            match outcome {
-                .Adapted { tool, run, probes_tried, repaired, previous_tool_id } => {
-                    let save_reg: bool = !is_spec && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
-                    let body: str = marrow.dom.format_tool_run_json(tool, run, true, false, false, repaired, previous_tool_id, probes_tried, save_reg)
-                    if save_reg {
-                        match persist_tool_wal_reply(hub, cfg, job, tool, body) {
-                            .Ok(seq) => ts_finish_tool_wal_persisted(mut lane, job, seq, mounted_slot, hub, cfg),
-                            .Err(f) => ts_finish_tool_direct(mut lane, job, .Err(f), mounted_slot, hub, cfg),
-                        }
-                    } else {
-                        ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
-                    }
-                },
-                .PolicyBlocked { rule, method, url: burl, detail } => {
-                    record_toolsmith_fw_block(hub, pid, rule, method, burl)
-                    ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), mounted_slot, hub, cfg)
-                },
-                .BlockedHumanRequired { http_status, url: burl, probes_tried, reason, suggested_action } => {
-                    let body: str = marrow.dom.format_blocked_human_json(http_status, burl, probes_tried, reason, suggested_action)
-                    ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
-                },
-            }
-            true
+        },
+        .PolicyBlocked { rule, method, url: burl, detail } => {
+            record_toolsmith_fw_block(hub, pid, rule, method, burl)
+            ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), mounted_slot, hub, cfg)
+        },
+        .BlockedHumanRequired { http_status, url: burl, probes_tried, reason, suggested_action } => {
+            let body: str = marrow.dom.format_blocked_human_json(http_status, burl, probes_tried, reason, suggested_action)
+            ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
         },
     }
+    true
 }
 
 // ---- Dedicated Toolsmith RPC Handlers (Small, Focused Functions) ----
@@ -482,6 +526,7 @@ priv fn ts_handle_tool_discover(mut lane: Lane, move job: Job, hub: Hub, cfg: Co
             record_toolsmith_fw_block(hub, pid, rule, method, burl)
             ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), false, hub, cfg)
         },
+        .Err(.RelevanceMismatch { scope, reason }) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "relevance mismatch ($scope): $reason" }), false, hub, cfg),
         .Err(.Invalid(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg),
         .Err(.Net(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: m }), false, hub, cfg),
     }
@@ -532,6 +577,9 @@ priv fn ts_handle_tool_create(mut lane: Lane, move job: Job, hub: Hub, cfg: Conf
         .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
             record_toolsmith_fw_block(hub, pid, rule, method, burl)
             ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), false, hub, cfg)
+        },
+        .Err(.RelevanceMismatch { scope, reason }) => {
+            ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "tool self-test failed (not saved, relevance mismatch, scope=$scope): $reason" }), false, hub, cfg)
         },
         .Err(.Invalid(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg),
         .Err(.Net(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "tool self-test failed (not saved): $m" }), false, hub, cfg),
@@ -594,6 +642,10 @@ priv fn ts_handle_tool_test(mut lane: Lane, move job: Job, hub: Hub, cfg: Config
             record_toolsmith_fw_block(hub, pid, rule, method, burl)
             ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), false, hub, cfg)
         },
+        .Err(.RelevanceMismatch { scope, reason }) => {
+            // Relevance mismatch on an override URL must NOT increment pass_count or degrade a healthy site_index tool.
+            ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "tool self-test failed (relevance mismatch, scope=$scope): $reason" }), false, hub, cfg)
+        },
         .Err(.Invalid(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg),
         .Err(.Net(m)) => {
             if !existing_id.is_empty() && !is_spec {
@@ -613,19 +665,23 @@ priv fn ts_handle_tool_run(mut lane: Lane, move job: Job, hub: Hub, cfg: Config,
     if tid.is_empty() { tid = text_param(p, "tool_id").trim().clone() }
     let raw_u: str = text_param(p, "url").trim().clone()
     let full_u: str = if raw_u.is_empty() { "" } else if raw_u.contains("://") { raw_u } else { "https://$raw_u" }
-    let tool_opt: Option<marrow.vault.DomainTool> = if !tid.is_empty() {
-        hub.swarm.state.with_mutex { mut sw => sw.tools.get(tid) }
+    let candidates: Vec<marrow.vault.DomainTool> = if !tid.is_empty() {
+        match (hub.swarm.state.with_mutex { mut sw => sw.tools.get(tid) }) {
+            .Some(t) => [t],
+            .None => [],
+        }
     } else if !full_u.is_empty() {
         let orig: str = marrow.net.canonical_origin(full_u)
         let np: str = marrow.vault.url_normalized_path(full_u)
-        hub.swarm.state.with_mutex { mut sw => sw.tools.lookup(orig, np) }
+        hub.swarm.state.with_mutex { mut sw => sw.tools.lookup_candidates(orig, np, true) }
     } else {
-        .None
+        []
     }
-    let .Some(tool) = tool_opt else {
+    if candidates.is_empty() {
         return ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "no matching saved tool found" }), false, hub, cfg)
     }
-    let tgt_u: str = if !full_u.is_empty() { full_u.clone() } else { tool.test_url.clone() }
+    let first_tool: marrow.vault.DomainTool = candidates[0].clone_full()
+    let tgt_u: str = if !full_u.is_empty() { full_u.clone() } else { first_tool.test_url.clone() }
     if check_toolsmith_profile_scope(hub, pid, tgt_u) is .Some(pf) {
         return ts_finish_tool_direct(mut lane, job, .Err(pf), false, hub, cfg)
     }
@@ -634,35 +690,82 @@ priv fn ts_handle_tool_run(mut lane: Lane, move job: Job, hub: Hub, cfg: Config,
         .Err(f) => return ts_finish_tool_direct(mut lane, job, .Err(f), false, hub, cfg),
     }
     let pol: marrow.dom.ToolsmithPolicy = build_toolsmith_policy(hub, pid)
-    let client: marrow.net.Client = ts_take_tool_client(mut lane)
-    let ex_res: Result<marrow.dom.ToolRunResult, marrow.dom.ToolsmithFetchErr> = marrow.dom.execute_domain_tool(mut client, tool, tgt_u, who, pol)
-    ts_put_tool_client(mut lane, move client)
     let is_spec: bool = is_spec_id(pid)
-    match ex_res {
-        .Ok(run) => {
-            let updated: marrow.vault.DomainTool = if is_spec {
-                tool
-            } else {
-                hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(tool.id, now_ms) } ?? tool
-            }
-            let body: str = marrow.dom.format_tool_run_json(updated, run, false, true, false, false, "", 0, !is_spec)
-            ts_finish_tool_direct(mut lane, job, .Ok(body), false, hub, cfg)
-            if !is_spec { persist_tool_stats_async(hub, cfg, updated) }
-        },
-        .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
-            record_toolsmith_fw_block(hub, pid, rule, method, burl)
-            ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), false, hub, cfg)
-        },
-        .Err(.Invalid(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg),
-        .Err(.Net(m)) => {
-            if !is_spec {
-                if hub.swarm.state.with_mutex({ mut sw => sw.tools.record_fail(tool.id) }) is .Some(dt) {
-                    persist_tool_stats_async(hub, cfg, dt)
+    let client: marrow.net.Client = ts_take_tool_client(mut lane)
+
+    let last_mismatch: Option<(marrow.vault.DomainTool, str)> = .None
+    let last_net_err: Option<(marrow.vault.DomainTool, str)> = .None
+
+    for tool in candidates {
+        let run_u: str = if !full_u.is_empty() { full_u.clone() } else { tool.test_url.clone() }
+        match marrow.dom.execute_domain_tool(mut client, tool, run_u, who, pol) {
+            .Ok(run0) => {
+                match marrow.dom.verify_tool_run_relevance(mut client, tool, run_u, run0, who, pol) {
+                    .Ok((run, rel)) => {
+                        if rel.relevance != "mismatch" {
+                            ts_put_tool_client(mut lane, move client)
+                            let updated: marrow.vault.DomainTool = if is_spec {
+                                tool
+                            } else {
+                                hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(tool.id, now_ms) } ?? tool
+                            }
+                            let body: str = marrow.dom.format_tool_run_json(updated, run, false, true, false, false, "", 0, !is_spec)
+                            ts_finish_tool_direct(mut lane, job, .Ok(body), false, hub, cfg)
+                            if !is_spec { persist_tool_stats_async(hub, cfg, updated) }
+                            return
+                        }
+                        // Relevance mismatch: NEVER increment `pass_count` and NEVER return generic index as fake success!
+                        last_mismatch = .Some((tool.clone_full(), rel.reason.clone()))
+                    },
+                    .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
+                        ts_put_tool_client(mut lane, move client)
+                        record_toolsmith_fw_block(hub, pid, rule, method, burl)
+                        return ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), false, hub, cfg)
+                    },
+                    .Err(.RelevanceMismatch { scope: _, reason }) => {
+                        last_mismatch = .Some((tool.clone_full(), reason.clone()))
+                    },
+                    .Err(.Invalid(m)) => {
+                        ts_put_tool_client(mut lane, move client)
+                        return ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg)
+                    },
+                    .Err(.Net(m)) => {
+                        last_net_err = .Some((tool.clone_full(), m.clone()))
+                    },
                 }
-            }
-            ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "tool execution failed: $m" }), false, hub, cfg)
-        },
+            },
+            .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
+                ts_put_tool_client(mut lane, move client)
+                record_toolsmith_fw_block(hub, pid, rule, method, burl)
+                return ts_finish_tool_direct(mut lane, job, .Err(policy_blocked_failure(rule, method, burl, detail)), false, hub, cfg)
+            },
+            .Err(.RelevanceMismatch { scope: _, reason }) => {
+                last_mismatch = .Some((tool.clone_full(), reason.clone()))
+            },
+            .Err(.Invalid(m)) => {
+                ts_put_tool_client(mut lane, move client)
+                return ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg)
+            },
+            .Err(.Net(m)) => {
+                last_net_err = .Some((tool.clone_full(), m.clone()))
+            },
+        }
     }
+
+    ts_put_tool_client(mut lane, move client)
+    if last_mismatch is .Some((m_tool, m_reason)) {
+        let body: str = marrow.dom.format_relevance_mismatch_json(m_tool, tgt_u, m_reason)
+        return ts_finish_tool_direct(mut lane, job, .Ok(body), false, hub, cfg)
+    }
+    if last_net_err is .Some((e_tool, e_msg)) {
+        if !is_spec && e_tool.scope == "exact_path" {
+            if hub.swarm.state.with_mutex({ mut sw => sw.tools.record_fail(e_tool.id) }) is .Some(dt) {
+                persist_tool_stats_async(hub, cfg, dt)
+            }
+        }
+        return ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "tool execution failed: $e_msg" }), false, hub, cfg)
+    }
+    ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "no matching saved tool found" }), false, hub, cfg)
 }
 
 priv fn ts_handle_tool_adapt(mut lane: Lane, move job: Job, hub: Hub, cfg: Config, now_ms: u64) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {

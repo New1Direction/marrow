@@ -16,7 +16,8 @@ namespace marrow.vault
 
 pub const MAX_DOMAIN_TOOLS: u64 = 256
 pub const MAX_TOOL_FIELDS: u64 = 32
-const TOOL_BIN_VERSION: u8 = 1
+const TOOL_BIN_VERSION_LEGACY: u8 = 1
+const TOOL_BIN_VERSION: u8 = 2
 
 @derive(Eq, Show)
 pub struct DomainTool {
@@ -24,6 +25,7 @@ pub struct DomainTool {
     pub name: str
     pub origin: str
     pub path_prefix: str
+    pub scope: str
     pub strategy: str
     pub method: str
     pub endpoint_template: str
@@ -61,6 +63,7 @@ pub fn DomainTool.clone_full(t: DomainTool) -> DomainTool {
         name: t.name.clone(),
         origin: t.origin.clone(),
         path_prefix: t.path_prefix.clone(),
+        scope: t.scope.clone(),
         strategy: t.strategy.clone(),
         method: t.method.clone(),
         endpoint_template: t.endpoint_template.clone(),
@@ -99,9 +102,10 @@ priv fn push_framed(mut buf: std.bytes.Bytes, s: str) {
 /// Deterministic SHA-256 hex digest over the canonical declarative recipe fields of `t`.
 pub fn compute_recipe_sha256(t: DomainTool) -> str needs { Sys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
-    buf.push_str("marrow.tool.recipe.v1|")
+    buf.push_str("marrow.tool.recipe.v2|")
     push_framed(mut buf, t.origin)
     push_framed(mut buf, t.path_prefix)
+    push_framed(mut buf, t.scope)
     push_framed(mut buf, t.strategy)
     push_framed(mut buf, t.method)
     push_framed(mut buf, t.endpoint_template)
@@ -123,6 +127,18 @@ pub fn make_tool_id(origin: str, path_prefix: str) -> str needs { Sys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(origin.len() + path_prefix.len() + 48)
     buf.push_str("marrow.tool.id.v1|")
     push_framed(mut buf, origin)
+    push_framed(mut buf, path_prefix)
+    let full: str = sha256_hex_vault(std.bytes.Bytes.into_vec(move buf))
+    "dt_${full[0..16]}"
+}
+
+/// Derives a deterministic, URL-safe tool ID (`dt_<16-hex>`) scoped to `(origin, scope, path_prefix)`
+/// so `site_index`, `parameterized_path`, and `exact_path` tools on the same origin never collide.
+pub fn make_scoped_tool_id(origin: str, scope: str, path_prefix: str) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(origin.len() + scope.len() + path_prefix.len() + 64)
+    buf.push_str("marrow.tool.id.v2|")
+    push_framed(mut buf, origin)
+    push_framed(mut buf, scope)
     push_framed(mut buf, path_prefix)
     let full: str = sha256_hex_vault(std.bytes.Bytes.into_vec(move buf))
     "dt_${full[0..16]}"
@@ -200,6 +216,28 @@ priv fn is_valid_accept_header(h: str) -> bool {
         if !ok { return false }
     }
     true
+}
+
+pub fn is_valid_tool_scope(s: str) -> bool {
+    match s {
+        "exact_path" | "parameterized_path" | "site_index" => true,
+        _ => false,
+    }
+}
+
+pub fn template_has_placeholder(tpl: str) -> bool {
+    tpl.contains("{path}") || tpl.contains("{slug}") || tpl.contains("{query}")
+}
+
+/// Infers a safe default `scope` for legacy serialized tools or recipes omitting `scope`:
+/// templates containing `{path}`/`{slug}`/`{query}` -> `"parameterized_path"`,
+/// `llms_txt`/`sitemap` -> `"site_index"`, everything else -> `"exact_path"`.
+pub fn infer_default_tool_scope(strategy: str, endpoint_template: str) -> str {
+    if template_has_placeholder(endpoint_template) { return "parameterized_path" }
+    match strategy {
+        "llms_txt" | "sitemap" => "site_index",
+        _ => "exact_path",
+    }
 }
 
 pub fn is_valid_tool_strategy(s: str) -> bool {
@@ -330,6 +368,68 @@ pub fn normalize_tool_path(raw: str) -> str {
     s
 }
 
+/// Normalizes a `path_prefix`, optionally preserving a single trailing `/` for parameterized prefixes
+/// like `"/products/"` so child-only templates stay distinct from collection root `"/products"`.
+pub fn normalize_tool_path_prefix(raw: str, keep_trailing_slash: bool) -> str {
+    let s: str = raw.trim().clone()
+    if (try s.find("#")).ok() is .Some(h) { s = s[0..h].clone() }
+    if (try s.find("?")).ok() is .Some(q) { s = s[0..q].clone() }
+    let had_slash: bool = s.len() > 1 && s.ends_with("/")
+    let norm: str = normalize_tool_path(s)
+    if keep_trailing_slash && had_slash && norm != "/" { "$norm/" } else { norm }
+}
+
+/// True ONLY for root/index paths (`/` or `/index` or `/index.<ext>`).
+pub fn is_root_or_index_path(raw_path: str) -> bool {
+    let p: str = ascii_lower(normalize_tool_path(raw_path))
+    if p == "/" || p == "/index" { return true }
+    if p.starts_with("/index.") {
+        let tail: str = p[7..].clone()
+        return !tail.is_empty() && !tail.contains("/")
+    }
+    false
+}
+
+/// True when a `parameterized_path` tool's prefix & placeholder structure cleanly matches `raw_path`.
+pub fn parameterized_path_matches(tool: DomainTool, raw_path: str) -> bool {
+    if tool.scope != "parameterized_path" { return false }
+    if !template_has_placeholder(tool.endpoint_template) { return false }
+    let p: str = normalize_tool_path(tool.path_prefix)
+    let t: str = normalize_tool_path(raw_path)
+    let uses_path: bool = tool.endpoint_template.contains("{path}")
+    let uses_slug: bool = tool.endpoint_template.contains("{slug}")
+    let uses_query: bool = tool.endpoint_template.contains("{query}")
+
+    // `{slug}`-only templates require exactly one non-empty child segment immediately under `p`.
+    if uses_slug && !uses_path {
+        if p == "/" {
+            if t == "/" { return false }
+            let rem: str = t[1..].clone()
+            return !rem.is_empty() && !rem.contains("/")
+        }
+        if t.len() <= p.len() + 1 || !t.starts_with(p) || t.byte(p.len()) != '/' {
+            return false
+        }
+        let rem: str = t[p.len() + 1..].clone()
+        return !rem.is_empty() && !rem.contains("/")
+    }
+
+    // `{path}` templates match descendants under `p` (and `t == p` when `path_prefix` has no trailing `/`,
+    // except never expanding `{path}.*` against root `/`).
+    if uses_path {
+        if t == "/" && tool.endpoint_template.contains("{path}.") { return false }
+        if p == "/" { return t != "/" || !tool.endpoint_template.contains("{path}.") }
+        if tool.path_prefix.ends_with("/") {
+            return t.len() > p.len() + 1 && t.starts_with(p) && t.byte(p.len()) == '/'
+        }
+        return t == p || (t.len() > p.len() + 1 && t.starts_with(p) && t.byte(p.len()) == '/')
+    }
+
+    // `{query}`-only templates match the exact normalized path.
+    if uses_query { return t == p }
+    false
+}
+
 /// Extracts normalized path from a full URL.
 pub fn url_normalized_path(url: str) -> str {
     if (try std.url.parse(url.trim())).ok() is .Some(u) {
@@ -424,8 +524,18 @@ pub fn validate_domain_tool(t: DomainTool, require_verified: bool) -> Result<(),
         || t.path_prefix.contains("://") || t.path_prefix.contains("?") || t.path_prefix.contains("#") {
         return .Err("path_prefix must be a clean normalized path starting with '/'")
     }
+    if !is_valid_tool_scope(t.scope) {
+        return .Err("invalid scope '${t.scope}' (must be exact_path, parameterized_path, or site_index)")
+    }
     if !is_valid_tool_strategy(t.strategy) {
         return .Err("invalid strategy '${t.strategy}' (must be json_api, rss_atom, llms_txt, sitemap, json_ld, or oembed)")
+    }
+    let has_ph: bool = template_has_placeholder(t.endpoint_template)
+    if (t.strategy == "llms_txt" || t.strategy == "sitemap") && !has_ph && t.scope != "site_index" {
+        return .Err("strategy '${t.strategy}' without template placeholders must use scope 'site_index'")
+    }
+    if t.scope == "parameterized_path" && !has_ph {
+        return .Err("scope 'parameterized_path' requires a {path}, {slug}, or {query} placeholder in endpoint_template")
     }
     if !is_valid_tool_method(t.method) {
         return .Err("invalid method '${t.method}' (DomainTool allows strictly GET or HEAD)")
@@ -498,7 +608,7 @@ pub fn validate_domain_tool(t: DomainTool, require_verified: bool) -> Result<(),
         if contains_forbidden_tool_secret(f) { return .Err("required_field contains forbidden secret pattern") }
     }
     // Strict secret isolation across every metadata string.
-    for s in [t.id.clone(), t.name.clone(), t.origin.clone(), t.path_prefix.clone(), t.endpoint_template.clone(), t.accept_header.clone(), t.test_url.clone()] {
+    for s in [t.id.clone(), t.name.clone(), t.origin.clone(), t.path_prefix.clone(), t.scope.clone(), t.endpoint_template.clone(), t.accept_header.clone(), t.test_url.clone()] {
         if contains_forbidden_tool_secret(s) {
             return .Err("tool metadata must not contain secrets, cookies, or auth credentials")
         }
@@ -582,11 +692,14 @@ pub fn encode_domain_tool(t: DomainTool) -> Vec<u8> {
     out.push_u64_le(t.created_ms)
     out.push_u64_le(t.last_verified_ms)
     put_tool_str(mut out, t.recipe_sha256)
+    put_tool_str(mut out, t.scope)
     std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn decode_domain_tool(move data: Vec<u8>) -> DomainTool fails { Corrupt } {
-    if data.is_empty() || data[0] != TOOL_BIN_VERSION { fail Corrupt {} }
+    if data.is_empty() { fail Corrupt {} }
+    let ver: u8 = data[0]
+    if ver != TOOL_BIN_VERSION_LEGACY && ver != TOOL_BIN_VERSION { fail Corrupt {} }
     let pos: u64 = 1
     let id: str = read_tool_str(data, mut pos)?
     let name: str = read_tool_str(data, mut pos)?
@@ -606,9 +719,14 @@ pub fn decode_domain_tool(move data: Vec<u8>) -> DomainTool fails { Corrupt } {
     let created_ms: u64 = read_tool_u64(data, mut pos)?
     let last_verified_ms: u64 = read_tool_u64(data, mut pos)?
     let recipe_sha256: str = read_tool_str(data, mut pos)?
+    let scope: str = if ver == TOOL_BIN_VERSION {
+        read_tool_str(data, mut pos)?
+    } else {
+        infer_default_tool_scope(strategy, endpoint_template)
+    }
     if pos != data.len() { fail Corrupt {} }
     DomainTool {
-        id, name, origin, path_prefix, strategy, method, endpoint_template, accept_header,
+        id, name, origin, path_prefix, scope, strategy, method, endpoint_template, accept_header,
         extract_mode, extract_fields, required_fields, test_url,
         verified: (flags & 1) != 0,
         degraded: (flags & 2) != 0,
@@ -787,28 +905,100 @@ pub fn ToolRegistry.upsert(mut r: ToolRegistry, tool: DomainTool) -> Result<Vec<
     .Ok(evicted)
 }
 
-/// Looks up the best verified, non-degraded tool matching `(origin, path)` by longest `path_prefix`.
-pub fn ToolRegistry.lookup(mut r: ToolRegistry, origin: str, path: str) -> Option<DomainTool> {
-    let .Some(ids_v) = r.by_origin.get_view(origin) else { return .None }
+priv fn site_index_strategy_rank(strategy: str) -> u64 {
+    match strategy {
+        "llms_txt" => 0,
+        "rss_atom" => 1,
+        "sitemap" => 2,
+        _ => 3,
+    }
+}
+
+priv fn param_template_rank(tpl: str) -> u64 {
+    if tpl.contains("{slug}") && !tpl.contains("{path}") { return 0 }
+    if tpl.contains("{path}") { return 1 }
+    2
+}
+
+/// Returns matching verified, non-degraded tools for `(origin, path)` strictly ordered by specificity:
+///   1. `exact_path` matching exact normalized request path
+///   2. `parameterized_path` matching `path_prefix` (longest prefix wins; `{slug}` before `{path}`)
+///   3. `site_index` ONLY when request path is root/index (`/` or `/index.*`), OR when explicitly
+///      queried with `include_site_index_for_leaf == true` as a secondary candidate for entry-matching.
+pub fn ToolRegistry.lookup_candidates(r: ToolRegistry, origin: str, path: str, include_site_index_for_leaf: bool) -> Vec<DomainTool> {
+    let .Some(ids_v) = r.by_origin.get_view(origin) else { return [] }
     let norm_p: str = normalize_tool_path(path)
-    let best_id: str = ""
-    let best_len: u64 = 0
-    let found_any: bool = false
+    let is_root: bool = is_root_or_index_path(norm_p)
+
+    let exact_list: Vec<DomainTool> = []
+    let param_list: Vec<DomainTool> = []
+    let site_list: Vec<DomainTool> = []
+
     for id in ids_v.clone() {
         let .Some(t) = r.tools.get_view(id) else { continue }
         if !t.verified || t.degraded { continue }
-        if !path_prefix_matches(t.path_prefix, norm_p) { continue }
-        let plen: u64 = normalize_tool_path(t.path_prefix).len()
-        if !found_any || plen > best_len || (plen == best_len && id < best_id) {
-            best_id = id.clone()
-            best_len = plen
-            found_any = true
+        match t.scope {
+            "exact_path" => {
+                if normalize_tool_path(t.path_prefix) == norm_p {
+                    exact_list.push(t.clone_full())
+                }
+            },
+            "parameterized_path" => {
+                if parameterized_path_matches(t, norm_p) {
+                    param_list.push(t.clone_full())
+                }
+            },
+            "site_index" => {
+                if (is_root || include_site_index_for_leaf) && path_prefix_matches(t.path_prefix, norm_p) {
+                    site_list.push(t.clone_full())
+                }
+            },
+            _ => {},
         }
     }
-    if !found_any { return .None }
+
+    exact_list.sort_by { a, b => a.id.cmp(b.id) }
+    param_list.sort_by { a, b => {
+        let la: u64 = normalize_tool_path(a.path_prefix).len()
+        let lb: u64 = normalize_tool_path(b.path_prefix).len()
+        if la != lb { return lb.cmp(la) }
+        let ra: u64 = param_template_rank(a.endpoint_template)
+        let rb: u64 = param_template_rank(b.endpoint_template)
+        if ra != rb { return ra.cmp(rb) }
+        a.id.cmp(b.id)
+    } }
+    site_list.sort_by { a, b => {
+        let la: u64 = normalize_tool_path(a.path_prefix).len()
+        let lb: u64 = normalize_tool_path(b.path_prefix).len()
+        if la != lb { return lb.cmp(la) }
+        let ra: u64 = site_index_strategy_rank(a.strategy)
+        let rb: u64 = site_index_strategy_rank(b.strategy)
+        if ra != rb { return ra.cmp(rb) }
+        a.id.cmp(b.id)
+    } }
+
+    let out: Vec<DomainTool> = Vec.with_capacity(exact_list.len() + param_list.len() + site_list.len())
+    for t in exact_list { out.push(t.clone_full()) }
+    for t in param_list { out.push(t.clone_full()) }
+    for t in site_list { out.push(t.clone_full()) }
+    out
+}
+
+/// Looks up the single best verified, non-degraded tool matching `(origin, path)` with strict scope
+/// specificity: `exact_path` > `parameterized_path` (longest prefix) > `site_index` (ONLY for `/`
+/// or `/index.*`; NEVER blindly returns a `site_index` tool for a non-root leaf path!).
+pub fn ToolRegistry.lookup(mut r: ToolRegistry, origin: str, path: str) -> Option<DomainTool> {
+    let cands: Vec<DomainTool> = r.lookup_candidates(origin, path, false)
+    if cands.is_empty() { return .None }
+    let best: DomainTool = cands[0].clone_full()
     r.tick += 1
-    r.lru_tick.insert(best_id.clone(), r.tick)
-    if r.tools.get_view(best_id) is .Some(t) { .Some(t.clone_full()) } else { .None }
+    r.lru_tick.insert(best.id.clone(), r.tick)
+    .Some(best)
+}
+
+/// Alias for `ToolRegistry.lookup`.
+pub fn ToolRegistry.lookup_tool(mut r: ToolRegistry, origin: str, path: str) -> Option<DomainTool> {
+    r.lookup(origin, path)
 }
 
 pub fn ToolRegistry.get(r: ToolRegistry, id: str) -> Option<DomainTool> {
@@ -883,7 +1073,7 @@ priv fn tool_json_str_arr(items: Vec<str>) -> str {
 
 /// Serializes a `DomainTool` to redacted JSON (always passing metadata through `dom/redact.blood`).
 pub fn DomainTool.to_json(t: DomainTool) -> str {
-    "{\"id\":${tool_json_q(t.id)},\"name\":${tool_json_q(t.name)},\"origin\":${tool_json_q(t.origin)},\"path_prefix\":${tool_json_q(t.path_prefix)},\"strategy\":${tool_json_q(t.strategy)},\"method\":${tool_json_q(t.method)},\"endpoint_template\":${tool_json_q(t.endpoint_template)},\"accept_header\":${tool_json_q(t.accept_header)},\"extract_mode\":${tool_json_q(t.extract_mode)},\"extract_fields\":${tool_json_str_arr(t.extract_fields)},\"required_fields\":${tool_json_str_arr(t.required_fields)},\"test_url\":${tool_json_q(t.test_url)},\"verified\":${t.verified},\"pass_count\":${t.pass_count},\"fail_count\":${t.fail_count},\"degraded\":${t.degraded},\"created_ms\":${t.created_ms},\"last_verified_ms\":${t.last_verified_ms},\"recipe_sha256\":${tool_json_q(t.recipe_sha256)}}"
+    "{\"id\":${tool_json_q(t.id)},\"name\":${tool_json_q(t.name)},\"origin\":${tool_json_q(t.origin)},\"path_prefix\":${tool_json_q(t.path_prefix)},\"scope\":${tool_json_q(t.scope)},\"strategy\":${tool_json_q(t.strategy)},\"method\":${tool_json_q(t.method)},\"endpoint_template\":${tool_json_q(t.endpoint_template)},\"accept_header\":${tool_json_q(t.accept_header)},\"extract_mode\":${tool_json_q(t.extract_mode)},\"extract_fields\":${tool_json_str_arr(t.extract_fields)},\"required_fields\":${tool_json_str_arr(t.required_fields)},\"test_url\":${tool_json_q(t.test_url)},\"verified\":${t.verified},\"pass_count\":${t.pass_count},\"fail_count\":${t.fail_count},\"degraded\":${t.degraded},\"created_ms\":${t.created_ms},\"last_verified_ms\":${t.last_verified_ms},\"recipe_sha256\":${tool_json_q(t.recipe_sha256)}}"
 }
 
 pub fn format_tool_list_json(tools: Vec<DomainTool>, max_tools: u64) -> str {
@@ -927,17 +1117,25 @@ pub fn parse_domain_tool_json(v: std.json.Value, now_ms: u64) -> Result<DomainTo
         origin = marrow.net.canonical_origin(test_url)
     }
     let raw_prefix: str = parse_json_str_field(v, "path_prefix").trim().clone()
+    let strategy: str = ascii_lower(parse_json_str_field(v, "strategy").trim())
+    let raw_method: str = parse_json_str_field(v, "method").trim().clone()
+    let method: str = if raw_method.is_empty() { "GET" } else { std.text.ascii_upper_str(raw_method) }
+    let endpoint_template: str = parse_json_str_field(v, "endpoint_template").trim().clone()
+    let raw_scope: str = ascii_lower(parse_json_str_field(v, "scope").trim())
+    let scope: str = if !raw_scope.is_empty() {
+        raw_scope
+    } else {
+        infer_default_tool_scope(strategy, endpoint_template)
+    }
     let path_prefix: str = if !raw_prefix.is_empty() {
-        normalize_tool_path(raw_prefix)
+        normalize_tool_path_prefix(raw_prefix, scope == "parameterized_path")
+    } else if scope == "site_index" {
+        "/"
     } else if !test_url.is_empty() {
         url_normalized_path(test_url)
     } else {
         "/"
     }
-    let strategy: str = ascii_lower(parse_json_str_field(v, "strategy").trim())
-    let raw_method: str = parse_json_str_field(v, "method").trim().clone()
-    let method: str = if raw_method.is_empty() { "GET" } else { std.text.ascii_upper_str(raw_method) }
-    let endpoint_template: str = parse_json_str_field(v, "endpoint_template").trim().clone()
     let raw_accept: str = parse_json_str_field(v, "accept_header").trim().clone()
     let accept_header: str = if !raw_accept.is_empty() {
         raw_accept
@@ -969,7 +1167,7 @@ pub fn parse_domain_tool_json(v: std.json.Value, now_ms: u64) -> Result<DomainTo
     }
     let id: str = parse_json_str_field(v, "id").trim().clone()
     if id.is_empty() && !origin.is_empty() {
-        id = make_tool_id(origin, path_prefix)
+        id = make_scoped_tool_id(origin, scope, path_prefix)
     }
     let name: str = parse_json_str_field(v, "name").trim().clone()
     if name.is_empty() {
@@ -978,7 +1176,7 @@ pub fn parse_domain_tool_json(v: std.json.Value, now_ms: u64) -> Result<DomainTo
     let extract_fields: Vec<str> = parse_json_str_vec(v, "extract_fields")?
     let required_fields: Vec<str> = parse_json_str_vec(v, "required_fields")?
     let tool: DomainTool = DomainTool {
-        id, name, origin, path_prefix, strategy, method, endpoint_template, accept_header,
+        id, name, origin, path_prefix, scope, strategy, method, endpoint_template, accept_header,
         extract_mode, extract_fields, required_fields, test_url,
         verified: false,
         pass_count: 0,
