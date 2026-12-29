@@ -88,11 +88,6 @@ with Marrow() as m:
 - **Low-token reading:** `-i --diff` snapshots, zero-JS `--format markdown --main-only`, and `--format tables` cut prompt tokens dramatically.
 - **Deterministic settling & APIs:** `act --settled` waits natively for network/timer/microtask/DOM quiescence without `sleep` polling; `observe api` streams secret-redacted JSON API traffic directly to agents.
 - **Guarded actions, anti-stuck & visual grounding:** live DOM-verified `snap-ref:` staleness guards, semantic locators piercing Shadow DOM & iframes, CSS Flex/Grid occlusion checks (`--check-occlusion` / `--force`), auto-scroll, native popups/dialogs/downloads (`marrow tab`, `marrow dialog`, `--download-dir`), `contenteditable`, ARIA comboboxes, HTML5 validation diagnostics, and `<4 ms` zero-Chromium Tier-2 Visual Set-of-Marks SVG/PNG capture (`marrow visual`).
-
-<p align="center">
-  <img src="assets/toolsmith.webp" alt="Toolsmith — Marrow forging a tool on an anvil" width="600" />
-</p>
-
 - **Adaptive Toolsmith (`open --auto-adapt`, `marrow tool`):** when an honest-UA page returns an empty/blocked shell, probes bounded same-origin public feeds/APIs (JSON-LD, `Accept: application/json`, RSS/Atom, `/llms.txt`, sitemaps), self-tests declarative `GET`/`HEAD` recipes, and shares verified secret-free tools via an AES-256-GCM registry (`marrow://tools/registry`).
 
 <p align="center">
