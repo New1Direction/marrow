@@ -426,6 +426,22 @@ const stopDaemon = async () => {
     tlistAfterFw.json && tlistAfterFw.json.tabs.length,
   ], [true, true, true, 0, 2]);
 
+  // RequireApproval on popup channel stages approval cleanly and opens 0 phantom about:blank tabs!
+  const fwApprPop = JSON.stringify({
+    allowed_origins: [baseOrigin],
+    block_third_party_exfil: true,
+    block_private_ips: true,
+    require_approval_methods: ['GET'],
+  });
+  check('arm RequireApproval GET policy on p2', (await cli(['firewall', 'policy', '--profile', 'p2', '--json', fwApprPop])).code, 0);
+  const popAppr = await cli(['act', 'p2', 'click', '#blank-link']);
+  const tlistAfterAppr = await cli(['tab', 'list', 'p2']);
+  check('popup RequireApproval returns blocked_for_approval and opens 0 phantom tabs', [
+    popAppr.code,
+    Boolean(popAppr.json && popAppr.json.blocked_for_approval === true && popAppr.json.mutation_id),
+    tlistAfterAppr.json && tlistAfterAppr.json.tabs.length,
+  ], [0, true, 2]);
+
   // ---- 3. Native Dialogs (alert/confirm/prompt) + policy + redaction ----
   check('open /dialogs', (await cli(['open', 'p3', `${baseUrl}/dialogs`])).code, 0);
   const dlgDef = await cli(['act', 'p3', 'click', '#run-all']);
@@ -490,13 +506,29 @@ const stopDaemon = async () => {
     savedContent.equals(CSV_PAYLOAD),
   ], [0, 'Downloads Hub', true, CSV_PAYLOAD.length, CSV_SHA256, '600', true]);
 
-  // Remote TLS MUST reject download_dir with -32602!
+  // Failed local open/act with --download-dir MUST clear download_dir so subsequent calls (incl. remote TLS!) never write files!
+  fs.unlinkSync(savedCsvPath);
+  const failOpenDl = await cli(['open', 'p4', 'http://127.0.0.1:1/unreachable', '--download-dir', dlDir]);
+  const failActDl = await cli(['act', 'p4', 'click', '#nonexistent-btn', '--download-dir', dlDir]);
+  const tlsDlNoDir = await tlsRpc(tlsPort, 'act', { profile: 'p4', action: 'click', ref: '#dl-attr' });
+  check('failed local open/act clears download_dir (no sticky leak into subsequent remote TLS download)', [
+    failOpenDl.code !== 0,
+    failActDl.code !== 0,
+    Boolean(tlsDlNoDir.result && tlsDlNoDir.result.downloads && tlsDlNoDir.result.downloads.length === 1 && !tlsDlNoDir.result.downloads[0].saved_path),
+    fs.existsSync(savedCsvPath),
+  ], [true, true, true, false]);
+
+  // Remote TLS MUST reject download_dir / download_out with -32602 across open, act, fetch, preview!
   const tlsOpenReject = await tlsRpc(tlsPort, 'open', { profile: 'p4', url: `${baseUrl}/attachment`, download_dir: dlDir });
   const tlsActReject = await tlsRpc(tlsPort, 'act', { profile: 'p4', action: 'click', ref: '#dl-attr', download_dir: dlDir });
-  check('remote TLS rejects server-side download_dir on open and act with -32602', [
+  const tlsFetchReject = await tlsRpc(tlsPort, 'fetch', { profile: 'p4', method: 'GET', url: `${baseUrl}/raw-csv`, download_dir: dlDir });
+  const tlsPreviewReject = await tlsRpc(tlsPort, 'preview', { profile: 'p4', action: 'click', ref: '#dl-attr', download_out: dlDir });
+  check('remote TLS rejects server-side download_dir/download_out on open, act, fetch, preview with -32602', [
     tlsOpenReject.error && tlsOpenReject.error.code,
     tlsActReject.error && tlsActReject.error.code,
-  ], [-32602, -32602]);
+    tlsFetchReject.error && tlsFetchReject.error.code,
+    tlsPreviewReject.error && tlsPreviewReject.error.code,
+  ], [-32602, -32602, -32602, -32602]);
 
   // ---- 5. contenteditable, Radix/Shadcn/MUI Combobox/Menu, & HTML5 Validation ----
   check('open /widgets', (await cli(['open', 'p5', `${baseUrl}/widgets`])).code, 0);

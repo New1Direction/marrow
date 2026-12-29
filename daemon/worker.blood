@@ -889,13 +889,20 @@ priv fn parse_tab_id_param(raw: str) -> Option<u64> {
     .Some(n)
 }
 
+priv enum PostDrainResult {
+    Done(Option<marrow.dom.PopupOpened>)
+    FwStaged(str)
+}
+
 /// Processes any queued `<a target="_blank">` / `window.open()` popup requests on `s.tab`,
 /// enforcing `CapabilityPolicy` egress firewall + SSRF checks on the `"popup"` channel (0 bytes on block).
+/// If `RequireApproval` triggers on a popup, closes `child_tab` (never opening a phantom `about:blank` tab)
+/// and returns `.Ok(.FwStaged(json))`.
 @inline(never)
 priv fn Lane.process_tab_popups(
     mut lane: Lane, pid: u64, mut s: LaneSlot, job_params: std.json.Value, hub: Hub,
-) -> Result<Option<marrow.dom.PopupOpened>, Failure> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
-    if s.tab.vm.page.popup_reqs.is_empty() { return .Ok(.None) }
+) -> Result<PostDrainResult, Failure> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+    if s.tab.vm.page.popup_reqs.is_empty() { return .Ok(.Done(.None)) }
     let reqs: Vec<marrow.dom.PopupRequest> = std.mem.take(mut s.tab.vm.page.popup_reqs)
     let opened: Option<marrow.dom.PopupOpened> = .None
     for preq in reqs {
@@ -919,6 +926,14 @@ priv fn Lane.process_tab_popups(
             child_tab.close()
             return .Err(policy_or_tab_failure(hub, pid, e))
         }
+        if take_tab_fw_staged_json(hub, pid, mut child_tab) is .Some(fw_staged_json) {
+            child_tab.close()
+            return .Ok(.FwStaged(fw_staged_json))
+        }
+        if check_policy_violation(hub, pid, child_tab) is .Some(pf) {
+            child_tab.close()
+            return .Err(pf)
+        }
         if !child_tab.downloads.is_empty() && child_tab.vm.page.url == "about:blank" {
             for dl in child_tab.downloads {
                 s.tab.download_seq += 1
@@ -939,6 +954,11 @@ priv fn Lane.process_tab_popups(
             child_tab.close()
             continue
         }
+        // Never leave a phantom `about:blank` background tab if a real popup URL was suppressed (e.g. synthetic 204).
+        if child_tab.vm.page.url == "about:blank" && !preq.url.is_empty() && preq.url != "about:blank" {
+            child_tab.close()
+            continue
+        }
         s.tab.vm.page.jar = child_tab.vm.page.jar.clone()
         s.tab.vm.page.local = child_tab.vm.page.local.clone()
         if child_tab.vm.page.dirty { s.tab.vm.page.dirty = true }
@@ -948,7 +968,7 @@ priv fn Lane.process_tab_popups(
         s.bg_tabs.push(BgTab { id: tid, opener_id: s.active_tab_id, tab: child_tab })
         opened = .Some(marrow.dom.PopupOpened { tab_id: "t$tid", url: pop_url })
     }
-    .Ok(opened)
+    .Ok(.Done(opened))
 }
 
 /// Handles `dialog.policy` RPC on a mounted profile slot.
@@ -1118,18 +1138,26 @@ priv fn check_act_occlusion_pre(
 }
 
 /// Processes queued `<a download>` and popup requests after `open`/`act`/`eval` settles,
-/// strictly enforcing Swarm Firewall + SSRF (0 bytes on block).
+/// strictly enforcing Swarm Firewall + SSRF (0 bytes on block) and always clearing `s.tab.download_dir`.
 @inline(never)
 priv fn Lane.drain_post_popups_downloads(
     mut lane: Lane, pid: u64, mut s: LaneSlot, params: std.json.Value, hub: Hub,
-) -> Result<Option<marrow.dom.PopupOpened>, Failure> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+) -> Result<PostDrainResult, Failure> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
     let dl_res: Result<Vec<marrow.dom.DownloadRecord>, marrow.dom.TabError> = try s.tab.process_download_reqs(s.tab.download_dir)
     flush_tab_firewall_blocks(hub, pid, mut s.tab)
     if dl_res is .Err(e) {
         s.tab.download_dir = ""
         return .Err(policy_or_tab_failure(hub, pid, e))
     }
-    let pop_res: Result<Option<marrow.dom.PopupOpened>, Failure> = lane.process_tab_popups(pid, mut s, params, hub)
+    if take_tab_fw_staged_json(hub, pid, mut s.tab) is .Some(fw_staged_json) {
+        s.tab.download_dir = ""
+        return .Ok(.FwStaged(fw_staged_json))
+    }
+    if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+        s.tab.download_dir = ""
+        return .Err(pf)
+    }
+    let pop_res: Result<PostDrainResult, Failure> = lane.process_tab_popups(pid, mut s, params, hub)
     s.tab.download_dir = ""
     pop_res
 }
@@ -1408,6 +1436,7 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                         }
                     } else if lane.slots.remove(pid) is .Some(found) {
                         let s: LaneSlot = found
+                        s.tab.download_dir = ""
                         if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) }
                         else if aj.kind == 11 { s.tab.cancel_quiesce(mut aj.quiesce_run) }
                         else { s.tab.cancel_run(mut aj.run) }
@@ -3089,15 +3118,26 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             demoted = true
         }
 
+        let req_dl_dir: str = text_param(p, "download_dir")
+        if s.tab.speculative && !req_dl_dir.is_empty() {
+            s.tab.download_dir = ""
+            let sp_pol: str = s.tab.net_policy.as_str()
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(speculative_blocked_failure(sp_pol, "DOWNLOAD", req_dl_dir)), hub, cfg)
+        }
         arm_tab_policy(hub, pid, mut s.tab, job.params, false)
-        s.tab.download_dir = text_param(p, "download_dir")
+        s.tab.download_dir = req_dl_dir
         let open_before_dlg: u64 = s.tab.vm.page.dialog_seq
         let open_before_dl: u64 = s.tab.download_seq
         let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open(url)
-        lane.slots.insert(pid, s)
         match start_res {
-            .Err(e) => lane.complete_job(job, .Err(policy_or_tab_failure(hub, pid, e)), hub, cfg),
+            .Err(e) => {
+                s.tab.download_dir = ""
+                lane.slots.insert(pid, s)
+                lane.complete_job(job, .Err(policy_or_tab_failure(hub, pid, e)), hub, cfg)
+            },
             .Ok(run) => {
+                lane.slots.insert(pid, s)
                 let aj: ActiveJob = ActiveJob {
                     job, kind: 0, run, wait_run: marrow.dom.WaitRun.empty(), tier,
                     want_snap, want_interactive, want_diff,
@@ -3340,6 +3380,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     let eff_cap: u64 = lane.effective_heap_cap(hub, cfg)
     if eff_cap != s.tab.limits.heap { s.tab.set_heap_cap(eff_cap) }
     sync_tab_broadcast(hub, mut s.tab)
+    s.tab.download_dir = ""
     let p: view std.json.Value = job.params
 
     // Freeze a currently mounted profile's freshest in-memory auth state into an immutable SessionSeed.
@@ -3792,8 +3833,15 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     }
                 }
             }
+            let req_dl_dir: str = text_param(p, "download_dir")
+            if s.tab.speculative && !req_dl_dir.is_empty() {
+                s.tab.download_dir = ""
+                let sp_pol: str = s.tab.net_policy.as_str()
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(speculative_blocked_failure(sp_pol, "DOWNLOAD", req_dl_dir)), hub, cfg)
+            }
             arm_tab_policy(hub, pid, mut s.tab, job.params, false)
-            s.tab.download_dir = text_param(p, "download_dir")
+            s.tab.download_dir = req_dl_dir
             let before_dialog_seq: u64 = s.tab.vm.page.dialog_seq
             let before_download_seq: u64 = s.tab.download_seq
             let before_val_seq: u64 = s.tab.vm.page.validation_seq
@@ -4427,6 +4475,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 return .Some(aj)
             },
             .Err(e) => {
+                s.tab.download_dir = ""
                 if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
                 let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
                     cancelled_failure()
@@ -4445,12 +4494,14 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         }
         flush_tab_firewall_blocks(hub, pid, mut s.tab)
         if take_tab_fw_staged_json(hub, pid, mut s.tab) is .Some(fw_staged_json) {
+            s.tab.download_dir = ""
             if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
             lane.slots.insert(pid, s)
             lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
             return .None
         }
         if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+            s.tab.download_dir = ""
             if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
             lane.slots.insert(pid, s)
             lane.complete_job(aj.job, .Err(pf), hub, cfg)
@@ -4462,6 +4513,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             match ev_res {
                 .Ok(v) => eval_out = .Some(v),
                 .Err(e) => {
+                    s.tab.download_dir = ""
                     let f: Failure = act_failure(s.tab, "eval", "", e, aj.before_log)
                     lane.slots.insert(pid, s)
                     lane.complete_job(aj.job, .Err(f), hub, cfg)
@@ -4470,7 +4522,13 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             }
         }
         let pop11: Option<marrow.dom.PopupOpened> = match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
-            .Ok(po) => po,
+            .Ok(.Done(po)) => po,
+            .Ok(.FwStaged(fw_staged_json)) => {
+                if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
+                return .None
+            },
             .Err(pf) => {
                 if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
                 lane.slots.insert(pid, s)
@@ -4515,6 +4573,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             return .Some(aj)
         },
         .Err(e) => {
+            s.tab.download_dir = ""
             if aj.kind == 2 || aj.kind == 6 { s.tab.drop_eval_pins(aj.eval_keep) }
             if aj.kind == 5 {
                 hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"main\"}")
@@ -4567,6 +4626,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     flush_tab_firewall_blocks(hub, pid, mut s.tab)
     if (aj.kind == 0 || aj.kind == 1 || aj.kind == 2) {
         if take_tab_fw_staged_json(hub, pid, mut s.tab) is .Some(fw_staged_json) {
+            s.tab.download_dir = ""
             if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
             lane.slots.insert(pid, s)
             lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
@@ -4575,6 +4635,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     }
     // Surface any in-page policy block or approval gate hit during open/act/eval/cdp.
     if (aj.kind == 0 || aj.kind == 1 || aj.kind == 2 || aj.kind == 5) && check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+        s.tab.download_dir = ""
         if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
         lane.slots.insert(pid, s)
         lane.complete_job(aj.job, .Err(pf), hub, cfg)
@@ -4584,7 +4645,13 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     let job_popup: Option<marrow.dom.PopupOpened> = .None
     if aj.kind == 0 || aj.kind == 1 || aj.kind == 2 {
         match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
-            .Ok(po) => job_popup = po,
+            .Ok(.Done(po)) => job_popup = po,
+            .Ok(.FwStaged(fw_staged_json)) => {
+                if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
+                return .None
+            },
             .Err(pf) => {
                 if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
                 lane.slots.insert(pid, s)
