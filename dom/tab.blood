@@ -798,6 +798,9 @@ pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     t.clear_api_observer()
     t.vm.close_wasm()
     t.client.close()
+    let was_big: bool = t.vm.h.objs.len() >= 16_384 || t.vm.h.bytes >= 8_388_608
+    t.vm.release_memory()
+    if was_big { marrow.net.Sys.trim() }
 }
 
 /// Cancels all in-flight network requests, pending scripts/modules, and stops JS fuel on this tab.
@@ -1095,20 +1098,25 @@ pub fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
         return
     } }
     let lost: Vec<marrow.js.Val> = std.mem.take(mut t.vm.unhandled)
+    if lost.is_empty() { return }
+    let keep_roots: u64 = t.vm.roots.len()
+    for p in lost { t.vm.roots.push(p) }
     for p in lost {
         let (_state, why) = t.vm.promise_state(p)
-        t.vm.roots.push(p)
         let _ = t.hook("rejected", [p, why])
-        let _ = try t.vm.roots.pop()
     }
+    t.vm.roots.truncate(keep_roots)
 }
 
 /// Compiles and runs JS source, loading directly from shared immutable `Unit` templates
-/// on cache hit (zero `Unit.clone_unit()`), releasing raw source strings >= 1 KiB immediately,
-/// and running relief GC when heap utilization passes 60%.
+/// on cache hit (zero `Unit.clone_unit()`), retaining source for small scripts (< 1 KiB)
+/// or inline Blob/Worker scripts (<= 512 KiB) so `Function.prototype.toString()` works
+/// while releasing ordinary large bundles immediately, and running relief GC past 60% heap.
 priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
     let source: str = source0
-    let keep_src: str = if source.len() < 1024 { source.clone() } else { "" }
+    let keep_src: str = if source.len() < 1024
+        || (source.len() <= 2_097_152 && source.contains("createObjectURL") && source.contains("Worker"))
+        || (source.len() <= 524_288 && (source.contains("createObjectURL") || source.contains("new Worker"))) { source.clone() } else { "" }
     let code: u32 = if !source.is_empty() && marrow.js.Host.unit_cache_enabled() {
         if marrow.js.Host.unit_cache_load(mut t.vm, source, url, keep_src, false, false) is .Some(cached_code) {
             source = ""
@@ -1650,6 +1658,17 @@ priv fn Tab.fetch_module_url(mut t: Tab, url: str, use_creds: bool) -> u32 needs
             t.fetch_module_deps(mod_id, use_creds)
         } else {
             t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to load data: module URL")
+        }
+        return mod_id
+    }
+    if url.starts_with("blob:") {
+        let bv: marrow.js.Val = t.hook("readBlob", [t.vm.h.str(url)])
+        if bv.is_str() {
+            let src: str = t.vm.h.text(bv.id())
+            t.vm.finish_module_source_cached(mod_id, url, src)
+            t.fetch_module_deps(mod_id, use_creds)
+        } else {
+            t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to fetch module: $url")
         }
         return mod_id
     }
@@ -2233,7 +2252,11 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         let text: str = std.text.from_utf8_lossy(r.body)
         if f.script != NIL {
             t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
-            if r.status >= 200 && r.status < 300 { bodies.insert(f.script, text) }
+            if r.status >= 200 && r.status < 300 {
+                let sct: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "")
+                let html_resp: bool = sct.contains("text/html") || sct.contains("application/xhtml")
+                if !html_resp { bodies.insert(f.script, text) }
+            }
             continue
         }
         if !readable {
@@ -2620,8 +2643,14 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     let began: i64 = marrow.net.Sys.det_now_ms()
     let quiet_since: i64 = began
     let bodies: Map<u32, str> = Map.new()
+    let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
     loop {
         if t.vm.page.nav.is_some() || t.halted { return }
+        let now_top: i64 = marrow.net.Sys.det_now_ms()
+        if now_top - began > settle_budget {
+            t.cancel_stalled_subresources()
+            return
+        }
         for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
         for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
         for id in std.mem.take(mut t.vm.page.aborted) {
@@ -3480,6 +3509,12 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             continue
         }
         // r.stage == 3: settle
+        let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
+        if marrow.net.Sys.det_now_ms() - r.began > settle_budget {
+            t.cancel_stalled_subresources()
+            r.stage = 0
+            continue
+        }
         t.land(mut r.bodies)
         t.land_frame_flights()
         t.land_worker_flights()

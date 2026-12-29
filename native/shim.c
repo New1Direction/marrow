@@ -228,6 +228,14 @@ void mw_sha256(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
     if (cap >= SHA256_DIGEST_LENGTH) SHA256(in, n, out);
 }
 
+void mw_sha384(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    if (cap >= SHA384_DIGEST_LENGTH) SHA384(in, n, out);
+}
+
+void mw_sha512(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    if (cap >= SHA512_DIGEST_LENGTH) SHA512(in, n, out);
+}
+
 uint64_t mw_sha256_new(void) {
     SHA256_CTX *ctx = malloc(sizeof *ctx);
     if (ctx == NULL) return 0;
