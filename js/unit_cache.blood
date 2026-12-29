@@ -182,3 +182,155 @@ pub fn UnitCache.clear(mut c: UnitCache) {
     c.entries.clear()
     c.total_bytes = 0
 }
+
+pub struct SharedUnitMeta {
+    pub key: str
+    pub strict_mode: bool
+    pub is_module: bool
+    pub source_bytes: u64
+    pub approx_bytes: u64
+    pub last_used: u64
+    pub slot: u64
+}
+
+/// Lock-minimal bounded LRU cache storing immutable `Shared<Unit>` handles so worker lanes
+/// only hold the mutex for O(1) map lookup + atomic refcount bump, then run `Vm.load` fully
+/// lock-free and zero-clone in parallel across all cores.
+pub linear struct SharedUnitCache {
+    pub entries: Map<str, SharedUnitMeta>
+    pub units: Vec<Shared<Unit>>
+    pub free_slots: Vec<u64>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub max_entry_bytes: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub stores: u64
+    pub evictions: u64
+}
+
+pub fn SharedUnitCache.new(max_bytes: u64, max_entries: u64) -> SharedUnitCache {
+    let cap_b: u64 = if max_bytes == 0 { DEFAULT_UNIT_CACHE_MAX_BYTES } else { max_bytes }
+    let cap_e: u64 = if max_entries == 0 { DEFAULT_UNIT_CACHE_MAX_ENTRIES } else { max_entries }
+    SharedUnitCache {
+        entries: Map.new(),
+        units: Vec.new_linear(),
+        free_slots: [],
+        total_bytes: 0,
+        max_bytes: cap_b,
+        max_entries: cap_e,
+        max_entry_bytes: std.num.min(DEFAULT_UNIT_CACHE_MAX_ENTRY_BYTES, cap_b),
+        tick: 0,
+        hits: 0,
+        misses: 0,
+        stores: 0,
+        evictions: 0,
+    }
+}
+
+pub fn SharedUnitCache.default_new() -> SharedUnitCache {
+    SharedUnitCache.new(DEFAULT_UNIT_CACHE_MAX_BYTES, DEFAULT_UNIT_CACHE_MAX_ENTRIES)
+}
+
+pub fn SharedUnitCache.release(move c: SharedUnitCache) {
+    let SharedUnitCache { units, .. } = move c
+    Vec.drain_with(move units) { move u => Shared.release(move u) }
+}
+
+priv fn SharedUnitCache.release_slot(mut c: SharedUnitCache, slot: u64) {
+    let empty: Shared<Unit> = Shared.new(Unit { protos: [], strs: [], module: .None })
+    let old: Shared<Unit> = std.mem.replace(mut c.units[slot], move empty)
+    Shared.release(move old)
+    c.free_slots.push(slot)
+}
+
+priv fn SharedUnitCache.evict_lru_until(mut c: SharedUnitCache, needed: u64) {
+    while !c.entries.is_empty() && (c.entries.len() >= c.max_entries || c.total_bytes + needed > c.max_bytes) {
+        let oldest_k: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        for k in c.entries.keys_view() {
+            let .Some(e) = c.entries.get_view(k) else { continue }
+            if e.last_used < oldest_tick {
+                oldest_tick = e.last_used
+                oldest_k = k.clone()
+            }
+        }
+        if oldest_k.is_empty() { break }
+        if c.entries.remove(oldest_k) is .Some(ev) {
+            if c.total_bytes >= ev.approx_bytes { c.total_bytes -= ev.approx_bytes } else { c.total_bytes = 0 }
+            c.release_slot(ev.slot)
+            c.evictions += 1
+        }
+    }
+}
+
+/// O(1) lookup returning a refcount-bumped `Shared<Unit>` with zero bytecode cloning under lock.
+pub fn SharedUnitCache.get_shared(mut c: SharedUnitCache, key: str) -> Option<Shared<Unit>> {
+    let .Some(e0) = c.entries.remove(key) else {
+        c.misses += 1
+        return .None
+    }
+    let e: SharedUnitMeta = e0
+    c.tick += 1
+    e.last_used = c.tick
+    c.hits += 1
+    let handle: Shared<Unit> = c.units[e.slot].share()
+    c.entries.insert(e.key.clone(), e)
+    .Some(move handle)
+}
+
+/// Inserts a pre-wrapped immutable `Shared<Unit>` under `key` with bounded LRU eviction.
+pub fn SharedUnitCache.put_shared(
+    mut c: SharedUnitCache, key: str, source_bytes: u64, strict_mode: bool, is_module: bool,
+    unit_bytes: u64, move unit: Shared<Unit>,
+) -> bool {
+    let approx: u64 = unit_bytes + key.len() + 96
+    if approx > c.max_entry_bytes || approx > c.max_bytes {
+        Shared.release(move unit)
+        return false
+    }
+    if c.entries.remove(key) is .Some(old) {
+        if c.total_bytes >= old.approx_bytes { c.total_bytes -= old.approx_bytes } else { c.total_bytes = 0 }
+        c.release_slot(old.slot)
+    }
+    c.evict_lru_until(approx)
+    c.tick += 1
+    let slot: u64 = if c.free_slots.len() > 0 {
+        let s: u64 = c.free_slots[c.free_slots.len() - 1]
+        c.free_slots.truncate(c.free_slots.len() - 1)
+        let old: Shared<Unit> = std.mem.replace(mut c.units[s], move unit)
+        Shared.release(move old)
+        s
+    } else {
+        let s: u64 = c.units.len()
+        c.units.push_linear(move unit)
+        s
+    }
+    c.total_bytes += approx
+    c.entries.insert(key.clone(), SharedUnitMeta {
+        key: key.clone(),
+        strict_mode: strict_mode || is_module,
+        is_module,
+        source_bytes,
+        approx_bytes: approx,
+        last_used: c.tick,
+        slot,
+    })
+    c.stores += 1
+    true
+}
+
+pub fn SharedUnitCache.stats(c: SharedUnitCache) -> UnitCacheStats {
+    UnitCacheStats {
+        entries: c.entries.len(),
+        bytes: c.total_bytes,
+        max_bytes: c.max_bytes,
+        max_entries: c.max_entries,
+        hits: c.hits,
+        misses: c.misses,
+        stores: c.stores,
+        evictions: c.evictions,
+    }
+}

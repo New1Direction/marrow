@@ -31,6 +31,8 @@ pub shareable service Host {
     fn unit_cache_enabled() -> bool;
     fn unit_cache_get(source: str, strict_mode: bool, is_module: bool) -> Option<Unit>;
     fn unit_cache_put(source: str, strict_mode: bool, is_module: bool, unit: Unit);
+    fn unit_cache_load(mut vm: Vm, source: str, url: str, keep_src: str, strict_mode: bool, is_module: bool) -> Option<u32>;
+    fn unit_cache_store_load(mut vm: Vm, source: str, url: str, keep_src: str, strict_mode: bool, is_module: bool, move unit: Unit) -> u32;
     /// Optional daemon-shared public static asset cache & per-origin adaptive rate-limiter hooks.
     fn net_cache_lookup(req: marrow.net.Request) -> Option<marrow.net.Response>;
     fn net_cache_store(req: marrow.net.Request, resp: marrow.net.Response);
@@ -60,6 +62,10 @@ pub layer Host.Null: Host {
     fn unit_cache_enabled() -> bool { false }
     fn unit_cache_get(_source: str, _strict_mode: bool, _is_module: bool) -> Option<Unit> { .None }
     fn unit_cache_put(_source: str, _strict_mode: bool, _is_module: bool, _unit: Unit) {}
+    fn unit_cache_load(mut _vm: Vm, _source: str, _url: str, _keep_src: str, _strict_mode: bool, _is_module: bool) -> Option<u32> { .None }
+    fn unit_cache_store_load(mut vm: Vm, _source: str, url: str, keep_src: str, _strict_mode: bool, _is_module: bool, move unit: Unit) -> u32 {
+        vm.load_owned(move unit, url, keep_src)
+    }
     fn net_cache_lookup(_req: marrow.net.Request) -> Option<marrow.net.Response> { .None }
     fn net_cache_store(_req: marrow.net.Request, _resp: marrow.net.Response) {}
     fn net_rate_check(_url: str) -> i64 { 0 }
@@ -85,7 +91,8 @@ pub struct Key {
 }
 
 pub struct Code {
-    pub ops: Vec<u32>
+    pub ops_off: u32
+    pub ops_len: u32
     pub consts: Vec<Val>
     pub locals: u32
     pub length: u32
@@ -96,12 +103,10 @@ pub struct Code {
     pub strict: bool
     pub is_script: bool
     pub ups: Vec<u32>
-    pub param_slots: Vec<u32>
-    pub lines: Vec<u32>
     pub script: u32
     pub start: u32
     pub end: u32
-    /// Packed IC & dispatch metadata (fits in 4B tail padding: bit 31 fast_call, 22..29 hits, 10..22 ic_count, 0..10 ic_base).
+    /// Packed IC & dispatch metadata (bit 31 fast_call, 26..30 hits, 14..25 ic_count, 0..13 ic_base).
     pub ic_meta: u32
 }
 
@@ -110,6 +115,10 @@ pub struct Script {
     pub source: str
     pub module_id: u32
     pub global_obj: u32 = NONE
+    /// Deduplicated string atoms referenced by this script's bytecode/constants (enables O(atoms) GC without opcode scanning).
+    pub atoms: Vec<u32> = []
+    /// Flat contiguous bytecode arena for all `Code` entries belonging to this script.
+    pub ops: Vec<u32> = []
 }
 
 priv struct Frame {
@@ -220,6 +229,14 @@ pub struct Atoms {
     pub proto: u32
     pub caller: u32
     pub arguments: u32
+    pub t_undefined: u32
+    pub t_object: u32
+    pub t_boolean: u32
+    pub t_number: u32
+    pub t_bigint: u32
+    pub t_string: u32
+    pub t_symbol: u32
+    pub t_function: u32
     pub sym_iterator: u32
     pub sym_async_iterator: u32
     pub sym_has_instance: u32
@@ -243,11 +260,19 @@ pub struct Vm {
     pub codes: Vec<Code>
     /// Side table of direct `eval(...)` call sites (empty unless a script uses direct eval; 0B per `Code`).
     pub eval_sites: Vec<EvalSite>
+    /// Sparse per-Code side tables (0B on `Code` when empty).
+    pub code_lines: Map<u32, Vec<u32>> = Map.new()
+    pub code_param_slots: Map<u32, Vec<u32>> = Map.new()
+    pub code_children: Map<u32, Vec<u32>> = Map.new()
+    pub code_eval_sites: Map<u32, Vec<u32>> = Map.new()
+    /// Cached `Heap.proto_epoch` when `Object.prototype` was verified free of enumerable properties.
+    pub clean_obj_proto_epoch: u32 = 0
     /// Deduplicated string atoms referenced by loaded `Code` ops, consts, and names.
     pub code_atoms: Vec<u32>
     pub scripts: Vec<Script>
     /// Flat per-VM bounded inline cache pool (zero per-Code Vec allocations; cleared on snapshot/copy).
     pub ics: Vec<IcSlot>
+    pub ics_cap: u64 = 0
     /// 4-way polymorphic inline cache pool (lazily populated; cleared on snapshot/copy).
     pub poly_ics: Vec<PolyPic>
     /// Bumped whenever a top-level lexical binding is declared in `vm.lex`.
@@ -359,11 +384,12 @@ pub fn Vm.add_stack(mut vm: Vm, id: u32) {
         shown += 1
         let code: u64 = vm.frames[i].code.to_u64()
         let pos: u32 = 0
-        let lines: view Vec<u32> = vm.codes[code].lines
-        let k: u64 = 0
-        while k < lines.len() && lines[k] < vm.frames[i].pc {
-            pos = lines[k + 1]
-            k += 2
+        if vm.code_lines.get_view(code.to_u32()) is .Some(lines) {
+            let k: u64 = 0
+            while k < lines.len() && lines[k] < vm.frames[i].pc {
+                pos = lines[k + 1]
+                k += 2
+            }
         }
         let (line, col) = line_col(vm.scripts[vm.codes[code].script.to_u64()].source, pos)
         let url: str = vm.scripts[vm.codes[code].script.to_u64()].url.clone()
@@ -428,73 +454,125 @@ pub fn Vm.show(mut vm: Vm, v: Val) -> str {
 
 // ---- Loading ----
 
+priv fn clone_u32_vec_map(src: Map<u32, Vec<u32>>) -> Map<u32, Vec<u32>> {
+    if src.is_empty() { return Map.new() }
+    let out: Map<u32, Vec<u32>> = Map.new()
+    for k in src.keys_view() {
+        if src.get_view(k) is .Some(v) {
+            let cp: Vec<u32> = Vec.with_capacity(v.len())
+            for i in 0..v.len() { cp.push(v[i]) }
+            out.insert(k, move cp)
+        }
+    }
+    out
+}
+
+priv fn Vm.reserve_codes(mut vm: Vm, extra: u64) {
+    if extra == 0 { return }
+    let cur: u64 = vm.codes.len()
+    let need: u64 = cur + extra
+    if need >= 256 && extra >= 64 {
+        let old: Vec<Code> = std.mem.replace(mut vm.codes, Vec.with_capacity(need))
+        for c in move old { vm.codes.push(move c) }
+    }
+}
+
+@inline(always)
+pub fn Vm.op_at(vm: Vm, code: u64, pc: u64) -> u32 {
+    let sc: u64 = vm.codes[code].script.to_u64()
+    vm.scripts[sc].ops[vm.codes[code].ops_off.to_u64() + pc]
+}
+
 /// Binds a compiled unit to this heap and returns the script function's code index.
 /// Adds compiled code to this engine. The unit is only read, so many engines can load one.
 pub fn Vm.load(mut vm: Vm, u: Unit, url: str, source: str) -> u32 {
-    vm.scripts.push(Script { url: url.clone(), source: source.clone(), module_id: NONE })
+    let total_ops: u64 = 0
+    for p in u.protos { total_ops += p.ops.len() }
+    let script_ops: Vec<u32> = if total_ops == 0 { [] } else { Vec.with_capacity(total_ops) }
+    vm.scripts.push(Script { url: url.clone(), source: source.clone(), module_id: NONE, atoms: [], ops: [] })
     let script: u32 = (vm.scripts.len() - 1).to_u32()
     let base: u32 = vm.codes.len().to_u32()
+    vm.reserve_codes(u.protos.len())
     let atoms: Vec<u32> = Vec.filled(u.strs.len(), NONE)
     let keep_lines: bool = !source.is_empty()
+    let has_hashes: bool = u.str_hashes.len() == u.strs.len() && u.str_ascii.len() == u.strs.len()
     vm.h.charge(source.len())
     for p in u.protos {
+        let ci: u32 = vm.codes.len().to_u32()
         let consts: Vec<Val> = if p.lits.is_empty() { [] } else { Vec.with_capacity(p.lits.len()) }
         for l in p.lits {
             consts.push(match l {
                 .Num(x) => Val.num(x),
-                .Str(i) => Val.str_id(vm.atom_at(u.strs, mut atoms, i)),
+                .Str(i) => Val.str_id(if has_hashes { vm.atom_at_fast(u.strs, u.str_hashes, u.str_ascii, mut atoms, i) } else { vm.atom_at(u.strs, mut atoms, i) }),
                 .BigInt(i) => {
                     let (_ok, limbs) = parse_bigint_literal(u.strs[i.to_u64()])
                     vm.h.bigint(false, move limbs)
                 },
             })
         }
-        let ops: Vec<u32> = p.ops.clone()
+        let ops_off: u64 = script_ops.len()
+        let ops_len: u64 = p.ops.len()
+        if ops_len > 0 { script_ops.append_copy(p.ops) }
         for at in p.name_at {
-            let id: u32 = vm.atom_at(u.strs, mut atoms, ops[at.to_u64()])
-            ops[at.to_u64()] = id
+            let pos: u64 = ops_off + at.to_u64()
+            let id: u32 = if has_hashes { vm.atom_at_fast(u.strs, u.str_hashes, u.str_ascii, mut atoms, script_ops[pos]) } else { vm.atom_at(u.strs, mut atoms, script_ops[pos]) }
+            script_ops[pos] = id
         }
-        // Closures refer to code by its final index.
-        if base != 0 {
+        // Closures refer to code by its final index; record child edges for O(edges) GC traversal.
+        if !p.closures.is_empty() {
+            let kids: Vec<u32> = Vec.with_capacity(p.closures.len())
             for at in p.closures {
-                let w: u32 = ops[at.to_u64()]
-                ops[at.to_u64()] = (w & 0xFF) | (((w >> 8) + base) << 8)
+                let pos: u64 = ops_off + at.to_u64()
+                let w: u32 = script_ops[pos]
+                let child: u32 = (w >> 8) + base
+                if base != 0 { script_ops[pos] = (w & 0xFF) | (child << 8) }
+                kids.push(child)
             }
+            vm.code_children.insert(ci, move kids)
         }
-        vm.h.charge(ops.len() * 4 + consts.len() * 8 + 160)
-        let name: u32 = if p.name == 0 { NONE } else { vm.atom_at(u.strs, mut atoms, p.name) }
+        vm.h.charge(ops_len * 4 + consts.len() * 8 + 160)
+        let name: u32 = if p.name == 0 { NONE } else if has_hashes { vm.atom_at_fast(u.strs, u.str_hashes, u.str_ascii, mut atoms, p.name) } else { vm.atom_at(u.strs, mut atoms, p.name) }
         if !p.eval_sites.is_empty() {
             let eval_base: u32 = vm.eval_sites.len().to_u32()
+            let sids: Vec<u32> = Vec.with_capacity(p.eval_sites.len())
             for s in p.eval_sites {
                 let bs: Vec<EvalBind> = []
                 for b in s.bindings {
-                    let bn: u32 = if b.tag <= 1 { vm.atom_at(u.strs, mut atoms, b.name) } else { 0 }
+                    let bn: u32 = if b.tag <= 1 {
+                        if has_hashes { vm.atom_at_fast(u.strs, u.str_hashes, u.str_ascii, mut atoms, b.name) } else { vm.atom_at(u.strs, mut atoms, b.name) }
+                    } else { 0 }
                     bs.push(EvalBind { name: bn, tag: b.tag, place: b.place, index: b.index, kind: b.kind, flags: b.flags })
                 }
+                sids.push(vm.eval_sites.len().to_u32())
                 vm.eval_sites.push(EvalSite {
                     strict: s.strict, in_func: s.in_func, in_params: s.in_params,
                     forbid_args_var: s.forbid_args_var, ctx_flags: s.ctx_flags, bindings: bs,
                 })
             }
+            vm.code_eval_sites.insert(ci, move sids)
             if eval_base != 0 {
                 let epc: u64 = 0
-                while epc < ops.len() {
-                    let eop: u32 = ops[epc] & 0xFF
-                    if eop == O_DIRECT_EVAL && epc + 1 < ops.len() { ops[epc + 1] = ops[epc + 1] + eval_base }
+                while epc < ops_len {
+                    let eop: u32 = script_ops[ops_off + epc] & 0xFF
+                    if eop == O_DIRECT_EVAL && epc + 1 < ops_len { script_ops[ops_off + epc + 1] = script_ops[ops_off + epc + 1] + eval_base }
                     epc += if eop >= OP_WIDE { 2 } else { 1 }
                 }
             }
         }
-        let fast_call: bool = (p.kind == FuncKind.Normal || p.kind == FuncKind.Arrow) && !p.is_async && !p.is_gen
+        if !p.param_slots.is_empty() { vm.code_param_slots.insert(ci, p.param_slots.clone()) }
+        if keep_lines && !p.lines.is_empty() { vm.code_lines.insert(ci, p.lines.clone()) }
+        let fast_call: bool = (p.kind == FuncKind.Normal || p.kind == FuncKind.Arrow || p.kind == FuncKind.Method) && !p.is_async && !p.is_gen
         vm.codes.push(Code {
-            ops, consts, locals: p.locals, length: p.length, name, kind: p.kind, is_async: p.is_async,
+            ops_off: ops_off.to_u32(), ops_len: ops_len.to_u32(), consts, locals: p.locals, length: p.length, name, kind: p.kind, is_async: p.is_async,
             is_gen: p.is_gen, strict: p.strict, is_script: p.is_script,
             ups: if p.ups.is_empty() { [] } else { p.ups.clone() },
-            param_slots: if p.param_slots.is_empty() { [] } else { p.param_slots.clone() },
-            lines: if !keep_lines || p.lines.is_empty() { [] } else { p.lines.clone() },
             script, start: p.start, end: p.end, ic_meta: code_make_meta(fast_call, p.ic_count),
         })
     }
+    let used_atoms: Vec<u32> = Vec.with_capacity(atoms.len())
+    for a in atoms { if a != NONE { used_atoms.push(a) } }
+    vm.scripts[script.to_u64()].atoms = move used_atoms
+    vm.scripts[script.to_u64()].ops = move script_ops
     // The script function is compiled last.
     (vm.codes.len() - 1).to_u32()
 }
@@ -504,23 +582,27 @@ pub fn Vm.copy_from(src: Vm, cap: u64, fuel: u64) -> Vm {
     let codes: Vec<Code> = Vec.with_capacity(src.codes.len())
     for c in src.codes {
         codes.push(Code {
-            ops: c.ops.clone(),
+            ops_off: c.ops_off, ops_len: c.ops_len,
             consts: if c.consts.is_empty() { [] } else { c.consts.clone() },
             locals: c.locals, length: c.length, name: c.name, kind: c.kind, is_async: c.is_async,
             is_gen: c.is_gen, strict: c.strict, is_script: c.is_script,
             ups: if c.ups.is_empty() { [] } else { c.ups.clone() },
-            param_slots: if c.param_slots.is_empty() { [] } else { c.param_slots.clone() },
-            lines: if c.lines.is_empty() { [] } else { c.lines.clone() },
             script: c.script, start: c.start, end: c.end, ic_meta: code_reset_meta(c.ic_meta),
         })
     }
     let scripts: Vec<Script> = Vec.with_capacity(src.scripts.len())
-    for s in src.scripts { scripts.push(Script { url: s.url.clone(), source: s.source.clone(), module_id: s.module_id, global_obj: s.global_obj }) }
+    for s in src.scripts { scripts.push(Script { url: s.url.clone(), source: s.source.clone(), module_id: s.module_id, global_obj: s.global_obj, atoms: if s.atoms.is_empty() { [] } else { s.atoms.clone() }, ops: if s.ops.is_empty() { [] } else { s.ops.clone() } }) }
     let regexes: Vec<Regex> = Vec.with_capacity(src.regexes.len())
     for r in src.regexes { regexes.push(r.duplicate()) }
     Vm {
         h: Heap.copy_from(src.h, cap),
-        stack: [], frames: [], handlers: [], codes, eval_sites: clone_eval_sites(src.eval_sites), code_atoms: src.code_atoms.clone(), scripts,
+        stack: [], frames: [], handlers: [], codes, eval_sites: clone_eval_sites(src.eval_sites),
+        code_lines: clone_u32_vec_map(src.code_lines),
+        code_param_slots: clone_u32_vec_map(src.code_param_slots),
+        code_children: clone_u32_vec_map(src.code_children),
+        code_eval_sites: clone_u32_vec_map(src.code_eval_sites),
+        clean_obj_proto_epoch: 0,
+        code_atoms: src.code_atoms.clone(), scripts,
         ics: [], poly_ics: [], lex_ver: 1, ic_gen: src.h.ic_gen,
         r: Realm {
             global: src.r.global, object: src.r.object, function: src.r.function, async_function: src.r.async_function,
@@ -562,18 +644,16 @@ pub fn Vm.snapshot_full(src: Vm, cap: u64, fuel: u64) -> Vm needs { Host } {
     let codes: Vec<Code> = if src.codes.is_empty() { [] } else { Vec.with_capacity(src.codes.len()) }
     for c in src.codes {
         codes.push(Code {
-            ops: if c.ops.is_empty() { [] } else { c.ops.clone() },
+            ops_off: c.ops_off, ops_len: c.ops_len,
             consts: if c.consts.is_empty() { [] } else { c.consts.clone() },
             locals: c.locals, length: c.length, name: c.name, kind: c.kind, is_async: c.is_async,
             is_gen: c.is_gen, strict: c.strict, is_script: c.is_script,
             ups: if c.ups.is_empty() { [] } else { c.ups.clone() },
-            param_slots: if c.param_slots.is_empty() { [] } else { c.param_slots.clone() },
-            lines: if c.lines.is_empty() { [] } else { c.lines.clone() },
             script: c.script, start: c.start, end: c.end, ic_meta: code_reset_meta(c.ic_meta),
         })
     }
     let scripts: Vec<Script> = if src.scripts.is_empty() { [] } else { Vec.with_capacity(src.scripts.len()) }
-    for s in src.scripts { scripts.push(Script { url: s.url.clone(), source: s.source.clone(), module_id: s.module_id, global_obj: s.global_obj }) }
+    for s in src.scripts { scripts.push(Script { url: s.url.clone(), source: s.source.clone(), module_id: s.module_id, global_obj: s.global_obj, atoms: if s.atoms.is_empty() { [] } else { s.atoms.clone() }, ops: if s.ops.is_empty() { [] } else { s.ops.clone() } }) }
     let regexes: Vec<Regex> = if src.regexes.is_empty() { [] } else { Vec.with_capacity(src.regexes.len()) }
     for r in src.regexes { regexes.push(r.duplicate()) }
     let lex: Map<u32, LexVar> = Map.new()
@@ -616,6 +696,11 @@ pub fn Vm.snapshot_full(src: Vm, cap: u64, fuel: u64) -> Vm needs { Host } {
         h: Heap.snapshot_full(src.h, cap),
         stack: [], frames: [], handlers: [], codes,
         eval_sites: clone_eval_sites(src.eval_sites),
+        code_lines: clone_u32_vec_map(src.code_lines),
+        code_param_slots: clone_u32_vec_map(src.code_param_slots),
+        code_children: clone_u32_vec_map(src.code_children),
+        code_eval_sites: clone_u32_vec_map(src.code_eval_sites),
+        clean_obj_proto_epoch: 0,
         code_atoms: if src.code_atoms.is_empty() { [] } else { src.code_atoms.clone() },
         scripts, ics: [], poly_ics: [], lex_ver: src.lex_ver, ic_gen: src.h.ic_gen,
         r: Realm {
@@ -656,8 +741,9 @@ pub fn Vm.snapshot_full(src: Vm, cap: u64, fuel: u64) -> Vm needs { Host } {
 pub fn Vm.snapshot_bytes(vm: Vm) -> u64 {
     let n: u64 = vm.h.snapshot_bytes()
     for c in vm.codes {
-        n += 96 + c.ops.len() * 4 + c.consts.len() * 8 + c.ups.len() * 4 + c.lines.len() * 4
+        n += 96 + c.ops_len.to_u64() * 4 + c.consts.len() * 8 + c.ups.len() * 4
     }
+    for v in vm.code_lines.values_view() { n += v.len() * 4 }
     n += vm.ics.len() * 24 + vm.poly_ics.len() * 104
     for s in vm.scripts { n += 48 + s.url.len() + s.source.len() }
     for l in vm.log { n += 24 + l.len() }
@@ -672,6 +758,14 @@ pub fn Vm.atom_at(mut vm: Vm, strs: Vec<Vec<u8>>, mut atoms: Vec<u32>, i: u32) -
     id
 }
 
+pub fn Vm.atom_at_fast(mut vm: Vm, strs: Vec<Vec<u8>>, str_hashes: Vec<u32>, str_ascii: Vec<u8>, mut atoms: Vec<u32>, i: u32) -> u32 {
+    let idx: u64 = i.to_u64()
+    if atoms[idx] != NONE { return atoms[idx] }
+    let id: u32 = vm.h.atom_bytes_prehashed(strs[idx], str_hashes[idx], str_ascii[idx] != 0)
+    atoms[idx] = id
+    id
+}
+
 /// Parses, compiles and runs a script, then drains microtasks. Returns its completion value.
 pub fn Vm.eval(mut vm: Vm, source: str, url: str) -> Val needs { Host } fails { Throw } {
     let keep: u64 = vm.roots.len()
@@ -682,82 +776,120 @@ pub fn Vm.eval(mut vm: Vm, source: str, url: str) -> Val needs { Host } fails { 
     v
 }
 
-/// Like `Vm.load`, but consumes `u` to move `ops`/`ups`/`lines` directly without cloning.
+/// Like `Vm.load`, but consumes `u` to move `ups`/`lines` directly and pack all bytecode into one contiguous `Script.ops` arena.
 pub fn Vm.load_owned(mut vm: Vm, move u: Unit, url: str, source: str) -> u32 {
-    vm.scripts.push(Script { url: url.clone(), source: source.clone(), module_id: NONE })
+    let total_ops: u64 = 0
+    for p in u.protos { total_ops += p.ops.len() }
+    let script_ops: Vec<u32> = if total_ops == 0 { [] } else { Vec.with_capacity(total_ops) }
+    vm.scripts.push(Script { url: url.clone(), source: source.clone(), module_id: NONE, atoms: [], ops: [] })
     let script: u32 = (vm.scripts.len() - 1).to_u32()
     let base: u32 = vm.codes.len().to_u32()
+    vm.reserve_codes(u.protos.len())
     let atoms: Vec<u32> = Vec.filled(u.strs.len(), NONE)
     let keep_lines: bool = !source.is_empty()
     vm.h.charge(source.len())
-    let Unit { protos, strs, .. } = move u
+    let Unit { protos, strs, str_hashes, str_ascii, .. } = move u
+    let has_hashes: bool = str_hashes.len() == strs.len() && str_ascii.len() == strs.len()
     for p in move protos {
+        let ci: u32 = vm.codes.len().to_u32()
         let consts: Vec<Val> = if p.lits.is_empty() { [] } else { Vec.with_capacity(p.lits.len()) }
         for l in p.lits {
             consts.push(match l {
                 .Num(x) => Val.num(x),
-                .Str(i) => Val.str_id(vm.atom_at(strs, mut atoms, i)),
+                .Str(i) => Val.str_id(if has_hashes { vm.atom_at_fast(strs, str_hashes, str_ascii, mut atoms, i) } else { vm.atom_at(strs, mut atoms, i) }),
                 .BigInt(i) => {
                     let (_ok, limbs) = parse_bigint_literal(strs[i.to_u64()])
                     vm.h.bigint(false, move limbs)
                 },
             })
         }
-        let ops: Vec<u32> = p.ops
+        let ops_off: u64 = script_ops.len()
+        let ops_len: u64 = p.ops.len()
+        if ops_len > 0 { script_ops.append_copy(p.ops) }
         for at in p.name_at {
-            let id: u32 = vm.atom_at(strs, mut atoms, ops[at.to_u64()])
-            ops[at.to_u64()] = id
+            let pos: u64 = ops_off + at.to_u64()
+            let id: u32 = if has_hashes { vm.atom_at_fast(strs, str_hashes, str_ascii, mut atoms, script_ops[pos]) } else { vm.atom_at(strs, mut atoms, script_ops[pos]) }
+            script_ops[pos] = id
         }
-        if base != 0 {
+        if !p.closures.is_empty() {
+            let kids: Vec<u32> = Vec.with_capacity(p.closures.len())
             for at in p.closures {
-                let w: u32 = ops[at.to_u64()]
-                ops[at.to_u64()] = (w & 0xFF) | (((w >> 8) + base) << 8)
+                let pos: u64 = ops_off + at.to_u64()
+                let w: u32 = script_ops[pos]
+                let child: u32 = (w >> 8) + base
+                if base != 0 { script_ops[pos] = (w & 0xFF) | (child << 8) }
+                kids.push(child)
             }
+            vm.code_children.insert(ci, move kids)
         }
-        vm.h.charge(ops.len() * 4 + consts.len() * 8 + 160)
-        let name: u32 = if p.name == 0 { NONE } else { vm.atom_at(strs, mut atoms, p.name) }
+        vm.h.charge(ops_len * 4 + consts.len() * 8 + 160)
+        let name: u32 = if p.name == 0 { NONE } else if has_hashes { vm.atom_at_fast(strs, str_hashes, str_ascii, mut atoms, p.name) } else { vm.atom_at(strs, mut atoms, p.name) }
         if !p.eval_sites.is_empty() {
             let eval_base: u32 = vm.eval_sites.len().to_u32()
+            let sids: Vec<u32> = Vec.with_capacity(p.eval_sites.len())
             for s in p.eval_sites {
                 let bs: Vec<EvalBind> = []
                 for b in s.bindings {
-                    let bn: u32 = if b.tag <= 1 { vm.atom_at(strs, mut atoms, b.name) } else { 0 }
+                    let bn: u32 = if b.tag <= 1 {
+                        if has_hashes { vm.atom_at_fast(strs, str_hashes, str_ascii, mut atoms, b.name) } else { vm.atom_at(strs, mut atoms, b.name) }
+                    } else { 0 }
                     bs.push(EvalBind { name: bn, tag: b.tag, place: b.place, index: b.index, kind: b.kind, flags: b.flags })
                 }
+                sids.push(vm.eval_sites.len().to_u32())
                 vm.eval_sites.push(EvalSite {
                     strict: s.strict, in_func: s.in_func, in_params: s.in_params,
                     forbid_args_var: s.forbid_args_var, ctx_flags: s.ctx_flags, bindings: bs,
                 })
             }
+            vm.code_eval_sites.insert(ci, move sids)
             if eval_base != 0 {
                 let epc: u64 = 0
-                while epc < ops.len() {
-                    let eop: u32 = ops[epc] & 0xFF
-                    if eop == O_DIRECT_EVAL && epc + 1 < ops.len() { ops[epc + 1] = ops[epc + 1] + eval_base }
+                while epc < ops_len {
+                    let eop: u32 = script_ops[ops_off + epc] & 0xFF
+                    if eop == O_DIRECT_EVAL && epc + 1 < ops_len { script_ops[ops_off + epc + 1] = script_ops[ops_off + epc + 1] + eval_base }
                     epc += if eop >= OP_WIDE { 2 } else { 1 }
                 }
             }
         }
-        let fast_call: bool = (p.kind == FuncKind.Normal || p.kind == FuncKind.Arrow) && !p.is_async && !p.is_gen
+        if !p.param_slots.is_empty() { vm.code_param_slots.insert(ci, p.param_slots) }
+        if keep_lines && !p.lines.is_empty() { vm.code_lines.insert(ci, p.lines) }
+        let fast_call: bool = (p.kind == FuncKind.Normal || p.kind == FuncKind.Arrow || p.kind == FuncKind.Method) && !p.is_async && !p.is_gen
         vm.codes.push(Code {
-            ops, consts, locals: p.locals, length: p.length, name, kind: p.kind, is_async: p.is_async,
+            ops_off: ops_off.to_u32(), ops_len: ops_len.to_u32(), consts, locals: p.locals, length: p.length, name, kind: p.kind, is_async: p.is_async,
             is_gen: p.is_gen, strict: p.strict, is_script: p.is_script,
-            ups: p.ups, param_slots: p.param_slots,
-            lines: if keep_lines { p.lines } else { [] },
+            ups: p.ups,
             script, start: p.start, end: p.end, ic_meta: code_make_meta(fast_call, p.ic_count),
         })
     }
+    let used_atoms: Vec<u32> = Vec.with_capacity(atoms.len())
+    for a in atoms { if a != NONE { used_atoms.push(a) } }
+    vm.scripts[script.to_u64()].atoms = move used_atoms
+    vm.scripts[script.to_u64()].ops = move script_ops
     (vm.codes.len() - 1).to_u32()
 }
 
 pub fn Vm.run_script(mut vm: Vm, source: str, url: str) -> Val needs { Host } fails { Throw } {
-    let unit: Unit = compile_source_cached(source, false, false) catch {
-        SyntaxError { message, pos } => {
-            let (line, col) = line_col(source, pos)
-            fail vm.error(E_SYNTAX, "$message ($url:$line:$col)")
+    let code: u32 = if !source.is_empty() && Host.unit_cache_enabled() {
+        if Host.unit_cache_load(mut vm, source, url, source, false, false) is .Some(cached_code) {
+            cached_code
+        } else {
+            let unit: Unit = compile_source_with_mode(source, false, false) catch {
+                SyntaxError { message, pos } => {
+                    let (line, col) = line_col(source, pos)
+                    fail vm.error(E_SYNTAX, "$message ($url:$line:$col)")
+                }
+            }
+            Host.unit_cache_store_load(mut vm, source, url, source, false, false, move unit)
         }
+    } else {
+        let unit: Unit = compile_source_with_mode(source, false, false) catch {
+            SyntaxError { message, pos } => {
+                let (line, col) = line_col(source, pos)
+                fail vm.error(E_SYNTAX, "$message ($url:$line:$col)")
+            }
+        }
+        vm.load_owned(move unit, url, source)
     }
-    let code: u32 = vm.load_owned(move unit, url, source)
     let f: Val = vm.closure(code, NONE)
     let global: Val = Val.obj_id(vm.r.global)
     vm.call(f, global, [])?
@@ -1017,24 +1149,19 @@ priv fn Vm.mark_and_sweep_codes(mut vm: Vm) {
             let cv: Val = vm.codes[ci].consts[ki]
             vm.h.mark(cv)
         }
-        let pc: u64 = 0
-        let ops_len: u64 = vm.codes[ci].ops.len()
-        while pc < ops_len {
-            let w: u32 = vm.codes[ci].ops[pc]
-            let op: u32 = w & 0xFF
-            if op == O_CLOSURE || op == O_CLASS {
-                let child: u64 = (w >> 8).to_u64()
+        if vm.code_children.get_view(ci.to_u32()) is .Some(kids) {
+            for k in 0..kids.len() {
+                let child: u64 = kids[k].to_u64()
                 if child < n_codes && !live_code[child] {
                     live_code[child] = true
                     queue.push(child)
                 }
-                pc += 1
-            } else if op >= OP_WIDE {
-                if op >= O_FIELD && pc + 1 < ops_len {
-                    let atom_id: u32 = vm.codes[ci].ops[pc + 1]
-                    vm.h.mark_key(atom_id)
-                } else if op == O_DIRECT_EVAL && pc + 1 < ops_len {
-                    let sid: u64 = vm.codes[ci].ops[pc + 1].to_u64()
+            }
+        }
+        if n_eval > 0 {
+            if vm.code_eval_sites.get_view(ci.to_u32()) is .Some(sids) {
+                for si_k in 0..sids.len() {
+                    let sid: u64 = sids[si_k].to_u64()
                     if sid < n_eval && !live_eval[sid] {
                         live_eval[sid] = true
                         for bi in 0..vm.eval_sites[sid].bindings.len() {
@@ -1043,9 +1170,6 @@ priv fn Vm.mark_and_sweep_codes(mut vm: Vm) {
                         }
                     }
                 }
-                pc += 2
-            } else {
-                pc += 1
             }
         }
     }
@@ -1057,27 +1181,38 @@ priv fn Vm.mark_and_sweep_codes(mut vm: Vm) {
     }
     for si in 0..n_scripts {
         if vm.scripts[si].module_id != NONE { live_script[si] = true }
+        if live_script[si] {
+            let na: u64 = vm.scripts[si].atoms.len()
+            for ai in 0..na { vm.h.mark_key(vm.scripts[si].atoms[ai]) }
+        }
     }
     let freed_ic: bool = false
     for ci in 0..n_codes {
-        if !live_code[ci] && (!vm.codes[ci].ops.is_empty() || !vm.codes[ci].consts.is_empty() || !vm.codes[ci].lines.is_empty()) {
+        if !live_code[ci] && (vm.codes[ci].ops_len > 0 || !vm.codes[ci].consts.is_empty()) {
             if code_ic_base(vm.codes[ci].ic_meta) != NONE.to_u64() { freed_ic = true }
-            vm.codes[ci].ops = []
+            vm.codes[ci].ops_off = 0
+            vm.codes[ci].ops_len = 0
             vm.codes[ci].consts = []
             vm.codes[ci].ups = []
-            vm.codes[ci].lines = []
             vm.codes[ci].name = NONE
             vm.codes[ci].ic_meta = code_reset_meta(vm.codes[ci].ic_meta)
+            let ci32: u32 = ci.to_u32()
+            if !vm.code_lines.is_empty() { let _ = vm.code_lines.remove(ci32) }
+            if !vm.code_param_slots.is_empty() { let _ = vm.code_param_slots.remove(ci32) }
+            if !vm.code_children.is_empty() { let _ = vm.code_children.remove(ci32) }
+            if !vm.code_eval_sites.is_empty() { let _ = vm.code_eval_sites.remove(ci32) }
         }
     }
     let new_codes_len: u64 = n_codes
     while new_codes_len > 0 && !live_code[new_codes_len - 1] { new_codes_len -= 1 }
     if new_codes_len < n_codes { vm.codes.truncate(new_codes_len) }
-    if freed_ic && vm.ics.len() > MAX_VM_ICS / 2 { vm.clear_ics() }
+    if freed_ic && vm.ics.len() > (MAX_VM_ICS * 3) / 4 { vm.clear_ics() }
     for si in 0..n_scripts {
-        if !live_script[si] && (!vm.scripts[si].source.is_empty() || !vm.scripts[si].url.is_empty()) {
+        if !live_script[si] && (!vm.scripts[si].source.is_empty() || !vm.scripts[si].url.is_empty() || !vm.scripts[si].atoms.is_empty() || !vm.scripts[si].ops.is_empty()) {
             vm.scripts[si].url = ""
             vm.scripts[si].source = ""
+            vm.scripts[si].atoms = []
+            vm.scripts[si].ops = []
         }
     }
     let new_scripts_len: u64 = n_scripts
@@ -1095,6 +1230,7 @@ pub fn Atoms.all(a: Atoms) -> Vec<u32> {
         a.length, a.prototype, a.constructor, a.name, a.message, a.stack, a.cause, a.next, a.done, a.value, a.ret,
         a.throw_, a.then, a.to_string, a.value_of, a.get, a.set, a.writable, a.enumerable, a.configurable, a.raw,
         a.index, a.input, a.groups, a.last_index, a.to_json, a.callee, a.proto, a.caller, a.arguments,
+        a.t_undefined, a.t_object, a.t_boolean, a.t_number, a.t_bigint, a.t_string, a.t_symbol, a.t_function,
     ]
 }
 
@@ -1172,7 +1308,7 @@ pub fn Vm.closure(mut vm: Vm, code: u32, _parent: u32) -> Val {
         if vm.codes[at].kind == FuncKind.Arrow && f.closure != NONE { home = vm.h.closures.items[f.closure.to_u64()].home }
     }
     vm.h.charge(48 + cells.len() * 4)
-    let data: u32 = vm.h.closures.put(Closure { code, cells, this_val, home, fields: NONE, new_target: UNDEF })
+    let data: u32 = vm.h.put_closure(Closure { code, cells, this_val, home, fields: NONE, new_target: UNDEF })
     let proto: u32 = if vm.codes[at].is_gen {
         if vm.codes[at].is_async { vm.r.async_gen_function } else { vm.r.gen_function }
     } else if vm.codes[at].is_async { vm.r.async_function } else { vm.r.function }
@@ -1524,7 +1660,7 @@ pub fn Vm.resume(mut vm: Vm, gen: u32, v: Val, mode: u8) -> Val needs { Host } f
         // `yield*` forwards a throw to the inner iterator instead of raising it here.
         let at: u64 = vm.h.gens.items[g].pc.to_u64()
         let code: u64 = vm.frames[until].code.to_u64()
-        let word: u32 = if at > 0 { vm.codes[code].ops[at - 1] } else { 0 }
+        let word: u32 = if at > 0 { vm.op_at(code, at - 1) } else { 0 }
         if mode == 1 && word != (O_YIELD | (1 << 8)) {
             // Raised at the suspension point, inside its try regions.
             vm.exc = v
@@ -1657,7 +1793,7 @@ pub fn Vm.fold2(mut vm: Vm, v: Val) {
 }
 
 pub fn Vm.tdz(mut vm: Vm, code: u64, pc: u64) -> Throw {
-    let name: str = vm.h.text(vm.codes[code].ops[pc + 1])
+    let name: str = vm.h.text(vm.op_at(code, pc + 1))
     vm.error(E_REFERENCE, if name == "this" { "Must call super constructor in derived class before accessing 'this' or returning from derived constructor" }
         else { "Cannot access '$name' before initialization" })
 }
@@ -1670,10 +1806,12 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
         let base: u64 = vm.frames[fi].base.to_u64()
         let clo: u64 = vm.frames[fi].closure.to_u64()
         let pc: u64 = vm.frames[fi].pc.to_u64()
+        let sc: u64 = vm.codes[code].script.to_u64()
+        let ops_off: u64 = vm.codes[code].ops_off.to_u64()
         let ic_base: u64 = code_ic_base(vm.codes[code].ic_meta)
         // Stays in this frame until a call, return or suspension changes the frame stack.
         loop {
-            let word: u32 = vm.codes[code].ops[pc]
+            let word: u32 = vm.scripts[sc].ops[ops_off + pc]
             let arg: u32 = word >> 8
             pc += 1
             match word & 0xFF {
@@ -1917,9 +2055,24 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     vm.fold2(v)
                 },
                 O_UN => {
-                    vm.frames[fi].pc = pc.to_u32()
-                    let v: Val = vm.unary(arg.to_u8(), vm.top())?
-                    vm.set_top(v)
+                    let op8: u8 = arg.to_u8()
+                    if op8 == OP_TYPEOF {
+                        let v: Val = vm.top()
+                        let tid: u32 = if v.is_undef() { vm.a.t_undefined }
+                            else if v.is_bool() { vm.a.t_boolean }
+                            else if v.is_num() { vm.a.t_number }
+                            else if v.is_str() { vm.a.t_string }
+                            else if v.is_sym() { vm.a.t_symbol }
+                            else if v.is_bigint() { vm.a.t_bigint }
+                            else if v.same(NULL) { vm.a.t_object }
+                            else if vm.callable(v) { vm.a.t_function }
+                            else { vm.a.t_object }
+                        vm.set_top(Val.str_id(tid))
+                    } else {
+                        vm.frames[fi].pc = pc.to_u32()
+                        let v: Val = vm.unary(op8, vm.top())?
+                        vm.set_top(v)
+                    }
                 },
                 O_INC | O_DEC | O_NUMERIC => {
                     let v: Val = vm.top()
@@ -1933,16 +2086,16 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     }
                 },
 
-                O_JMP => pc = vm.codes[code].ops[pc].to_u64(),
+                O_JMP => pc = vm.scripts[sc].ops[ops_off + pc].to_u64(),
                 O_JF => {
                     let t: bool = vm.truthy(vm.top())
                     vm.stack.truncate(vm.stack.len() - 1)
-                    pc = if t { pc + 1 } else { vm.codes[code].ops[pc].to_u64() }
+                    pc = if t { pc + 1 } else { vm.scripts[sc].ops[ops_off + pc].to_u64() }
                 },
                 O_JT => {
                     let t: bool = vm.truthy(vm.top())
                     vm.stack.truncate(vm.stack.len() - 1)
-                    pc = if t { vm.codes[code].ops[pc].to_u64() } else { pc + 1 }
+                    pc = if t { vm.scripts[sc].ops[ops_off + pc].to_u64() } else { pc + 1 }
                 },
                 O_JF_KEEP | O_JT_KEEP | O_JNN_KEEP => {
                     let v: Val = vm.top()
@@ -1951,7 +2104,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                         O_JT_KEEP => vm.truthy(v),
                         _ => !v.is_nullish(),
                     }
-                    if take { pc = vm.codes[code].ops[pc].to_u64() } else {
+                    if take { pc = vm.scripts[sc].ops[ops_off + pc].to_u64() } else {
                         vm.stack.truncate(vm.stack.len() - 1)
                         pc += 1
                     }
@@ -1959,7 +2112,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 O_JNULL => {
                     if vm.top().is_nullish() {
                         vm.set_top(UNDEF)
-                        pc = vm.codes[code].ops[pc].to_u64()
+                        pc = vm.scripts[sc].ops[ops_off + pc].to_u64()
                     } else {
                         pc += 1
                     }
@@ -1967,7 +2120,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 O_JUNDEF => {
                     if vm.top().is_undef() {
                         vm.stack.truncate(vm.stack.len() - 1)
-                        pc = vm.codes[code].ops[pc].to_u64()
+                        pc = vm.scripts[sc].ops[ops_off + pc].to_u64()
                     } else {
                         pc += 1
                     }
@@ -1975,27 +2128,27 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 O_JEMPTY => {
                     if vm.top().is_empty() {
                         vm.stack.truncate(vm.stack.len() - 1)
-                        pc = vm.codes[code].ops[pc].to_u64()
+                        pc = vm.scripts[sc].ops[ops_off + pc].to_u64()
                     } else {
                         pc += 1
                     }
                 },
                 O_JNEXT => {
                     let mode: Val = vm.pop()
-                    pc = if mode.f() == 2.0 { pc + 1 } else { vm.codes[code].ops[pc].to_u64() }
+                    pc = if mode.f() == 2.0 { pc + 1 } else { vm.scripts[sc].ops[ops_off + pc].to_u64() }
                 },
                 O_JCASE => {
                     let n: u64 = vm.stack.len()
                     if vm.strict_eq(vm.stack[n - 2], vm.stack[n - 1]) {
                         vm.stack.truncate(n - 2)
-                        pc = vm.codes[code].ops[pc].to_u64()
+                        pc = vm.scripts[sc].ops[ops_off + pc].to_u64()
                     } else {
                         vm.stack.truncate(n - 1)
                         pc += 1
                     }
                 },
                 O_LOOP => {
-                    pc = vm.codes[code].ops[pc].to_u64()
+                    pc = vm.scripts[sc].ops[ops_off + pc].to_u64()
                     vm.codes[code].ic_meta = code_bump_hit(vm.codes[code].ic_meta)
                     if vm.fuel < 16 {
                         vm.frames[fi].pc = pc.to_u32()
@@ -2019,12 +2172,12 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     let b: Val = vm.stack[n - 1]
                     if a.is_num() && b.is_num() {
                         vm.stack.truncate(n - 2)
-                        pc = if a.f() < b.f() { pc + 1 } else { vm.codes[code].ops[pc].to_u64() }
+                        pc = if a.f() < b.f() { pc + 1 } else { vm.scripts[sc].ops[ops_off + pc].to_u64() }
                     } else {
                         vm.frames[fi].pc = pc.to_u32()
                         let v: Val = vm.arith(OP_LT, a, b)?
                         vm.stack.truncate(n - 2)
-                        pc = if vm.truthy(v) { pc + 1 } else { vm.codes[code].ops[pc].to_u64() }
+                        pc = if vm.truthy(v) { pc + 1 } else { vm.scripts[sc].ops[ops_off + pc].to_u64() }
                     }
                 },
                 O_SEQ_JF => {
@@ -2038,10 +2191,10 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                         else { false }
                     let cond: bool = if arg == 0 { same } else { !same }
                     vm.stack.truncate(n - 2)
-                    pc = if cond { pc + 1 } else { vm.codes[code].ops[pc].to_u64() }
+                    pc = if cond { pc + 1 } else { vm.scripts[sc].ops[ops_off + pc].to_u64() }
                 },
                 O_TRY => {
-                    vm.handlers.push(Handler { catch_pc: vm.codes[code].ops[pc], sp: vm.stack.len().to_u32() })
+                    vm.handlers.push(Handler { catch_pc: vm.scripts[sc].ops[ops_off + pc], sp: vm.stack.len().to_u32() })
                     pc += 1
                 },
                 O_POP_TRY => vm.handlers.truncate(vm.handlers.len() - 1),
@@ -2054,7 +2207,8 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     if f.is_obj() {
                         let id: u32 = f.id()
                         let at: u64 = id.to_u64()
-                        if vm.h.objs[at].cls == Cls.Function {
+                        let fcls: Cls = vm.h.objs[at].cls
+                        if fcls == Cls.Function {
                             let data: u32 = vm.h.objs[at].data
                             let ccode: u32 = vm.h.closures.items[data.to_u64()].code
                             let cc: u64 = ccode.to_u64()
@@ -2075,7 +2229,119 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                                 base = nbase.to_u64()
                                 clo = data.to_u64()
                                 pc = 0
+                                sc = vm.codes[cc].script.to_u64()
+                                ops_off = vm.codes[cc].ops_off.to_u64()
                                 ic_base = code_ic_base(vm.codes[cc].ic_meta)
+                                continue
+                            }
+                        } else if fcls == Cls.Native && vm.depth < MAX_DEPTH {
+                            let native: u32 = vm.h.objs[at].data
+                            if native == N_MISC_CALL && arg >= 1 {
+                                let target: Val = vm.stack[ret + 1]
+                                if target.is_obj() {
+                                    let tid: u32 = target.id()
+                                    let tat: u64 = tid.to_u64()
+                                    let tcls: Cls = vm.h.objs[tat].cls
+                                    if tcls == Cls.Native {
+                                        let tnat: u32 = vm.h.objs[tat].data
+                                        if tnat != N_MISC_CALL && tnat != N_MISC_APPLY {
+                                            let keep: u64 = vm.roots.len()
+                                            let nargs: Args = Args { at: (ret + 3).to_u32(), n: arg - 1, new_target: UNDEF, callee: tid }
+                                            let this_v: Val = vm.stack[ret + 2]
+                                            vm.depth += 1
+                                            vm.starved = false
+                                            let retry: bool = false
+                                            let r: Val = vm.dispatch(tnat, this_v, nargs) catch {
+                                                e => {
+                                                    vm.roots.truncate(keep)
+                                                    if e.fatal || !vm.starved {
+                                                        vm.depth -= 1
+                                                        fail e
+                                                    }
+                                                    retry = true
+                                                    UNDEF
+                                                }
+                                            }
+                                            if retry {
+                                                vm.collect()
+                                                vm.starved = false
+                                                r = vm.dispatch(tnat, this_v, nargs) catch {
+                                                    e => {
+                                                        vm.roots.truncate(keep)
+                                                        vm.depth -= 1
+                                                        fail e
+                                                    }
+                                                }
+                                            }
+                                            vm.depth -= 1
+                                            vm.roots.truncate(keep)
+                                            vm.stack.truncate(ret)
+                                            vm.stack.push(r)
+                                            ic_base = code_ic_base(vm.codes[code].ic_meta)
+                                            continue
+                                        }
+                                    } else if tcls == Cls.Function {
+                                        let tdata: u32 = vm.h.objs[tat].data
+                                        let tcode: u32 = vm.h.closures.items[tdata.to_u64()].code
+                                        let tc: u64 = tcode.to_u64()
+                                        let tmeta: u32 = vm.codes[tc].ic_meta
+                                        if code_is_fast_call(tmeta) && vm.frames.len() < MAX_FRAMES && vm.stack.len() + vm.codes[tc].locals.to_u64() <= MAX_STACK {
+                                            vm.codes[tc].ic_meta = code_bump_hit(tmeta)
+                                            let nbase: u32 = vm.stack.len().to_u32()
+                                            let nlocals: u64 = vm.codes[tc].locals.to_u64()
+                                            vm.frames.push(Frame {
+                                                code: tcode, pc: 0, ret: ret.to_u32(), args_at: (ret + 3).to_u32(), argc: arg - 1,
+                                                base: nbase, func: tid, closure: tdata, this_val: vm.stack[ret + 2],
+                                                new_target: UNDEF, gen: NONE, handlers: vm.handlers.len().to_u32(),
+                                            })
+                                            for _i in 0..nlocals { vm.stack.push(UNDEF) }
+                                            if vm.h.bytes >= vm.h.next_gc || vm.h.over { vm.safe_point()? }
+                                            fi = vm.frames.len() - 1
+                                            code = tc
+                                            base = nbase.to_u64()
+                                            clo = tdata.to_u64()
+                                            pc = 0
+                                            sc = vm.codes[tc].script.to_u64()
+                                            ops_off = vm.codes[tc].ops_off.to_u64()
+                                            ic_base = code_ic_base(vm.codes[tc].ic_meta)
+                                            continue
+                                        }
+                                    }
+                                }
+                            } else if native != N_MISC_CALL && native != N_MISC_APPLY {
+                                let keep: u64 = vm.roots.len()
+                                let nargs: Args = Args { at: (ret + 2).to_u32(), n: arg, new_target: UNDEF, callee: id }
+                                let this_v: Val = vm.stack[ret + 1]
+                                vm.depth += 1
+                                vm.starved = false
+                                let retry: bool = false
+                                let r: Val = vm.dispatch(native, this_v, nargs) catch {
+                                    e => {
+                                        vm.roots.truncate(keep)
+                                        if e.fatal || !vm.starved {
+                                            vm.depth -= 1
+                                            fail e
+                                        }
+                                        retry = true
+                                        UNDEF
+                                    }
+                                }
+                                if retry {
+                                    vm.collect()
+                                    vm.starved = false
+                                    r = vm.dispatch(native, this_v, nargs) catch {
+                                        e => {
+                                            vm.roots.truncate(keep)
+                                            vm.depth -= 1
+                                            fail e
+                                        }
+                                    }
+                                }
+                                vm.depth -= 1
+                                vm.roots.truncate(keep)
+                                vm.stack.truncate(ret)
+                                vm.stack.push(r)
+                                ic_base = code_ic_base(vm.codes[code].ic_meta)
                                 continue
                             }
                         }
@@ -2098,7 +2364,46 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     vm.frames[fi].pc = pc.to_u32()
                     let n: u64 = vm.stack.len()
                     let argc: u64 = arg.to_u64()
-                    let f: Val = vm.stack[n - argc - 1]
+                    let ret: u64 = n - argc - 1
+                    let f: Val = vm.stack[ret]
+                    if f.is_obj() {
+                        let id: u32 = f.id()
+                        let at: u64 = id.to_u64()
+                        if vm.h.objs[at].cls == Cls.Function && (vm.h.objs[at].flags & (O_CTOR | O_EXOTIC | O_LAZY)) == O_CTOR {
+                            let data: u32 = vm.h.objs[at].data
+                            let ccode: u32 = vm.h.closures.items[data.to_u64()].code
+                            let cc: u64 = ccode.to_u64()
+                            let cmeta: u32 = vm.codes[cc].ic_meta
+                            if code_is_fast_call(cmeta) && vm.codes[cc].kind == FuncKind.Normal && vm.frames.len() < MAX_FRAMES && n + vm.codes[cc].locals.to_u64() <= MAX_STACK {
+                                let (pslot, pflags) = vm.h.find(id, vm.a.prototype)
+                                if pslot != NONE && (pflags & F_ACCESSOR) == 0 {
+                                    vm.burn(4)?
+                                    let pv: Val = vm.h.objs[at].slots[pslot.to_u64()]
+                                    let proto: u32 = if pv.is_obj() { pv.id() } else { vm.r.object }
+                                    let made: u32 = vm.h.obj(.Plain, proto)
+                                    vm.codes[cc].ic_meta = code_bump_hit(cmeta)
+                                    let nbase: u32 = n.to_u32()
+                                    let nlocals: u64 = vm.codes[cc].locals.to_u64()
+                                    vm.frames.push(Frame {
+                                        code: ccode, pc: 0, ret: ret.to_u32(), args_at: (ret + 1).to_u32(), argc: arg,
+                                        base: nbase, func: id, closure: data, this_val: Val.obj_id(made),
+                                        new_target: f, gen: NONE, handlers: vm.handlers.len().to_u32(),
+                                    })
+                                    for _i in 0..nlocals { vm.stack.push(UNDEF) }
+                                    if vm.h.bytes >= vm.h.next_gc || vm.h.over { vm.safe_point()? }
+                                    fi = vm.frames.len() - 1
+                                    code = cc
+                                    base = nbase.to_u64()
+                                    clo = data.to_u64()
+                                    pc = 0
+                                    sc = vm.codes[cc].script.to_u64()
+                                    ops_off = vm.codes[cc].ops_off.to_u64()
+                                    ic_base = code_ic_base(vm.codes[cc].ic_meta)
+                                    continue
+                                }
+                            }
+                        }
+                    }
                     if !vm.is_ctor(f) {
                         let shown: str = vm.describe(f)
                         fail vm.type_error("$shown is not a constructor")
@@ -2136,26 +2441,31 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 O_RETURN => {
                     let v: Val = vm.pop()
                     let gen: u32 = vm.frames[fi].gen
-                    if gen == NONE && vm.frames[fi].new_target.is_undef() {
-                        let f: Frame = vm.frames.pop() catch { _ => break }
-                        vm.handlers.truncate(f.handlers.to_u64())
-                        vm.stack.truncate(f.ret.to_u64())
-                        vm.stack.push(v)
-                        if fi == until { break }
-                        fi -= 1
-                        code = vm.frames[fi].code.to_u64()
-                        base = vm.frames[fi].base.to_u64()
-                        clo = vm.frames[fi].closure.to_u64()
-                        pc = vm.frames[fi].pc.to_u64()
-                        ic_base = code_ic_base(vm.codes[code].ic_meta)
-                        continue
+                    if gen == NONE {
+                        let nt: Val = vm.frames[fi].new_target
+                        if nt.is_undef() || vm.codes[code].kind == FuncKind.Normal {
+                            let f: Frame = vm.frames.pop() catch { _ => break }
+                            let rv: Val = if !nt.is_undef() && !v.is_obj() { f.this_val } else { v }
+                            vm.handlers.truncate(f.handlers.to_u64())
+                            vm.stack.truncate(f.ret.to_u64())
+                            vm.stack.push(rv)
+                            if fi == until { break }
+                            fi -= 1
+                            code = vm.frames[fi].code.to_u64()
+                            base = vm.frames[fi].base.to_u64()
+                            clo = vm.frames[fi].closure.to_u64()
+                            pc = vm.frames[fi].pc.to_u64()
+                            sc = vm.codes[code].script.to_u64()
+                            ops_off = vm.codes[code].ops_off.to_u64()
+                            ic_base = code_ic_base(vm.codes[code].ic_meta)
+                            continue
+                        }
                     }
                     if gen != NONE {
                         vm.frames[fi].pc = pc.to_u32()
                         vm.finish_gen(gen, code, v)?
                     } else if !vm.frames[fi].new_target.is_undef() && !v.is_obj() && vm.codes[code].kind == FuncKind.Normal {
-                        let made: Val = vm.stack[(vm.frames[fi].ret + 1).to_u64()]
-                        vm.leave(made)
+                        vm.leave(vm.frames[fi].this_val)
                     } else {
                         vm.leave(v)
                     }
@@ -2203,10 +2513,11 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 O_GET_FIELD | O_GET_C_FIELD => {
                     let slot: u64 = (arg & 0xFF).to_u64()
                     let ic_idx: u64 = (arg >> 8).to_u64()
-                    let key: u32 = vm.codes[code].ops[pc]
+                    let key: u32 = vm.scripts[sc].ops[ops_off + pc]
                     pc += 1
                     let o: Val = if (word & 0xFF) == O_GET_FIELD { vm.stack[base + slot] } else { vm.h.cells[vm.stack[base + slot].id().to_u64()] }
                     let v: Val = EMPTY
+                    let gpair: Val = EMPTY
                     let at_ic: u64 = ic_base + ic_idx
                     if at_ic < vm.ics.len() {
                         let ic: view IcSlot = vm.ics[at_ic]
@@ -2218,13 +2529,33 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                                 }
                             }
                         } else if ic.kind == IC_POLY {
-                            v = vm.ic_poly_get(ic.slot, o)
+                            let (pv, is_g) = vm.ic_poly_get_ex(ic.slot, o)
+                            if is_g { gpair = pv } else { v = pv }
                         } else if ic.kind == IC_PROTO_DATA {
                             if o.is_obj() {
                                 let obj: view Obj = vm.h.objs[o.id().to_u64()]
-                                if obj.shape == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                                let tag: u32 = if obj.shape & DICT_BIT == 0 { obj.shape } else { vm.h.dicts.items[(obj.shape & 0x7FFF_FFFF).to_u64()].ver }
+                                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
                                     && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
                                     v = vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+                                }
+                            }
+                        } else if ic.kind == IC_PROTO_GETTER {
+                            if o.is_obj() {
+                                let obj: view Obj = vm.h.objs[o.id().to_u64()]
+                                let tag: u32 = if obj.shape & DICT_BIT == 0 { obj.shape } else { vm.h.dicts.items[(obj.shape & 0x7FFF_FFFF).to_u64()].ver }
+                                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                                    && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
+                                    gpair = vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+                                }
+                            }
+                        } else if ic.kind == IC_PROTO_MISSING {
+                            if o.is_obj() {
+                                let obj: view Obj = vm.h.objs[o.id().to_u64()]
+                                let tag: u32 = if obj.shape & DICT_BIT == 0 { obj.shape } else { vm.h.dicts.items[(obj.shape & 0x7FFF_FFFF).to_u64()].ver }
+                                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                                    && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
+                                    v = UNDEF
                                 }
                             }
                         } else if ic.kind == IC_ARRAY_LEN {
@@ -2234,11 +2565,67 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                             }
                         } else if ic.kind == IC_STR_LEN {
                             if o.is_str() { v = Val.size(vm.h.str_len(o.id()).to_u64()) }
-                        } else if ic.kind != IC_EMPTY && ic.kind != IC_MEGA {
+                        } else if ic.kind == IC_MEGA {
+                            if o.is_obj() {
+                                let oid: u32 = o.id()
+                                let obj: view Obj = vm.h.objs[oid.to_u64()]
+                                if obj.cls == Cls.Plain && (obj.flags & O_EXOTIC) == 0 && obj.shape != 0 {
+                                    let (sl, fl) = vm.h.find(oid, key)
+                                    if sl != NONE && (fl & F_ACCESSOR) == 0 {
+                                        v = vm.h.objs[oid.to_u64()].slots[sl.to_u64()]
+                                    }
+                                }
+                            }
+                        } else if ic.kind != IC_EMPTY {
                             v = vm.ic_check_get_entry(ic, o)
                         }
                     }
-                    if v.is_empty() {
+                    if !gpair.is_empty() {
+                        let g: Val = vm.h.objs[gpair.id().to_u64()].slots[0]
+                        if g.is_undef() {
+                            v = UNDEF
+                        } else {
+                            if g.is_obj() {
+                                let gid: u32 = g.id()
+                                let gat: u64 = gid.to_u64()
+                                if vm.h.objs[gat].cls == Cls.Function {
+                                    let gdata: u32 = vm.h.objs[gat].data
+                                    let gcode: u32 = vm.h.closures.items[gdata.to_u64()].code
+                                    let gc: u64 = gcode.to_u64()
+                                    let gmeta: u32 = vm.codes[gc].ic_meta
+                                    if code_is_fast_call(gmeta) && vm.frames.len() < MAX_FRAMES && vm.stack.len() + 2 + vm.codes[gc].locals.to_u64() <= MAX_STACK {
+                                        vm.frames[fi].pc = pc.to_u32()
+                                        vm.burn(4)?
+                                        vm.codes[gc].ic_meta = code_bump_hit(gmeta)
+                                        let ret: u64 = vm.stack.len()
+                                        vm.stack.push(g)
+                                        vm.stack.push(o)
+                                        let nbase: u32 = vm.stack.len().to_u32()
+                                        let nlocals: u64 = vm.codes[gc].locals.to_u64()
+                                        vm.frames.push(Frame {
+                                            code: gcode, pc: 0, ret: ret.to_u32(), args_at: nbase, argc: 0,
+                                            base: nbase, func: gid, closure: gdata, this_val: o,
+                                            new_target: UNDEF, gen: NONE, handlers: vm.handlers.len().to_u32(),
+                                        })
+                                        for _i in 0..nlocals { vm.stack.push(UNDEF) }
+                                        if vm.h.bytes >= vm.h.next_gc || vm.h.over { vm.safe_point()? }
+                                        fi = vm.frames.len() - 1
+                                        code = gc
+                                        base = nbase.to_u64()
+                                        clo = gdata.to_u64()
+                                        pc = 0
+                                        sc = vm.codes[gc].script.to_u64()
+                                        ops_off = vm.codes[gc].ops_off.to_u64()
+                                        ic_base = code_ic_base(vm.codes[gc].ic_meta)
+                                        continue
+                                    }
+                                }
+                            }
+                            vm.frames[fi].pc = pc.to_u32()
+                            v = vm.call(g, o, [])?
+                            ic_base = code_ic_base(vm.codes[code].ic_meta)
+                        }
+                    } else if v.is_empty() {
                         vm.frames[fi].pc = pc.to_u32()
                         v = vm.ic_get_slow(code, ic_idx.to_u32(), key, o)?
                         ic_base = code_ic_base(vm.codes[code].ic_meta)
@@ -2247,10 +2634,11 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 },
                 O_FIELD | O_FIELD2 | O_METHOD => {
                     let op_byte: u32 = word & 0xFF
-                    let key: u32 = vm.codes[code].ops[pc]
+                    let key: u32 = vm.scripts[sc].ops[ops_off + pc]
                     pc += 1
                     let o: Val = vm.top()
                     let v: Val = EMPTY
+                    let gpair: Val = EMPTY
                     let at_ic: u64 = ic_base + arg.to_u64()
                     if at_ic < vm.ics.len() {
                         let ic: view IcSlot = vm.ics[at_ic]
@@ -2264,13 +2652,33 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                         } else if ic.kind == IC_PROTO_DATA {
                             if o.is_obj() {
                                 let obj: view Obj = vm.h.objs[o.id().to_u64()]
-                                if obj.shape == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                                let tag: u32 = if obj.shape & DICT_BIT == 0 { obj.shape } else { vm.h.dicts.items[(obj.shape & 0x7FFF_FFFF).to_u64()].ver }
+                                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
                                     && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
                                     v = vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
                                 }
                             }
                         } else if ic.kind == IC_POLY {
-                            v = vm.ic_poly_get(ic.slot, o)
+                            let (pv, is_g) = vm.ic_poly_get_ex(ic.slot, o)
+                            if is_g { gpair = pv } else { v = pv }
+                        } else if ic.kind == IC_PROTO_GETTER {
+                            if o.is_obj() {
+                                let obj: view Obj = vm.h.objs[o.id().to_u64()]
+                                let tag: u32 = if obj.shape & DICT_BIT == 0 { obj.shape } else { vm.h.dicts.items[(obj.shape & 0x7FFF_FFFF).to_u64()].ver }
+                                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                                    && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
+                                    gpair = vm.h.objs[ic.aux.to_u64()].slots[ic.slot.to_u64()]
+                                }
+                            }
+                        } else if ic.kind == IC_PROTO_MISSING {
+                            if o.is_obj() {
+                                let obj: view Obj = vm.h.objs[o.id().to_u64()]
+                                let tag: u32 = if obj.shape & DICT_BIT == 0 { obj.shape } else { vm.h.dicts.items[(obj.shape & 0x7FFF_FFFF).to_u64()].ver }
+                                if tag == ic.shape && obj.proto == ic.proto && obj.cls == ic.cls
+                                    && (obj.flags & (O_EXOTIC | ic.flags)) == 0 && ic.epoch == vm.h.proto_epoch {
+                                    v = UNDEF
+                                }
+                            }
                         } else if ic.kind == IC_ARRAY_LEN {
                             if o.is_obj() && vm.h.objs[o.id().to_u64()].cls == Cls.Array {
                                 let p: Val = vm.h.objs[o.id().to_u64()].prim
@@ -2278,11 +2686,75 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                             }
                         } else if ic.kind == IC_STR_LEN {
                             if o.is_str() { v = Val.size(vm.h.str_len(o.id()).to_u64()) }
-                        } else if ic.kind != IC_EMPTY && ic.kind != IC_MEGA {
+                        } else if ic.kind == IC_MEGA {
+                            if o.is_obj() {
+                                let oid: u32 = o.id()
+                                let obj: view Obj = vm.h.objs[oid.to_u64()]
+                                if obj.cls == Cls.Plain && (obj.flags & O_EXOTIC) == 0 && obj.shape != 0 {
+                                    let (sl, fl) = vm.h.find(oid, key)
+                                    if sl != NONE && (fl & F_ACCESSOR) == 0 {
+                                        v = vm.h.objs[oid.to_u64()].slots[sl.to_u64()]
+                                    }
+                                }
+                            }
+                        } else if ic.kind != IC_EMPTY {
                             v = vm.ic_check_get_entry(ic, o)
                         }
                     }
-                    if v.is_empty() {
+                    if !gpair.is_empty() {
+                        let g: Val = vm.h.objs[gpair.id().to_u64()].slots[0]
+                        if g.is_undef() {
+                            v = UNDEF
+                        } else {
+                            if op_byte != O_METHOD && g.is_obj() {
+                                let gid: u32 = g.id()
+                                let gat: u64 = gid.to_u64()
+                                if vm.h.objs[gat].cls == Cls.Function {
+                                    let gdata: u32 = vm.h.objs[gat].data
+                                    let gcode: u32 = vm.h.closures.items[gdata.to_u64()].code
+                                    let gc: u64 = gcode.to_u64()
+                                    let gmeta: u32 = vm.codes[gc].ic_meta
+                                    if code_is_fast_call(gmeta) && vm.frames.len() < MAX_FRAMES && vm.stack.len() + 2 + vm.codes[gc].locals.to_u64() <= MAX_STACK {
+                                        vm.frames[fi].pc = pc.to_u32()
+                                        vm.burn(4)?
+                                        vm.codes[gc].ic_meta = code_bump_hit(gmeta)
+                                        let ret: u64 = if op_byte == O_FIELD {
+                                            let r0: u64 = vm.stack.len() - 1
+                                            vm.stack[r0] = g
+                                            vm.stack.push(o)
+                                            r0
+                                        } else {
+                                            let r0: u64 = vm.stack.len()
+                                            vm.stack.push(g)
+                                            vm.stack.push(o)
+                                            r0
+                                        }
+                                        let nbase: u32 = vm.stack.len().to_u32()
+                                        let nlocals: u64 = vm.codes[gc].locals.to_u64()
+                                        vm.frames.push(Frame {
+                                            code: gcode, pc: 0, ret: ret.to_u32(), args_at: nbase, argc: 0,
+                                            base: nbase, func: gid, closure: gdata, this_val: o,
+                                            new_target: UNDEF, gen: NONE, handlers: vm.handlers.len().to_u32(),
+                                        })
+                                        for _i in 0..nlocals { vm.stack.push(UNDEF) }
+                                        if vm.h.bytes >= vm.h.next_gc || vm.h.over { vm.safe_point()? }
+                                        fi = vm.frames.len() - 1
+                                        code = gc
+                                        base = nbase.to_u64()
+                                        clo = gdata.to_u64()
+                                        pc = 0
+                                        sc = vm.codes[gc].script.to_u64()
+                                        ops_off = vm.codes[gc].ops_off.to_u64()
+                                        ic_base = code_ic_base(vm.codes[gc].ic_meta)
+                                        continue
+                                    }
+                                }
+                            }
+                            vm.frames[fi].pc = pc.to_u32()
+                            v = vm.call(g, o, [])?
+                            ic_base = code_ic_base(vm.codes[code].ic_meta)
+                        }
+                    } else if v.is_empty() {
                         vm.frames[fi].pc = pc.to_u32()
                         v = vm.ic_get_slow(code, arg, key, o)?
                         ic_base = code_ic_base(vm.codes[code].ic_meta)
@@ -2297,7 +2769,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     }
                 },
                 O_SET_FIELD => {
-                    let key: u32 = vm.codes[code].ops[pc]
+                    let key: u32 = vm.scripts[sc].ops[ops_off + pc]
                     pc += 1
                     let n: u64 = vm.stack.len()
                     let o: Val = vm.stack[n - 2]
@@ -2345,7 +2817,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     vm.fold2(v)
                 },
                 O_DEF_FIELD => {
-                    let key: u32 = vm.codes[code].ops[pc]
+                    let key: u32 = vm.scripts[sc].ops[ops_off + pc]
                     pc += 1
                     let n: u64 = vm.stack.len()
                     let id: u32 = vm.stack[n - 2].id()
@@ -2383,7 +2855,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     vm.stack.truncate(n - 1)
                 },
                 O_GLOBAL => {
-                    let name: u32 = vm.codes[code].ops[pc]
+                    let name: u32 = vm.scripts[sc].ops[ops_off + pc]
                     pc += 1
                     let v: Val = EMPTY
                     let at_ic: u64 = ic_base + arg.to_u64()
@@ -2440,8 +2912,10 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                             let sc: view StrCell = vm.h.strs[kid.to_u64()]
                             if sc.atom && (sc.len == 0 || sc.wide || sc.data[0] < '0' || sc.data[0] > '9') {
                                 let (slot, f) = vm.h.find(o.id(), kid)
-                                if slot != NONE && f & F_ACCESSOR == 0 {
-                                    v = vm.h.objs[oid].slots[slot.to_u64()]
+                                if slot != NONE {
+                                    if f & F_ACCESSOR == 0 { v = vm.h.objs[oid].slots[slot.to_u64()] }
+                                } else if vm.h.objs[oid].proto == NONE {
+                                    v = UNDEF
                                 }
                             }
                         }
@@ -2492,8 +2966,13 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                             let sc: view StrCell = vm.h.strs[kid.to_u64()]
                             if sc.atom && (sc.len == 0 || sc.wide || sc.data[0] < '0' || sc.data[0] > '9') {
                                 let (slot, f) = vm.h.find(o.id(), kid)
-                                if slot != NONE && f & (F_WRITE | F_ACCESSOR) == F_WRITE {
-                                    vm.h.objs[oid].slots[slot.to_u64()] = v
+                                if slot != NONE {
+                                    if (f & (F_ACCESSOR | F_WRITE)) == F_WRITE {
+                                        vm.h.objs[oid].slots[slot.to_u64()] = v
+                                        done = true
+                                    }
+                                } else if vm.h.objs[oid].proto == NONE && (vm.h.objs[oid].flags & O_FROZEN_EXT) == 0 {
+                                    vm.h.add(o.id(), kid, v, F_ALL)
                                     done = true
                                 }
                             }

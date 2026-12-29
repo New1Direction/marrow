@@ -836,11 +836,15 @@ priv struct LaneSlot {
     waiting: std.VecDeque<Job>
     pending_installs: Vec<InstallTab>
     evict_when_idle: bool
+    rest_dirty: bool = false
+    last_page_gen: u64 = 0
+    last_cdp_url: str = ""
+    last_cdp_title: str = ""
 }
 
 priv struct Lane {
     id: u64
-    reader: marrow.vault.Vault
+    reader: Option<marrow.vault.Vault>
     slots: Map<u64, LaneSlot>
     /// Pipelined jobs waiting for an in-flight cross-lane speculative fork install to arrive.
     pending_spec_jobs: Map<u64, std.VecDeque<Job>>
@@ -856,6 +860,15 @@ priv struct Lane {
     cached_rss: u64
     evict_deficit: u64
     local_epoch: u64
+    last_eff_cap: u64 = 0
+    any_rest_dirty: bool = false
+    last_trim_ms: i64 = 0
+    vm_reboots: u64 = 0
+}
+
+priv fn under_memory_pressure(rss_bytes: u64, live_tabs: u64, cfg: Config) -> bool {
+    (cfg.max_workers > 0 && live_tabs * 5 > cfg.max_workers * 4)
+        || (cfg.max_rss > 0 && rss_bytes * 100 > cfg.max_rss * 52)
 }
 
 priv fn Lane.effective_heap_cap(mut lane: Lane, hub: Hub, cfg: Config) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
@@ -932,7 +945,7 @@ pub fn execute_session_freeze(hub: Hub, cfg: Config, prof: marrow.vault.Profile,
 }
 
 priv fn host_lane(id: u64, hub: Hub, cfg: Config, boot: marrow.dom.BootSnap) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } {
-    provide { marrow.dom.SwarmPageHost(boot, hub.swarm.state, hub.swarm.flags) } { serve_lane(id, hub, cfg) }
+    provide { marrow.dom.SwarmPageHost(boot, hub.swarm.state, hub.swarm.unit_cache, hub.swarm.flags, hub.swarm.asset_fast_misses, hub.swarm.asset_fast_bypassed) } { serve_lane(id, hub, cfg) }
 }
 
 priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, HeavySys } {
@@ -958,9 +971,43 @@ priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js
     let _ = cfg
 }
 
+priv fn Lane.ensure_reader(mut lane: Lane, cfg: Config) needs { marrow.vault.Sys } fails { marrow.vault.VaultError } {
+    if lane.reader is .None {
+        let r: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key)?
+        let old: Option<marrow.vault.Vault> = std.mem.replace(mut lane.reader, .Some(move r))
+        if old is .Some(v) { marrow.vault.Vault.close(move v) }
+    }
+}
+
+priv fn Lane.vault_load(mut lane: Lane, cfg: Config, pid: u64) -> marrow.vault.Profile needs { marrow.vault.Sys } fails { marrow.vault.VaultError } {
+    lane.ensure_reader(cfg)?
+    let .Some(r) = std.mem.replace(mut lane.reader, .None) else { fail marrow.vault.VaultError.Sqlite("reader unavailable") }
+    let res: Result<marrow.vault.Profile, marrow.vault.VaultError> = try r.load(pid)
+    let old: Option<marrow.vault.Vault> = std.mem.replace(mut lane.reader, .Some(move r))
+    if old is .Some(v) { marrow.vault.Vault.close(move v) }
+    res?
+}
+
+priv fn Lane.vault_load_durable_cp(mut lane: Lane, cfg: Config, cid: str) -> Option<marrow.vault.DurableCheckpoint> needs { marrow.vault.Sys } fails { marrow.vault.VaultError } {
+    lane.ensure_reader(cfg)?
+    let .Some(r) = std.mem.replace(mut lane.reader, .None) else { fail marrow.vault.VaultError.Sqlite("reader unavailable") }
+    let res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try r.load_durable_cp(cid)
+    let old: Option<marrow.vault.Vault> = std.mem.replace(mut lane.reader, .Some(move r))
+    if old is .Some(v) { marrow.vault.Vault.close(move v) }
+    res?
+}
+
+priv fn Lane.vault_export_profile(mut lane: Lane, cfg: Config, pid: u64, prof: marrow.vault.Profile, params: std.json.Value, secret: str) -> Result<str, Failure> needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
+    if (try lane.ensure_reader(cfg)) is .Err(e) { return .Err(Failure { code: -32001, message: vault_text(e) }) }
+    let .Some(r) = std.mem.replace(mut lane.reader, .None) else { return .Err(Failure { code: -32001, message: "reader unavailable" }) }
+    let res: Result<str, Failure> = execute_profile_export(r, pid, prof, params, secret)
+    let old: Option<marrow.vault.Vault> = std.mem.replace(mut lane.reader, .Some(move r))
+    if old is .Some(v) { marrow.vault.Vault.close(move v) }
+    res
+}
+
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
-    let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => return }
-    let lane: Lane = Lane { id, reader, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, cached_rss: 0, evict_deficit: 0, local_epoch: 0 }
+    let lane: Lane = Lane { id, reader: .None, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, cached_rss: 0, evict_deficit: 0, local_epoch: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
         lane.sync_epoch(hub, cfg)
@@ -1099,23 +1146,55 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
             let cur_rss: i64 = marrow.vault.Sys.rss_bytes()
             lane.cached_rss = if cur_rss > 0 { cur_rss.to_u64() } else { 0 }
             let eff_cap: u64 = lane.effective_heap_cap(hub, cfg)
-            let slot_keys: Vec<u64> = lane.slots.keys_view().to_vec()
-            for sk in slot_keys {
-                if lane.slots.remove(sk) is .Some(found) {
-                    let sl: LaneSlot = found
-                    if !sl.busy && (sl.tab.limits.heap > eff_cap + 1_048_576 || eff_cap > sl.tab.limits.heap + 1_048_576) {
-                        sl.tab.set_heap_cap(eff_cap)
+            if lane.last_eff_cap == 0 || eff_cap > lane.last_eff_cap + 1_048_576 || lane.last_eff_cap > eff_cap + 1_048_576 {
+                lane.last_eff_cap = eff_cap
+                let slot_keys: Vec<u64> = lane.slots.keys_view().to_vec()
+                for sk in slot_keys {
+                    if lane.slots.remove(sk) is .Some(found) {
+                        let sl: LaneSlot = found
+                        if !sl.busy && (sl.tab.limits.heap > eff_cap + 1_048_576 || eff_cap > sl.tab.limits.heap + 1_048_576) {
+                            sl.tab.set_heap_cap(eff_cap)
+                        }
+                        lane.slots.insert(sk, sl)
                     }
-                    lane.slots.insert(sk, sl)
                 }
+            }
+            let live_now: u64 = hub.live_count.with { a => a.load(.Relaxed) }
+            if lane.any_rest_dirty && under_memory_pressure(lane.cached_rss, live_now, cfg) {
+                let rkeys: Vec<u64> = lane.slots.keys_view().to_vec()
+                let still_dirty: bool = false
+                for rk in rkeys {
+                    if lane.slots.remove(rk) is .Some(found) {
+                        let sl: LaneSlot = found
+                        if !sl.busy && sl.rest_dirty {
+                            sl.tab.rest()
+                            sl.rest_dirty = false
+                            trimmed = true
+                        } else if sl.rest_dirty {
+                            still_dirty = true
+                        }
+                        lane.slots.insert(rk, sl)
+                    }
+                }
+                lane.any_rest_dirty = still_dirty
             }
             if lane.cached_rss > cfg.max_rss {
                 for _k in 0..2u32 { if lane.evict_lru_local(hub, cfg) { trimmed = true } }
             }
         }
         if trimmed {
-            marrow.net.Sys.trim()
+            if now_ms - lane.last_trim_ms >= 40 || lane.cached_rss > cfg.max_rss {
+                marrow.net.Sys.trim()
+                lane.last_trim_ms = now_ms
+            }
+            lane.vm_reboots = 0
             lane.last_rss_ms = 0
+        } else if lane.active.is_empty() && lane.vm_reboots >= 5 && now_ms - lane.last_trim_ms >= 80 {
+            // Multiple tabs in this lane replaced live VMs and the lane is idle: return freed arena
+            // pages cleanly once per multi-tab burst without mid-wave TLB shootdowns.
+            marrow.net.Sys.trim()
+            lane.last_trim_ms = now_ms
+            lane.vm_reboots = 0
         }
         if stopping && lane.active.is_empty() {
             // Check once more if anything arrived before exiting.
@@ -1128,7 +1207,8 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
         let events: Vec<u8> = [1]
         let slices: Vec<(u64, u64, Vec<u64>, bool)> = []
         let stream_slices: Vec<(u64, u64, Vec<u64>)> = []
-        let wait: i64 = if lane.active.is_empty() { 60_000 } else { 250 }
+        let idle_rest_poll: bool = lane.active.is_empty() && lane.any_rest_dirty
+        let wait: i64 = if lane.active.is_empty() { if idle_rest_poll { 150 } else { 60_000 } } else { 250 }
         let poll_now: i64 = marrow.net.Sys.now_ms()
         for k in 0..lane.active.len() {
             let pid: u64 = lane.active[k].job.profile
@@ -1178,7 +1258,29 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
             }
         }
         let _ = marrow.net.Sys.poll(fds, mut events, wait.to_i32())
-        if events[0] != 0 { marrow.net.Sys.event_clear(wake_fd) }
+        if events[0] != 0 {
+            marrow.net.Sys.event_clear(wake_fd)
+        } else if idle_rest_poll {
+            // Lane sat genuinely idle for 150ms: compact any dirty resting tabs & trim glibc arenas.
+            let rkeys: Vec<u64> = lane.slots.keys_view().to_vec()
+            let did_rest: bool = false
+            for rk in rkeys {
+                if lane.slots.remove(rk) is .Some(found) {
+                    let s: LaneSlot = found
+                    if !s.busy && s.rest_dirty {
+                        s.tab.rest()
+                        s.rest_dirty = false
+                        did_rest = true
+                    }
+                    lane.slots.insert(rk, s)
+                }
+            }
+            lane.any_rest_dirty = false
+            if did_rest {
+                marrow.net.Sys.trim()
+                lane.last_trim_ms = marrow.net.Sys.now_ms()
+            }
+        }
         let after: i64 = marrow.net.Sys.now_ms()
         for sl in slices {
             if sl.3 {
@@ -1222,7 +1324,7 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
     }
     let hkeys: Vec<u64> = lane.heavy.keys_view().to_vec()
     for hk in hkeys { lane.close_heavy(hk) }
-    marrow.vault.Vault.close(move lane.reader)
+    if lane.reader is .Some(r) { marrow.vault.Vault.close(move r) }
 }
 
 priv fn Lane.close_heavy(mut lane: Lane, id: u64) needs { HeavySys } {
@@ -1597,8 +1699,16 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
         let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
         let rid: u64 = 0
         let cache_hit: Option<marrow.net.Response> = if marrow.net.Sys.det_mode() == 0 {
-            let now_ms_c: i64 = marrow.net.Sys.now_ms()
-            hub.swarm.state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms_c) }
+            let fl_c: u64 = hub.swarm.flags.with { a => a.load(.Acquire) }
+            if marrow.dom.swarm_asset_nonempty(fl_c) {
+                let now_ms_c: i64 = marrow.net.Sys.now_ms()
+                hub.swarm.state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms_c) }
+            } else {
+                if std.text.eq_ignore_ascii_case(req.method, "GET") {
+                    hub.swarm.asset_fast_misses.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                }
+                .None
+            }
         } else { .None }
         if cache_hit is .Some(cached) {
             rid = c.push_cached_response(move cached)
@@ -1645,8 +1755,17 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
                 hub.swarm.flags.with { a => a.store(next_fl, .Release) }
             }
             if marrow.net.Sys.det_mode() == 0 && r.status == 200 {
-                let now_ms_s: i64 = marrow.net.Sys.now_ms()
-                hub.swarm.state.with_mutex { mut sw => { let _ = sw.asset_cache.store(req, r, now_ms_s) } }
+                let pre: u8 = marrow.net.precheck_asset_store(req, r, marrow.net.DEFAULT_ASSET_CACHE_MAX_ENTRY_BYTES)
+                if pre == 1 {
+                    hub.swarm.asset_fast_bypassed.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                } else if pre == 2 {
+                    let now_ms_s: i64 = marrow.net.Sys.now_ms()
+                    let next_fl: u64 = hub.swarm.state.with_mutex { mut sw => {
+                        let _ = sw.asset_cache.store(req, r, now_ms_s)
+                        sw.pack_flags()
+                    } }
+                    hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+                }
             }
         }
         t.vm.page.effects.record_net(req.method, req.url, r.status, false)
@@ -1807,7 +1926,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
             return
         }
         // Fallback: load durable encrypted checkpoint from SQLite!
-        let dur_res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try lane.reader.load_durable_cp(cid)
+        let dur_res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try lane.vault_load_durable_cp(cfg, cid)
         match dur_res {
             .Ok(.Some(dcp)) => {
                 let tab_res: Result<marrow.dom.Tab, marrow.dom.TabError> = try marrow.dom.Tab.from_durable(pid, move dcp, cfg.limits, speculative, parent_id, pol)
@@ -1921,7 +2040,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     }
     if job.method == "session.freeze" {
         let t0: u64 = std.perf.now_ns()
-        let res: Result<str, Failure> = match try lane.reader.load(pid) {
+        let res: Result<str, Failure> = match try lane.vault_load(cfg, pid) {
             .Err(e) => .Err(Failure { code: -32001, message: vault_text(e) }),
             .Ok(prof) => execute_session_freeze(hub, cfg, prof, job.params, t0),
         }
@@ -1940,7 +2059,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         return
     }
     if job.method == "profile.export" {
-        let prof_res: Result<marrow.vault.Profile, marrow.vault.VaultError> = try lane.reader.load(pid)
+        let prof_res: Result<marrow.vault.Profile, marrow.vault.VaultError> = try lane.vault_load(cfg, pid)
         match prof_res {
             .Err(e) => {
                 hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
@@ -1949,7 +2068,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
                 hub.reply(cfg, job.conn, move msg)
             },
             .Ok(prof) => {
-                let res: Result<str, Failure> = execute_profile_export(lane.reader, pid, prof, job.params, job.secret)
+                let res: Result<str, Failure> = lane.vault_export_profile(cfg, pid, prof, job.params, job.secret)
                 hub.observe_duration(cfg, job.started_ms)
                 match res {
                     .Ok(body) => {
@@ -2031,7 +2150,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         cow_origins = os
         wp
     } else {
-        lane.reader.load(pid) catch { e => {
+        lane.vault_load(cfg, pid) catch { e => {
             rollback_failed_fork(job, hub, cfg)
             hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
             let err: Failure = Failure { code: -32001, message: vault_text(e) }
@@ -2076,8 +2195,17 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         tab.net_policy = if cow_verb == marrow.vault.VerbScope.ReadOnly { marrow.dom.NetPolicy.ReadOnly } else { marrow.dom.NetPolicy.Live }
         tab.cow_origin_scope = cow_origins
     }
-    // Enforce global max_workers cap cleanly.
+    // Enforce global max_workers cap cleanly without overshooting when local slots are busy.
     let local_cap: u64 = (cfg.max_workers + cfg.threads - 1) / cfg.threads
+    let has_idle_local: bool = false
+    for sk in lane.slots.keys_view() {
+        if is_ephemeral_id(sk) { continue }
+        let .Some(sl) = lane.slots.get_view(sk) else { continue }
+        if !sl.busy && !sl.tab.speculative {
+            has_idle_local = true
+            break
+        }
+    }
     let need_global_evict: bool = false
     let my_lane: u64 = lane.id
     let (cross_evict, live_after) = hub.meta.with_mutex { mut m => {
@@ -2085,16 +2213,18 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         let t: u64 = m.tick
         let out: Option<(u64, u64)> = .None
         if m.live.len() >= cfg.max_workers {
-            // Prefer evicting locally if this lane is at/above its share; else pick global LRU (never speculative).
+            // Prefer evicting locally if this lane has an idle slot and is at/above its share;
+            // otherwise pick global LRU (preferring another lane when this lane has no idle slot).
             let local_cnt: u64 = 0
             for k in m.live.keys_view() { if !is_ephemeral_id(k) { if m.live.get_view(k) is .Some(x) { if x.lane == my_lane { local_cnt += 1 } } } }
-            if local_cnt >= local_cap || cfg.threads == 1 {
+            if has_idle_local && (local_cnt >= local_cap || cfg.threads == 1) {
                 need_global_evict = true
             } else {
                 let oldest: Option<(u64, u64, u64)> = .None
                 for k in m.live.keys_view() {
                     if is_ephemeral_id(k) { continue }
                     let .Some(x) = m.live.get_view(k) else { continue }
+                    if !has_idle_local && x.lane == my_lane && cfg.threads > 1 { continue }
                     if oldest is .Some(o) { if o.1 <= x.used { continue } }
                     oldest = .Some((k, x.used, x.lane))
                 }
@@ -2103,6 +2233,8 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
                         let _ = m.live.remove(o.0)
                         out = .Some((o.0, o.2))
                     }
+                } else {
+                    need_global_evict = true
                 }
             }
         }
@@ -2131,7 +2263,8 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
-    s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
+    let eff_cap: u64 = lane.effective_heap_cap(hub, cfg)
+    if eff_cap != s.tab.limits.heap { s.tab.set_heap_cap(eff_cap) }
     let p: view std.json.Value = job.params
 
     // Freeze a currently mounted profile's freshest in-memory auth state into an immutable SessionSeed.
@@ -2148,7 +2281,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     // and flushes dirty tab state durably via `complete_job` before replying.
     if job.method == "profile.export" {
         let prof: marrow.vault.Profile = s.tab.to_profile()
-        let res: Result<str, Failure> = execute_profile_export(lane.reader, pid, prof, job.params, job.secret)
+        let res: Result<str, Failure> = lane.vault_export_profile(cfg, pid, prof, job.params, job.secret)
         lane.slots.insert(pid, s)
         lane.complete_job(job, res, hub, cfg)
         return
@@ -2319,7 +2452,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             return lane.complete_job(job, .Ok(body), hub, cfg)
         }
         // Fallback: load durable encrypted checkpoint from SQLite!
-        let dur_res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try lane.reader.load_durable_cp(cid)
+        let dur_res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try lane.vault_load_durable_cp(cfg, cid)
         if dur_res is .Ok(.Some(dcp)) {
             lane.close_heavy(pid)
             s.tab.speculative = speculative
@@ -2362,7 +2495,7 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             let body: str = "{\"restored\":true,\"profile\":${quoted(pname)},\"checkpoint_id\":${quoted(cid)},\"url\":${quoted(cur_url)},\"durable\":${if meta.durable { "true" } else { "false" }},\"timers\":$timer_cnt}"
             return lane.complete_job(job, .Ok(body), hub, cfg)
         }
-        let dur_res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try lane.reader.load_durable_cp(cid)
+        let dur_res: Result<Option<marrow.vault.DurableCheckpoint>, marrow.vault.VaultError> = try lane.vault_load_durable_cp(cfg, cid)
         match dur_res {
             .Ok(.Some(dcp)) => {
                 lane.close_heavy(pid)
@@ -2884,7 +3017,8 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     let pid: u64 = job.profile
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
-    s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
+    let eff_cap: u64 = lane.effective_heap_cap(hub, cfg)
+    if eff_cap != s.tab.limits.heap { s.tab.set_heap_cap(eff_cap) }
     sync_tab_broadcast(hub, mut s.tab)
     let p: view std.json.Value = job.params
 
@@ -2902,7 +3036,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     // and flushes dirty tab state durably via `complete_job` before replying.
     if job.method == "profile.export" {
         let prof: marrow.vault.Profile = s.tab.to_profile()
-        let res: Result<str, Failure> = execute_profile_export(lane.reader, pid, prof, job.params, job.secret)
+        let res: Result<str, Failure> = lane.vault_export_profile(cfg, pid, prof, job.params, job.secret)
         lane.slots.insert(pid, s)
         lane.complete_job(job, res, hub, cfg)
         return
@@ -4253,13 +4387,6 @@ priv fn Lane.complete_job_ex(
         if !tok.is_empty() { hub.policy.with_mutex { mut st => st.drop_approval(tok) } }
     }
     s.tab.clear_policy()
-    let before_heap_b: u64 = s.tab.vm.h.bytes
-    let before_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
-    s.tab.rest()
-    let after_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
-    if before_heap_b > s.tab.vm.h.bytes + 2_097_152 || before_slots_n > after_slots_n + 4096 {
-        marrow.net.Sys.trim()
-    }
     let replay_noflush: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
     if replay_noflush && !s.tab.speculative && !is_ephemeral_id(pid) {
         let nc: u64 = s.tab.vm.page.jar.cookies.len()
@@ -4351,7 +4478,42 @@ priv fn Lane.complete_job_ex(
         },
     }
 
-    if cfg.cdp_port != 0 && (dirty_before || job.cdp) {
+    // Post-reply rest: lightweight during normal bursts (zero per-request GC/trim stalls),
+    // escalating automatically to full `rest()` + throttled `Sys.trim()` under high worker density
+    // or RSS pressure so sustained multi-thousand-mount churn stays strictly bounded.
+    if s.tab.page_gen != s.last_page_gen {
+        if s.last_page_gen > 0 { lane.vm_reboots += 1 }
+        s.last_page_gen = s.tab.page_gen
+    }
+    let before_heap_b: u64 = s.tab.vm.h.bytes
+    let before_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
+    let live_now: u64 = hub.live_count.with { a => a.load(.Relaxed) }
+    let mem_pressure: bool = under_memory_pressure(lane.cached_rss, live_now, cfg)
+    if mem_pressure {
+        s.tab.rest()
+        s.rest_dirty = false
+        let after_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
+        if before_heap_b > s.tab.vm.h.bytes + 2_097_152 || before_slots_n > after_slots_n + 4096 {
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            if now_ms - lane.last_trim_ms >= 40 {
+                marrow.net.Sys.trim()
+                lane.last_trim_ms = now_ms
+            }
+        }
+    } else {
+        s.tab.rest_light()
+        let after_slots_n: u64 = s.tab.vm.h.objs.len() + s.tab.vm.h.strs.len()
+        if before_heap_b > s.tab.vm.h.bytes + 2_097_152 || before_slots_n > after_slots_n + 4096 {
+            lane.vm_reboots += 1
+        } else if s.tab.awake && s.tab.vm.h.bytes > s.tab.vm.h.live + 196_608 {
+            s.rest_dirty = true
+            lane.any_rest_dirty = true
+        }
+    }
+
+    if cfg.cdp_port != 0 && (dirty_before || job.cdp) && (cur_url != s.last_cdp_url || cur_title != s.last_cdp_title) {
+        s.last_cdp_url = cur_url.clone()
+        s.last_cdp_title = cur_title.clone()
         let still_live: bool = hub.meta.with_mutex { mut m => {
             if m.live.remove(pid) is .Some(e) {
                 let entry: LiveEntry = e
