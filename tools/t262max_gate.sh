@@ -104,7 +104,37 @@ try {
     ];
     const normNeg = negTypeErr(() => "a".normalize("BAD_FORM"));
 
-    // 6. Schedule AsyncGenerator + Array.fromAsync checks
+    // 6. ES2025 100% checks: for (async of => {}), bare-CR Function.prototype.toString, TypedArray seal/concat/subclass
+    let asyncForCount = 0;
+    for (let i = 0; i < 5; ++i) { /* warm */ }
+    {
+      let ii = 0;
+      for (async of => {}; ii < 10; ++ii) ++asyncForCount;
+    }
+    const es25Negs = [
+      negSyntaxErr("for (async of [1]) ;"),
+      negSyntaxErr("for (async of\\n=> {}; ; ) ;"),
+      negTypeErr(() => Object.seal(new Uint8Array(1))),
+      negTypeErr(() => Object.defineProperty(new Uint8Array(1), 0, { configurable: false })),
+    ];
+    const crFn = eval("function\\r// a\\rf\\r(\\rx\\r)\\r{\\rreturn x;\\r}\\rf;");
+    const crOk = crFn.toString() === "function\\r// a\\rf\\r(\\rx\\r)\\r{\\rreturn x;\\r}";
+    const sealEmptyOk = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array]
+      .every(C => Object.isSealed(Object.seal(new C()))) && Object.isSealed(Object.seal(new ArrayBuffer())) && Object.isSealed(Object.seal(new DataView(new ArrayBuffer(4))));
+    const fakeTa = new Uint8Array([42]);
+    Object.defineProperty(fakeTa, "length", { value: 4 });
+    fakeTa[Symbol.isConcatSpreadable] = true;
+    const taConcat = [].concat(fakeTa);
+    const es25Pos = [
+      asyncForCount === 10,
+      crOk,
+      sealEmptyOk,
+      taConcat.length === 4 && taConcat[0] === 42 && !(1 in taConcat),
+      Array.from(new ArrayBuffer(7)).length === 0,
+      [].flatMap.call(new Int32Array([1, 0, 42]), x => x).join(",") === "1,0,42",
+    ];
+
+    // 7. Schedule AsyncGenerator + Array.fromAsync checks
     (async () => {
       const ag = (async function*() { throw new Error("unreached"); })();
       const r1 = await ag.return(Promise.resolve(55));
@@ -124,7 +154,7 @@ try {
       globalThis.__t262maxAsync = { r1: [r1.value, r1.done], earlySettled, faErr };
     })();
 
-    return { sentryOk, vueOk, mapped: mapped(1), typeNegs, parseNegs, rePos, reNegs, strUni, normNeg };
+    return { sentryOk, vueOk, mapped: mapped(1), typeNegs, parseNegs, rePos, reNegs, strUni, normNeg, es25Pos, es25Negs };
   })()`);
 
   assert.equal(res.sentryOk, true);
@@ -136,6 +166,8 @@ try {
   assert.deepEqual(res.reNegs, Array(10).fill("SyntaxError"));
   assert.deepEqual(res.strUni, Array(6).fill(true));
   assert.equal(res.normNeg, "RangeError");
+  assert.deepEqual(res.es25Pos, Array(6).fill(true));
+  assert.deepEqual(res.es25Negs, ["SyntaxError", "SyntaxError", "TypeError", "TypeError"]);
 
   const asyncRes = await a.evaluate(`globalThis.__t262maxAsync`);
   assert.deepEqual(asyncRes, { r1: [55, true], earlySettled: false, faErr: "TypeError" });
