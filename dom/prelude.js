@@ -199,6 +199,39 @@ const idOf = n => { if (!n || n[ID] === undefined) throw new TypeError("paramete
 const listOf = a => { Object.setPrototypeOf(a, NodeList.prototype); return a; };
 class NodeList extends Array { static get [Symbol.species]() { return Array; } item(i) { return this[i] || null; } namedItem(n) { return this.find(e => e.id === n || e.getAttribute('name') === n) || null; } }
 const HTMLCollection = NodeList;
+const liveCol = queryFn => {
+  const base = Object.create(HTMLCollection.prototype);
+  return new Proxy(base, {
+    get(t, k, r) {
+      if (k === 'length') return queryFn().length;
+      if (k === Symbol.iterator) return () => queryFn()[Symbol.iterator]();
+      if (k === 'item') return i => { const a = queryFn(); const n = Number(i); return (Number.isInteger(n) && n >= 0 && n < a.length) ? a[n] : null; };
+      if (k === 'namedItem') return nm => { const s = String(nm); return queryFn().find(e => e.id === s || e.getAttribute('name') === s) || null; };
+      if (typeof k === 'string' && /^\d+$/.test(k)) return queryFn()[+k];
+      if (k === 'slice' || k === 'map' || k === 'filter' || k === 'forEach' || k === 'find' || k === 'some' || k === 'every' || k === 'indexOf' || k === 'includes' || k === 'reduce') {
+        return (...args) => queryFn()[k](...args);
+      }
+      const v = Reflect.get(t, k, r);
+      return typeof v === 'function' ? v.bind(queryFn()) : v;
+    },
+    has(t, k) {
+      if (typeof k === 'string' && /^\d+$/.test(k)) return +k < queryFn().length;
+      return k in t;
+    },
+    ownKeys() {
+      const len = queryFn().length, out = [];
+      for (let i = 0; i < len; i++) out.push(String(i));
+      return out;
+    },
+    getOwnPropertyDescriptor(t, k) {
+      if (typeof k === 'string' && /^\d+$/.test(k)) {
+        const a = queryFn(), idx = +k;
+        if (idx < a.length) return { value: a[idx], writable: false, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+  });
+};
 const kids = (id, elems) => { const out = []; for (let c = $.first(id); c >= 0; c = $.next(c)) if (!elems || $.kind(c) === 1) out.push(wrap(c)); return listOf(out); };
 const toNode = x => x instanceof Node ? x : document.createTextNode(String(x));
 let hasObs = false;
@@ -308,9 +341,9 @@ const parentNode = { append(...a) { for (const x of a) insert(this, toNode(x), n
   replaceChildren(...a) { for (const c of this.childNodes) this.removeChild(c); for (const x of a) insert(this, toNode(x), null); },
   querySelector(s) { const r = query(this, s, false); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(s) { return listOf(query(this, s, true).map(wrap)); },
-  getElementsByTagName(n) { return listOf($.hyd(15, this[ID], String(n)).map(wrap)); },
-  getElementsByTagNameNS(ns, n) { const s = ns == null ? '' : String(ns); return listOf($.hyd(16, this[ID], s, String(n), s === '*').map(wrap)); },
-  getElementsByClassName(n) { const cs = String(n).trim().split(/\s+/).filter(Boolean); return cs.length ? this.querySelectorAll(cs.map(c => '.' + CSS.escape(c)).join('')) : listOf([]); },
+  getElementsByTagName(n) { const s = String(n); return liveCol(() => $.hyd(15, this[ID], s).map(wrap)); },
+  getElementsByTagNameNS(ns, n) { const s = ns == null ? '' : String(ns), nm = String(n), star = s === '*'; return liveCol(() => $.hyd(16, this[ID], s, nm, star).map(wrap)); },
+  getElementsByClassName(n) { const cs = String(n).trim().split(/\s+/).filter(Boolean); const sel = cs.length ? cs.map(c => '.' + CSS.escape(c)).join('') : ''; return liveCol(() => sel ? query(this, sel, true).map(wrap) : []); },
   get children() { return kids(this[ID], true); }, get childElementCount() { return this.children.length; },
   get firstElementChild() { return this.children[0] || null; }, get lastElementChild() { const c = this.children; return c[c.length - 1] || null; } };
 class CharacterData extends Node {
