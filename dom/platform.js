@@ -688,6 +688,7 @@ class CanvasRenderingContext2D {
       _cv: canvas,
       _st: defaultC2dState(),
       _stack: [],
+      _path: [],
       _attrs: {
         alpha: !(opts && opts.alpha === false),
         desynchronized: !!(opts && opts.desynchronized),
@@ -746,11 +747,90 @@ class CanvasRenderingContext2D {
     this._st.dash = (arr.length % 2 === 1) ? arr.concat(arr) : arr;
   }
   getLineDash() { return this._st.dash.slice(); }
-  clearRect() {} fillRect() {} strokeRect() {}
-  beginPath() {} closePath() {} moveTo() {} lineTo() {} bezierCurveTo() {} quadraticCurveTo() {} arc() {} arcTo() {} ellipse() {} rect() {} roundRect() {}
-  fill() {} stroke() {} clip() {} drawFocusIfNeeded() {}
+  _pt(x, y) {
+    const m = this._st.mat;
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  }
+  _col(v) { return typeof v === 'string' ? v : '#000000'; }
+  _rec(kind, x, y, w, h, col, extra, txt) {
+    if (this._cv && typeof this._cv[ID] === 'number') {
+      $.plat(421, this._cv[ID], kind, x, y, w, h, this._col(col), this._st.globalAlpha, extra, txt || '');
+    }
+  }
+  clearRect(x, y, w, h) {
+    const [px, py] = this._pt(Number(x), Number(y));
+    const m = this._st.mat;
+    this._rec(3, px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3]), 'rgba(0,0,0,0)', 0, '');
+  }
+  fillRect(x, y, w, h) {
+    const [px, py] = this._pt(Number(x), Number(y));
+    const m = this._st.mat;
+    this._rec(1, px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3]), this._st.fillStyle, 0, '');
+  }
+  strokeRect(x, y, w, h) {
+    const [px, py] = this._pt(Number(x), Number(y));
+    const m = this._st.mat;
+    this._rec(2, px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3]), this._st.strokeStyle, this._st.lineWidth, '');
+  }
+  beginPath() { this._path.length = 0; }
+  closePath() { if (this._path.length > 0) this._path.push(['Z']); }
+  moveTo(x, y) { if (this._path.length < 128) this._path.push(['M', ...this._pt(Number(x), Number(y))]); }
+  lineTo(x, y) { if (this._path.length < 128) this._path.push(['L', ...this._pt(Number(x), Number(y))]); }
+  bezierCurveTo(a, b, c, d, x, y) { void a; void b; void c; void d; this.lineTo(x, y); }
+  quadraticCurveTo(a, b, x, y) { void a; void b; this.lineTo(x, y); }
+  arc(x, y, r) {
+    if (this._path.length < 128) {
+      const [px, py] = this._pt(Number(x), Number(y));
+      const m = this._st.mat;
+      this._path.push(['C', px, py, Number(r) * Math.hypot(m[0], m[1])]);
+    }
+  }
+  arcTo(a, b, x, y) { void a; void b; this.lineTo(x, y); }
+  ellipse(x, y, rx) { this.arc(x, y, rx); }
+  rect(x, y, w, h) {
+    if (this._path.length < 128) {
+      const [px, py] = this._pt(Number(x), Number(y));
+      const m = this._st.mat;
+      this._path.push(['R', px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3])]);
+    }
+  }
+  roundRect(x, y, w, h) { this.rect(x, y, w, h); }
+  fill() {
+    for (const seg of this._path) {
+      if (seg[0] === 'R') this._rec(1, seg[1], seg[2], seg[3], seg[4], this._st.fillStyle, 0, '');
+      else if (seg[0] === 'C') this._rec(6, seg[1], seg[2], seg[3], 0, this._st.fillStyle, 0, '');
+    }
+  }
+  stroke() {
+    let lx = 0, ly = 0, sx = 0, sy = 0, has = false;
+    for (const seg of this._path) {
+      if (seg[0] === 'M') { lx = sx = seg[1]; ly = sy = seg[2]; has = true; }
+      else if (seg[0] === 'L') {
+        if (has) this._rec(5, lx, ly, seg[1], seg[2], this._st.strokeStyle, this._st.lineWidth, '');
+        lx = seg[1]; ly = seg[2]; has = true;
+      } else if (seg[0] === 'Z') {
+        if (has) this._rec(5, lx, ly, sx, sy, this._st.strokeStyle, this._st.lineWidth, '');
+      } else if (seg[0] === 'R') {
+        this._rec(2, seg[1], seg[2], seg[3], seg[4], this._st.strokeStyle, this._st.lineWidth, '');
+      } else if (seg[0] === 'C') {
+        this._rec(6, seg[1], seg[2], seg[3], 0, this._st.strokeStyle, this._st.lineWidth, '');
+      }
+    }
+  }
+  clip() {} drawFocusIfNeeded() {}
   isPointInPath() { return false; } isPointInStroke() { return false; }
-  fillText() {} strokeText() {}
+  fillText(text, x, y) {
+    const [px, py] = this._pt(Number(x), Number(y));
+    const fm = /(\d+(?:\.\d+)?)px/i.exec(this._st.font);
+    const fpx = fm ? Number(fm[1]) : 12;
+    this._rec(4, px, py, 0, 0, this._st.fillStyle, fpx, String(text));
+  }
+  strokeText(text, x, y) {
+    const [px, py] = this._pt(Number(x), Number(y));
+    const fm = /(\d+(?:\.\d+)?)px/i.exec(this._st.font);
+    const fpx = fm ? Number(fm[1]) : 12;
+    this._rec(4, px, py, 0, 0, this._st.strokeStyle, fpx, String(text));
+  }
   measureText(text) { return new TextMetrics(CANVAS_TOK, $.plat(420, this._st.font, String(text))); }
   drawImage() {}
   createLinearGradient() { return new CanvasGradient(); }

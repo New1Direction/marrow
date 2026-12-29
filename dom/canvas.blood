@@ -207,6 +207,128 @@ pub fn canvas_measure_text_native(mut vm: marrow.js.Vm, args: marrow.js.Args) ->
     ])
 }
 
+// ---- Bounded Canvas 2D draw command recorder (zero framebuffer allocation; used by Tier-2 visual grounding) ----
+
+pub const CCMD_FILL_RECT: u8 = 1
+pub const CCMD_STROKE_RECT: u8 = 2
+pub const CCMD_CLEAR_RECT: u8 = 3
+pub const CCMD_FILL_TEXT: u8 = 4
+pub const CCMD_LINE: u8 = 5
+pub const CCMD_FILL_CIRCLE: u8 = 6
+
+pub const MAX_CANVAS_SCENES: u64 = 32
+pub const MAX_CANVAS_CMDS: u64 = 512
+
+pub struct CanvasDrawCmd {
+    pub kind: u8
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub color: u32
+    pub line_w: f64
+    pub font_px: f64
+    pub text: str
+}
+
+pub struct CanvasScene {
+    pub node_id: u32
+    pub cmds: Vec<CanvasDrawCmd>
+}
+
+pub fn clone_canvas_scenes(src: Vec<CanvasScene>) -> Vec<CanvasScene> {
+    if src.is_empty() { return [] }
+    let out: Vec<CanvasScene> = Vec.with_capacity(src.len())
+    for sc in src {
+        let cmds: Vec<CanvasDrawCmd> = Vec.with_capacity(sc.cmds.len())
+        for c in sc.cmds {
+            cmds.push(CanvasDrawCmd {
+                kind: c.kind, x: c.x, y: c.y, w: c.w, h: c.h,
+                color: c.color, line_w: c.line_w, font_px: c.font_px, text: c.text.clone(),
+            })
+        }
+        out.push(CanvasScene { node_id: sc.node_id, cmds })
+    }
+    out
+}
+
+priv fn modulate_rgba_alpha(rgba: u32, alpha: f64) -> u32 {
+    let a0: f64 = rgba_a(rgba).to_f64() * std.num.clamp(alpha, 0.0, 1.0)
+    rgba_pack(rgba_r(rgba), rgba_g(rgba), rgba_b(rgba), std.num.clamp(a0.round(), 0.0, 255.0).to_u8())
+}
+
+priv fn clamp_canvas_coord(v: f64) -> f64 {
+    if !v.is_finite() { return 0.0 }
+    std.num.clamp(v, -32768.0, 32768.0)
+}
+
+/// Native bridge for `$.plat(421, canvasNodeId, kind, x, y, w, h, colorStr, alpha, extraNum, text)`.
+/// Records bounded vector primitives per `<canvas>` without allocating any pixel buffer.
+@inline(never)
+pub fn canvas_record_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let (di, nid) = node_at_doc(mut vm, args, 1)?
+    if di != 0 || nid == NIL { return marrow.js.UNDEF }
+    let raw_kind: f64 = num_at(vm, args, 2)
+    if !raw_kind.is_finite() || raw_kind < 1.0 || raw_kind > 6.0 { return marrow.js.UNDEF }
+    let kind: u8 = raw_kind.to_u8()
+    let rx: f64 = num_at(vm, args, 3)
+    let ry: f64 = num_at(vm, args, 4)
+    let rw: f64 = num_at(vm, args, 5)
+    let rh: f64 = num_at(vm, args, 6)
+    if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() { return marrow.js.UNDEF }
+    let x: f64 = clamp_canvas_coord(rx)
+    let y: f64 = clamp_canvas_coord(ry)
+    let w: f64 = clamp_canvas_coord(rw)
+    let h: f64 = clamp_canvas_coord(rh)
+    if kind == CCMD_FILL_RECT || kind == CCMD_STROKE_RECT || kind == CCMD_CLEAR_RECT {
+        if w < 0.0 { x = clamp_canvas_coord(x + w); w = -w }
+        if h < 0.0 { y = clamp_canvas_coord(y + h); h = -h }
+    } else if kind == CCMD_FILL_CIRCLE {
+        if w <= 0.0 { return marrow.js.UNDEF }
+        w = std.num.clamp(w, 0.0, 32768.0)
+    }
+    let color_str: str = text_at(mut vm, args, 7)
+    let alpha: f64 = num_at(vm, args, 8)
+    let extra: f64 = num_at(vm, args, 9)
+    let txt: str = if kind == CCMD_FILL_TEXT {
+        let raw_t: str = text_at(mut vm, args, 10)
+        if raw_t.len() > 512 { raw_t[0..raw_t.floor_char_boundary(512)].clone() } else { raw_t }
+    } else { "" }
+
+    let base_col: u32 = parse_css_color(color_str, 0x000000FF) ?? 0x000000FF
+    let color: u32 = modulate_rgba_alpha(base_col, if alpha.is_finite() { alpha } else { 1.0 })
+    let line_w: f64 = if kind == CCMD_STROKE_RECT || kind == CCMD_LINE { std.num.clamp(if extra.is_finite() { extra } else { 1.0 }, 0.5, 64.0) } else { 1.0 }
+    let font_px: f64 = if kind == CCMD_FILL_TEXT { std.num.clamp(if extra.is_finite() && extra > 0.0 { extra } else { 12.0 }, 6.0, 128.0) } else { 12.0 }
+
+    let found: i64 = -1
+    for i in 0u64..vm.page.canvas_scenes.len() {
+        if vm.page.canvas_scenes[i].node_id == nid {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found < 0 {
+        if vm.page.canvas_scenes.len() >= MAX_CANVAS_SCENES { return marrow.js.UNDEF }
+        vm.page.canvas_scenes.push(CanvasScene { node_id: nid, cmds: [] })
+        found = (vm.page.canvas_scenes.len() - 1).to_i64()
+    }
+    let idx: u64 = found.to_u64()
+    // Full-canvas clearRect resets accumulated draw commands so animation loops stay bounded.
+    if kind == CCMD_CLEAR_RECT && x <= 0.0 && y <= 0.0 && w >= 1.0 && h >= 1.0 {
+        let cw_attr: f64 = std.num.clamp((parse_css_i32(vm.page.dom.attr(nid, "width") ?? "300") ?? 300i32).to_f64(), 1.0, 32768.0)
+        let ch_attr: f64 = std.num.clamp((parse_css_i32(vm.page.dom.attr(nid, "height") ?? "150") ?? 150i32).to_f64(), 1.0, 32768.0)
+        if w >= cw_attr && h >= ch_attr {
+            vm.page.canvas_scenes[idx].cmds.clear()
+            return marrow.js.UNDEF
+        }
+    }
+    if vm.page.canvas_scenes[idx].cmds.len() >= MAX_CANVAS_CMDS { return marrow.js.UNDEF }
+    vm.page.canvas_scenes[idx].cmds.push(CanvasDrawCmd {
+        kind, x, y, w, h, color, line_w, font_px, text: txt,
+    })
+    marrow.js.UNDEF
+}
+
 // ---- Unit Tests ----
 
 test "parse_canvas_font parses CSS font shorthands cleanly" {

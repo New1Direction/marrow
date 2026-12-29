@@ -599,7 +599,7 @@ const startDaemon = async () => {
      taintMd.out.includes('LeakMeNot0123456789abcdef')],
     [1, true, false]);
 
-  // MCP end-to-end: tools/list has exact 30 tools, taint_wrap: true works, on-demand firewall_* tools work
+  // MCP end-to-end: tools/list has exact 31 tools, taint_wrap: true works, on-demand firewall_* tools work
   const mcp = new StdioMcp(sock);
   mcp.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
   const initRes = await mcp.waitId(1);
@@ -607,7 +607,7 @@ const startDaemon = async () => {
   mcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   mcp.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const listRes = await mcp.waitId(2);
-  check('MCP tools/list keeps exact 30 catalog tools', listRes && listRes.result && listRes.result.tools && listRes.result.tools.length, 30);
+  check('MCP tools/list keeps exact 31 catalog tools', listRes && listRes.result && listRes.result.tools && listRes.result.tools.length, 31);
 
   mcp.send({
     jsonrpc: '2.0', id: 3, method: 'tools/call',

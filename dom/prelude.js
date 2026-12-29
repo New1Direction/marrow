@@ -368,7 +368,7 @@ class ShadowRoot extends DocumentFragment {
   get innerHTML() { return $.html(this[ID], false); }
   set innerHTML(v) { if (ceActive && $.within(this[ID], -1)) { for (let c = $.first(this[ID]); c >= 0; c = $.next(c)) _plat.ceDisconnect(c); } $.setHtml(this[ID], str(v)); if (ceActive) { if ($.within(this[ID], -1)) _plat.ceConnect(this[ID]); else _plat.ceUpgradeTree(this[ID]); } if (shadowCount > 0) _ex.signalSlots(this); }
   elementFromPoint(x, y) { const e = document.elementFromPoint(x, y); return e && this.contains(e) ? e : null; }
-  elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e && this.contains(e); e = e.parentElement) out.push(e); return out; }
+  elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y)).map(wrap).filter(e => e && this.contains(e)); }
   get activeElement() { return focused && this.contains(focused) ? focused : null; }
   getAnimations() { return []; }
   getSelection() { return W.getSelection(); }
@@ -763,7 +763,7 @@ class Document extends Node {
   createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createTreeWalker(root, what, filter); }
   createNodeIterator(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createNodeIterator(root, what, filter); }
   importNode(n, d = false) { const c = wrap($.hyd(17, this[ID], idOf(n), !!d)); if (ceActive) _plat.ceUpgradeTree(c[ID]); return c; } adoptNode(n) { const oldDoc = n.ownerDocument || document; if (n.parentNode) n.parentNode.removeChild(n); adoptTree(n, oldDoc, this); return n; }
-  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { const out = []; for (let e = this.elementFromPoint(x, y); e; e = e.parentElement) out.push(e); return out; } execCommand() { return false; } queryCommandSupported() { return false; }
+  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y)).map(wrap).filter(Boolean); } execCommand() { return false; } queryCommandSupported() { return false; }
   write(...a) { const at = (this[ID] >>> 22) === 0 && current && current.isConnected ? current : null, t = this.createElement('template'); t.innerHTML = a.join(''); if (at) at.after(t.content); else if (this.body) this.body.append(t.content); } writeln(...a) { this.write(...a, '\n'); } open() { return this; } close() {}
 }
 def(Document.prototype, parentNode); handlers(Document.prototype, [...EVENTS, 'visibilitychange', 'selectionchange', 'DOMContentLoaded']);
