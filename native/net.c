@@ -24,7 +24,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef __APPLE__
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
 #include <sys/eventfd.h>
 #endif
@@ -130,15 +132,19 @@ void mw_net_init(void) {
      * worker lanes contend on a shared arena lock, and raise mmap threshold above transient AST
      * allocations (~1.4 MiB) to eliminate kernel mmap_lock munmap storms while keeping RSS bounded. */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int arenas = (ncpu > 0 && ncpu <= 8) ? (int)ncpu + 2 : 10;
+    int arenas = (ncpu > 0) ? (int)(ncpu + ncpu / 2) : 8;
+    if (arenas < 4) arenas = 4;
+    if (arenas > 12) arenas = 12;
     mallopt(M_ARENA_MAX, arenas);
-    mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
     mallopt(M_MMAP_THRESHOLD, 2 * 1024 * 1024);
 #endif
 }
 
 void mw_trim(void) {
-#ifndef __APPLE__
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(NULL, 0);
+#else
     malloc_trim(0);
 #endif
 }

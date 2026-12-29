@@ -257,6 +257,10 @@ pub layer PageHost(boot: BootSnap): marrow.js.Host needs { marrow.net.Sys, marro
     fn unit_cache_enabled() -> bool { false }
     fn unit_cache_get(_source: str, _strict_mode: bool, _is_module: bool) -> Option<marrow.js.Unit> { .None }
     fn unit_cache_put(_source: str, _strict_mode: bool, _is_module: bool, _unit: marrow.js.Unit) {}
+    fn unit_cache_load(mut _vm: marrow.js.Vm, _source: str, _url: str, _keep_src: str, _strict_mode: bool, _is_module: bool) -> Option<u32> { .None }
+    fn unit_cache_store_load(mut vm: marrow.js.Vm, _source: str, url: str, keep_src: str, _strict_mode: bool, _is_module: bool, move unit: marrow.js.Unit) -> u32 {
+        vm.load_owned(move unit, url, keep_src)
+    }
     fn net_cache_lookup(_req: marrow.net.Request) -> Option<marrow.net.Response> { .None }
     fn net_cache_store(_req: marrow.net.Request, _resp: marrow.net.Response) {}
     fn net_rate_check(_url: str) -> i64 { 0 }
@@ -264,12 +268,12 @@ pub layer PageHost(boot: BootSnap): marrow.js.Host needs { marrow.net.Sys, marro
 }
 
 /// Unified daemon-shared state for Stage 2 / Pillar 1: CoW auth sessions, bounded public
-/// static asset cache (`<= 16 MiB`), per-origin adaptive rate-limiter, and compiled-JS `Unit` cache (`<= 16 MiB`).
+/// static asset cache (`<= 16 MiB`), and per-origin adaptive rate-limiter.
+/// Compiled-JS `Unit` templates live in a separate lock-minimal `SharedUnitCache`.
 pub struct SwarmCacheState {
     pub sessions: marrow.vault.SessionStore
     pub asset_cache: marrow.net.SharedAssetCache
     pub origin_sched: marrow.net.OriginScheduler
-    pub unit_cache: marrow.js.UnitCache
 }
 
 pub fn SwarmCacheState.new() -> SwarmCacheState {
@@ -277,24 +281,38 @@ pub fn SwarmCacheState.new() -> SwarmCacheState {
         sessions: marrow.vault.SessionStore.new(),
         asset_cache: marrow.net.SharedAssetCache.default_new(),
         origin_sched: marrow.net.OriginScheduler.default_new(),
-        unit_cache: marrow.js.UnitCache.default_new(),
     }
 }
 
+pub fn swarm_pack_flags_ex(cow_workers: u64, rl_active: bool, asset_nonempty: bool) -> u64 {
+    (cow_workers & 0xFFFF_FFFF)
+        | (if asset_nonempty { 1u64 << 62 } else { 0u64 })
+        | (if rl_active { 1u64 << 63 } else { 0u64 })
+}
+
 pub fn swarm_pack_flags(cow_workers: u64, rl_active: bool) -> u64 {
-    (cow_workers & 0xFFFF_FFFF) | (if rl_active { 1u64 << 63 } else { 0u64 })
+    swarm_pack_flags_ex(cow_workers, rl_active, false)
+}
+
+pub fn SwarmCacheState.pack_flags(s: SwarmCacheState) -> u64 {
+    swarm_pack_flags_ex(s.sessions.workers_by_id.len(), s.origin_sched.is_active(), !s.asset_cache.entries.is_empty())
 }
 
 pub fn swarm_cow_count(flags: u64) -> u64 { flags & 0xFFFF_FFFF }
+pub fn swarm_asset_nonempty(flags: u64) -> bool { ((flags >> 62) & 1) != 0 }
 pub fn swarm_rl_active(flags: u64) -> bool { (flags >> 63) != 0 }
 
-/// Daemon-wide `Host` layer combining `PageHost` with shared content-addressed compiled-JS `Unit` cache,
-/// strictly isolated public static asset cache (`<= 16 MiB`), and per-origin adaptive rate-limiter.
+/// Daemon-wide `Host` layer combining `PageHost` with lock-minimal shared content-addressed
+/// compiled-JS `Unit` cache, strictly isolated public static asset cache (`<= 16 MiB`),
+/// and per-origin adaptive rate-limiter.
 /// Used exclusively by `marrowd` so the JS/DOM engine monomorphizes exactly once (zero binary bloat).
 pub layer SwarmPageHost(
     boot: BootSnap,
     swarm_state: Shared<Mutex<SwarmCacheState>>,
+    swarm_units: Shared<Mutex<marrow.js.SharedUnitCache>>,
     swarm_flags: Shared<std.sync.Atomic<u64>>,
+    asset_fast_misses: Shared<std.sync.Atomic<u64>>,
+    asset_fast_bypassed: Shared<std.sync.Atomic<u64>>,
 ): marrow.js.Host needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     fn boot(mut vm: marrow.js.Vm) -> Option<u32> { if boot.unit.protos.is_empty() { .None } else { .Some(vm.load(boot.unit, "marrow:prelude", "")) } }
     fn boot_snap(cap: u64, fuel: u64) -> Option<(marrow.js.Vm, marrow.js.Val)> {
@@ -312,7 +330,7 @@ pub layer SwarmPageHost(
     }
     fn cancelled() -> bool { marrow.net.Sys.lane_cancelled() != 0 }
     fn wasm_call(mut vm: marrow.js.Vm, id: u32, this_val: marrow.js.Val, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
-        provide { SwarmPageHost(boot, swarm_state, swarm_flags) } { vm.wasm_native_impl(id, this_val, args)? }
+        provide { SwarmPageHost(boot, swarm_state, swarm_units, swarm_flags, asset_fast_misses, asset_fast_bypassed) } { vm.wasm_native_impl(id, this_val, args)? }
     }
     fn wasm_sweep(mut vm: marrow.js.Vm) { vm.sweep_wasm_impl() }
     fn wasm_close(mut vm: marrow.js.Vm) { vm.close_wasm_impl() }
@@ -321,19 +339,72 @@ pub layer SwarmPageHost(
     fn unit_cache_enabled() -> bool { true }
     fn unit_cache_get(source: str, strict_mode: bool, is_module: bool) -> Option<marrow.js.Unit> {
         let key: str = marrow.js.unit_cache_key(source, strict_mode, is_module)
-        swarm_state.with_mutex { mut sw => sw.unit_cache.get_by_key(key) }
+        let hit: Option<Shared<marrow.js.Unit>> = swarm_units.with_mutex { mut uc => uc.get_shared(key) }
+        match move hit {
+            .Some(su) => {
+                let cloned: marrow.js.Unit = su.with { u => u.clone_unit() }
+                Shared.release(move su)
+                .Some(cloned)
+            },
+            .None => .None,
+        }
     }
     fn unit_cache_put(source: str, strict_mode: bool, is_module: bool, unit: marrow.js.Unit) {
+        let approx: u64 = unit.approx_bytes()
+        if approx > marrow.js.DEFAULT_UNIT_CACHE_MAX_ENTRY_BYTES { return }
         let key: str = marrow.js.unit_cache_key(source, strict_mode, is_module)
-        swarm_state.with_mutex { mut sw => { let _ = sw.unit_cache.put_by_key(key, source.len(), strict_mode, is_module, unit) } }
+        let su: Shared<marrow.js.Unit> = Shared.new(unit.clone_unit())
+        let _ = swarm_units.with_mutex { mut uc => uc.put_shared(key, source.len(), strict_mode, is_module, approx, move su) }
+    }
+    fn unit_cache_load(mut vm: marrow.js.Vm, source: str, url: str, keep_src: str, strict_mode: bool, is_module: bool) -> Option<u32> {
+        let key: str = marrow.js.unit_cache_key(source, strict_mode, is_module)
+        let hit: Option<Shared<marrow.js.Unit>> = swarm_units.with_mutex { mut uc => uc.get_shared(key) }
+        match move hit {
+            .Some(su) => {
+                let code: u32 = su.with { u => vm.load(u, url, keep_src) }
+                Shared.release(move su)
+                .Some(code)
+            },
+            .None => .None,
+        }
+    }
+    fn unit_cache_store_load(mut vm: marrow.js.Vm, source: str, url: str, keep_src: str, strict_mode: bool, is_module: bool, move unit: marrow.js.Unit) -> u32 {
+        let approx: u64 = unit.approx_bytes()
+        let key: str = marrow.js.unit_cache_key(source, strict_mode, is_module)
+        if approx + key.len() + 96 <= marrow.js.DEFAULT_UNIT_CACHE_MAX_ENTRY_BYTES {
+            let su: Shared<marrow.js.Unit> = Shared.new(move unit)
+            let store_ref: Shared<marrow.js.Unit> = su.share()
+            let _ = swarm_units.with_mutex { mut uc => uc.put_shared(key, source.len(), strict_mode, is_module, approx, move store_ref) }
+            let code: u32 = su.with { u => vm.load(u, url, keep_src) }
+            Shared.release(move su)
+            return code
+        }
+        vm.load_owned(move unit, url, keep_src)
     }
     fn net_cache_lookup(req: marrow.net.Request) -> Option<marrow.net.Response> {
+        let fl: u64 = swarm_flags.with { a => a.load(.Acquire) }
+        if !swarm_asset_nonempty(fl) {
+            if std.text.eq_ignore_ascii_case(req.method, "GET") {
+                asset_fast_misses.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            }
+            return .None
+        }
         let now_ms: i64 = marrow.net.Sys.now_ms()
         swarm_state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms) }
     }
     fn net_cache_store(req: marrow.net.Request, resp: marrow.net.Response) {
+        let pre: u8 = marrow.net.precheck_asset_store(req, resp, marrow.net.DEFAULT_ASSET_CACHE_MAX_ENTRY_BYTES)
+        if pre == 0 { return }
+        if pre == 1 {
+            asset_fast_bypassed.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            return
+        }
         let now_ms: i64 = marrow.net.Sys.now_ms()
-        swarm_state.with_mutex { mut sw => { let _ = sw.asset_cache.store(req, resp, now_ms) } }
+        let next_fl: u64 = swarm_state.with_mutex { mut sw => {
+            let _ = sw.asset_cache.store(req, resp, now_ms)
+            sw.pack_flags()
+        } }
+        swarm_flags.with { a => a.store(next_fl, .Release) }
     }
     fn net_rate_check(url: str) -> i64 {
         let fl: u64 = swarm_flags.with { a => a.load(.Acquire) }
@@ -349,7 +420,7 @@ pub layer SwarmPageHost(
         let ent: u64 = random_u64()
         let next_fl: u64 = swarm_state.with_mutex { mut sw => {
             let _ = sw.origin_sched.on_response(url, status, retry_after, now_ms, now_unix_ms, ent)
-            swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+            sw.pack_flags()
         } }
         swarm_flags.with { a => a.store(next_fl, .Release) }
     }
@@ -1054,9 +1125,29 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         },
         N_DOM_SET_ATTR => {
             let (di, li) = node_at_doc(mut vm, args, 0)?
-            let n: str = text_at(mut vm, args, 1)
+            let raw_n: str = text_at(mut vm, args, 1)
             let v: str = text_at(mut vm, args, 2)
-            if di == 0 { vm.page.dom.set_attr(li, n, v) } else { vm.page.sub_doms[(di - 1).to_u64()].set_attr(li, n, v) }
+            if vm.arg(args, 3).is_num() && num_at(vm, args, 3) != 0.0 {
+                let d: view Dom = dom_view(vm.page, di)
+                let html_ns: bool = (d.at(li).ns & 0x7F) == 0
+                let n: str = if html_ns {
+                    let has_up: bool = false
+                    let nb: [u8] = raw_n
+                    for b in nb { if b >= 'A' && b <= 'Z' { has_up = true; break } }
+                    if has_up { marrow.vault.ascii_lower(raw_n) } else { raw_n }
+                } else { raw_n }
+                if !is_valid_attr_local_name(n) { return marrow.js.Val.int(-1) }
+                let tag_is_iframe: bool = d.at(li).name == "iframe"
+                if di == 0 { vm.page.dom.set_attr(li, n, v) } else { vm.page.sub_doms[(di - 1).to_u64()].set_attr(li, n, v) }
+                grew(mut vm, 0)?
+                if n == "popover" { return marrow.js.Val.int(2) }
+                if (n.len() > 2 && n.byte(0) == 'o' && n.byte(1) == 'n')
+                    || (tag_is_iframe && (n == "src" || n == "srcdoc" || n == "sandbox" || n == "name")) {
+                    return marrow.js.Val.int(1)
+                }
+                return marrow.js.Val.int(0)
+            }
+            if di == 0 { vm.page.dom.set_attr(li, raw_n, v) } else { vm.page.sub_doms[(di - 1).to_u64()].set_attr(li, raw_n, v) }
             grew(mut vm, 0)?
             marrow.js.UNDEF
         },
@@ -1090,6 +1181,37 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         N_DOM_INSERT => {
             let (dp, p) = node_at_doc(mut vm, args, 0)?
             let (dc, id) = node_at_doc(mut vm, args, 1)?
+            let fast: bool = vm.arg(args, 3).is_num() && num_at(vm, args, 3) != 0.0
+            if fast {
+                if dp == dc && dom_view(vm.page, dp).within(p, id) { return marrow.js.Val.int(-1) }
+                let b: u32 = if num_at(vm, args, 2) < 0.0 { NIL } else {
+                    let (db, lb) = node_at_doc(mut vm, args, 2)?
+                    if db != dp || dom_view(vm.page, dp).at(lb).parent != p { return marrow.js.Val.int(-2) }
+                    lb
+                }
+                if dp != dc { fail vm.type_error("cannot insert node from another document directly; use importNode") }
+                if dp == 0 { vm.page.dom.insert(p, id, b) } else { vm.page.sub_doms[(dp - 1).to_u64()].insert(p, id, b) }
+                let d: view Dom = dom_view(vm.page, dp)
+                // Fast leaf/non-connected check before walking subtree for scripts or iframes.
+                if d.at(id).first == NIL {
+                    if d.at(id).kind != ELEMENT { return marrow.js.Val.int(0) }
+                    let nm: view str = d.at(id).name
+                    if nm != "script" && nm != "iframe" { return marrow.js.Val.int(0) }
+                    return marrow.js.Val.int(if d.connected(id) { 1 } else { 0 })
+                }
+                if !d.connected(id) { return marrow.js.Val.int(0) }
+                let cur: u32 = id
+                while cur != NIL {
+                    if d.at(cur).kind == ELEMENT {
+                        let nm: view str = d.at(cur).name
+                        if (nm == "script" && !vm.page.ran.contains(pack_node(dp, cur))) || (dp == 0 && nm == "iframe") {
+                            return marrow.js.Val.int(1)
+                        }
+                    }
+                    cur = d.following(cur, id)
+                }
+                return marrow.js.Val.int(0)
+            }
             if dp != dc { fail vm.type_error("cannot insert node from another document directly; use importNode") }
             let b: u32 = if num_at(vm, args, 2) < 0.0 { NIL } else {
                 let (db, lb) = node_at_doc(mut vm, args, 2)?
