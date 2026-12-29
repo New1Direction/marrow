@@ -1,0 +1,677 @@
+/// Daemon-side Saved Workflow Recipe RPC routing (`flow.list`, `flow.show`, `flow.delete`,
+/// `flow.create`, `flow.test`, `flow.run`), speculative isolation, mandatory `checkout` approval
+/// & idempotency guard, and atomic AES-256-GCM WAL persistence.
+namespace marrow.daemon
+
+// ---- Reactor Fast Routes (`flow.list`, `flow.show`, `flow.delete`) ----
+
+priv fn route_flow_list(hub: Hub, params: std.json.Value) -> Option<str> fails { Failure } {
+    let raw_origin: str = text_param(params, "origin").trim().clone()
+    let filter_origin: str = if raw_origin.is_empty() { "" } else { marrow.net.canonical_origin(raw_origin) }
+    let filter_kind: str = marrow.vault.ascii_lower(text_param(params, "kind").trim())
+    if !filter_kind.is_empty() && !marrow.vault.is_valid_workflow_kind(filter_kind) {
+        fail Failure { code: -32602, message: "kind must be login, search, or checkout" }
+    }
+    let include_degraded: bool = if params.get_view("include_degraded") is .Some(v) { v.as_bool() ?? true } else { true }
+    let (flows, cap) = hub.checkpoints.with_mutex { mut st => (st.workflows.list(filter_origin, filter_kind, include_degraded), st.workflows.max_flows) }
+    .Some(marrow.vault.format_workflow_list_json(flows, cap))
+}
+
+priv fn route_flow_show(hub: Hub, params: std.json.Value) -> Option<str> fails { Failure } {
+    let fid: str = text_param(params, "id").trim().clone()
+    if fid.is_empty() { fid = text_param(params, "flow_id").trim().clone() }
+    if fid.is_empty() { fid = text_param(params, "name").trim().clone() }
+    let raw_origin: str = text_param(params, "origin").trim().clone()
+    let filter_origin: str = if raw_origin.is_empty() { "" } else { marrow.net.canonical_origin(raw_origin) }
+    let filter_kind: str = marrow.vault.ascii_lower(text_param(params, "kind").trim())
+    if fid.is_empty() && (filter_origin.is_empty() || filter_kind.is_empty()) {
+        fail Failure { code: -32602, message: "id (or name, or origin + kind) is required for flow.show" }
+    }
+    let found: Option<marrow.vault.WorkflowRecipe> = hub.checkpoints.with_mutex { mut st => st.workflows.resolve(fid, filter_origin, filter_kind) }
+    match found {
+        .Some(f) => .Some("{\"flow\":${f.to_json()}}"),
+        .None => fail Failure { code: -32001, message: "no such flow: $fid" },
+    }
+}
+
+priv fn route_flow_delete(hub: Hub, cfg: Config, conn: u64, id: str, params: std.json.Value, req_start: i64) -> Option<str> needs { marrow.net.Sys } fails { Failure } {
+    if params.get_view("profile").is_some() {
+        let (pid, _pname) = need_profile_ex(hub, params)?
+        hub.check_lease(pid, params)?
+        if is_spec_id(pid) {
+            fail speculative_blocked_failure("speculative", "FLOW_DELETE", "workflow_registry")
+        }
+    }
+    let fid: str = text_param(params, "id").trim().clone()
+    if fid.is_empty() { fid = text_param(params, "flow_id").trim().clone() }
+    if fid.is_empty() { fid = text_param(params, "name").trim().clone() }
+    if fid.is_empty() { fail Failure { code: -32602, message: "id is required for flow.delete" } }
+    let resolved_id: str = hub.checkpoints.with_mutex { mut st => {
+        if st.workflows.resolve(fid, "", "") is .Some(f) { f.id } else { "" }
+    } }
+    if resolved_id.is_empty() {
+        fail Failure { code: -32001, message: "no such flow: $fid" }
+    }
+    let removed: Option<marrow.vault.WorkflowRecipe> = hub.checkpoints.with_mutex { mut st => st.workflows.delete(resolved_id) }
+    if removed.is_none() {
+        fail Failure { code: -32001, message: "no such flow: $fid" }
+    }
+    if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+        return .Some("{\"deleted\":true,\"id\":${quoted(resolved_id)},\"durable\":false}")
+    }
+    let _ = hub.enqueue_wal_flow_delete(cfg, WalFlowDelete { seq: 0, conn, id: id.clone(), flow_id: resolved_id, started_ms: req_start })
+    .None
+}
+
+/// Fast reactor helper: returns `true` when `flow.run` will only execute a speculative preview
+/// (either `dry_run == true` OR a `checkout` flow without `approved == true`), so reactor does
+/// NOT lock `idempotency_key` on an unapproved preview before the caller re-submits with `--approve`.
+priv fn route_flow_is_preview(hub: Hub, params: std.json.Value) -> bool {
+    if bool_param(params, "dry_run", false) { return true }
+    let approved: bool = bool_param(params, "approved", false) || bool_param(params, "approve", false)
+    if approved { return false }
+    let fid: str = text_param(params, "id").trim().clone()
+    if fid.is_empty() { fid = text_param(params, "flow_id").trim().clone() }
+    if fid.is_empty() { fid = text_param(params, "name").trim().clone() }
+    let raw_origin: str = text_param(params, "origin").trim().clone()
+    let filter_origin: str = if raw_origin.is_empty() { "" } else { marrow.net.canonical_origin(raw_origin) }
+    let filter_kind: str = marrow.vault.ascii_lower(text_param(params, "kind").trim())
+    hub.checkpoints.with_mutex { mut st => {
+        if st.workflows.resolve(fid, filter_origin, filter_kind) is .Some(f) { f.kind == "checkout" } else { false }
+    } }
+}
+
+priv fn route_flow_worker(
+    reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, id: str,
+    method: str, params: std.json.Value, req_start: i64, mut routes: Map<str, i64>,
+) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    let (profile, _pname) = need_profile_ex(hub, params)?
+    hub.check_lease(profile, params)?
+    if method == "flow.create" && is_spec_id(profile) {
+        fail speculative_blocked_failure("speculative", "FLOW_CREATE", "workflow_registry")
+    }
+    let idem_key: str = if method == "flow.run" { validate_idem_key(params)? } else { "" }
+    let use_idem: bool = !idem_key.is_empty() && !route_flow_is_preview(hub, params)
+    if use_idem {
+        let idem_hash: str = canonical_params_hash(profile, method, params)
+        let chk: IdemCheck = check_or_reserve_idem_durable(reader, hub, cfg, profile, idem_key, method, idem_hash, conn, id)
+        match chk {
+            .Proceed => {},
+            .Coalesced => return .None,
+            .Conflict { original_method, in_flight } => fail idempotency_conflict_error(profile, idem_key, method, original_method, in_flight),
+            .Hit { result_json, persisted_seq } => {
+                let dedup: str = inject_deduplicated(result_json)
+                let done: u64 = hub.wal_done.with { a => a.load(.Acquire) }
+                if persisted_seq > done {
+                    let wire: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$dedup}"
+                    let _ = hub.enqueue_wal(cfg, .None, conn, move wire)
+                    return .None
+                }
+                return .Some(dedup)
+            },
+        }
+    }
+    let lane_id: u64 = lane_for(profile, cfg.threads)
+    routes.insert(id.clone(), lane_id.to_i64())
+    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+        conn, id: id.clone(), method: method.clone(), profile, params: params.clone(), cdp: false,
+        idem_key: if use_idem { idem_key.clone() } else { "" },
+        started_ms: req_start,
+    }) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+    .None
+}
+
+/// Applies seq-ordered workflow deletes & writes inside the active WAL transaction.
+priv fn wal_apply_flow_txn(
+    hub: Hub,
+    vault: marrow.vault.Vault,
+    flow_writes: Vec<WalFlowWrite>,
+    flow_deletes: Vec<WalFlowDelete>,
+    mut flow_del_results: Vec<bool>,
+    mut flow_del_err: str,
+) -> bool needs { marrow.vault.Sys } {
+    let max_del_seq: Map<str, u64> = Map.new()
+    let max_wr_seq: Map<str, u64> = Map.new()
+    for fw in flow_writes {
+        let prev: u64 = max_wr_seq.lookup(fw.entry.flow_id) ?? 0
+        if fw.seq > prev { max_wr_seq.insert(fw.entry.flow_id.clone(), fw.seq) }
+    }
+    for fd in flow_deletes {
+        let prev: u64 = max_del_seq.lookup(fd.flow_id) ?? 0
+        if fd.seq > prev { max_del_seq.insert(fd.flow_id.clone(), fd.seq) }
+    }
+    for fd in flow_deletes {
+        let removed: bool = vault.workflow_delete(fd.flow_id) catch { e => {
+            flow_del_err = vault_text(e)
+            return false
+        } }
+        flow_del_results.push(removed)
+    }
+    for fw in flow_writes {
+        let del_seq: u64 = max_del_seq.lookup(fw.entry.flow_id) ?? 0
+        let latest_wr: u64 = max_wr_seq.lookup(fw.entry.flow_id) ?? 0
+        if fw.seq < del_seq || fw.seq < latest_wr { continue }
+        if fw.stats_only {
+            let alive: bool = hub.checkpoints.with_mutex { mut st => st.workflows.get(fw.entry.flow_id).is_some() }
+            if !alive { continue }
+            vault.workflow_update_sealed_existing(fw.entry, fw.updated_ms, fw.seq) catch { _ => return false }
+        } else {
+            vault.workflow_put_sealed(fw.entry, fw.updated_ms, fw.seq) catch { _ => return false }
+        }
+    }
+    true
+}
+
+priv fn wal_emit_flow_delete_replies(
+    hub: Hub, cfg: Config, flow_deletes: Vec<WalFlowDelete>, flow_del_results: Vec<bool>,
+    flow_del_err: str, commit_ok: bool, mut replies: Vec<(u64, str)>,
+) needs { marrow.net.Sys } {
+    for idx in 0..flow_deletes.len() {
+        let req: view WalFlowDelete = flow_deletes[idx]
+        hub.observe_duration(cfg, req.started_ms)
+        if req.conn == 0 { continue }
+        if commit_ok {
+            let removed: bool = if idx < flow_del_results.len() { flow_del_results[idx] } else { false }
+            let body: str = "{\"deleted\":true,\"id\":${quoted(req.flow_id)},\"durable\":$removed}"
+            replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
+        } else {
+            let msg: str = if !flow_del_err.is_empty() { flow_del_err.clone() } else { "flow deletion persistence failed" }
+            replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: msg }, false)))
+        }
+    }
+}
+
+// ---- Worker Lane Helpers ----
+
+priv fn wf_parse_str_map(v: std.json.Value, key: str, reject_reserved_env: bool) -> Result<Map<str, str>, Failure> {
+    let out: Map<str, str> = Map.new()
+    let .Some(obj) = v.get_view(key) else { return .Ok(out) }
+    if obj is .Null { return .Ok(out) }
+    let .Object { keys, .. } = obj else {
+        return .Err(Failure { code: -32602, message: "$key must be a JSON object" })
+    }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        if reject_reserved_env && marrow.vault.is_reserved_marrow_secret_env(k) {
+            return .Err(Failure { code: -32602, message: "reserved Marrow internal env var '$k' is forbidden" })
+        }
+        if obj.get_view(k) is .Some(val_v) {
+            let s: str = match val_v {
+                .Str(sv) => sv.clone(),
+                .Null => "",
+                _ => val_v.encode(),
+            }
+            out.insert(k, s)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn wf_parse_exec_opts(p: std.json.Value, job_idem_key: str, verify_mode: bool) -> Result<marrow.dom.WorkflowExecOpts, Failure> {
+    let params_map: Map<str, str> = wf_parse_str_map(p, "params", false)?
+    let secrets_map: Map<str, str> = wf_parse_str_map(p, "secrets", true)?
+    let approved: bool = bool_param(p, "approved", false) || bool_param(p, "approve", false)
+    let dry_run: bool = bool_param(p, "dry_run", false)
+    let ikey: str = if !job_idem_key.is_empty() { job_idem_key.clone() } else { text_param(p, "idempotency_key").trim().clone() }
+    .Ok(marrow.dom.WorkflowExecOpts {
+        params: params_map,
+        secrets: secrets_map,
+        approved,
+        dry_run,
+        idempotency_key: ikey,
+        verify_mode,
+    })
+}
+
+priv fn wf_release_idem_unpoisoned(hub: Hub, cfg: Config, pid: u64, key: str, result_json: str) needs { marrow.net.Sys } {
+    if key.is_empty() { return }
+    let waiters: Vec<IdemWaiter> = hub.idem.with_mutex { mut st => st.finish_err(pid, key) }
+    if waiters.is_empty() { return }
+    hub.outbox.with_mutex { mut out => {
+        for w in waiters {
+            if w.conn == 0 { continue }
+            out.push((w.conn, "{\"jsonrpc\":\"2.0\",\"id\":${w.id},\"result\":$result_json}"))
+        }
+    } }
+    marrow.net.Sys.event_set(cfg.wake)
+}
+
+priv fn wf_persist_stats_async(hub: Hub, cfg: Config, recipe: marrow.vault.WorkflowRecipe) needs { marrow.net.Sys, marrow.vault.Sys } {
+    if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 { return }
+    if (try marrow.vault.seal_workflow_recipe(cfg.vault_key, recipe)).ok() is .Some(sealed) {
+        let now_ms: i64 = marrow.net.Sys.unix_ms()
+        let _ = hub.enqueue_wal_flow_bundle(
+            cfg,
+            WalFlowWrite { seq: 0, updated_ms: now_ms, entry: sealed, stats_only: true },
+            .None, 0, "", "", 0, "", "", "", "", "", 0,
+        )
+    }
+}
+
+/// Atomically persists verified `WorkflowRecipe` + dirty profile blob + durable idempotency receipt
+/// in ONE WAL transaction before sending the JSON-RPC reply, then drains the slot cleanly.
+priv fn wf_persist_and_complete(
+    mut lane: Lane,
+    job: Job,
+    move s0: LaneSlot,
+    recipe: marrow.vault.WorkflowRecipe,
+    stats_only: bool,
+    body: str,
+    hub: Hub,
+    cfg: Config,
+) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let s: LaneSlot = s0
+    let pid: u64 = job.profile
+    let replay_nf: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
+    if s.tab.speculative || is_ephemeral_id(pid) || replay_nf {
+        lane.slots.insert(pid, s)
+        lane_complete_job(mut lane, job, .Ok(body.clone()), hub, cfg)
+        return
+    }
+    let sealed_flow: marrow.vault.SealedWorkflowRecipe = marrow.vault.seal_workflow_recipe(cfg.vault_key, recipe) catch { e => {
+        lane.slots.insert(pid, s)
+        lane_complete_job(mut lane, job, .Err(Failure { code: -32001, message: vault_text(e) }), hub, cfg)
+        return
+    } }
+    let prof_write: Option<WalWrite> = .None
+    if s.tab.is_dirty() {
+        let prof: marrow.vault.Profile = s.tab.to_profile()
+        let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+        if (try marrow.vault.seal_profile_split(cfg.vault_key, prof)).ok() is .Some((sealed_p, idb_entries)) {
+            s.tab.mark_clean()
+            prof_write = .Some(WalWrite {
+                id: pid,
+                accept_language: s.tab.who.accept_language.clone(),
+                timezone: s.tab.timezone.clone(),
+                viewport_w: s.tab.vm.page.viewport.0,
+                viewport_h: s.tab.vm.page.viewport.1,
+                now: now_s,
+                sealed: sealed_p,
+                sync_idb: true,
+                idb_entries,
+            })
+        }
+    }
+    let wire: str = if job.conn == 0 { "" } else { reply_ok(job, body) }
+    let err_wire: str = if job.conn == 0 { "" } else { reply_error(job, Failure { code: -32001, message: "workflow persistence failed" }) }
+    let now_ms: i64 = marrow.net.Sys.unix_ms()
+    let want_dur_idem: bool = !job.idem_key.is_empty() && !is_ephemeral_id(pid) && !job.cdp
+    let ikh: str = if want_dur_idem { idem_key_hash(pid, job.idem_key) } else { "" }
+    let (im_cj, ih_cj) = if want_dur_idem {
+        hub.idem.with_mutex { mut st => st.peek_inflight(pid, job.idem_key) }
+            ?? (job.method.clone(), canonical_params_hash(pid, job.method, job.params))
+    } else { ("", "") }
+    let seq: u64 = hub.enqueue_wal_flow_bundle(
+        cfg,
+        WalFlowWrite { seq: 0, updated_ms: now_ms, entry: sealed_flow, stats_only },
+        move prof_write,
+        job.conn,
+        move wire,
+        move err_wire,
+        pid,
+        job.idem_key,
+        ikh,
+        im_cj,
+        ih_cj,
+        body,
+        now_ms,
+    )
+    hub.idem_finish_ok(cfg, pid, job.idem_key, body, seq)
+    s.last_wal_seq = seq
+    lane.slots.insert(pid, s)
+    let done_job: Job = Job { conn: 0, id: "", method: job.method.clone(), profile: pid, params: std.json.Value.Null, cdp: false, started_ms: job.started_ms }
+    lane_complete_job(mut lane, done_job, .Ok("{}"), hub, cfg)
+}
+
+priv fn wf_handle_flow_create(
+    mut lane: Lane, move job: Job, move s0: LaneSlot, hub: Hub, cfg: Config, now_ms: u64,
+) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let s: LaneSlot = s0
+    let pid: u64 = job.profile
+    if s.tab.speculative || is_spec_id(pid) {
+        lane.slots.insert(pid, s)
+        return lane_complete_job(mut lane, job, .Err(speculative_blocked_failure("speculative", "FLOW_CREATE", "workflow_registry")), hub, cfg)
+    }
+    let p: std.json.Value = job.params.clone()
+    let rec_val: std.json.Value = if p.get_view("flow") is .Some(fv) { fv.to_owned() } else { p.clone() }
+    let cand: marrow.vault.WorkflowRecipe = match marrow.vault.parse_workflow_recipe_json(rec_val, now_ms) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: msg }), hub, cfg)
+        },
+    }
+    let opts: marrow.dom.WorkflowExecOpts = match wf_parse_exec_opts(p, job.idem_key, true) {
+        .Ok(o) => o,
+        .Err(f) => {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(f), hub, cfg)
+        },
+    }
+    if is_cow_id(pid) {
+        let chk: Result<(), str> = hub.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(pid, "GET", cand.origin) }
+        if chk is .Err(reason) {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(speculative_blocked_failure("cow_scope", "GET", "${cand.origin} ($reason)")), hub, cfg)
+        }
+    }
+    arm_tab_policy(hub, pid, mut s.tab, job.params, false)
+    let outcome: marrow.dom.WorkflowOutcome = marrow.dom.execute_workflow_on_tab(mut s.tab, cand, opts)
+    match outcome {
+        .Passed { url, title, steps_completed, total_steps, extracted, elapsed_us, secrets_redacted, approved, idempotency_key } => {
+            let verified: marrow.vault.WorkflowRecipe = cand.clone_full()
+            verified.verified = true
+            verified.degraded = false
+            verified.pass_count = 1
+            verified.fail_count = 0
+            verified.last_verified_ms = now_ms
+            verified.recipe_sha256 = marrow.vault.compute_workflow_sha256(verified)
+            let up_res: Result<Vec<str>, str> = hub.checkpoints.with_mutex { mut st => st.workflows.upsert(verified) }
+            if up_res is .Err(m) {
+                lane.slots.insert(pid, s)
+                return lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: m }), hub, cfg)
+            }
+            let save_reg: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+            let body: str = marrow.dom.format_workflow_passed_json(
+                verified, url, title, steps_completed, total_steps, extracted,
+                elapsed_us, secrets_redacted, approved, idempotency_key, true, save_reg,
+            )
+            wf_persist_and_complete(mut lane, job, move s, verified, false, body, hub, cfg)
+        },
+        .RequiresApproval { url, title, guarded_step, steps_completed, total_steps, idempotency_key, preview_json, elapsed_us, secrets_redacted } => {
+            let verified: marrow.vault.WorkflowRecipe = cand.clone_full()
+            verified.verified = true
+            verified.degraded = false
+            verified.pass_count = 1
+            verified.fail_count = 0
+            verified.last_verified_ms = now_ms
+            verified.recipe_sha256 = marrow.vault.compute_workflow_sha256(verified)
+            let up_res: Result<Vec<str>, str> = hub.checkpoints.with_mutex { mut st => st.workflows.upsert(verified) }
+            if up_res is .Err(m) {
+                lane.slots.insert(pid, s)
+                return lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: m }), hub, cfg)
+            }
+            let save_reg: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+            let body: str = marrow.dom.format_workflow_requires_approval_json(
+                verified, url, title, guarded_step, steps_completed, total_steps,
+                idempotency_key, preview_json, elapsed_us, secrets_redacted, true, save_reg,
+            )
+            wf_persist_and_complete(mut lane, job, move s, verified, false, body, hub, cfg)
+        },
+        .Preview { .. } => {
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: "flow.create cannot verify non-checkout flows with dry_run=true" }), hub, cfg)
+        },
+        .PolicyBlocked { rule, method, url, detail } => {
+            flush_tab_firewall_blocks(hub, pid, mut s.tab)
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(policy_blocked_failure(rule, method, url, detail)), hub, cfg)
+        },
+        .Invalid(m) => {
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: m }), hub, cfg)
+        },
+        .Failed { reason, failed_step, detail, url, title, steps_completed, total_steps, diagnostics_json, elapsed_us, secrets_redacted } => {
+            let fail_data: str = marrow.dom.format_workflow_failed_json(
+                cand, reason, failed_step, detail, url, title, steps_completed, total_steps,
+                diagnostics_json, elapsed_us, secrets_redacted, false,
+            )
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(Failure {
+                code: -32001,
+                message: "flow self-test failed (not saved, reason=$reason): $detail",
+                data: fail_data,
+            }), hub, cfg)
+        },
+    }
+}
+
+priv fn wf_handle_flow_test(
+    mut lane: Lane, move job: Job, move s0: LaneSlot, hub: Hub, cfg: Config, now_ms: u64,
+) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let s: LaneSlot = s0
+    let pid: u64 = job.profile
+    let is_spec: bool = s.tab.speculative || is_spec_id(pid)
+    let p: std.json.Value = job.params.clone()
+    let existing_id: str = ""
+    let cand_res: Result<marrow.vault.WorkflowRecipe, Failure> = if p.get_view("flow") is .Some(fv) {
+        match marrow.vault.parse_workflow_recipe_json(fv.to_owned(), now_ms) {
+            .Ok(r) => .Ok(r),
+            .Err(m) => .Err(Failure { code: -32602, message: m }),
+        }
+    } else {
+        let fid: str = text_param(p, "id").trim().clone()
+        if fid.is_empty() { fid = text_param(p, "flow_id").trim().clone() }
+        if fid.is_empty() { fid = text_param(p, "name").trim().clone() }
+        let raw_orig: str = text_param(p, "origin").trim().clone()
+        let f_orig: str = if raw_orig.is_empty() { "" } else { marrow.net.canonical_origin(raw_orig) }
+        let f_kind: str = marrow.vault.ascii_lower(text_param(p, "kind").trim())
+        if fid.is_empty() && (f_orig.is_empty() || f_kind.is_empty()) {
+            .Err(Failure { code: -32602, message: "id, flow recipe, or origin+kind is required for flow.test" })
+        } else {
+            match (hub.checkpoints.with_mutex { mut st => st.workflows.resolve(fid, f_orig, f_kind) }) {
+                .Some(r) => {
+                    existing_id = r.id.clone()
+                    .Ok(r)
+                },
+                .None => .Err(Failure { code: -32001, message: "no such flow: $fid" }),
+            }
+        }
+    }
+    let cand: marrow.vault.WorkflowRecipe = match cand_res {
+        .Ok(r) => r,
+        .Err(f) => {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(f), hub, cfg)
+        },
+    }
+    let opts: marrow.dom.WorkflowExecOpts = match wf_parse_exec_opts(p, job.idem_key, true) {
+        .Ok(o) => o,
+        .Err(f) => {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(f), hub, cfg)
+        },
+    }
+    arm_tab_policy(hub, pid, mut s.tab, job.params, false)
+    let outcome: marrow.dom.WorkflowOutcome = marrow.dom.execute_workflow_on_tab(mut s.tab, cand, opts)
+    match outcome {
+        .Passed { url, title, steps_completed, total_steps, extracted, elapsed_us, secrets_redacted, approved, idempotency_key } => {
+            let updated_opt: Option<marrow.vault.WorkflowRecipe> = if !existing_id.is_empty() && !is_spec && !opts.dry_run {
+                hub.checkpoints.with_mutex { mut st => st.workflows.record_pass(existing_id, now_ms) }
+            } else { .None }
+            let persisted: bool = updated_opt.is_some()
+            let final_flow: marrow.vault.WorkflowRecipe = match updated_opt {
+                .Some(up) => {
+                    wf_persist_stats_async(hub, cfg, up)
+                    up
+                },
+                .None => cand,
+            }
+            let body: str = marrow.dom.format_workflow_passed_json(
+                final_flow, url, title, steps_completed, total_steps, extracted,
+                elapsed_us, secrets_redacted, approved, idempotency_key, false, persisted,
+            )
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+        .RequiresApproval { url, title, guarded_step, steps_completed, total_steps, idempotency_key, preview_json, elapsed_us, secrets_redacted } => {
+            let body: str = marrow.dom.format_workflow_requires_approval_json(
+                cand, url, title, guarded_step, steps_completed, total_steps,
+                idempotency_key, preview_json, elapsed_us, secrets_redacted, false, !existing_id.is_empty() && !is_spec,
+            )
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+        .Preview { url, title, steps_completed, total_steps, preview_json, elapsed_us, secrets_redacted } => {
+            let body: str = marrow.dom.format_workflow_preview_json(
+                cand, url, title, steps_completed, total_steps, preview_json, elapsed_us, secrets_redacted,
+            )
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+        .PolicyBlocked { rule, method, url, detail } => {
+            flush_tab_firewall_blocks(hub, pid, mut s.tab)
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(policy_blocked_failure(rule, method, url, detail)), hub, cfg)
+        },
+        .Invalid(m) => {
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: m }), hub, cfg)
+        },
+        .Failed { reason, failed_step, detail, url, title, steps_completed, total_steps, diagnostics_json, elapsed_us, secrets_redacted } => {
+            let updated_opt: Option<marrow.vault.WorkflowRecipe> = if !existing_id.is_empty() && !is_spec && !opts.dry_run {
+                hub.checkpoints.with_mutex { mut st => st.workflows.record_fail(existing_id) }
+            } else { .None }
+            let persisted: bool = updated_opt.is_some()
+            let final_flow: marrow.vault.WorkflowRecipe = match updated_opt {
+                .Some(up) => {
+                    wf_persist_stats_async(hub, cfg, up)
+                    up
+                },
+                .None => cand,
+            }
+            let body: str = marrow.dom.format_workflow_failed_json(
+                final_flow, reason, failed_step, detail, url, title, steps_completed, total_steps,
+                diagnostics_json, elapsed_us, secrets_redacted, persisted,
+            )
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+    }
+}
+
+priv fn wf_handle_flow_run(
+    mut lane: Lane, move job0: Job, move s0: LaneSlot, hub: Hub, cfg: Config, now_ms: u64,
+) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let job: Job = job0
+    let s: LaneSlot = s0
+    let pid: u64 = job.profile
+    let is_spec: bool = s.tab.speculative || is_spec_id(pid)
+    let p: std.json.Value = job.params.clone()
+    let fid: str = text_param(p, "id").trim().clone()
+    if fid.is_empty() { fid = text_param(p, "flow_id").trim().clone() }
+    if fid.is_empty() { fid = text_param(p, "name").trim().clone() }
+    let raw_orig: str = text_param(p, "origin").trim().clone()
+    let f_orig: str = if raw_orig.is_empty() { "" } else { marrow.net.canonical_origin(raw_orig) }
+    let f_kind: str = marrow.vault.ascii_lower(text_param(p, "kind").trim())
+    if fid.is_empty() && (f_orig.is_empty() || f_kind.is_empty()) {
+        lane.slots.insert(pid, s)
+        return lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: "id (or name, or origin + kind) is required for flow.run" }), hub, cfg)
+    }
+    let found_opt: Option<marrow.vault.WorkflowRecipe> = hub.checkpoints.with_mutex { mut st => st.workflows.resolve(fid, f_orig, f_kind) }
+    let .Some(recipe) = found_opt else {
+        lane.slots.insert(pid, s)
+        return lane_complete_job(mut lane, job, .Err(Failure { code: -32001, message: "no such saved flow: $fid" }), hub, cfg)
+    }
+    let opts: marrow.dom.WorkflowExecOpts = match wf_parse_exec_opts(p, job.idem_key, false) {
+        .Ok(o) => o,
+        .Err(f) => {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(f), hub, cfg)
+        },
+    }
+    if is_cow_id(pid) {
+        let chk: Result<(), str> = hub.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(pid, "GET", recipe.origin) }
+        if chk is .Err(reason) {
+            lane.slots.insert(pid, s)
+            return lane_complete_job(mut lane, job, .Err(speculative_blocked_failure("cow_scope", "GET", "${recipe.origin} ($reason)")), hub, cfg)
+        }
+    }
+    arm_tab_policy(hub, pid, mut s.tab, job.params, false)
+    let outcome: marrow.dom.WorkflowOutcome = marrow.dom.execute_workflow_on_tab(mut s.tab, recipe, opts)
+    match outcome {
+        .Passed { url, title, steps_completed, total_steps, extracted, elapsed_us, secrets_redacted, approved, idempotency_key } => {
+            let can_mutate_reg: bool = !is_spec && !opts.dry_run && !is_cow_id(pid)
+            let updated_opt: Option<marrow.vault.WorkflowRecipe> = if can_mutate_reg {
+                hub.checkpoints.with_mutex { mut st => st.workflows.record_pass(recipe.id, now_ms) }
+            } else { .None }
+            match updated_opt {
+                .Some(updated) => {
+                    let body: str = marrow.dom.format_workflow_passed_json(
+                        updated, url, title, steps_completed, total_steps, extracted,
+                        elapsed_us, secrets_redacted, approved, idempotency_key, false, true,
+                    )
+                    wf_persist_and_complete(mut lane, job, move s, updated, true, body, hub, cfg)
+                },
+                .None => {
+                    let body: str = marrow.dom.format_workflow_passed_json(
+                        recipe, url, title, steps_completed, total_steps, extracted,
+                        elapsed_us, secrets_redacted, approved, idempotency_key, false, false,
+                    )
+                    lane.slots.insert(pid, s)
+                    lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+                },
+            }
+        },
+        .RequiresApproval { url, title, guarded_step, steps_completed, total_steps, idempotency_key, preview_json, elapsed_us, secrets_redacted } => {
+            let body: str = marrow.dom.format_workflow_requires_approval_json(
+                recipe, url, title, guarded_step, steps_completed, total_steps,
+                idempotency_key, preview_json, elapsed_us, secrets_redacted, false, true,
+            )
+            if !job.idem_key.is_empty() {
+                wf_release_idem_unpoisoned(hub, cfg, pid, job.idem_key, body)
+                job.idem_key = ""
+            }
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+        .Preview { url, title, steps_completed, total_steps, preview_json, elapsed_us, secrets_redacted } => {
+            let body: str = marrow.dom.format_workflow_preview_json(
+                recipe, url, title, steps_completed, total_steps, preview_json, elapsed_us, secrets_redacted,
+            )
+            if !job.idem_key.is_empty() {
+                wf_release_idem_unpoisoned(hub, cfg, pid, job.idem_key, body)
+                job.idem_key = ""
+            }
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+        .PolicyBlocked { rule, method, url, detail } => {
+            flush_tab_firewall_blocks(hub, pid, mut s.tab)
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(policy_blocked_failure(rule, method, url, detail)), hub, cfg)
+        },
+        .Invalid(m) => {
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Err(Failure { code: -32602, message: m }), hub, cfg)
+        },
+        .Failed { reason, failed_step, detail, url, title, steps_completed, total_steps, diagnostics_json, elapsed_us, secrets_redacted } => {
+            let can_mutate_reg: bool = !is_spec && !opts.dry_run && !is_cow_id(pid)
+            let updated_opt: Option<marrow.vault.WorkflowRecipe> = if can_mutate_reg {
+                hub.checkpoints.with_mutex { mut st => st.workflows.record_fail(recipe.id) }
+            } else { .None }
+            let persisted: bool = updated_opt.is_some()
+            let updated: marrow.vault.WorkflowRecipe = match updated_opt {
+                .Some(up) => {
+                    wf_persist_stats_async(hub, cfg, up)
+                    up
+                },
+                .None => recipe,
+            }
+            let body: str = marrow.dom.format_workflow_failed_json(
+                updated, reason, failed_step, detail, url, title, steps_completed, total_steps,
+                diagnostics_json, elapsed_us, secrets_redacted, persisted,
+            )
+            if !job.idem_key.is_empty() {
+                wf_release_idem_unpoisoned(hub, cfg, pid, job.idem_key, body)
+                job.idem_key = ""
+            }
+            lane.slots.insert(pid, s)
+            lane_complete_job(mut lane, job, .Ok(body), hub, cfg)
+        },
+    }
+}
+
+/// Main worker lane dispatcher for `flow.create`, `flow.test`, and `flow.run`.
+priv fn wf_handle_flow_job(
+    mut lane: Lane, move job: Job, move s: LaneSlot, hub: Hub, cfg: Config,
+) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let now_ms: u64 = marrow.net.Sys.unix_ms().to_u64()
+    match job.method {
+        "flow.create" => wf_handle_flow_create(mut lane, move job, move s, hub, cfg, now_ms),
+        "flow.test" => wf_handle_flow_test(mut lane, move job, move s, hub, cfg, now_ms),
+        _ => wf_handle_flow_run(mut lane, move job, move s, hub, cfg, now_ms),
+    }
+}

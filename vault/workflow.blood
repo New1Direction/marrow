@@ -1,0 +1,1495 @@
+/// Encrypted Shared Workflow Recipe Registry (`workflow_registry` in `vault.db`) and
+/// thread-safe daemon cache (`WorkflowRegistry`) for reusable `login`, `search`, and `checkout`
+/// multi-step workflows shared across every agent on a Marrow daemon.
+///
+/// NON-NEGOTIABLE SECURITY & CORRECTNESS INVARIANTS:
+/// 1. ZERO stored secrets, passwords, cookies, API tokens, or credit card numbers:
+///    - Recipes store ONLY parameterized structural steps (`value_param` / `secret_env` slot names),
+///      NEVER raw credential values.
+///    - `validate_workflow_recipe` rejects literal secrets (`dom/redact.blood` + PAN/Luhn card
+///      scanner + credential key/value markers), literal values on password/card/secret targets,
+///      reserved Marrow internal env vars (`MARROW_MASTER_KEY`, `MARROW_AUTH_TOKEN`, etc.),
+///      non-http(s) URLs, cross-origin step navigations, and `eval` arbitrary-code steps.
+/// 2. Mandatory `submit_guarded` step on every `checkout` workflow and mandatory declarative
+///    `verify` assertions on every workflow (no unverified broken flows ever persisted).
+/// 3. AES-256-GCM encryption at rest in `vault.db` (`mode 0600`), vault-keyed SHA-256 PK + AAD
+///    bound to `flow_hash`, so ZERO plaintext of IDs, names, origins, selectors, or steps ever
+///    hits disk. Bounded LRU capacity (`MAX_WORKFLOW_RECIPES = 128`) in both SQLite and RAM.
+namespace marrow.vault
+
+pub const MAX_WORKFLOW_RECIPES: u64 = 128
+pub const MAX_WORKFLOW_STEPS: u64 = 32
+pub const MAX_WORKFLOW_PARAMS: u64 = 16
+pub const WORKFLOW_DEGRADE_THRESHOLD: u64 = 2
+const WORKFLOW_BIN_VERSION: u8 = 1
+
+@derive(Eq, Show)
+pub struct WorkflowStep {
+    pub op: str
+    pub path_template: str = ""
+    pub target: str = ""
+    pub value_param: str = ""
+    pub secret_env: str = ""
+    pub is_secret: bool = false
+    pub literal_value: str = ""
+    pub wait_selector: str = ""
+    pub wait_text: str = ""
+    pub wait_url: str = ""
+    pub wait_settled: bool = false
+    pub timeout_ms: u64 = 5000
+    pub extract_mode: str = ""
+    pub selector: str = ""
+    pub check_occlusion: bool = true
+    pub settled: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WorkflowVerify {
+    pub url_contains: str = ""
+    pub text_contains: str = ""
+    pub selector_exists: str = ""
+    pub cookie_exists: str = ""
+    pub min_results: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WorkflowRecipe {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub origin: str
+    pub description: str = ""
+    pub params: Vec<str> = []
+    pub secret_envs: Vec<str> = []
+    pub steps: Vec<WorkflowStep> = []
+    pub verify: WorkflowVerify
+    pub verified: bool = false
+    pub pass_count: u64 = 0
+    pub fail_count: u64 = 0
+    pub degraded: bool = false
+    pub created_ms: u64 = 0
+    pub last_verified_ms: u64 = 0
+    pub recipe_sha256: str = ""
+}
+
+/// Pre-encrypted `workflow_registry` row ready for atomic WAL persistence off the worker lane.
+pub struct SealedWorkflowRecipe {
+    pub flow_hash: str
+    pub flow_id: str
+    pub plain_bytes: u64
+    pub sealed: Vec<u8>
+}
+
+pub fn WorkflowStep.clone_full(s: WorkflowStep) -> WorkflowStep {
+    WorkflowStep {
+        op: s.op.clone(),
+        path_template: s.path_template.clone(),
+        target: s.target.clone(),
+        value_param: s.value_param.clone(),
+        secret_env: s.secret_env.clone(),
+        is_secret: s.is_secret,
+        literal_value: s.literal_value.clone(),
+        wait_selector: s.wait_selector.clone(),
+        wait_text: s.wait_text.clone(),
+        wait_url: s.wait_url.clone(),
+        wait_settled: s.wait_settled,
+        timeout_ms: s.timeout_ms,
+        extract_mode: s.extract_mode.clone(),
+        selector: s.selector.clone(),
+        check_occlusion: s.check_occlusion,
+        settled: s.settled,
+    }
+}
+
+pub fn WorkflowVerify.clone_full(v: WorkflowVerify) -> WorkflowVerify {
+    WorkflowVerify {
+        url_contains: v.url_contains.clone(),
+        text_contains: v.text_contains.clone(),
+        selector_exists: v.selector_exists.clone(),
+        cookie_exists: v.cookie_exists.clone(),
+        min_results: v.min_results,
+    }
+}
+
+pub fn WorkflowVerify.has_assertion(v: WorkflowVerify) -> bool {
+    !v.url_contains.trim().is_empty()
+        || !v.text_contains.trim().is_empty()
+        || !v.selector_exists.trim().is_empty()
+        || !v.cookie_exists.trim().is_empty()
+        || v.min_results > 0
+}
+
+priv fn clone_wf_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+priv fn clone_wf_steps(src: Vec<WorkflowStep>) -> Vec<WorkflowStep> {
+    let out: Vec<WorkflowStep> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for s in src { out.push(s.clone_full()) }
+    out
+}
+
+pub fn WorkflowRecipe.clone_full(r: WorkflowRecipe) -> WorkflowRecipe {
+    WorkflowRecipe {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        kind: r.kind.clone(),
+        origin: r.origin.clone(),
+        description: r.description.clone(),
+        params: clone_wf_str_vec(r.params),
+        secret_envs: clone_wf_str_vec(r.secret_envs),
+        steps: clone_wf_steps(r.steps),
+        verify: r.verify.clone_full(),
+        verified: r.verified,
+        pass_count: r.pass_count,
+        fail_count: r.fail_count,
+        degraded: r.degraded,
+        created_ms: r.created_ms,
+        last_verified_ms: r.last_verified_ms,
+        recipe_sha256: r.recipe_sha256.clone(),
+    }
+}
+
+// ---- Hashing & Deterministic IDs ----
+
+priv fn wf_sha256_hex(data: Vec<u8>) -> str needs { Sys } {
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    Sys.sha256(data, mut digest)
+    let hex: Vec<u8> = Vec.with_capacity(64)
+    for b in digest { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+priv fn wf_push_framed(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64(s.len())
+    buf.push_byte(':')
+    buf.push_str(s)
+    buf.push_byte('|')
+}
+
+/// Deterministic SHA-256 hex digest over the canonical declarative recipe fields of `r`.
+pub fn compute_workflow_sha256(r: WorkflowRecipe) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("marrow.workflow.recipe.v1|")
+    wf_push_framed(mut buf, r.kind)
+    wf_push_framed(mut buf, r.origin)
+    wf_push_framed(mut buf, r.name)
+    buf.push_u64(r.params.len())
+    buf.push_byte('[')
+    for p in r.params { wf_push_framed(mut buf, p) }
+    buf.push_str("]|")
+    buf.push_u64(r.secret_envs.len())
+    buf.push_byte('[')
+    for s in r.secret_envs { wf_push_framed(mut buf, s) }
+    buf.push_str("]|")
+    buf.push_u64(r.steps.len())
+    buf.push_byte('[')
+    for st in r.steps {
+        wf_push_framed(mut buf, st.op)
+        wf_push_framed(mut buf, st.path_template)
+        wf_push_framed(mut buf, st.target)
+        wf_push_framed(mut buf, st.value_param)
+        wf_push_framed(mut buf, st.secret_env)
+        buf.push_byte(if st.is_secret { '1' } else { '0' })
+        wf_push_framed(mut buf, st.literal_value)
+        wf_push_framed(mut buf, st.wait_selector)
+        wf_push_framed(mut buf, st.wait_text)
+        wf_push_framed(mut buf, st.wait_url)
+        buf.push_byte(if st.wait_settled { '1' } else { '0' })
+        buf.push_u64(st.timeout_ms)
+        wf_push_framed(mut buf, st.extract_mode)
+        wf_push_framed(mut buf, st.selector)
+        buf.push_byte(if st.check_occlusion { '1' } else { '0' })
+        buf.push_byte(if st.settled { '1' } else { '0' })
+    }
+    buf.push_str("]|")
+    wf_push_framed(mut buf, r.verify.url_contains)
+    wf_push_framed(mut buf, r.verify.text_contains)
+    wf_push_framed(mut buf, r.verify.selector_exists)
+    wf_push_framed(mut buf, r.verify.cookie_exists)
+    buf.push_u64(r.verify.min_results)
+    wf_sha256_hex(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Derives a deterministic, URL-safe flow ID (`wf_<16-hex>`) scoped to `(origin, kind, name)`.
+pub fn make_workflow_id(origin: str, kind: str, name: str) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(origin.len() + kind.len() + name.len() + 48)
+    buf.push_str("marrow.workflow.id.v1|")
+    wf_push_framed(mut buf, origin)
+    wf_push_framed(mut buf, kind)
+    wf_push_framed(mut buf, name)
+    let full: str = sha256_hex_vault(std.bytes.Bytes.into_vec(move buf))
+    "wf_${full[0..16]}"
+}
+
+/// Computes a vault-keyed SHA-256 lookup hash for `flow_id` so zero plaintext IDs touch SQLite.
+pub fn workflow_entry_hash(vault_key: Vec<u8>, flow_id: str) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vault_key.len() + flow_id.len() + 48)
+    buf.push_bytes(vault_key)
+    buf.push_str("|marrow.workflow.key.v1|")
+    wf_push_framed(mut buf, flow_id)
+    wf_sha256_hex(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn workflow_aad(flow_hash: str) -> Vec<u8> {
+    std.bytes.of_str("workflow:$flow_hash")
+}
+
+// ---- Strict Security Validation Helpers ----
+
+priv fn wf_has_ctrl(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn wf_has_ctrl_or_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c <= 32 || c == 127 { return true }
+    }
+    false
+}
+
+pub fn is_valid_workflow_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    let b: [u8] = id
+    let c0: u8 = b[0]
+    let start_ok: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+    if !start_ok { return false }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+        if c == '.' && i + 1 < b.len() && b[i + 1] == '.' { return false }
+    }
+    true
+}
+
+pub fn is_valid_workflow_ident(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let b: [u8] = name
+    let c0: u8 = b[0]
+    let start_ok: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !start_ok { return false }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reserved internal Marrow daemon secret env vars that workflows MUST NEVER request or read.
+pub fn is_reserved_marrow_secret_env(env_name: str) -> bool {
+    let up: str = std.text.ascii_upper_str(env_name.trim())
+    match up {
+        "MARROW_MASTER_KEY" | "MARROW_AUTH_TOKEN" | "MARROW_BUNDLE_KEY" | "MARROW_TIER3_CDP" => true,
+        _ => up.starts_with("MARROW_MASTER_") || up.starts_with("MARROW_AUTH_") || up.starts_with("MARROW_BUNDLE_"),
+    }
+}
+
+pub fn is_valid_workflow_kind(k: str) -> bool {
+    k == "login" || k == "search" || k == "checkout"
+}
+
+pub fn is_valid_workflow_op(op: str) -> bool {
+    match op {
+        "open" | "type" | "select" | "click" | "wait" | "extract" | "submit_guarded" => true,
+        _ => false,
+    }
+}
+
+pub fn is_valid_workflow_extract_mode(m: str) -> bool {
+    match m {
+        "snapshot" | "markdown" | "tables" | "selector" => true,
+        _ => false,
+    }
+}
+
+priv fn wf_is_word_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+priv fn wf_has_word(low: str, word: str) -> bool {
+    let b: [u8] = low
+    let k: [u8] = word
+    if k.is_empty() || k.len() > b.len() { return false }
+    let i: u64 = 0
+    while i + k.len() <= b.len() {
+        let before_ok: bool = i == 0 || !wf_is_word_char(b[i - 1])
+        let after_ok: bool = i + k.len() == b.len() || !wf_is_word_char(b[i + k.len()])
+        if before_ok && after_ok && wf_match_lit(b, i, word) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when `target` names a password, credential, payment card, CVV, OTP, or secret input field.
+pub fn is_sensitive_workflow_target(target: str) -> bool {
+    let low: str = ascii_lower(target)
+    low.contains("password")
+        || low.contains("passwd")
+        || low.contains("passcode")
+        || low.contains("secret")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("api key")
+        || low.contains("access_token")
+        || low.contains("auth_token")
+        || low.contains("credit")
+        || low.contains("card number")
+        || low.contains("card_number")
+        || low.contains("cardnumber")
+        || low.contains("card-number")
+        || low.contains("cc-number")
+        || low.contains("security code")
+        || wf_has_word(low, "pwd")
+        || wf_has_word(low, "token")
+        || wf_has_word(low, "cvv")
+        || wf_has_word(low, "cvc")
+        || wf_has_word(low, "ssn")
+        || wf_has_word(low, "otp")
+        || wf_has_word(low, "totp")
+        || wf_has_word(low, "mfa")
+        || wf_has_word(low, "pin")
+}
+
+priv fn wf_has_path_traversal(s: str) -> bool {
+    if s.contains("..") || s.contains("\\") { return true }
+    let low: str = ascii_lower(s)
+    low.contains("%2e%2e") || low.contains("%2e.") || low.contains(".%2e") || low.contains("%5c") || low.contains("%00")
+}
+
+priv fn wf_has_forbidden_scheme(s: str) -> bool {
+    let low: str = ascii_lower(s.trim())
+    low.starts_with("javascript:") || low.starts_with("data:") || low.starts_with("file:")
+        || low.starts_with("vbscript:") || low.starts_with("blob:") || low.starts_with("ftp:")
+        || low.starts_with("ws:") || low.starts_with("wss:")
+        || low.contains("javascript:") || low.contains("data:text/html") || low.contains("file://")
+}
+
+priv fn wf_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn wf_luhn_valid(digits: Vec<u8>) -> bool {
+    if digits.len() < 13 || digits.len() > 19 { return false }
+    let sum: u64 = 0
+    let dbl: bool = false
+    let i: u64 = digits.len()
+    while i > 0 {
+        i -= 1
+        let d: u64 = digits[i].to_u64()
+        if dbl {
+            let x: u64 = d * 2
+            sum += if x > 9 { x - 9 } else { x }
+        } else {
+            sum += d
+        }
+        dbl = !dbl
+    }
+    (sum % 10) == 0
+}
+
+/// Detects embedded credit/debit card numbers (13..19 digits with optional spaces or dashes,
+/// Luhn-valid OR matching major card BIN prefixes such as Visa 4xxx, MC 51-55, Amex 34/37, Discover 6011).
+pub fn contains_credit_card_pattern(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        if wf_is_digit(b[i]) && (i == 0 || !wf_is_digit(b[i - 1])) {
+            let digits: Vec<u8> = []
+            let j: u64 = i
+            let last_sep: bool = false
+            while j < n && digits.len() <= 20 {
+                let c: u8 = b[j]
+                if wf_is_digit(c) {
+                    digits.push(c - '0')
+                    last_sep = false
+                    j += 1
+                } else if (c == '-' || c == ' ') && !last_sep && !digits.is_empty() && j + 1 < n && wf_is_digit(b[j + 1]) {
+                    last_sep = true
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if digits.len() >= 13 && digits.len() <= 19 {
+                let d0: u8 = digits[0]
+                let d1: u8 = digits[1]
+                let known_bin: bool = d0 == 4
+                    || (d0 == 5 && d1 >= 1 && d1 <= 5)
+                    || (d0 == 3 && (d1 == 4 || d1 == 7))
+                    || (d0 == 6 && (d1 == 0 || d1 == 5))
+                    || (d0 == 2 && d1 >= 2 && d1 <= 7)
+                if known_bin && (wf_luhn_valid(digits) || digits.len() == 15 || digits.len() == 16) {
+                    return true
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wf_has_userinfo(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if b[i] == ':' && b[i + 1] == '/' && b[i + 2] == '/' {
+            let j: u64 = i + 3
+            while j < n && b[j] != '/' && b[j] != '?' && b[j] != '#' && b[j] > 32 {
+                if b[j] == '@' { return true }
+                j += 1
+            }
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wf_is_key_edge(c: u8) -> bool {
+    !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+}
+
+priv fn wf_match_lit(b: [u8], at: u64, lit: str) -> bool {
+    let k: [u8] = lit
+    if at + k.len() > b.len() { return false }
+    for j in 0..k.len() {
+        if b[at + j] != k[j] { return false }
+    }
+    true
+}
+
+/// Detects literal inline credential assignments like `password=hunter2`, `cvv:123`, `secret="abc"`
+/// while avoiding false positives on benign semantic locators such as `label="Password"`.
+priv fn wf_has_inline_cred_assignment(s: str) -> bool {
+    let low: str = ascii_lower(s)
+    let b: [u8] = low
+    let keys: Vec<str> = [
+        "password", "passwd", "pwd", "secret", "api_key", "apikey",
+        "access_token", "refresh_token", "auth_token", "session_token", "session_id",
+        "card_number", "cardnumber", "cvv", "cvc",
+    ]
+    let i: u64 = 0
+    while i < b.len() {
+        if i == 0 || wf_is_key_edge(b[i - 1]) {
+            for k in keys {
+                if i + k.len() < b.len() && wf_match_lit(b, i, k) {
+                    let sep: u8 = b[i + k.len()]
+                    if sep == '=' || sep == ':' {
+                        // Allow benign CSS attribute selectors like `[name="password"]` or `[type="password"]`
+                        // because there the key is preceded by `=`/`"`, not followed by `=`/`value`.
+                        let p: u64 = i + k.len() + 1
+                        while p < b.len() && (b[p] == ' ' || b[p] == '\t') { p += 1 }
+                        if p < b.len() && b[p] != '{' && b[p] != ']' && b[p] != ')' && b[p] != '"' && b[p] != '\'' {
+                            return true
+                        }
+                        if p + 1 < b.len() && (b[p] == '"' || b[p] == '\'') && b[p + 1] != b[p] && b[p + 1] != '{' {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// True if `s` contains ANY high-confidence secret token (`dom/redact.blood`), auth/cookie header,
+/// credit card number (PAN), URL userinfo, or literal inline credential assignment.
+pub fn contains_forbidden_workflow_secret(s: str) -> bool {
+    if s.is_empty() { return false }
+    if contains_forbidden_tool_secret(s) { return true }
+    if contains_credit_card_pattern(s) { return true }
+    if wf_has_userinfo(s) { return true }
+    if wf_has_inline_cred_assignment(s) { return true }
+    false
+}
+
+/// Extracts and validates `{param}` placeholders inside a template string, returning their names.
+pub fn extract_workflow_placeholders(tpl: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let b: [u8] = tpl
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            let j: u64 = i + 1
+            while j < b.len() && b[j] != '}' {
+                if b[j] == '{' { return .Err("nested '{' placeholder in template") }
+                j += 1
+            }
+            if j >= b.len() { return .Err("unclosed '{' placeholder in template") }
+            let ph: str = tpl[i + 1..j].clone()
+            if !is_valid_workflow_ident(ph) {
+                return .Err("invalid placeholder '{$ph}' (must be ASCII identifier)")
+            }
+            if !out.contains(ph) { out.push(ph) }
+            i = j + 1
+            continue
+        }
+        if b[i] == '}' { return .Err("unmatched '}' in template") }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Validates a `WorkflowStep`'s `open` `path_template` against `pinned_origin`.
+pub fn validate_workflow_open_template(pinned_origin: str, tpl: str) -> Result<Vec<str>, str> {
+    let trimmed: str = tpl.trim().clone()
+    if trimmed.is_empty() || trimmed.len() > 512 || wf_has_ctrl_or_ws(trimmed) {
+        return .Err("open step path_template must be a non-empty URL path without whitespace or control chars")
+    }
+    if wf_has_forbidden_scheme(trimmed) {
+        return .Err("non-http(s) URL scheme is forbidden in workflow open step")
+    }
+    if wf_has_path_traversal(trimmed) || trimmed.contains("#") {
+        return .Err("path traversal or fragment is forbidden in workflow open step")
+    }
+    if trimmed.starts_with("//") {
+        return .Err("protocol-relative URL is forbidden in workflow open step")
+    }
+    if contains_forbidden_workflow_secret(trimmed) || has_sensitive_query_param(trimmed) {
+        return .Err("open step path_template must not embed secrets or sensitive credential query params")
+    }
+    let phs: Vec<str> = extract_workflow_placeholders(trimmed)?
+    let probe: str = trimmed.clone()
+    for ph in phs {
+        probe = probe.replace("{$ph}", "sample")
+    }
+    let full_probe: str = if probe.starts_with("/") {
+        "$pinned_origin$probe"
+    } else if probe.starts_with("http://") || probe.starts_with("https://") {
+        probe
+    } else {
+        return .Err("open step path_template must start with '/' or same-origin http(s):// URL")
+    }
+    let .Some(u) = (try std.url.parse(full_probe)).ok() else {
+        return .Err("open step path_template does not resolve to a valid URL")
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        return .Err("open step URL scheme must be http or https")
+    }
+    if !u.userinfo.is_empty() {
+        return .Err("open step URL must not contain userinfo credentials")
+    }
+    if is_cloud_metadata_host(u.host) {
+        return .Err("open step targets forbidden cloud metadata host")
+    }
+    let got_orig: str = marrow.net.canonical_origin(full_probe)
+    if got_orig != pinned_origin {
+        return .Err("cross-origin open step '$got_orig' rejected (workflow pinned to '$pinned_origin')")
+    }
+    .Ok(phs)
+}
+
+/// Strictly validates a `WorkflowRecipe` before testing or saving into the shared encrypted registry.
+/// When `require_verified` is `true`, rejects any recipe with `verified == false`.
+pub fn validate_workflow_recipe(r: WorkflowRecipe, require_verified: bool) -> Result<(), str> {
+    if !is_valid_workflow_id(r.id) {
+        return .Err("flow id must be 1..64 safe ASCII identifier chars")
+    }
+    if r.name.trim().is_empty() || r.name.len() > 128 || wf_has_ctrl(r.name) {
+        return .Err("flow name must be 1..128 printable chars")
+    }
+    if !is_valid_workflow_kind(r.kind) {
+        return .Err("invalid flow kind '${r.kind}' (must be login, search, or checkout)")
+    }
+    validate_canonical_http_origin(r.origin)?
+    if r.description.len() > 256 || wf_has_ctrl(r.description) {
+        return .Err("flow description must be <= 256 printable chars")
+    }
+    if contains_forbidden_workflow_secret(r.id) || contains_forbidden_workflow_secret(r.name)
+        || contains_forbidden_workflow_secret(r.origin) || contains_forbidden_workflow_secret(r.description) {
+        return .Err("flow metadata must not contain secrets, passwords, cookies, or card numbers")
+    }
+    if r.params.len() > MAX_WORKFLOW_PARAMS {
+        return .Err("too many workflow params (max $MAX_WORKFLOW_PARAMS)")
+    }
+    for p in r.params {
+        if !is_valid_workflow_ident(p) { return .Err("invalid param name '$p'") }
+        if contains_forbidden_workflow_secret(p) { return .Err("param name contains forbidden secret pattern") }
+    }
+    if r.secret_envs.len() > MAX_WORKFLOW_PARAMS {
+        return .Err("too many workflow secret_envs (max $MAX_WORKFLOW_PARAMS)")
+    }
+    for se in r.secret_envs {
+        if !is_valid_workflow_ident(se) { return .Err("invalid secret_env name '$se'") }
+        if is_reserved_marrow_secret_env(se) {
+            return .Err("reserved Marrow internal env var '$se' cannot be used as workflow secret_env")
+        }
+        if contains_forbidden_workflow_secret(se) { return .Err("secret_env name contains forbidden secret pattern") }
+        if r.params.contains(se) {
+            return .Err("name '$se' cannot appear in both params and secret_envs")
+        }
+    }
+    if r.steps.is_empty() || r.steps.len() > MAX_WORKFLOW_STEPS {
+        return .Err("workflow must have between 1 and $MAX_WORKFLOW_STEPS steps")
+    }
+
+    let has_guarded_submit: bool = false
+    for idx in 0..r.steps.len() {
+        let st: view WorkflowStep = r.steps[idx]
+        if st.op == "eval" || st.op == "script" || st.op == "js" || st.op == "exec" || st.op == "shell" {
+            return .Err("step $idx: eval / arbitrary code steps are forbidden in WorkflowRecipe")
+        }
+        if !is_valid_workflow_op(st.op) {
+            return .Err("step $idx: invalid op '${st.op}' (allowed: open, type, select, click, wait, extract, submit_guarded)")
+        }
+        if st.timeout_ms > 60_000 {
+            return .Err("step $idx: timeout_ms must be <= 60000")
+        }
+        if wf_has_ctrl(st.target) || st.target.len() > 256 {
+            return .Err("step $idx: target must be <= 256 printable chars")
+        }
+        if wf_has_ctrl(st.literal_value) || st.literal_value.len() > 256 {
+            return .Err("step $idx: literal value must be <= 256 printable chars")
+        }
+        if wf_has_ctrl(st.wait_selector) || st.wait_selector.len() > 256
+            || wf_has_ctrl(st.wait_text) || st.wait_text.len() > 256
+            || wf_has_ctrl(st.wait_url) || st.wait_url.len() > 512
+            || wf_has_ctrl(st.selector) || st.selector.len() > 256 {
+            return .Err("step $idx: step string exceeds bounds or contains control chars")
+        }
+        if contains_forbidden_workflow_secret(st.target)
+            || contains_forbidden_workflow_secret(st.literal_value)
+            || contains_forbidden_workflow_secret(st.wait_selector)
+            || contains_forbidden_workflow_secret(st.wait_text)
+            || contains_forbidden_workflow_secret(st.wait_url)
+            || contains_forbidden_workflow_secret(st.selector) {
+            return .Err("step $idx: literal secret, credential, cookie, or card number is forbidden in WorkflowRecipe")
+        }
+
+        match st.op {
+            "open" => {
+                let phs: Vec<str> = validate_workflow_open_template(r.origin, st.path_template)?
+                for ph in phs {
+                    if r.secret_envs.contains(ph) {
+                        return .Err("step $idx: secret_env '$ph' must never be interpolated into an open URL")
+                    }
+                }
+            },
+            "type" => {
+                if st.target.trim().is_empty() {
+                    return .Err("step $idx: type step requires target")
+                }
+                let has_vp: bool = !st.value_param.is_empty()
+                let has_se: bool = !st.secret_env.is_empty()
+                let has_lit: bool = !st.literal_value.is_empty()
+                let src_cnt: u64 = (if has_vp { 1 } else { 0 }) + (if has_se { 1 } else { 0 }) + (if has_lit { 1 } else { 0 })
+                if src_cnt != 1 {
+                    return .Err("step $idx: type step must specify exactly one of value_param, secret_env, or non-secret literal value")
+                }
+                if has_vp && !is_valid_workflow_ident(st.value_param) {
+                    return .Err("step $idx: invalid value_param '${st.value_param}'")
+                }
+                if has_se {
+                    if !is_valid_workflow_ident(st.secret_env) {
+                        return .Err("step $idx: invalid secret_env '${st.secret_env}'")
+                    }
+                    if is_reserved_marrow_secret_env(st.secret_env) {
+                        return .Err("step $idx: reserved Marrow internal env var '${st.secret_env}' is forbidden")
+                    }
+                }
+                let sensitive_tgt: bool = st.is_secret || is_sensitive_workflow_target(st.target)
+                if sensitive_tgt {
+                    if has_lit {
+                        return .Err("step $idx: literal password/secret value is forbidden on sensitive target '${st.target}'; use secret_env")
+                    }
+                    if !has_se {
+                        return .Err("step $idx: sensitive target '${st.target}' must use secret_env (not value_param)")
+                    }
+                }
+                // Login flows must never hardcode literal typed credentials (neither username nor password).
+                if r.kind == "login" && has_lit {
+                    return .Err("step $idx: login workflow type steps must be parameterized (value_param or secret_env), never literal values")
+                }
+            },
+            "select" => {
+                if st.target.trim().is_empty() {
+                    return .Err("step $idx: select step requires target")
+                }
+                if !st.secret_env.is_empty() {
+                    return .Err("step $idx: select step cannot use secret_env")
+                }
+                let has_vp: bool = !st.value_param.is_empty()
+                let has_lit: bool = !st.literal_value.is_empty()
+                if has_vp == has_lit {
+                    return .Err("step $idx: select step must specify either value_param or literal value")
+                }
+                if has_vp && !is_valid_workflow_ident(st.value_param) {
+                    return .Err("step $idx: invalid value_param '${st.value_param}'")
+                }
+            },
+            "click" => {
+                if st.target.trim().is_empty() {
+                    return .Err("step $idx: click step requires target")
+                }
+            },
+            "submit_guarded" => {
+                if st.target.trim().is_empty() {
+                    return .Err("step $idx: submit_guarded step requires target")
+                }
+                has_guarded_submit = true
+            },
+            "wait" => {
+                if st.wait_selector.trim().is_empty() && st.wait_text.trim().is_empty()
+                    && st.wait_url.trim().is_empty() && !st.wait_settled {
+                    return .Err("step $idx: wait step requires selector, text, url, or settled=true")
+                }
+                if !st.wait_text.is_empty() {
+                    let phs: Vec<str> = extract_workflow_placeholders(st.wait_text)?
+                    for ph in phs {
+                        if r.secret_envs.contains(ph) {
+                            return .Err("step $idx: secret_env '$ph' must not appear in wait_text")
+                        }
+                    }
+                }
+                if !st.wait_url.is_empty() {
+                    if wf_has_forbidden_scheme(st.wait_url) {
+                        return .Err("step $idx: non-http(s) scheme forbidden in wait_url")
+                    }
+                    let phs: Vec<str> = extract_workflow_placeholders(st.wait_url)?
+                    for ph in phs {
+                        if r.secret_envs.contains(ph) {
+                            return .Err("step $idx: secret_env '$ph' must not appear in wait_url")
+                        }
+                    }
+                    if st.wait_url.contains("://") {
+                        let probe_wu: str = st.wait_url.clone()
+                        for ph in phs { probe_wu = probe_wu.replace("{$ph}", "sample") }
+                        if marrow.net.canonical_origin(probe_wu) != r.origin {
+                            return .Err("step $idx: cross-origin wait_url rejected (pinned to '${r.origin}')")
+                        }
+                    }
+                }
+            },
+            "extract" => {
+                if !is_valid_workflow_extract_mode(st.extract_mode) {
+                    return .Err("step $idx: invalid extract mode '${st.extract_mode}' (must be snapshot, markdown, tables, or selector)")
+                }
+                if st.extract_mode == "selector" && st.selector.trim().is_empty() && st.target.trim().is_empty() {
+                    return .Err("step $idx: extract mode 'selector' requires selector")
+                }
+            },
+            _ => return .Err("step $idx: unsupported op '${st.op}'"),
+        }
+    }
+
+    if r.kind == "checkout" && !has_guarded_submit {
+        return .Err("checkout workflow MUST include a submit_guarded step for mandatory approval safety")
+    }
+
+    // Mandatory declarative verify assertions.
+    if !r.verify.has_assertion() {
+        return .Err("workflow verify must define at least one assertion (url_contains, text_contains, selector_exists, cookie_exists, or min_results)")
+    }
+    if wf_has_ctrl(r.verify.url_contains) || r.verify.url_contains.len() > 512
+        || wf_has_ctrl(r.verify.text_contains) || r.verify.text_contains.len() > 256
+        || wf_has_ctrl(r.verify.selector_exists) || r.verify.selector_exists.len() > 256
+        || wf_has_ctrl(r.verify.cookie_exists) || r.verify.cookie_exists.len() > 128 {
+        return .Err("workflow verify field exceeds bounds or contains control chars")
+    }
+    if contains_forbidden_workflow_secret(r.verify.url_contains)
+        || contains_forbidden_workflow_secret(r.verify.text_contains)
+        || contains_forbidden_workflow_secret(r.verify.selector_exists)
+        || contains_forbidden_workflow_secret(r.verify.cookie_exists) {
+        return .Err("workflow verify assertions must not contain literal secrets or card numbers")
+    }
+    if !r.verify.url_contains.is_empty() {
+        if wf_has_forbidden_scheme(r.verify.url_contains) {
+            return .Err("non-http(s) scheme forbidden in verify.url_contains")
+        }
+        let phs: Vec<str> = extract_workflow_placeholders(r.verify.url_contains)?
+        for ph in phs {
+            if r.secret_envs.contains(ph) {
+                return .Err("secret_env '$ph' must not appear in verify.url_contains")
+            }
+        }
+        if r.verify.url_contains.contains("://") {
+            let probe_vu: str = r.verify.url_contains.clone()
+            for ph in phs { probe_vu = probe_vu.replace("{$ph}", "sample") }
+            if marrow.net.canonical_origin(probe_vu) != r.origin {
+                return .Err("cross-origin verify.url_contains rejected (pinned to '${r.origin}')")
+            }
+        }
+    }
+    if !r.verify.text_contains.is_empty() {
+        let phs: Vec<str> = extract_workflow_placeholders(r.verify.text_contains)?
+        for ph in phs {
+            if r.secret_envs.contains(ph) {
+                return .Err("secret_env '$ph' must not appear in verify.text_contains")
+            }
+        }
+    }
+    if !r.verify.cookie_exists.is_empty() {
+        if wf_has_ctrl_or_ws(r.verify.cookie_exists) || r.verify.cookie_exists.contains("=") || r.verify.cookie_exists.contains(";") {
+            return .Err("verify.cookie_exists must be a bare cookie name (never a cookie value)")
+        }
+    }
+    if require_verified && !r.verified {
+        return .Err("unverified workflow cannot be persisted to the shared registry")
+    }
+    .Ok(())
+}
+
+// ---- Binary Encoding & AES-256-GCM Sealing ----
+
+priv fn wf_put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn wf_put_str_vec(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_u32_le(items.len().to_u32())
+    for s in items { wf_put_str(mut out, s) }
+}
+
+priv fn wf_read_u8(data: Vec<u8>, mut pos: u64) -> u8 fails { Corrupt } {
+    if pos >= data.len() { fail Corrupt {} }
+    let v: u8 = data[pos]
+    pos += 1
+    v
+}
+
+priv fn wf_read_u32(data: Vec<u8>, mut pos: u64) -> u32 fails { Corrupt } {
+    if pos + 4 > data.len() { fail Corrupt {} }
+    let n: u32 = 0
+    for i in 0..4u32 {
+        n = n | (data[pos].to_u32() << (i * 8))
+        pos += 1
+    }
+    n
+}
+
+priv fn wf_read_u64(data: Vec<u8>, mut pos: u64) -> u64 fails { Corrupt } {
+    let lo: u64 = wf_read_u32(data, mut pos)?.to_u64()
+    let hi: u64 = wf_read_u32(data, mut pos)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn wf_read_str(data: Vec<u8>, mut pos: u64) -> str fails { Corrupt } {
+    let n: u64 = wf_read_u32(data, mut pos)?.to_u64()
+    if n > data.len() - pos { fail Corrupt {} }
+    let start: u64 = pos
+    pos += n
+    std.text.from_utf8_slice(data.view_of()[start..start + n]) catch { _ => fail Corrupt {} }
+}
+
+priv fn wf_read_str_vec(data: Vec<u8>, mut pos: u64, cap: u64) -> Vec<str> fails { Corrupt } {
+    let count: u64 = wf_read_u32(data, mut pos)?.to_u64()
+    if count > cap { fail Corrupt {} }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for _i in 0..count { out.push(wf_read_str(data, mut pos)?) }
+    out
+}
+
+pub fn encode_workflow_recipe(r: WorkflowRecipe) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_byte(WORKFLOW_BIN_VERSION)
+    wf_put_str(mut out, r.id)
+    wf_put_str(mut out, r.name)
+    wf_put_str(mut out, r.kind)
+    wf_put_str(mut out, r.origin)
+    wf_put_str(mut out, r.description)
+    wf_put_str_vec(mut out, r.params)
+    wf_put_str_vec(mut out, r.secret_envs)
+    out.push_u32_le(r.steps.len().to_u32())
+    for st in r.steps {
+        wf_put_str(mut out, st.op)
+        wf_put_str(mut out, st.path_template)
+        wf_put_str(mut out, st.target)
+        wf_put_str(mut out, st.value_param)
+        wf_put_str(mut out, st.secret_env)
+        wf_put_str(mut out, st.literal_value)
+        wf_put_str(mut out, st.wait_selector)
+        wf_put_str(mut out, st.wait_text)
+        wf_put_str(mut out, st.wait_url)
+        wf_put_str(mut out, st.extract_mode)
+        wf_put_str(mut out, st.selector)
+        let sflags: u8 = (if st.is_secret { 1 } else { 0 })
+            | (if st.wait_settled { 2 } else { 0 })
+            | (if st.check_occlusion { 4 } else { 0 })
+            | (if st.settled { 8 } else { 0 })
+        out.push_byte(sflags)
+        out.push_u64_le(st.timeout_ms)
+    }
+    wf_put_str(mut out, r.verify.url_contains)
+    wf_put_str(mut out, r.verify.text_contains)
+    wf_put_str(mut out, r.verify.selector_exists)
+    wf_put_str(mut out, r.verify.cookie_exists)
+    out.push_u64_le(r.verify.min_results)
+    let flags: u8 = (if r.verified { 1 } else { 0 }) | (if r.degraded { 2 } else { 0 })
+    out.push_byte(flags)
+    out.push_u64_le(r.pass_count)
+    out.push_u64_le(r.fail_count)
+    out.push_u64_le(r.created_ms)
+    out.push_u64_le(r.last_verified_ms)
+    wf_put_str(mut out, r.recipe_sha256)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_workflow_recipe(move data: Vec<u8>) -> WorkflowRecipe fails { Corrupt } {
+    if data.is_empty() || data[0] != WORKFLOW_BIN_VERSION { fail Corrupt {} }
+    let pos: u64 = 1
+    let id: str = wf_read_str(data, mut pos)?
+    let name: str = wf_read_str(data, mut pos)?
+    let kind: str = wf_read_str(data, mut pos)?
+    let origin: str = wf_read_str(data, mut pos)?
+    let description: str = wf_read_str(data, mut pos)?
+    let params: Vec<str> = wf_read_str_vec(data, mut pos, MAX_WORKFLOW_PARAMS)?
+    let secret_envs: Vec<str> = wf_read_str_vec(data, mut pos, MAX_WORKFLOW_PARAMS)?
+    let step_cnt: u64 = wf_read_u32(data, mut pos)?.to_u64()
+    if step_cnt == 0 || step_cnt > MAX_WORKFLOW_STEPS { fail Corrupt {} }
+    let steps: Vec<WorkflowStep> = Vec.with_capacity(step_cnt)
+    for _i in 0..step_cnt {
+        let op: str = wf_read_str(data, mut pos)?
+        let path_template: str = wf_read_str(data, mut pos)?
+        let target: str = wf_read_str(data, mut pos)?
+        let value_param: str = wf_read_str(data, mut pos)?
+        let secret_env: str = wf_read_str(data, mut pos)?
+        let literal_value: str = wf_read_str(data, mut pos)?
+        let wait_selector: str = wf_read_str(data, mut pos)?
+        let wait_text: str = wf_read_str(data, mut pos)?
+        let wait_url: str = wf_read_str(data, mut pos)?
+        let extract_mode: str = wf_read_str(data, mut pos)?
+        let selector: str = wf_read_str(data, mut pos)?
+        let sflags: u8 = wf_read_u8(data, mut pos)?
+        let timeout_ms: u64 = wf_read_u64(data, mut pos)?
+        steps.push(WorkflowStep {
+            op, path_template, target, value_param, secret_env,
+            is_secret: (sflags & 1) != 0,
+            literal_value, wait_selector, wait_text, wait_url,
+            wait_settled: (sflags & 2) != 0,
+            timeout_ms, extract_mode, selector,
+            check_occlusion: (sflags & 4) != 0,
+            settled: (sflags & 8) != 0,
+        })
+    }
+    let url_contains: str = wf_read_str(data, mut pos)?
+    let text_contains: str = wf_read_str(data, mut pos)?
+    let selector_exists: str = wf_read_str(data, mut pos)?
+    let cookie_exists: str = wf_read_str(data, mut pos)?
+    let min_results: u64 = wf_read_u64(data, mut pos)?
+    let flags: u8 = wf_read_u8(data, mut pos)?
+    let pass_count: u64 = wf_read_u64(data, mut pos)?
+    let fail_count: u64 = wf_read_u64(data, mut pos)?
+    let created_ms: u64 = wf_read_u64(data, mut pos)?
+    let last_verified_ms: u64 = wf_read_u64(data, mut pos)?
+    let recipe_sha256: str = wf_read_str(data, mut pos)?
+    if pos != data.len() { fail Corrupt {} }
+    WorkflowRecipe {
+        id, name, kind, origin, description, params, secret_envs, steps,
+        verify: WorkflowVerify { url_contains, text_contains, selector_exists, cookie_exists, min_results },
+        verified: (flags & 1) != 0,
+        degraded: (flags & 2) != 0,
+        pass_count, fail_count, created_ms, last_verified_ms, recipe_sha256,
+    }
+}
+
+/// Validates and encrypts a verified `WorkflowRecipe` off the SQLite writer thread using AES-256-GCM.
+pub fn seal_workflow_recipe(vault_key: Vec<u8>, recipe0: WorkflowRecipe) -> SealedWorkflowRecipe needs { Sys } fails { VaultError } {
+    let recipe: WorkflowRecipe = recipe0.clone_full()
+    if recipe.recipe_sha256.is_empty() {
+        recipe.recipe_sha256 = compute_workflow_sha256(recipe)
+    }
+    if validate_workflow_recipe(recipe, true) is .Err(msg) {
+        fail .Sqlite("invalid WorkflowRecipe: $msg")
+    }
+    let fhash: str = workflow_entry_hash(vault_key, recipe.id)
+    let plain: Vec<u8> = encode_workflow_recipe(recipe)
+    let plain_bytes: u64 = plain.len()
+    let sealed: Vec<u8> = seal(vault_key, workflow_aad(fhash), plain)?
+    SealedWorkflowRecipe { flow_hash: fhash, flow_id: recipe.id.clone(), plain_bytes, sealed }
+}
+
+/// Decrypts, verifies AAD + keyed-hash binding, and re-validates a stored `WorkflowRecipe` row.
+pub fn unseal_workflow_recipe(vault_key: Vec<u8>, flow_hash: str, sealed: Vec<u8>) -> Option<WorkflowRecipe> needs { Sys } {
+    let .Some(plain) = unseal(vault_key, workflow_aad(flow_hash), sealed) else { return .None }
+    let .Some(recipe) = (try decode_workflow_recipe(move plain)).ok() else { return .None }
+    let expected_hash: str = workflow_entry_hash(vault_key, recipe.id)
+    if expected_hash != flow_hash { return .None }
+    if validate_workflow_recipe(recipe, true).is_err() { return .None }
+    .Some(recipe)
+}
+
+// ---- SQLite `workflow_registry` Operations on `Vault` ----
+
+/// Persists a pre-encrypted `SealedWorkflowRecipe` row inside the caller's active transaction
+/// and enforces the bounded `MAX_WORKFLOW_RECIPES` (128) LRU cap.
+pub fn Vault.workflow_put_sealed(v: Vault, entry: SealedWorkflowRecipe, updated_ms: i64, seq: u64) needs { Sys } fails { VaultError } {
+    let ins: StmtHandle = prepare(v.db, "INSERT OR REPLACE INTO workflow_registry(flow_hash,updated_ms,seq,plain_bytes,sealed) VALUES(?1,?2,?3,?4,?5)")?
+    defer Sys.finalize(ins)
+    ok(v.db, Sys.bind_text(ins, 1, std.bytes.of_str(entry.flow_hash)))?
+    ok(v.db, Sys.bind_i64(ins, 2, updated_ms))?
+    ok(v.db, Sys.bind_i64(ins, 3, seq.to_i64()))?
+    ok(v.db, Sys.bind_i64(ins, 4, entry.plain_bytes.to_i64()))?
+    ok(v.db, Sys.bind_blob(ins, 5, entry.sealed))?
+    ok(v.db, Sys.step(ins))?
+
+    let prune: StmtHandle = prepare(v.db, "DELETE FROM workflow_registry WHERE flow_hash NOT IN (SELECT flow_hash FROM workflow_registry ORDER BY updated_ms DESC, seq DESC, flow_hash DESC LIMIT ?1)")?
+    defer Sys.finalize(prune)
+    ok(v.db, Sys.bind_i64(prune, 1, MAX_WORKFLOW_RECIPES.to_i64()))?
+    ok(v.db, Sys.step(prune))?
+}
+
+/// Updates an existing `SealedWorkflowRecipe` row's stats/metadata in place WITHOUT inserting a new row,
+/// so a concurrent `flow.run` / `flow.test` stats update can NEVER resurrect a deleted flow.
+pub fn Vault.workflow_update_sealed_existing(v: Vault, entry: SealedWorkflowRecipe, updated_ms: i64, seq: u64) needs { Sys } fails { VaultError } {
+    let upd: StmtHandle = prepare(v.db, "UPDATE workflow_registry SET updated_ms=?2, seq=?3, plain_bytes=?4, sealed=?5 WHERE flow_hash=?1")?
+    defer Sys.finalize(upd)
+    ok(v.db, Sys.bind_text(upd, 1, std.bytes.of_str(entry.flow_hash)))?
+    ok(v.db, Sys.bind_i64(upd, 2, updated_ms))?
+    ok(v.db, Sys.bind_i64(upd, 3, seq.to_i64()))?
+    ok(v.db, Sys.bind_i64(upd, 4, entry.plain_bytes.to_i64()))?
+    ok(v.db, Sys.bind_blob(upd, 5, entry.sealed))?
+    ok(v.db, Sys.step(upd))?
+}
+
+/// Seals and persists one verified `WorkflowRecipe` into `vault.db` inside a transaction.
+pub fn Vault.workflow_put(v: Vault, recipe: WorkflowRecipe, updated_ms: i64, seq: u64) needs { Sys } fails { VaultError } {
+    let entry: SealedWorkflowRecipe = seal_workflow_recipe(v.key, recipe)?
+    v.begin()?
+    errdefer v.rollback()
+    v.workflow_put_sealed(entry, updated_ms, seq)?
+    v.commit()?
+}
+
+/// Deletes one saved `WorkflowRecipe` by ID from `vault.db`. Returns `true` if a row was removed.
+pub fn Vault.workflow_delete(v: Vault, flow_id: str) -> bool needs { Sys } fails { VaultError } {
+    if flow_id.is_empty() { return false }
+    let fhash: str = workflow_entry_hash(v.key, flow_id)
+    let st: StmtHandle = prepare(v.db, "DELETE FROM workflow_registry WHERE flow_hash=?1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_text(st, 1, std.bytes.of_str(fhash)))?
+    ok(v.db, Sys.step(st))?
+    Sys.db_changes(v.db) > 0
+}
+
+/// Loads and AES-256-GCM decrypts every verified `WorkflowRecipe` stored in `vault.db`.
+pub fn Vault.workflow_load_all(v: Vault) -> Vec<WorkflowRecipe> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT flow_hash,sealed FROM workflow_registry ORDER BY updated_ms ASC, seq ASC, flow_hash ASC")?
+    defer Sys.finalize(st)
+    let out: Vec<WorkflowRecipe> = []
+    loop {
+        let rc: i32 = Sys.step(st)
+        ok(v.db, rc)?
+        if rc == 0 { break }
+        let fhash: str = std.text.from_utf8_lossy(column(st, 0))
+        let sealed: Vec<u8> = column(st, 1)
+        let .Some(recipe) = unseal_workflow_recipe(v.key, fhash, sealed) else { fail .Damaged(0) }
+        out.push(recipe)
+    }
+    out
+}
+
+pub fn Vault.workflow_count(v: Vault) -> u64 needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT COUNT(*) FROM workflow_registry")?
+    defer Sys.finalize(st)
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 1 { Sys.col_i64(st, 0).to_u64() } else { 0 }
+}
+
+// ---- Thread-Safe Shared Daemon Cache (`WorkflowRegistry`) ----
+
+pub struct WorkflowRegistry {
+    pub flows: Map<str, WorkflowRecipe>
+    pub by_origin: Map<str, Vec<str>>
+    pub lru_tick: Map<str, u64>
+    pub tick: u64
+    pub max_flows: u64
+}
+
+pub fn WorkflowRegistry.new() -> WorkflowRegistry {
+    WorkflowRegistry {
+        flows: Map.new(),
+        by_origin: Map.new(),
+        lru_tick: Map.new(),
+        tick: 0,
+        max_flows: MAX_WORKFLOW_RECIPES,
+    }
+}
+
+pub fn WorkflowRegistry.len(r: WorkflowRegistry) -> u64 { r.flows.len() }
+
+pub fn WorkflowRegistry.is_empty(r: WorkflowRegistry) -> bool { r.flows.is_empty() }
+
+priv fn WorkflowRegistry.remove_origin_idx(mut r: WorkflowRegistry, origin: str, id: str) {
+    if r.by_origin.remove(origin) is .Some(ids) {
+        let kept: Vec<str> = []
+        for x in ids { if x != id { kept.push(x.clone()) } }
+        if !kept.is_empty() { r.by_origin.insert(origin.clone(), kept) }
+    }
+}
+
+pub fn WorkflowRegistry.load_initial(mut r: WorkflowRegistry, list: Vec<WorkflowRecipe>) {
+    for f in list {
+        let _ = r.upsert(f)
+    }
+}
+
+/// Inserts or replaces a verified `WorkflowRecipe`, maintaining `by_origin` and bounded LRU cap (`128`).
+pub fn WorkflowRegistry.upsert(mut r: WorkflowRegistry, recipe: WorkflowRecipe) -> Result<Vec<str>, str> {
+    validate_workflow_recipe(recipe, true)?
+    let evicted: Vec<str> = []
+    if r.flows.remove(recipe.id) is .Some(prev) {
+        r.remove_origin_idx(prev.origin, prev.id)
+        let _ = r.lru_tick.remove(prev.id)
+    }
+    while !r.flows.is_empty() && r.flows.len() >= r.max_flows {
+        let oldest_id: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        for k in r.lru_tick.keys_view() {
+            let tk: u64 = r.lru_tick.lookup(k) ?? 0
+            if tk < oldest_tick {
+                oldest_tick = tk
+                oldest_id = k.clone()
+            }
+        }
+        if oldest_id.is_empty() { break }
+        if r.delete(oldest_id).is_some() { evicted.push(oldest_id) }
+    }
+    r.tick += 1
+    let id_c: str = recipe.id.clone()
+    let orig_c: str = recipe.origin.clone()
+    r.flows.insert(id_c.clone(), recipe.clone_full())
+    r.lru_tick.insert(id_c.clone(), r.tick)
+    let olist: Vec<str> = if r.by_origin.remove(orig_c) is .Some(v) { v } else { [] }
+    if !olist.contains(id_c) { olist.push(id_c) }
+    r.by_origin.insert(orig_c, olist)
+    .Ok(evicted)
+}
+
+pub fn WorkflowRegistry.get(r: WorkflowRegistry, id: str) -> Option<WorkflowRecipe> {
+    if r.flows.get_view(id) is .Some(f) { .Some(f.clone_full()) } else { .None }
+}
+
+/// Resolves a flow by exact `id`, or by exact `name`, or (when unique or filtered by `origin`) by `kind`.
+pub fn WorkflowRegistry.resolve(r: WorkflowRegistry, key: str, filter_origin: str, filter_kind: str) -> Option<WorkflowRecipe> {
+    let k: str = key.trim().clone()
+    if !k.is_empty() {
+        if r.flows.get_view(k) is .Some(f) {
+            if filter_origin.is_empty() || f.origin == filter_origin {
+                return .Some(f.clone_full())
+            }
+        }
+        let name_hits: Vec<WorkflowRecipe> = []
+        let kind_hits: Vec<WorkflowRecipe> = []
+        for id in r.flows.keys_view() {
+            let .Some(f) = r.flows.get_view(id) else { continue }
+            if !filter_origin.is_empty() && f.origin != filter_origin { continue }
+            if f.name == k { name_hits.push(f.clone_full()) }
+            else if f.kind == k { kind_hits.push(f.clone_full()) }
+        }
+        if name_hits.len() == 1 { return .Some(name_hits[0].clone_full()) }
+        if !name_hits.is_empty() {
+            name_hits.sort_by { a, b => a.id.cmp(b.id) }
+            return .Some(name_hits[0].clone_full())
+        }
+        if kind_hits.len() == 1 { return .Some(kind_hits[0].clone_full()) }
+        return .None
+    }
+    if !filter_origin.is_empty() && !filter_kind.is_empty() {
+        let .Some(ids_v) = r.by_origin.get_view(filter_origin) else { return .None }
+        let hits: Vec<WorkflowRecipe> = []
+        for id in ids_v.clone() {
+            let .Some(f) = r.flows.get_view(id) else { continue }
+            if f.kind == filter_kind && f.verified && !f.degraded { hits.push(f.clone_full()) }
+        }
+        if hits.is_empty() {
+            for id in ids_v.clone() {
+                let .Some(f) = r.flows.get_view(id) else { continue }
+                if f.kind == filter_kind && f.verified { hits.push(f.clone_full()) }
+            }
+        }
+        if !hits.is_empty() {
+            hits.sort_by { a, b => a.id.cmp(b.id) }
+            return .Some(hits[0].clone_full())
+        }
+    }
+    .None
+}
+
+/// Lists workflows (optionally filtered by canonical `origin`, `kind`, and `include_degraded`), deterministically sorted.
+pub fn WorkflowRegistry.list(r: WorkflowRegistry, filter_origin: str, filter_kind: str, include_degraded: bool) -> Vec<WorkflowRecipe> {
+    let out: Vec<WorkflowRecipe> = []
+    for k in r.flows.keys_view() {
+        let .Some(f) = r.flows.get_view(k) else { continue }
+        if !filter_origin.is_empty() && f.origin != filter_origin { continue }
+        if !filter_kind.is_empty() && f.kind != filter_kind { continue }
+        if !include_degraded && f.degraded { continue }
+        out.push(f.clone_full())
+    }
+    out.sort_by { a, b => {
+        let c1: std.Ordering = a.origin.cmp(b.origin)
+        if c1 != .Equal { return c1 }
+        let c2: std.Ordering = a.kind.cmp(b.kind)
+        if c2 != .Equal { return c2 }
+        let c3: std.Ordering = a.name.cmp(b.name)
+        if c3 != .Equal { return c3 }
+        a.id.cmp(b.id)
+    } }
+    out
+}
+
+pub fn WorkflowRegistry.delete(mut r: WorkflowRegistry, id: str) -> Option<WorkflowRecipe> {
+    let .Some(removed) = r.flows.remove(id) else { return .None }
+    r.remove_origin_idx(removed.origin, removed.id)
+    let _ = r.lru_tick.remove(id)
+    .Some(removed)
+}
+
+/// Increments `pass_count`, clears `degraded`, and bumps LRU tick on verified success.
+pub fn WorkflowRegistry.record_pass(mut r: WorkflowRegistry, id: str, now_ms: u64) -> Option<WorkflowRecipe> {
+    let .Some(f0) = r.flows.remove(id) else { return .None }
+    let f: WorkflowRecipe = f0
+    f.pass_count += 1
+    f.degraded = false
+    if now_ms > 0 { f.last_verified_ms = now_ms }
+    r.tick += 1
+    r.lru_tick.insert(id.clone(), r.tick)
+    let ret: WorkflowRecipe = f.clone_full()
+    r.flows.insert(id.clone(), f)
+    .Some(ret)
+}
+
+/// Increments `fail_count` and auto-marks `degraded = true` after repeated failures (`>= 2`).
+/// NEVER increments `pass_count`.
+pub fn WorkflowRegistry.record_fail(mut r: WorkflowRegistry, id: str) -> Option<WorkflowRecipe> {
+    let .Some(f0) = r.flows.remove(id) else { return .None }
+    let f: WorkflowRecipe = f0
+    f.fail_count += 1
+    if f.fail_count >= WORKFLOW_DEGRADE_THRESHOLD {
+        f.degraded = true
+    }
+    let ret: WorkflowRecipe = f.clone_full()
+    r.flows.insert(id.clone(), f)
+    .Some(ret)
+}
+
+// ---- Redacted JSON Formatting & Parsing ----
+
+priv fn wf_json_q(s: str) -> str {
+    let (clean, _) = marrow.dom.redact_text_strict(s)
+    let out: str = ""
+    marrow.dom.json_str(mut out, clean)
+    out
+}
+
+priv fn wf_json_str_arr(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in items { parts.push(wf_json_q(s)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn WorkflowStep.to_json(st: WorkflowStep) -> str {
+    let parts: Vec<str> = ["\"op\":${wf_json_q(st.op)}"]
+    if !st.path_template.is_empty() { parts.push("\"path_template\":${wf_json_q(st.path_template)}") }
+    if !st.target.is_empty() { parts.push("\"target\":${wf_json_q(st.target)}") }
+    if !st.value_param.is_empty() { parts.push("\"value_param\":${wf_json_q(st.value_param)}") }
+    if !st.secret_env.is_empty() { parts.push("\"secret_env\":${wf_json_q(st.secret_env)}") }
+    if st.is_secret { parts.push("\"is_secret\":true") }
+    if !st.literal_value.is_empty() { parts.push("\"value\":${wf_json_q(st.literal_value)}") }
+    if !st.wait_selector.is_empty() { parts.push("\"wait_selector\":${wf_json_q(st.wait_selector)}") }
+    if !st.wait_text.is_empty() { parts.push("\"wait_text\":${wf_json_q(st.wait_text)}") }
+    if !st.wait_url.is_empty() { parts.push("\"wait_url\":${wf_json_q(st.wait_url)}") }
+    if st.wait_settled { parts.push("\"wait_settled\":true") }
+    if st.timeout_ms != 5000 { parts.push("\"timeout_ms\":${st.timeout_ms}") }
+    if !st.extract_mode.is_empty() { parts.push("\"extract_mode\":${wf_json_q(st.extract_mode)}") }
+    if !st.selector.is_empty() { parts.push("\"selector\":${wf_json_q(st.selector)}") }
+    if !st.check_occlusion { parts.push("\"check_occlusion\":false") }
+    if st.settled { parts.push("\"settled\":true") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+pub fn WorkflowVerify.to_json(v: WorkflowVerify) -> str {
+    let parts: Vec<str> = []
+    if !v.url_contains.is_empty() { parts.push("\"url_contains\":${wf_json_q(v.url_contains)}") }
+    if !v.text_contains.is_empty() { parts.push("\"text_contains\":${wf_json_q(v.text_contains)}") }
+    if !v.selector_exists.is_empty() { parts.push("\"selector_exists\":${wf_json_q(v.selector_exists)}") }
+    if !v.cookie_exists.is_empty() { parts.push("\"cookie_exists\":${wf_json_q(v.cookie_exists)}") }
+    if v.min_results > 0 { parts.push("\"min_results\":${v.min_results}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Serializes a `WorkflowRecipe` to secret-free, redacted JSON.
+pub fn WorkflowRecipe.to_json(r: WorkflowRecipe) -> str {
+    let step_rows: Vec<str> = []
+    for st in r.steps { step_rows.push(st.to_json()) }
+    "{\"id\":${wf_json_q(r.id)},\"name\":${wf_json_q(r.name)},\"kind\":${wf_json_q(r.kind)},\"origin\":${wf_json_q(r.origin)},\"description\":${wf_json_q(r.description)},\"params\":${wf_json_str_arr(r.params)},\"secret_envs\":${wf_json_str_arr(r.secret_envs)},\"steps\":[${std.text.join(step_rows, ",")}],\"verify\":${r.verify.to_json()},\"verified\":${r.verified},\"pass_count\":${r.pass_count},\"fail_count\":${r.fail_count},\"degraded\":${r.degraded},\"created_ms\":${r.created_ms},\"last_verified_ms\":${r.last_verified_ms},\"recipe_sha256\":${wf_json_q(r.recipe_sha256)}}"
+}
+
+pub fn format_workflow_list_json(flows: Vec<WorkflowRecipe>, max_flows: u64) -> str {
+    let rows: Vec<str> = []
+    for f in flows { rows.push(f.to_json()) }
+    "{\"count\":${flows.len()},\"max_flows\":$max_flows,\"flows\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn wf_json_str_field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) { f.as_str() ?? "" } else { "" }
+}
+
+priv fn wf_json_bool_field(v: std.json.Value, key: str, def: bool) -> bool {
+    if v.get_view(key) is .Some(f) { f.as_bool() ?? def } else { def }
+}
+
+priv fn wf_json_u64_field(v: std.json.Value, key: str, def: u64) -> u64 {
+    if v.get_view(key) is .Some(f) { f.as_u64() ?? def } else { def }
+}
+
+priv fn wf_json_str_vec(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let .Some(arr) = v.get_view(key) else { return .Ok(out) }
+    if arr is .Null { return .Ok(out) }
+    if !arr.encode().starts_with("[") { return .Err("$key must be an array of strings") }
+    let i: u64 = 0
+    while arr.at_view(i) is .Some(item) {
+        let .Some(s) = item.as_str() else { return .Err("$key entries must be strings") }
+        let trimmed: str = s.trim().clone()
+        if !trimmed.is_empty() && !out.contains(trimmed) { out.push(trimmed) }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Parses a declarative `WorkflowRecipe` JSON object and strictly validates it (with `verified = false`
+/// until live self-test passes!).
+pub fn parse_workflow_recipe_json(v: std.json.Value, now_ms: u64) -> Result<WorkflowRecipe, str> needs { Sys } {
+    if !(v is .Object { .. }) { return .Err("workflow recipe must be a JSON object") }
+    let kind: str = ascii_lower(wf_json_str_field(v, "kind").trim())
+    let raw_origin: str = wf_json_str_field(v, "origin").trim().clone()
+    let origin: str = if !raw_origin.is_empty() {
+        let c: str = marrow.net.canonical_origin(raw_origin)
+        if c.is_empty() { raw_origin } else { c }
+    } else {
+        ""
+    }
+    let name: str = wf_json_str_field(v, "name").trim().clone()
+    if name.is_empty() && !kind.is_empty() {
+        name = "${kind}_flow"
+    }
+    let description: str = wf_json_str_field(v, "description").trim().clone()
+    let id: str = wf_json_str_field(v, "id").trim().clone()
+    if id.is_empty() && !origin.is_empty() && !kind.is_empty() && !name.is_empty() {
+        id = make_workflow_id(origin, kind, name)
+    }
+
+    let params: Vec<str> = wf_json_str_vec(v, "params")?
+    let secret_envs: Vec<str> = wf_json_str_vec(v, "secret_envs")?
+
+    let .Some(steps_v) = v.get_view("steps") else {
+        return .Err("workflow recipe requires a non-empty 'steps' array")
+    }
+    if !steps_v.encode().starts_with("[") {
+        return .Err("steps must be a JSON array")
+    }
+    let steps: Vec<WorkflowStep> = []
+    let si: u64 = 0
+    while steps_v.at_view(si) is .Some(sv_v) {
+        if si >= MAX_WORKFLOW_STEPS {
+            return .Err("too many steps (max $MAX_WORKFLOW_STEPS)")
+        }
+        let sv: std.json.Value = sv_v.to_owned()
+        if !(sv is .Object { .. }) { return .Err("step $si must be a JSON object") }
+        let raw_op: str = wf_json_str_field(sv, "op").trim().clone()
+        if raw_op.is_empty() { raw_op = wf_json_str_field(sv, "action").trim().clone() }
+        let op: str = ascii_lower(raw_op)
+
+        let path_template: str = wf_json_str_field(sv, "path_template").trim().clone()
+        if path_template.is_empty() && op == "open" {
+            path_template = wf_json_str_field(sv, "path").trim().clone()
+            if path_template.is_empty() { path_template = wf_json_str_field(sv, "url").trim().clone() }
+        }
+        let target: str = wf_json_str_field(sv, "target").trim().clone()
+        if target.is_empty() { target = wf_json_str_field(sv, "ref").trim().clone() }
+        if target.is_empty() && (op == "type" || op == "select" || op == "click" || op == "submit_guarded") {
+            target = wf_json_str_field(sv, "selector").trim().clone()
+        }
+        let value_param: str = wf_json_str_field(sv, "value_param").trim().clone()
+        if value_param.is_empty() { value_param = wf_json_str_field(sv, "param").trim().clone() }
+        let secret_env: str = wf_json_str_field(sv, "secret_env").trim().clone()
+        let is_secret: bool = wf_json_bool_field(sv, "is_secret", !secret_env.is_empty())
+        if !secret_env.is_empty() { is_secret = true }
+        let literal_value: str = wf_json_str_field(sv, "literal_value")
+        if literal_value.is_empty() { literal_value = wf_json_str_field(sv, "value") }
+
+        let wait_selector: str = wf_json_str_field(sv, "wait_selector").trim().clone()
+        if wait_selector.is_empty() && op == "wait" { wait_selector = wf_json_str_field(sv, "selector").trim().clone() }
+        let wait_text: str = wf_json_str_field(sv, "wait_text").trim().clone()
+        if wait_text.is_empty() && op == "wait" { wait_text = wf_json_str_field(sv, "text").trim().clone() }
+        let wait_url: str = wf_json_str_field(sv, "wait_url").trim().clone()
+        if wait_url.is_empty() && op == "wait" { wait_url = wf_json_str_field(sv, "url").trim().clone() }
+        let wait_settled: bool = wf_json_bool_field(sv, "wait_settled", wf_json_bool_field(sv, "settled", false))
+        let timeout_ms: u64 = wf_json_u64_field(sv, "timeout_ms", 5000)
+
+        let extract_mode: str = ascii_lower(wf_json_str_field(sv, "extract_mode").trim())
+        if extract_mode.is_empty() && op == "extract" {
+            extract_mode = ascii_lower(wf_json_str_field(sv, "mode").trim())
+        }
+        let selector: str = wf_json_str_field(sv, "selector").trim().clone()
+        if selector.is_empty() && op == "extract" { selector = target.clone() }
+        let check_occlusion: bool = wf_json_bool_field(sv, "check_occlusion", true)
+        let settled: bool = wf_json_bool_field(sv, "settled", op == "click" || op == "submit_guarded")
+
+        // Automatically collect referenced params & secret_envs (preserving uniqueness).
+        if !value_param.is_empty() && !params.contains(value_param) { params.push(value_param.clone()) }
+        if !secret_env.is_empty() && !secret_envs.contains(secret_env) { secret_envs.push(secret_env.clone()) }
+        if op == "open" && !path_template.is_empty() {
+            if extract_workflow_placeholders(path_template) is .Ok(phs) {
+                for ph in phs {
+                    if !params.contains(ph) && !secret_envs.contains(ph) { params.push(ph.clone()) }
+                }
+            }
+        }
+        steps.push(WorkflowStep {
+            op, path_template, target, value_param, secret_env, is_secret, literal_value,
+            wait_selector, wait_text, wait_url, wait_settled, timeout_ms,
+            extract_mode, selector, check_occlusion, settled,
+        })
+        si += 1
+    }
+
+    let .Some(ver_v) = v.get_view("verify") else {
+        return .Err("workflow recipe requires a 'verify' assertion object")
+    }
+    let ver_obj: std.json.Value = ver_v.to_owned()
+    if !(ver_obj is .Object { .. }) { return .Err("verify must be a JSON object") }
+    let verify: WorkflowVerify = WorkflowVerify {
+        url_contains: wf_json_str_field(ver_obj, "url_contains").trim().clone(),
+        text_contains: wf_json_str_field(ver_obj, "text_contains").trim().clone(),
+        selector_exists: wf_json_str_field(ver_obj, "selector_exists").trim().clone(),
+        cookie_exists: wf_json_str_field(ver_obj, "cookie_exists").trim().clone(),
+        min_results: wf_json_u64_field(ver_obj, "min_results", 0),
+    }
+
+    let recipe: WorkflowRecipe = WorkflowRecipe {
+        id, name, kind, origin, description, params, secret_envs, steps, verify,
+        verified: false,
+        pass_count: 0,
+        fail_count: 0,
+        degraded: false,
+        created_ms: now_ms,
+        last_verified_ms: 0,
+        recipe_sha256: "",
+    }
+    recipe.recipe_sha256 = compute_workflow_sha256(recipe)
+    validate_workflow_recipe(recipe, false)?
+    .Ok(recipe)
+}

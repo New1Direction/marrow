@@ -137,6 +137,7 @@ pub struct CheckpointStore {
     pub next_fanout_id: u64
     pub discards: Map<u64, DiscardAllBatch>
     pub next_discard_id: u64
+    pub workflows: marrow.vault.WorkflowRegistry
 }
 
 pub fn CheckpointStore.new(max_checkpoints: u64, max_bytes: u64, max_speculative: u64) -> CheckpointStore {
@@ -145,6 +146,7 @@ pub fn CheckpointStore.new(max_checkpoints: u64, max_bytes: u64, max_speculative
         max_checkpoints, max_bytes,
         spec_by_name: Map.new(), spec_by_id: Map.new(), next_spec_seq: 1, max_speculative,
         fanouts: Map.new(), next_fanout_id: 1, discards: Map.new(), next_discard_id: 1,
+        workflows: marrow.vault.WorkflowRegistry.new(),
     }
 }
 
@@ -326,6 +328,7 @@ pub struct WalToolWrite {
     pub seq: u64
     pub updated_ms: i64
     pub entry: marrow.vault.SealedDomainTool
+    pub stats_only: bool = false
 }
 
 /// A `tool.delete` operation executed durably on `tool_registry` in `vault.db`.
@@ -334,6 +337,23 @@ pub struct WalToolDelete {
     pub conn: u64
     pub id: str
     pub tool_id: str
+    pub started_ms: i64 = 0
+}
+
+/// A pre-encrypted verified `WorkflowRecipe` persisted into `workflow_registry` in `vault.db`.
+pub struct WalFlowWrite {
+    pub seq: u64
+    pub updated_ms: i64
+    pub entry: marrow.vault.SealedWorkflowRecipe
+    pub stats_only: bool = false
+}
+
+/// A `flow.delete` operation executed durably on `workflow_registry` in `vault.db`.
+pub struct WalFlowDelete {
+    pub seq: u64 = 0
+    pub conn: u64
+    pub id: str
+    pub flow_id: str
     pub started_ms: i64 = 0
 }
 
@@ -413,13 +433,15 @@ pub struct WalInbox {
     pub idem_writes: Vec<WalIdemWrite>
     pub tool_writes: Vec<WalToolWrite>
     pub tool_deletes: Vec<WalToolDelete>
+    pub flow_writes: Vec<WalFlowWrite>
+    pub flow_deletes: Vec<WalFlowDelete>
     pub items: Vec<WalItem>
     pub next_seq: u64
     pub stopping: bool
 }
 
 pub fn WalInbox.new() -> WalInbox {
-    WalInbox { creates: [], target_creates: [], lease_creates: [], imports: [], cp_deletes: [], cp_writes: [], idem_writes: [], tool_writes: [], tool_deletes: [], items: [], next_seq: 1, stopping: false }
+    WalInbox { creates: [], target_creates: [], lease_creates: [], imports: [], cp_deletes: [], cp_writes: [], idem_writes: [], tool_writes: [], tool_deletes: [], flow_writes: [], flow_deletes: [], items: [], next_seq: 1, stopping: false }
 }
 
 pub struct FetchInbox {
@@ -1228,7 +1250,9 @@ pub fn Hub.enqueue_wal_cp(h: Hub, cfg: Config, move cpw0: WalCpWrite, conn: u64,
 /// Enqueues a pre-encrypted verified `DomainTool` write on the WAL writer thread, replying once committed.
 /// Pass `conn = 0` for fire-and-forget health stat updates on already-persisted tools.
 pub fn Hub.enqueue_wal_tool_write(h: Hub, cfg: Config, move tw0: WalToolWrite, conn: u64, move reply: str, move err_reply: str) -> u64 needs { marrow.net.Sys } {
-    h.enqueue_wal_tool_write_idem(cfg, move tw0, conn, move reply, move err_reply, 0, "", "", "", "", "", 0)
+    let tw: WalToolWrite = tw0
+    if conn == 0 && reply.is_empty() { tw.stats_only = true }
+    h.enqueue_wal_tool_write_idem(cfg, move tw, conn, move reply, move err_reply, 0, "", "", "", "", "", 0)
 }
 
 /// Like `enqueue_wal_tool_write`, also persisting an optional durable encrypted idempotency receipt
@@ -1280,6 +1304,62 @@ pub fn Hub.enqueue_wal_tool_delete(h: Hub, cfg: Config, move td0: WalToolDelete)
         w.next_seq += 1
         td.seq = s
         w.tool_deletes.push(move td)
+        s
+    } }
+    marrow.net.Sys.event_set(cfg.wal_wake)
+    seq
+}
+
+/// Atomically enqueues a pre-encrypted verified `WorkflowRecipe` write together with an optional
+/// dirty profile blob, optional durable idempotency receipt, and reply inside ONE WAL batch/txn.
+pub fn Hub.enqueue_wal_flow_bundle(
+    h: Hub, cfg: Config, move fw0: WalFlowWrite, move prof_write: Option<WalWrite>,
+    conn: u64, move reply: str, move err_reply: str,
+    idem_profile: u64, idem_key: str, idem_key_h: str, idem_method: str, idem_params_h: str,
+    idem_reply_json: str, idem_now_ms: i64,
+) -> u64 needs { marrow.net.Sys } {
+    let fw: WalFlowWrite = fw0
+    let seq: u64 = h.wal.with_mutex { mut w => {
+        let s: u64 = w.next_seq
+        w.next_seq += 1
+        fw.seq = s
+        w.flow_writes.push(move fw)
+        if !idem_key_h.is_empty() && idem_reply_json.len() <= MAX_IDEM_REPLY_BYTES {
+            w.idem_writes.push(WalIdemWrite {
+                seq: s,
+                profile_id: idem_profile,
+                key_hash: idem_key_h.clone(),
+                method: idem_method.clone(),
+                params_hash: idem_params_h.clone(),
+                created_ms: idem_now_ms,
+                reply_json: idem_reply_json.clone(),
+            })
+        }
+        if prof_write.is_some() || (conn != 0 && !reply.is_empty()) {
+            w.items.push(WalItem {
+                seq: s,
+                write: prof_write,
+                conn,
+                reply: move reply,
+                err_reply: move err_reply,
+                idem_profile,
+                idem_key: idem_key.clone(),
+            })
+        }
+        s
+    } }
+    marrow.net.Sys.event_set(cfg.wal_wake)
+    seq
+}
+
+/// Enqueues a seq-ordered durable `workflow_registry` deletion on the WAL writer thread, replying once committed.
+pub fn Hub.enqueue_wal_flow_delete(h: Hub, cfg: Config, move fd0: WalFlowDelete) -> u64 needs { marrow.net.Sys } {
+    let fd: WalFlowDelete = fd0
+    let seq: u64 = h.wal.with_mutex { mut w => {
+        let s: u64 = w.next_seq
+        w.next_seq += 1
+        fd.seq = s
+        w.flow_deletes.push(move fd)
         s
     } }
     marrow.net.Sys.event_set(cfg.wal_wake)
