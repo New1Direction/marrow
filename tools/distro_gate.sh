@@ -214,8 +214,8 @@ PY
 if [ ! -x "$ROOT/build/marrow" ] || [ ! -x "$ROOT/build/marrowd" ]; then
   echo "Building marrow & marrowd for release/container gate..."
   mkdir -p "$ROOT/build"
-  blood build marrow.main -o "$ROOT/build/marrow"
-  blood build marrow.daemon.main -o "$ROOT/build/marrowd"
+  blood build marrow.main --opt=s -o "$ROOT/build/marrow"
+  blood build marrow.daemon.main --opt=s -o "$ROOT/build/marrowd"
 fi
 
 REL_JSON="$(bash "$ROOT/tools/release.sh" --check --skip-build)"

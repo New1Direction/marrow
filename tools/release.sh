@@ -184,8 +184,8 @@ PY
 
 mkdir -p "$ROOT/build"
 if [ "$SKIP_BUILD" -eq 0 ] || [ ! -x "$ROOT/build/marrow" ] || [ ! -x "$ROOT/build/marrowd" ]; then
-  "$BLOOD" build marrow.main -o "$ROOT/build/marrow" >"$ROOT/build/marrow.log" 2>&1 || { cat "$ROOT/build/marrow.log" >&2; exit 1; }
-  "$BLOOD" build marrow.daemon.main -o "$ROOT/build/marrowd" >"$ROOT/build/marrowd.log" 2>&1 || { cat "$ROOT/build/marrowd.log" >&2; exit 1; }
+  "$BLOOD" build marrow.main --opt=s -o "$ROOT/build/marrow" >"$ROOT/build/marrow.log" 2>&1 || { cat "$ROOT/build/marrow.log" >&2; exit 1; }
+  "$BLOOD" build marrow.daemon.main --opt=s -o "$ROOT/build/marrowd" >"$ROOT/build/marrowd.log" 2>&1 || { cat "$ROOT/build/marrowd.log" >&2; exit 1; }
 fi
 
 rm -rf "$DIST"

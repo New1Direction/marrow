@@ -141,8 +141,8 @@ COPY vault vault/
 RUN set -eu; \
     mkdir -p /out; \
     if [ "${BUILDARCH}" = "${TARGETARCH}" ]; then \
-        blood build marrow.main -o /out/marrow; \
-        blood build marrow.daemon.main -o /out/marrowd; \
+        blood build marrow.main --opt=s -o /out/marrow; \
+        blood build marrow.daemon.main --opt=s -o /out/marrowd; \
         strip /out/marrow /out/marrowd; \
         chmod 0755 /out/marrow /out/marrowd; \
         /out/marrow --version; \
@@ -156,8 +156,8 @@ RUN set -eu; \
         wrapper="/usr/local/bin/${target_triple}-clang"; \
         printf '#!/bin/sh\nexec clang --target=%s -fuse-ld=lld "$@"\n' "${gnu_triple}" > "${wrapper}"; \
         chmod 0755 "${wrapper}"; \
-        BLOOD_CC="${wrapper}" blood build marrow.main --target "${target_triple}" -o /out/marrow; \
-        BLOOD_CC="${wrapper}" blood build marrow.daemon.main --target "${target_triple}" -o /out/marrowd; \
+        BLOOD_CC="${wrapper}" blood build marrow.main --opt=s --target "${target_triple}" -o /out/marrow; \
+        BLOOD_CC="${wrapper}" blood build marrow.daemon.main --opt=s --target "${target_triple}" -o /out/marrowd; \
         llvm-strip /out/marrow /out/marrowd; \
         chmod 0755 /out/marrow /out/marrowd; \
         for bin in /out/marrow /out/marrowd; do \
