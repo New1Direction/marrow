@@ -5,8 +5,8 @@
 <h1 align="center">Marrow</h1>
 
 <p align="center">
-  A headless browser for AI agents, written in <a href="https://github.com/anomalyco/blood">Blood</a> &amp; C11.<br/>
-  10,000 encrypted profiles at rest. 100% html5lib HTML parser &amp; exact React 18/19 SSR hydration fidelity, DOM (Custom Elements v1 + <code>attachInternals()</code>, Constructable <code>CSSStyleSheet</code>/<code>adoptedStyleSheets</code>, depth-4 nested &amp; module iframes, Shadow DOM slots/events, <code>&lt;dialog&gt;</code> &amp; Popover API, SVG/MathML namespaces, <code>TreeWalker</code>/<code>NodeIterator</code>, <code>URLPattern</code>, <code>CompressionStream</code>, cooperative per-lane Web Workers, encrypted IndexedDB, WebSocket &amp; SSE), CSS box layout, pure-Blood RFC 7932 Brotli (<code>br</code>) + adaptive per-tab JS heap ceiling &amp; subresource deadlines, zero-JIT PIC bytecode VM (Test262 core 99.10%, circular ESM, safe call-stack trampoline, <code>WeakRef</code>/<code>FinalizationRegistry</code>, ES2025, direct <code>eval</code>, BigInt, WebAssembly + SIMD128), prompt-injection sanitizer &amp; declarative session policy engine with speculative dry-run preview, policy-driven Tier-2 &lt;-&gt; Tier-3 auto-escalation/demotion with full Tier-3 parity &amp; honest human-interactive <code>auth mint</code> ("Mint Once, Vault Forever"), fail-closed BoringSSL TLS/mTLS + Bearer network RPC &amp; AES-256-GCM portable <code>.marrowprofile</code> export/import, profile pools &amp; atomic fencing leases, 1-to-N speculative fan-out, AES-256-GCM durable checkpoints &amp; durable idempotency across restarts, semantic locators, Markdown/table read modes, time-travel <code>.marrowtrace</code> flight recorder, 40-task eval bundle &amp; 3-engine WebArena benchmark, 100-site honest-UA live open-web audit, 5 verified framework starters, minimal multi-arch distroless OCI container (<code>ghcr.io/new1direction/marrow</code>), streaming JSONL batch, loopback Prometheus <code>/metrics</code>, zero-dep native TypeScript/JS (<code>@marrow/sdk</code>) &amp; Python (<code>marrow-browser</code>) SDKs, progressive 27-tool MCP (<code>--profile core|standard|full</code>) / Recodeing / Playwright / Puppeteer connectors, and full WebSocket CDP.
+  A headless browser for AI agents, written in <a href="https://github.com/anomalyco/blood">Blood</a> &amp; C11 — running natively on Linux (<code>x86_64</code>/<code>arm64</code>) &amp; macOS Apple Silicon (<code>darwin/arm64</code>).<br/>
+  10,000 encrypted profiles at rest. 100% html5lib HTML parser &amp; exact React 18/19 SSR hydration fidelity, Chromium-conformance verified DOM &amp; Events (<code>pkg/verify</code>, Custom Elements v1 + <code>attachInternals()</code>, Constructable <code>CSSStyleSheet</code>/<code>adoptedStyleSheets</code>, O(1) <code>HTMLStyleElement.sheet</code>, headless Canvas 2D metrics, depth-4 nested &amp; module iframes, Shadow DOM slots/events, <code>&lt;dialog&gt;</code> &amp; Popover API, SVG/MathML namespaces, <code>TreeWalker</code>/<code>NodeIterator</code>, <code>URLPattern</code>, <code>CompressionStream</code>, cooperative per-lane Web Workers, encrypted IndexedDB, WebSocket &amp; SSE), CSS box layout, pure-Blood RFC 7932 Brotli (<code>br</code>) + HTTP/2 HPACK &amp; idempotent retry + HTTPS/SOCKS5 authenticated proxies + adaptive per-tab JS heap ceiling &amp; subresource deadlines, zero-JIT PIC bytecode VM (Test262 Core 99.93% &amp; ES2025 99.93%, Unicode 17.0.0, circular ESM, safe call-stack trampoline, <code>WeakRef</code>/<code>FinalizationRegistry</code>, direct <code>eval</code>, BigInt, WebAssembly + SIMD128), high-confidence secret redactor, safe snapshot refs (<code>snap-ref:</code> + geometry), bookmark import, prompt-injection sanitizer &amp; declarative session policy engine with speculative dry-run preview, policy-driven Tier-2 &lt;-&gt; Tier-3 auto-escalation/demotion with full Tier-3 parity &amp; honest human-interactive <code>auth mint</code> ("Mint Once, Vault Forever"), fail-closed BoringSSL TLS/mTLS + Bearer network RPC &amp; AES-256-GCM portable <code>.marrowprofile</code> export/import, profile pools &amp; atomic fencing leases, 1-to-N speculative fan-out, AES-256-GCM durable checkpoints &amp; durable idempotency across restarts, semantic locators, Markdown/table read modes, time-travel <code>.marrowtrace</code> flight recorder, 40-task eval bundle &amp; 3-engine WebArena benchmark, 100-site honest-UA live open-web audit, 5 verified framework starters, minimal multi-arch distroless OCI container (<code>ghcr.io/new1direction/marrow</code>), streaming JSONL batch, loopback Prometheus <code>/metrics</code>, zero-dep native TypeScript/JS (<code>@marrow/sdk</code>) &amp; Python (<code>marrow-browser</code>) SDKs, progressive 27-tool MCP (<code>--profile core|standard|full</code>) / Recodeing / Playwright / Puppeteer connectors, and full WebSocket CDP.
 </p>
 
 ---
@@ -33,8 +33,9 @@ memory only while an agent uses it. Tier 1 and Tier 2 contain zero Chromium.
 
 ## Install
 
-On Linux (`x86_64` or `aarch64`), install stripped release binaries with strict fail-closed SHA-256
-verification and an automatic read-only `marrow doctor` probe:
+On Linux (`x86_64` or `aarch64`) or macOS Apple Silicon (`darwin/arm64`), install stripped release
+binaries with strict fail-closed SHA-256 verification and an automatic read-only `marrow doctor`
+probe:
 
 ```sh
 curl -fsSL https://new1direction.github.io/marrow/install.sh | bash
@@ -51,13 +52,16 @@ docker run -d --name marrowd --read-only \
   ghcr.io/new1direction/marrow:latest
 ```
 
-See [`docs/install.sh`](docs/install.sh) for installer flags and
-[`docs/platforms.md`](docs/platforms.md) for multi-arch Linux (`x86_64` / `arm64`), macOS guidance,
-container security hardening, and automated release pipelines (`.github/workflows/release.yml`).
+See [`docs/install.sh`](docs/install.sh) for installer flags,
+[`docs/platforms.md`](docs/platforms.md) for multi-arch Linux (`x86_64` / `arm64`), native macOS
+Apple Silicon (`darwin/arm64`), container security hardening, and automated release pipelines
+(`.github/workflows/release.yml`), and [`docs/verification.md`](docs/verification.md) for the
+enforceable `pkg/verify` + Chromium conformance verification gate.
 
 ## Build
 
-Needs Linux (x86-64 or ARM64), Blood 0.0.25, clang/gcc, and SQLite headers (`libsqlite3-dev`).
+Needs Linux (`x86_64` or `arm64`) or macOS 15+ Apple Silicon (`darwin/arm64`), Blood 0.0.25,
+clang/gcc, and SQLite headers (`libsqlite3-dev` on Linux; Xcode CLT on macOS).
 
 ```sh
 tools/vendor_boringssl.sh   # once: builds the pinned BoringSSL (also needs cmake, ninja, and go)
@@ -117,11 +121,50 @@ There is no way to recover a vault without its key.
 | `batch` / `jsonl [--input F] [--output F] [--max-inflight N] [--ordered] [--stop-on-error] [--timeout-ms MS] [--record T] [--replay T]` | High-throughput streaming JSONL batch executor with bounded backpressure, cancellation, and offline deterministic replay |
 | `trace record\|inspect\|replay\|fork` | Self-contained mode-`0600` `.marrowtrace` flight recorder: offline zero-daemon inspection, tamper-evident hashes, byte-identical step replay (0 sockets), and step-level speculative forking |
 | `mcp [--profile core\|standard\|full]`, `connect mcp\|recodeing\|cdp` | Progressive MCP 2025-06-18 (`core` 5 tools / -89.7% payload, `standard` 11 / -51.3%, `full` 27 + `marrow://tools/catalog`), Recodeing (27 tools), and loopback CDP discovery (supports `--remote` TLS/mTLS + Bearer) |
-| `evict P [--effects] [--idempotency-key K] [--lease-token TOK]`, `console P`, `stats`, `--version` | Unmount profile, console log, live stats, version |
+| `bookmarks import <FILE\|->` | Parses Netscape `bookmarks.html` (nested folders) or plain link lists into secret-redacted `http(s)` JSON bookmarks |
+| `evict P [--effects] [--idempotency-key K] [--lease-token TOK]`, `console P`, `stats`, `--version` | Unmount profile, redacted console log, live stats, version |
 
 Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
 
 ## Capabilities
+
+### What's New in `v0.4.0`: Verified Chromium Conformance, Native macOS Apple Silicon, 99.93% Test262, Open-Web Burn-Down & Secret/Proxy Hardening
+
+- **Verified Chromium Conformance (`pkg/verify` & [`docs/verification.md`](docs/verification.md)).**
+  Adds Blood's official `pkg/verify` (`test_only: true`, zero release binary leakage audited via
+  `tools/verify/binary_audit.mjs`) and enforceable `tools/verify_gate.sh` (`doctor`, `quick`,
+  `full`, `replay`, `audit`) pairing formal proofs with live Tier-2 vs pinned Chromium parity,
+  10-mutant + 1-control mutation testing, 15-condition tamper tests, and 3 DOM/Event conformance
+  fixes (`AT_TARGET` capture-then-bubble dispatch order, live `HTMLCollection` proxies for
+  `getElementsByTagName*`/`getElementsByClassName`, and `MutationObserver` parent-removal &
+  `DocumentFragment` records).
+- **Native macOS Apple Silicon (`darwin/arm64`) Support ([`docs/platforms.md`](docs/platforms.md)).**
+  Native `macos: Link` FFI target in `package.blood`, zero-warning `#ifdef __APPLE__` C11 shims in
+  `native/{shim,net,heavy}.c` (Mach `task_info` RSS, lock-free `O_CLOEXEC` self-pipes, canonical
+  errno normalization, `/etc/ssl/cert.pem` CA trust, `kqueue` Tier-3 `SIGKILL` watchdog), native
+  `docs/install.sh` macOS support, `.github/workflows/release.yml` `macos-15` Mach-O `arm64` builds,
+  and 30-check native `tools/darwin_gate.sh`.
+- **99.93% Core & 99.93% ES2025 Test262 (`tools/t262max_gate.sh`).**
+  Burns down Core Test262 to **99.93%** (`34,227/34,250`) and Expanded ES2025 to **99.93%**
+  (`35,818/35,844`) in pure Blood with static `.rodata` Unicode 17.0.0 tables
+  (`js/unicode_data.blood`, 0 B per-VM heap), full RegExp `/v` `unicodeSets` + `\A`/`\z`/`\Z`,
+  mapped `arguments`, Proxy invariants & Vue 3 `Proxy([]).push()`, Sentry `try`/`finally` lexical
+  shadowing, `AsyncGenerator`/`for-await-of`, and full Unicode `String` casing & normalization.
+- **Open-Web H2/Canvas/WebAPI Burn-Down (`tools/sitezero_gate.sh`).**
+  RFC 7541 §4.2 `SETTINGS_HEADER_TABLE_SIZE=0` dynamic table size updates + transparent one-shot
+  pooled H2/H1 retry strictly for idempotent `GET`/`HEAD` (0 retries for mutating methods),
+  pure-Blood headless Canvas 2D CSS font & UTF-8 text metrics (`dom/canvas.blood`, preserving
+  `canvas_ui` Tier-3 escalation), O(1) `HTMLStyleElement.sheet` + lazy `CSSRuleList` Proxy,
+  `TextEncoderStream`/`TextDecoderStream`, `FrameWindow` intrinsics, and `Audio`/`DataTransfer`/
+  observer entry globals.
+- **Secret Redactor, Safe Snapshot Refs, HTTPS/SOCKS5 Login Proxies & Bookmark Import.**
+  Pure-Blood high-confidence secret redactor (`dom/redact.blood`, masking PEM keys, provider API
+  tokens, PATs, AWS keys, Slack tokens, Bearer JWTs, and sensitive JSON fields across snapshots,
+  Markdown, tables, console, diagnostics, and connectors); live DOM-verified `snap-ref:` safe
+  snapshot references (`StaleSafeRef` + optional `geometry` rects); authenticated HTTPS-over-TLS
+  (`mw_tls_new_over_tls` BoringSSL `BIO_METHOD`), HTTP CONNECT, and SOCKS5 username/password login
+  proxies with handshake deadlines & live-connection caps; and Netscape HTML + plain link list
+  bookmark import (`marrow bookmarks import`, `vault/bookmarks.blood`).
 
 ### Multi-Arch Distribution, Cluster Networking, Open-Web Expansion & Ecosystem Starters
 
@@ -186,15 +229,17 @@ Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
     `CompressionStream`/`DecompressionStream` (`gzip`/`deflate`/`deflate-raw`, 32 MiB cap) +
     `Blob.stream()`, `requestIdleCallback`, `scheduler.yield`/`postTask`, `document.fonts`,
     `PerformanceObserver` (`navigation`/`resource`/`mark`/`measure`), and full checkpoint isolation.
-  - **Pure-Blood JS Engine Mastery (Test262 Core 99.10%):** ECMA-262 §16.2.1.5.2 circular ESM
-    hoisted exports & SCC `cycle_root` TDZ, safe deep call-stack (`MAX_DEPTH=300`, `MAX_FRAMES=6000`,
-    zero-C-stack iterative trampoline for `.Bound`/`call`/`apply`), strict `ArraySetLength` & O(1)
-    sparse huge arrays, real GC-swept `WeakRef` & `FinalizationRegistry` (**74/74 = 100%** Test262,
-    checkpoint-isolated), all 7 ES2025 `Set` methods, `Object.groupBy`/`Map.groupBy`, `Promise.try`/
-    `withResolvers`, `Array.fromAsync`, `Error.isError`/`stack` accessor, `RegExp.escape`,
-    `Math.sumPrecise`, RegExp `/d` `hasIndices` + duplicate named groups + Unicode properties + `/v`
-    `unicodeSets`, all 7 well-known `Symbol.*` hooks, and full direct/indirect `eval` lexical scoping
-    (`33,942/34,250 = 99.10%` Test262 core, `+1,075` over `v0.3.0`).
+  - **Pure-Blood JS Engine Mastery (Test262 Core 99.93% & ES2025 99.93%):** ECMA-262 §16.2.1.5.2
+    circular ESM hoisted exports & SCC `cycle_root` TDZ, safe deep call-stack (`MAX_DEPTH=300`,
+    `MAX_FRAMES=6000`, zero-C-stack iterative trampoline for `.Bound`/`call`/`apply`), strict
+    `ArraySetLength` & O(1) sparse huge arrays, real GC-swept `WeakRef` & `FinalizationRegistry`
+    (**74/74 = 100%** Test262, checkpoint-isolated), all 7 ES2025 `Set` methods, `Object.groupBy`/
+    `Map.groupBy`, `Promise.try`/`withResolvers`, `Array.fromAsync`, `Error.isError`/`stack`
+    accessor, `RegExp.escape`, `Math.sumPrecise`, static `.rodata` Unicode 17.0.0 tables, RegExp
+    `/d` `hasIndices` + duplicate named groups + Unicode properties + `/v` `unicodeSets`, mapped
+    `arguments`, Proxy invariants, all 7 well-known `Symbol.*` hooks, and full direct/indirect
+    `eval` lexical scoping (`34,227/34,250 = 99.93%` Test262 Core; `35,818/35,844 = 99.93%`
+    Expanded ES2025).
   - **Pure C11 Wasm SIMD128 (`native/wasm.c`), Cooperative Web Workers & Depth-4 Nested/Module Iframes:**
     full Fixed-Width SIMD128 (`v128`/`0x7B`, all `0xFD` opcodes, 0 warnings under `-pedantic`),
     cooperative per-lane `new Worker(...)` (`0` extra OS threads, `MAX_WORKERS=8`, full firewalls),
@@ -570,7 +615,7 @@ Chromium AX **457.79 ms** / 368,378 tok ($1,105.13).
 
 ## Checks
 
-All 42 gates verified green on integrated `main`:
+All 46 gates verified green on integrated `main`:
 
 | # | Gate | Command | Last result |
 |---|---|---|---|
@@ -591,7 +636,7 @@ All 42 gates verified green on integrated `main`:
 | 15 | Checkpointing & Speculative | `tools/checkpoint_gate.sh` | 71 of 71 (live restore incl. IDB, 4-lane parallel fork `290 ms`, `22 MB` RSS, mutation firewall, vault isolation) |
 | 16 | WebAssembly (+ SIMD128) | `tools/wasm_gate.sh` | 56 of 56 (`idle_rss_mb: 16.83`, `gc_rss_delta_mb: 2.24`, OOB/fuel/depth bounds, `--no-wasm`) |
 | 17 | Scale | `tools/scale_gate.sh` | **235.3 MB peak RSS** (236.1 MB sampled `< 260 MB`), 20.8 MB idle, `-5,070 KB` delta, 11 threads, 0 errors |
-| 18 | JavaScript (Test262 core) | `tools/t262_core.sh TEST262_DIR` | **99.10%**: `33,942` of `34,250` run (`+1,075` vs v0.3.0 @ `3bdf15a6`; `T262_ES2025=1`: `34,936/35,844 = 97.47%`; `WeakRef`+`FinalizationRegistry`: `74/74 = 100%`; 0 crashes) |
+| 18 | JavaScript (Test262 core & ES2025) | `tools/t262_core.sh TEST262_DIR` & `tools/t262max_gate.sh` | **99.93% Core** (`34,227/34,250`), **99.93% Expanded ES2025** (`35,818/35,844`), `WeakRef`+`FinalizationRegistry`: `74/74 = 100%`, 0 crashes |
 | 19 | HTML parsing (html5lib) | `build/htmltests OUT FILES` | **3,549 of 3,549 (100.00%)** verified live against `html5lib-tests` `tree-construction/*.dat` @ `9329e64` |
 | 20 | 50-agent MCP & CDP stress | `bash tools/compare_bench.sh` (`N=50`, 4 rounds) | 2,400 of 2,400 verified per engine, React PSS 224.0 MiB MCP / 203.7 MiB CDP (`< 250 MiB`), 8/8 compat PASS |
 | 21 | Zero-JIT VM Opt & PICs | `tools/vmopt_gate.sh` | PASS (138/138 `marrow.js`, `mono_1M: 26 ms`, `poly4_1M: 24 ms`, `typed_512k: 14 ms`, `bigint_250k: 16 ms`, `snap_clone: 219 µs`) |
@@ -616,6 +661,10 @@ All 42 gates verified green on integrated `main`:
 | 40 | React 18/19 SSR Hydration Fidelity | `tools/hydration_gate.sh` | 21 of 21 (real React 18.3.1 `hydrateRoot`, 0 `#418`/`#423` errors, in-place DOM reuse, Suspense/text comments, SVG/MathML namespaces, inert `<template>` + clone script exec, `TreeWalker`/`NodeIterator`, WHATWG `'_'` tag validation, raw `<noscript>`, interactive clicks) |
 | 41 | Custom Elements v1, CSSOM & Platform APIs | `tools/customelem_gate.sh` | 21 of 21 (PCEN + shadow-including upgrade/lifecycle, `attachInternals()`/`:state()`/FormData/ARIA, `CSSStyleSheet`/`adoptedStyleSheets` + `:host` + `--sanitize`, writable `Element.part`, `CSS.supports`/`escape`, `URLPattern`, `CompressionStream`/`DecompressionStream`, `scheduler`, `PerformanceObserver`, checkpoint isolation) |
 | 42 | Pure-Blood JS Engine Mastery | `tools/jsengine_gate.sh` | PASS (138/138 `marrow.js` suites + live `marrowd` circular ESM, 1200+ frame recursion/trampoline + `RangeError`, strict `ArraySetLength`/sparse, `WeakRef`/`FinalizationRegistry`, ES2025 `Set`/`groupBy`/`Promise.try`/`fromAsync`, RegExp `/d`/`/v`/dup-groups, `Symbol.*`, direct `eval`) |
+| 43 | Chromium Conformance & `pkg/verify` | `tools/verify_gate.sh quick\|full` | PASS (Blood `pkg/verify` `test_only: true`, zero verifier leakage in release binaries, live Chromium parity, 10/10 mutants killed, 15/15 tamper checks) |
+| 44 | Native macOS Apple Silicon | `tools/darwin_gate.sh` | 30 of 30 native `darwin/arm64` checks (`Mach-O arm64`, BoringSSL H2 + `/etc/ssl/cert.pem`, `kqueue` Tier-3 `SIGKILL` watchdog, `0` FD leaks) |
+| 45 | Open-Web H2/Canvas/WebAPI Burn-Down | `tools/sitezero_gate.sh` | PASS (RFC 7541 `SETTINGS_HEADER_TABLE_SIZE=0`, idempotent GET/HEAD retry, headless Canvas 2D metrics, O(1) `HTMLStyleElement.sheet`, WebAPI globals) |
+| 46 | Test262 99.93% Core & ES2025 | `tools/t262max_gate.sh` | PASS (Unicode 17.0.0 `.rodata`, `/v` `unicodeSets`, mapped `arguments`, Proxy invariants, Sentry/Vue 3 fixes, live `marrowd` CDP checks) |
 
 `test262` percentages leave out tests for features Marrow does not have. The list is `UNSUPPORTED` in
 `bench/test262.blood`.
