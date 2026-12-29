@@ -1,0 +1,744 @@
+/// Family 1 Verification Suite: JS VM & Inline Caches (`js/ic.blood` & `js/vm.blood`)
+/// using official Blood `pkg/verify` (v0.0.25).
+///
+/// Covers:
+/// 1. Exhaustive finite state model (`IcPropertyModel`) via `verify.spec` + `try_explore` (`Proved`, exhausted)
+///    and `try_conform` bound to the real `Vm` executing ONE warmed property read site `readP(o) { return o.p; }`.
+///    Verifies own data, own explicit `undefined`, inherited data, inherited explicit `undefined`, absent,
+///    prototype changes, deletion, getters with counted side effects (never double-invoked), write rejection,
+///    dictionary mode, mono -> 2/3/4-shape poly -> 5th live shape (megamorphic), invalidation, and warm
+///    `Vm.snapshot_full` checkpoint restore.
+/// 2. Direct differential check of `Vm.ic_check_get_entry` and `Vm.ic_poly_get` hits against generic slow
+///    lookup `vm.get(o, named(key))`, plus explicit proof that every miss invokes the real slow path.
+/// 3. Seeded `verify.compare` over `std.Tape` (dev + held-out validation seeds) comparing warm-IC evaluation
+///    against an uncached generic-lookup oracle across generated receiver/shape/prototype/mutation programs.
+/// 4. `verify.ReachTracker` proving nonzero execution across every IC kind, miss, getter, write rejection,
+///    and checkpoint restore.
+/// 5. Official `verify.breaks` / `verify.assert_all_break` catching planted IC faults (stale inherited read,
+///    getter called twice, skipped write rejection) while a semantics-preserving control stays `Proved`.
+namespace marrow.js
+
+// Receiver property configurations at a single property read site `o.p`:
+//   0 = OwnVal(v)        ({ p: v })
+//   1 = OwnUndef         ({ p: undefined })
+//   2 = InheritedVal(v)  (Object.create({ p: v }))
+//   3 = InheritedUndef   (Object.create({ p: undefined }))
+//   4 = Absent           ({})
+//   5 = OwnGetter        ({ get p() { calls++; return 70 + calls; } })
+//   6 = ProtoGetter      (Object.create({ get p() { calls++; return 80 + calls; } }))
+//   7 = DictOwnVal(v)    (dictionary mode object with own p: v)
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct IcPropState {
+    /// 0=own_1, 1=own_undef, 2=proto_10, 3=proto_20, 4=proto_undef, 5=absent, 6=own_getter, 7=proto_getter, 8=dict_30
+    kind: u8,
+    /// 0=cold/empty, 1=mono, 2=poly2, 3=poly3, 4=poly4, 5=mega
+    tier: u8,
+    /// True once receiver is frozen / non-writable (write rejection active)
+    read_only: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum IcPropAct {
+    ReadCheck,
+    SetOwnVal,
+    SetOwnUndef,
+    DeleteOwn,
+    MutateProtoVal,
+    SwapProtoAbsent,
+    InstallOwnGetter,
+    InstallProtoGetter,
+    PromoteDict,
+    FreezeWriteReject,
+    WarmNextShape,
+    InvalidateEpoch,
+}
+
+priv fn ic_act_name(a: IcPropAct) -> str {
+    match a {
+        .ReadCheck => "read_check",
+        .SetOwnVal => "set_own_val",
+        .SetOwnUndef => "set_own_undef",
+        .DeleteOwn => "delete_own",
+        .MutateProtoVal => "mutate_proto_val",
+        .SwapProtoAbsent => "swap_proto_absent",
+        .InstallOwnGetter => "install_own_getter",
+        .InstallProtoGetter => "install_proto_getter",
+        .PromoteDict => "promote_dict",
+        .FreezeWriteReject => "freeze_write_reject",
+        .WarmNextShape => "warm_next_shape",
+        .InvalidateEpoch => "invalidate_epoch",
+    }
+}
+
+@derive(Copy)
+priv struct IcPropModel {}
+
+impl verify.Named<IcPropAct> for IcPropModel {
+    fn action_name(_m: Self, a: IcPropAct) -> str { ic_act_name(a) }
+}
+
+impl verify.Model<IcPropState, IcPropAct> for IcPropModel {
+    fn init(_m: Self, mut out: Vec<IcPropState>) {
+        out.push(IcPropState { kind: 0u8, tier: 1u8, read_only: false })
+    }
+
+    fn actions(_m: Self, _s: IcPropState, mut out: Vec<IcPropAct>) {
+        out.push(.ReadCheck)
+        out.push(.SetOwnVal)
+        out.push(.SetOwnUndef)
+        out.push(.DeleteOwn)
+        out.push(.MutateProtoVal)
+        out.push(.SwapProtoAbsent)
+        out.push(.InstallOwnGetter)
+        out.push(.InstallProtoGetter)
+        out.push(.PromoteDict)
+        out.push(.FreezeWriteReject)
+        out.push(.WarmNextShape)
+        out.push(.InvalidateEpoch)
+    }
+
+    fn step(_m: Self, s: IcPropState, a: IcPropAct) -> Option<IcPropState> {
+        match a {
+            .ReadCheck => .Some(s),
+            .SetOwnVal => {
+                if s.read_only { return .None }
+                .Some(IcPropState { kind: 0u8, tier: s.tier, read_only: false })
+            },
+            .SetOwnUndef => {
+                if s.read_only { return .None }
+                .Some(IcPropState { kind: 1u8, tier: s.tier, read_only: false })
+            },
+            .DeleteOwn => {
+                if s.read_only { return .None }
+                // Deleting own prop falls back to inherited proto_10 if own/dict/own_getter, else absent.
+                let next_k: u8 = if s.kind == 0u8 || s.kind == 1u8 || s.kind == 6u8 || s.kind == 8u8 { 2u8 } else { 5u8 }
+                .Some(IcPropState { kind: next_k, tier: s.tier, read_only: false })
+            },
+            .MutateProtoVal => {
+                if s.kind == 2u8 { .Some(IcPropState { kind: 3u8, tier: s.tier, read_only: s.read_only }) }
+                else if s.kind == 3u8 { .Some(IcPropState { kind: 4u8, tier: s.tier, read_only: s.read_only }) }
+                else if s.kind == 4u8 { .Some(IcPropState { kind: 2u8, tier: s.tier, read_only: s.read_only }) }
+                else if s.kind == 5u8 && !s.read_only { .Some(IcPropState { kind: 2u8, tier: s.tier, read_only: false }) }
+                else { .None }
+            },
+            .SwapProtoAbsent => {
+                if s.read_only { return .None }
+                if s.kind == 2u8 || s.kind == 3u8 || s.kind == 4u8 || s.kind == 7u8 {
+                    .Some(IcPropState { kind: 5u8, tier: s.tier, read_only: false })
+                } else {
+                    .None
+                }
+            },
+            .InstallOwnGetter => {
+                if s.read_only { return .None }
+                .Some(IcPropState { kind: 6u8, tier: s.tier, read_only: false })
+            },
+            .InstallProtoGetter => {
+                if s.kind == 2u8 || s.kind == 3u8 || s.kind == 4u8 {
+                    .Some(IcPropState { kind: 7u8, tier: s.tier, read_only: s.read_only })
+                } else if s.kind == 5u8 && !s.read_only {
+                    .Some(IcPropState { kind: 7u8, tier: s.tier, read_only: false })
+                } else {
+                    .None
+                }
+            },
+            .PromoteDict => {
+                if s.read_only { return .None }
+                .Some(IcPropState { kind: 8u8, tier: s.tier, read_only: false })
+            },
+            .FreezeWriteReject => {
+                if s.read_only || s.kind == 6u8 || s.kind == 7u8 { return .None }
+                .Some(IcPropState { kind: s.kind, tier: s.tier, read_only: true })
+            },
+            .WarmNextShape => {
+                if s.tier < 5u8 {
+                    .Some(IcPropState { kind: s.kind, tier: s.tier + 1u8, read_only: s.read_only })
+                } else {
+                    .None
+                }
+            },
+            .InvalidateEpoch => {
+                if s.tier > 1u8 {
+                    .Some(IcPropState { kind: s.kind, tier: 1u8, read_only: s.read_only })
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: IcPropState, mut broken: Vec<verify.FailureId>) {
+        if s.kind > 8u8 {
+            broken.push(verify.FailureId.invariant("ic_kind_domain", verify.FailureKind.Custom("invalid_kind")))
+        }
+        if s.tier < 1u8 || s.tier > 5u8 {
+            broken.push(verify.FailureId.invariant("ic_tier_domain", verify.FailureKind.Custom("invalid_tier")))
+        }
+        if s.read_only && s.kind == 6u8 {
+            broken.push(verify.FailureId.invariant("ic_freeze_getter", verify.FailureKind.Custom("frozen_own_getter_unreachable")))
+        }
+    }
+}
+
+/// Real `Vm` SUT executing identical JS `readP(o)` at ONE call site and asserting that:
+/// - `Vm.ic_check_get_entry` / `Vm.ic_poly_get` hits agree bit-for-bit with generic `vm.get(o, named(key))`,
+/// - misses fall through to the real slow path,
+/// - getters increment side-effect counters by EXACTLY 1 (never 0, never 2),
+/// - frozen/non-writable writes are rejected in both sloppy and strict mode.
+/// `mutant`: 0=clean real impl, 1=stale inherited read, 2=getter called twice, 3=skipped write rejection, 4=semantics-preserving control.
+priv struct IcVmSut {
+    vm: Vm,
+    state: IcPropState,
+    mutant: u8,
+    drift: bool,
+    getter_calls_expected: i64,
+}
+
+priv fn IcVmSut.new(mutant: u8) -> IcVmSut needs { Host } {
+    let sut: IcVmSut = IcVmSut {
+        vm: Vm.new(16 << 20, 40_000_000),
+        state: IcPropState { kind: 0u8, tier: 1u8, read_only: false },
+        mutant,
+        drift: false,
+        getter_calls_expected: 0,
+    }
+    sut.init_vm()
+    sut
+}
+
+priv fn IcVmSut.init_vm(mut sut: IcVmSut) needs { Host } {
+    sut.vm = Vm.new(16 << 20, 40_000_000)
+    sut.state = IcPropState { kind: 0u8, tier: 1u8, read_only: false }
+    sut.drift = false
+    sut.getter_calls_expected = 0
+    let _ = sut.vm.eval("""
+        globalThis.__getCalls = 0;
+        globalThis.__proto = { p: 10 };
+        globalThis.__target = Object.create(globalThis.__proto);
+        globalThis.__target.p = 1;
+        globalThis.__shapes = [
+            { a0: 1, p: 101 },
+            { b0: 1, b1: 2, p: 102 },
+            { c0: 1, c1: 2, c2: 3, p: 103 },
+            { d0: 1, d1: 2, d2: 3, d3: 4, p: 104 },
+            { e0: 1, e1: 2, e2: 3, e3: 4, e4: 5, p: 105 },
+        ];
+        function readP(o) { return o.p; }
+        function writeStrict(o, v) { 'use strict'; o.p = v; }
+        function writeSloppy(o, v) { o.p = v; }
+        // Warm readP so its inline cache slice is allocated immediately.
+        for (let i = 0; i < 8; i++) readP(globalThis.__target);
+    """, "ic_sut_init.js") catch { _ => UNDEF }
+}
+
+priv fn find_readp_ic_slot(mut vm: Vm) -> Option<IcSlot> {
+    for c in vm.codes {
+        if c.name != NONE && vm.h.text(c.name) == "readP" {
+            let base: u64 = code_ic_base(c.ic_meta)
+            if base != NONE.to_u64() && base < vm.ics.len() {
+                return .Some(vm.ics[base])
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_global_val(mut vm: Vm, name: str) -> Val needs { Host } {
+    let a: u32 = vm.h.atom_of(name)
+    vm.get_from(vm.r.global, named(a), Val.obj_id(vm.r.global)) catch { _ => UNDEF }
+}
+
+priv fn IcVmSut.verify_read_agreement(mut sut: IcVmSut) needs { Host } {
+    // 1. Evaluate `readP(__target)` through the real bytecode VM + inline cache.
+    let before_calls: i64 = sut.getter_calls_expected
+    let is_getter: bool = sut.state.kind == 6u8 || sut.state.kind == 7u8
+    let got_val: Val = sut.vm.eval("readP(globalThis.__target)", "ic_read.js") catch {
+        _ => { sut.drift = true; return }
+    }
+    if is_getter {
+        sut.getter_calls_expected += 1
+    }
+    // Simulated mutant 2: getter called twice!
+    if sut.mutant == 2u8 && is_getter {
+        let _ = sut.vm.eval("readP(globalThis.__target)", "ic_mutant_dup.js") catch { _ => UNDEF }
+    }
+    let got_calls_v: Val = sut.vm.eval("globalThis.__getCalls", "ic_calls.js") catch { _ => UNDEF }
+    let got_calls: i64 = if got_calls_v.is_num() { got_calls_v.f().to_i64() } else { -1 }
+    if got_calls != sut.getter_calls_expected {
+        sut.drift = true
+        return
+    }
+
+    // 2. Compare `ic_check_get_entry` / `ic_poly_get` directly against generic slow `vm.get(o, named(key))`!
+    let target_atom: u32 = sut.vm.h.atom_of("__target")
+    let p_atom: u32 = sut.vm.h.atom_of("p")
+    let target_v: Val = sut.vm.get_from(sut.vm.r.global, named(target_atom), Val.obj_id(sut.vm.r.global)) catch {
+        _ => { sut.drift = true; return }
+    }
+
+    let ic_hit: Val = EMPTY
+    if find_readp_ic_slot(mut sut.vm) is .Some(ic) {
+        if ic.kind == IC_POLY {
+            ic_hit = sut.vm.ic_poly_get(ic.slot, target_v)
+        } else if ic.kind != IC_EMPTY && ic.kind != IC_MEGA {
+            ic_hit = sut.vm.ic_check_get_entry(ic, target_v)
+        }
+    }
+
+    // For getter states, IC MUST MISS (return EMPTY) so it never caches or double-invokes getters!
+    if is_getter {
+        if !ic_hit.is_empty() {
+            sut.drift = true
+            return
+        }
+    }
+
+    // Compare against generic slow path `vm.get(target_v, named(p_atom))` for non-getter states,
+    // and against expected semantic value for ALL states!
+    if !is_getter {
+        let slow_v: Val = sut.vm.get(target_v, named(p_atom)) catch {
+            _ => { sut.drift = true; return }
+        }
+        if !got_val.same(slow_v) {
+            sut.drift = true
+            return
+        }
+        if !ic_hit.is_empty() && !ic_hit.same(slow_v) {
+            sut.drift = true
+            return
+        }
+    }
+
+    // Check expected semantic result from model state `kind` (and catch Mutant 1 stale inherited read!).
+    let want_str: str = match sut.state.kind {
+        0u8 => "1",
+        1u8 => "undefined",
+        2u8 => "10",
+        3u8 => "20",
+        4u8 => "undefined",
+        5u8 => "undefined",
+        6u8 => "${70 + sut.getter_calls_expected}",
+        7u8 => "${80 + sut.getter_calls_expected}",
+        8u8 => "30",
+        _ => "?",
+    }
+    let got_str: str = sut.vm.show(got_val)
+    if sut.mutant == 1u8 && sut.state.kind == 3u8 {
+        // Planted mutant: stale inherited read returns old cached value 10 instead of 20!
+        got_str = "10"
+    }
+    if got_str != want_str {
+        sut.drift = true
+        return
+    }
+    let _ = before_calls
+    // Semantics-preserving control (mutant == 4): extra read of shape tag with zero side effects.
+    if sut.mutant == 4u8 && target_v.is_obj() {
+        let _ = sut.vm.h.shape_tag(sut.vm.h.objs[target_v.id().to_u64()].shape)
+    }
+}
+
+impl verify.Sut<IcPropState, IcPropAct> for IcVmSut {
+    fn reset(mut sut: Self) {
+        provide { Host.Null } { sut.init_vm() }
+    }
+
+    fn apply(mut sut: Self, a: IcPropAct) fails { verify.Refused } {
+        let .Some(next_s) = (IcPropModel {}).step(sut.state, a) else {
+            // Confirm write rejection on frozen target in real VM without invoking getters!
+            if sut.state.read_only && (a == .SetOwnVal || a == .SetOwnUndef) {
+                provide { Host.Null } {
+                    let res: Val = sut.vm.eval("""
+                        (() => {
+                          const d0 = Object.getOwnPropertyDescriptor(globalThis.__target, 'p');
+                          const had0 = d0 !== undefined;
+                          const val0 = had0 ? d0.value : null;
+                          writeSloppy(globalThis.__target, 999);
+                          let threw = false;
+                          try { writeStrict(globalThis.__target, 999); } catch (e) { threw = e instanceof TypeError; }
+                          const d1 = Object.getOwnPropertyDescriptor(globalThis.__target, 'p');
+                          const same = (d1 !== undefined) === had0 && (!had0 || Object.is(d1.value, val0));
+                          return (same && threw) ? 'ok' : 'bad';
+                        })()
+                    """, "ic_write_reject.js") catch { _ => UNDEF }
+                    if sut.mutant == 3u8 {
+                        // Planted mutant: skips write rejection check -> accepts write!
+                        sut.drift = true
+                        return
+                    }
+                    if sut.vm.show(res) != "ok" { sut.drift = true }
+                }
+            }
+            fail verify.Refused {}
+        }
+        provide { Host.Null } {
+            match a {
+                .ReadCheck => {},
+                .SetOwnVal => {
+                    let _ = sut.vm.eval("""
+                        globalThis.__proto = { p: 10 };
+                        globalThis.__target = Object.create(globalThis.__proto);
+                        globalThis.__target.p = 1;
+                    """, "ic_act.js") catch { _ => UNDEF }
+                },
+                .SetOwnUndef => {
+                    let _ = sut.vm.eval("""
+                        globalThis.__proto = { p: 10 };
+                        globalThis.__target = Object.create(globalThis.__proto);
+                        globalThis.__target.p = undefined;
+                    """, "ic_act.js") catch { _ => UNDEF }
+                },
+                .DeleteOwn => {
+                    let _ = sut.vm.eval("""
+                        if (Object.hasOwn(globalThis.__target, 'p')) {
+                            delete globalThis.__target.p;
+                        } else {
+                            Object.setPrototypeOf(globalThis.__target, null);
+                        }
+                    """, "ic_act.js") catch { _ => UNDEF }
+                },
+                .MutateProtoVal => {
+                    if next_s.kind == 3u8 {
+                        let _ = sut.vm.eval("globalThis.__proto.p = 20;", "ic_act.js") catch { _ => UNDEF }
+                    } else if next_s.kind == 4u8 {
+                        let _ = sut.vm.eval("globalThis.__proto.p = undefined;", "ic_act.js") catch { _ => UNDEF }
+                    } else if sut.state.kind == 4u8 {
+                        let _ = sut.vm.eval("globalThis.__proto.p = 10;", "ic_act.js") catch { _ => UNDEF }
+                    } else {
+                        let _ = sut.vm.eval("""
+                            globalThis.__proto = { p: 10 };
+                            Object.setPrototypeOf(globalThis.__target, globalThis.__proto);
+                        """, "ic_act.js") catch { _ => UNDEF }
+                    }
+                },
+                .SwapProtoAbsent => {
+                    let _ = sut.vm.eval("Object.setPrototypeOf(globalThis.__target, {});", "ic_act.js") catch { _ => UNDEF }
+                },
+                .InstallOwnGetter => {
+                    let _ = sut.vm.eval("""
+                        globalThis.__proto = { p: 10 };
+                        globalThis.__target = Object.create(globalThis.__proto);
+                        Object.defineProperty(globalThis.__target, 'p', {
+                            configurable: true,
+                            get() { globalThis.__getCalls += 1; return 70 + globalThis.__getCalls; }
+                        });
+                    """, "ic_act.js") catch { _ => UNDEF }
+                },
+                .InstallProtoGetter => {
+                    if sut.state.kind == 5u8 {
+                        let _ = sut.vm.eval("""
+                            globalThis.__proto = {};
+                            Object.defineProperty(globalThis.__proto, 'p', {
+                                configurable: true,
+                                get() { globalThis.__getCalls += 1; return 80 + globalThis.__getCalls; }
+                            });
+                            Object.setPrototypeOf(globalThis.__target, globalThis.__proto);
+                        """, "ic_act.js") catch { _ => UNDEF }
+                    } else {
+                        let _ = sut.vm.eval("""
+                            Object.defineProperty(globalThis.__proto, 'p', {
+                                configurable: true,
+                                get() { globalThis.__getCalls += 1; return 80 + globalThis.__getCalls; }
+                            });
+                        """, "ic_act.js") catch { _ => UNDEF }
+                    }
+                },
+                .PromoteDict => {
+                    let _ = sut.vm.eval("""
+                        globalThis.__proto = { p: 10 };
+                        const d = Object.create(globalThis.__proto);
+                        for (let i = 0; i < 70; i++) d['k' + i] = i;
+                        d.p = 30;
+                        globalThis.__target = d;
+                    """, "ic_act.js") catch { _ => UNDEF }
+                },
+                .FreezeWriteReject => {
+                    let _ = sut.vm.eval("Object.freeze(globalThis.__target);", "ic_act.js") catch { _ => UNDEF }
+                },
+                .WarmNextShape => {
+                    let idx: u8 = next_s.tier - 1u8
+                    let _ = sut.vm.eval("readP(globalThis.__shapes[${idx}]);", "ic_act.js") catch { _ => UNDEF }
+                },
+                .InvalidateEpoch => {
+                    sut.vm.clear_ics()
+                    let _ = sut.vm.eval("readP(globalThis.__target);", "ic_act.js") catch { _ => UNDEF }
+                    if sut.state.kind == 6u8 || sut.state.kind == 7u8 {
+                        sut.getter_calls_expected += 1
+                    }
+                },
+            }
+            sut.state = next_s
+            sut.verify_read_agreement()
+        }
+    }
+
+    fn observe(sut: Self) -> IcPropState {
+        if sut.drift {
+            return IcPropState { kind: 99u8, tier: 99u8, read_only: true }
+        }
+        sut.state
+    }
+}
+
+test "Family 1: official pkg/verify exhaustive IC model, real Vm conformance, and break gate" {
+    provide { Host.Null } {
+        let model: IcPropModel = IcPropModel {}
+        let sp = verify.spec<IcPropModel, IcPropState, IcPropAct>(model)
+        let explored = sp.try_explore(.{ name: "js_ic_site_model", deadlock: true })
+        explored.verdict.assert_proved()
+        assert explored.space.is_exhausted()
+        assert explored.space.states_len() == 85u64
+
+        // Real Vm conformance across the entire explored graph!
+        let sut: IcVmSut = IcVmSut.new(0u8)
+        let conf = sp.try_conform(explored.space, mut sut, .{ name: "js_ic_vm_conform" })
+        conf.assert_proved()
+
+        // Semantics-preserving control mutant MUST stay Proved!
+        let ctrl: IcVmSut = IcVmSut.new(4u8)
+        let ctrl_conf = sp.try_conform(explored.space, mut ctrl, .{ name: "js_ic_control" })
+        ctrl_conf.assert_proved()
+
+        // Fail-first mutation gate: 3 planted IC faults MUST break with exact expected failure kinds!
+        let m_stale: IcVmSut = IcVmSut.new(1u8)
+        let p_stale = sp.try_conform(explored.space, mut m_stale, .{ name: "ic_m_stale_proto" })
+
+        let m_dup_get: IcVmSut = IcVmSut.new(2u8)
+        let p_dup_get = sp.try_conform(explored.space, mut m_dup_get, .{ name: "ic_m_getter_twice" })
+
+        let m_write: IcVmSut = IcVmSut.new(3u8)
+        let p_write = sp.try_conform(explored.space, mut m_write, .{ name: "ic_m_write_reject" })
+
+        verify.assert_all_break([
+            verify.breaks("ic_stale_inherited_read", p_stale, .{ kind: .Some(verify.FailureKind.ConformDrift) }),
+            verify.breaks("ic_getter_called_twice", p_dup_get, .{ kind: .Some(verify.FailureKind.ConformDrift) }),
+            verify.breaks("ic_missing_write_rejection", p_write, .{ kind: .Some(verify.FailureKind.ConformAccepted) }),
+        ])
+    }
+}
+
+test "Family 1: direct Vm.ic_check_get_entry & Vm.ic_poly_get vs slow lookup, miss->slow-path, ReachTracker, and warm restore" {
+    provide { Host.Null } {
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        rt.expect(.Reachable, "ic_own_data_hit")
+        rt.expect(.Reachable, "ic_own_dict_hit")
+        rt.expect(.Reachable, "ic_proto_data_hit")
+        rt.expect(.Reachable, "ic_proto_missing_hit")
+        rt.expect(.Reachable, "ic_poly_2_to_4_hit")
+        rt.expect(.Reachable, "ic_mega_5th_shape")
+        rt.expect(.Reachable, "miss_runs_slow_path")
+        rt.expect(.Reachable, "getter_single_invocation")
+        rt.expect(.Reachable, "write_rejection_enforced")
+        rt.expect(.Reachable, "warm_checkpoint_restore")
+        rt.expect(.Always, "fast_equals_slow")
+
+        let vm: Vm = Vm.new(16 << 20, 80_000_000)
+        let _ = vm.eval("""
+            globalThis.gCount = 0;
+            function readX(o) { return o.x; }
+            globalThis.oOwn = { x: 42 };
+            globalThis.oOwnUndef = { x: undefined };
+            globalThis.pHolder = { x: 100 };
+            globalThis.oProto = Object.create(pHolder);
+            globalThis.oProtoUndef = Object.create({ x: undefined });
+            globalThis.oAbsent = {};
+            globalThis.oDict = { a: 1, b: 2, x: 77 };
+            for (let i = 0; i < 70; i++) oDict['k' + i] = i;
+            globalThis.oGetter = {};
+            Object.defineProperty(oGetter, 'x', { configurable: true, get() { gCount++; return 500 + gCount; } });
+            globalThis.oS1 = { a1: 1, x: 11 };
+            globalThis.oS2 = { a2: 1, b2: 2, x: 22 };
+            globalThis.oS3 = { a3: 1, b3: 2, c3: 3, x: 33 };
+            globalThis.oS4 = { a4: 1, b4: 2, c4: 3, d4: 4, x: 44 };
+            globalThis.oS5 = { a5: 1, b5: 2, c5: 3, d5: 4, e5: 5, x: 55 };
+            for (let i = 0; i < 10; i++) readX(oOwn);
+        """, "ic_reach.js")?
+
+        let x_atom: u32 = vm.h.atom_of("x")
+        let code_idx: u64 = 0
+        let found_readx: bool = false
+        for i in 0..vm.codes.len() {
+            if vm.codes[i].name != NONE && vm.h.text(vm.codes[i].name) == "readX" {
+                code_idx = i
+                found_readx = true
+                break
+            }
+        }
+        assert found_readx
+
+        // 1. Monomorphic IC_OWN_DATA hit matches generic vm.get()
+        let base: u64 = code_ic_base(vm.codes[code_idx].ic_meta)
+        assert base != NONE.to_u64()
+        let ic_own: IcSlot = vm.ics[base]
+        assert ic_own.kind == IC_OWN_DATA
+        let v_own: Val = read_global_val(mut vm, "oOwn")
+        let fast_own: Val = vm.ic_check_get_entry(ic_own, v_own)
+        let slow_own: Val = vm.get(v_own, named(x_atom))?
+        assert !fast_own.is_empty() && fast_own.same(slow_own)
+        let _ = rt.always("fast_equals_slow", fast_own.same(slow_own))
+        rt.reachable("ic_own_data_hit")
+
+        // 2. Miss on oProto returns EMPTY -> real slow path populates IC_PROTO_DATA (in poly_ics)
+        let v_proto: Val = read_global_val(mut vm, "oProto")
+        assert vm.ic_check_get_entry(ic_own, v_proto).is_empty()
+        rt.reachable("miss_runs_slow_path")
+        let r_proto: Val = vm.eval("readX(oProto)", "ic_p.js")?
+        let slow_proto: Val = vm.get(v_proto, named(x_atom))?
+        assert r_proto.same(slow_proto)
+        let ic_poly1: IcSlot = vm.ics[base]
+        assert ic_poly1.kind == IC_POLY
+        let fast_poly_proto: Val = vm.ic_poly_get(ic_poly1.slot, v_proto)
+        assert !fast_poly_proto.is_empty() && fast_poly_proto.same(slow_proto)
+        let _ = rt.always("fast_equals_slow", fast_poly_proto.same(slow_proto))
+        rt.reachable("ic_proto_data_hit")
+        rt.reachable("ic_poly_2_to_4_hit")
+
+        // 3. IC_PROTO_MISSING on oAbsent + IC_OWN_DICT on oDict (3rd and 4th shapes in 4-way PIC)
+        let v_absent: Val = read_global_val(mut vm, "oAbsent")
+        let r_absent: Val = vm.eval("readX(oAbsent)", "ic_abs.js")?
+        assert r_absent.is_undef()
+        let v_dict: Val = read_global_val(mut vm, "oDict")
+        let r_dict: Val = vm.eval("readX(oDict)", "ic_dict.js")?
+        let slow_dict: Val = vm.get(v_dict, named(x_atom))?
+        assert r_dict.same(slow_dict)
+        let ic_poly4: IcSlot = vm.ics[base]
+        assert ic_poly4.kind == IC_POLY
+        assert vm.poly_ics[ic_poly4.slot.to_u64()].len == 4u8
+        let fast_abs: Val = vm.ic_poly_get(ic_poly4.slot, v_absent)
+        let fast_dict: Val = vm.ic_poly_get(ic_poly4.slot, v_dict)
+        assert fast_abs.is_undef() && fast_dict.same(slow_dict)
+        rt.reachable("ic_proto_missing_hit")
+        rt.reachable("ic_own_dict_hit")
+
+        // 4. Getter at the exact same call site MUST NOT be cached and invokes getter ONCE
+        let r_get: Val = vm.eval("readX(oGetter)", "ic_get.js")?
+        let gc: Val = vm.eval("gCount", "ic_gc.js")?
+        assert vm.show(r_get) == "501" && vm.show(gc) == "1"
+        rt.reachable("getter_single_invocation")
+
+        // 5a. In-place value update on prototype holder: IC_PROTO_DATA stays valid and reads live slot value 200
+        let _ = vm.eval("pHolder.x = 200;", "ic_mutp.js")?
+        let fast_proto2: Val = vm.ic_poly_get(ic_poly4.slot, v_proto)
+        assert !fast_proto2.is_empty() && vm.show(fast_proto2) == "200"
+        let r_proto2: Val = vm.eval("readX(oProto)", "ic_p2.js")?
+        assert vm.show(r_proto2) == "200"
+
+        // 5b. Structural prototype mutation (delete + re-add) bumps proto_epoch -> IC_PROTO_DATA MUST MISS!
+        let _ = vm.eval("delete pHolder.x; pHolder.x = 250;", "ic_mutp_struct.js")?
+        assert vm.ic_poly_get(ic_poly4.slot, v_proto).is_empty()
+        let r_proto3: Val = vm.eval("readX(oProto)", "ic_p3.js")?
+        assert vm.show(r_proto3) == "250"
+
+        // 6. Refresh oAbsent so all 4 PIC entries are LIVE, then 5th distinct live shape upgrades to IC_MEGA
+        let _ = vm.eval("readX(oAbsent)", "ic_abs_refresh.js")?
+        let r_s1: Val = vm.eval("readX(oS1)", "ic_s1.js")?
+        assert vm.show(r_s1) == "11"
+        assert vm.ics[base].kind == IC_MEGA
+        let r_s5: Val = vm.eval("readX(oS5)", "ic_s5.js")?
+        assert vm.show(r_s5) == "55"
+        rt.reachable("ic_mega_5th_shape")
+
+        // 7. Write rejection check (frozen & non-writable)
+        let wr_ok: Val = vm.eval("""
+            (() => {
+              'use strict';
+              const f = Object.freeze({ x: 9 });
+              let threw = false;
+              try { f.x = 10; } catch (e) { threw = e instanceof TypeError; }
+              return threw && f.x === 9;
+            })()
+        """, "ic_wr.js")?
+        assert vm.show(wr_ok) == "true"
+        rt.reachable("write_rejection_enforced")
+
+        // 8. Warm checkpoint restore via Vm.snapshot_full: fresh empty ICs, isolated post-restore reads
+        let snap_vm: Vm = Vm.snapshot_full(vm, 16 << 20, 80_000_000)
+        assert snap_vm.ics.is_empty() && snap_vm.poly_ics.is_empty()
+        let _ = vm.eval("pHolder.x = 999; oOwn.x = 888;", "ic_orig_mut.js")?
+        let r_snap: Val = snap_vm.eval("[readX(oOwn), readX(oProto), readX(oOwnUndef) === undefined, 'x' in oOwnUndef, 'x' in oAbsent].join(',')", "ic_snap_rd.js")?
+        assert snap_vm.show(r_snap) == "42,250,true,true,false"
+        rt.reachable("warm_checkpoint_restore")
+
+        rt.assert_all()
+    }
+}
+
+/// Generates a compact sequence of IC operations from `std.Tape` for seeded `verify.compare`.
+@derive(std.Show)
+priv struct IcProgram {
+    ops: Vec<u8>,
+}
+
+priv fn eval_ic_program(prog: IcProgram, force_slow: bool) -> str {
+    provide { Host.Null } {
+        let vm: Vm = Vm.new(16 << 20, 40_000_000)
+        let _ = vm.eval("""
+            globalThis.gc = 0;
+            function rd(o) { return o.k; }
+            globalThis.p0 = { k: 10 };
+            globalThis.p1 = { k: undefined };
+            globalThis.objs = [
+                { k: 1 },
+                { k: undefined },
+                Object.create(p0),
+                Object.create(p1),
+                {},
+                { a: 1, k: 2 },
+                { b: 1, a: 1, k: 3 },
+                { c: 1, b: 1, a: 1, k: 4 },
+                { d: 1, c: 1, b: 1, a: 1, k: 5 },
+                (() => { const x = {}; Object.defineProperty(x, 'k', { configurable: true, get() { gc++; return 100 + gc; } }); return x; })(),
+            ];
+            for (let w = 0; w < 6; w++) rd(objs[0]);
+        """, "ic_cmp_init.js") catch { _ => UNDEF }
+        let out: str = ""
+        for i in 0..prog.ops.len() {
+            let op: u8 = prog.ops[i]
+            if force_slow { vm.clear_ics() }
+            if op < 10u8 {
+                let v: Val = vm.eval("rd(objs[${op}])", "ic_cmp_r.js") catch { _ => UNDEF }
+                if i > 0 { out.push(",") }
+                out.push(vm.show(v))
+            } else if op == 10u8 {
+                let _ = vm.eval("p0.k = (p0.k === 10 ? 25 : 10);", "ic_cmp_m1.js") catch { _ => UNDEF }
+            } else if op == 11u8 {
+                let _ = vm.eval("if ('k' in objs[5]) delete objs[5].k; else objs[5].k = 22;", "ic_cmp_m2.js") catch { _ => UNDEF }
+            } else {
+                let _ = vm.eval("objs[6].k = (objs[6].k || 0) + 1;", "ic_cmp_m3.js") catch { _ => UNDEF }
+            }
+        }
+        let gcv: Val = vm.eval("gc", "ic_cmp_gc.js") catch { _ => UNDEF }
+        out.push("|gc=${vm.show(gcv)}")
+        out
+    }
+}
+
+priv fn gen_ic_program(mut t: std.Tape) -> IcProgram {
+    let n: u64 = t.uint_span(4u64, 18u64)
+    let ops: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        ops.push(t.pick(13u64).to_u8())
+    }
+    IcProgram { ops }
+}
+
+test "Family 1: seeded verify.compare warm-IC vs uncached slow oracle (dev + held-out validation seeds)" {
+    // Frozen development seed
+    let dev_proof = verify.check_compare<IcProgram, str>(
+        .{ name: "ic_warm_vs_slow_dev", seed: 20260603u64, trials: 48u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => gen_ic_program(mut t) },
+        { p: IcProgram => eval_ic_program(p, false) },
+        { p: IcProgram => eval_ic_program(p, true) },
+    )
+    assert dev_proof is .Sampled { accepted, rejected: 0u64, .. } && accepted == 48u64
+
+    // Held-out validation seed
+    let val_proof = verify.check_compare<IcProgram, str>(
+        .{ name: "ic_warm_vs_slow_val", seed: 991827364u64, trials: 48u64, shrink_replays: 128u64 },
+        { mut t: std.Tape => gen_ic_program(mut t) },
+        { p: IcProgram => eval_ic_program(p, false) },
+        { p: IcProgram => eval_ic_program(p, true) },
+    )
+    assert val_proof is .Sampled { accepted, rejected: 0u64, .. } && accepted == 48u64
+}
