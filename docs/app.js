@@ -6,7 +6,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ss, clamp } from './kit.js';
 
-const RATE = 6309, root = document.documentElement, $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)], Q = new URLSearchParams(location.search), shot = Q.has('shot');
+const RATE = 6563, root = document.documentElement, $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelectorAll(s)], Q = new URLSearchParams(location.search), shot = Q.has('shot');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)'); root.classList.add('js'); const calm = () => root.classList.toggle('still', reduced.matches); calm(); reduced.addEventListener('change', calm);
 
 // ---- what the whole page knows: is the head off, and since when

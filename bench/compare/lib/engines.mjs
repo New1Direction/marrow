@@ -23,17 +23,23 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-export function resolveBinaries() {
+export function resolveBinaries(opts = {}) {
   const E = process.env;
+  const defaultChrome = process.platform === 'darwin'
+    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    : '/usr/local/bin/chrome-headless-shell';
+  const lpRaw = E.LIGHTPANDA !== undefined ? E.LIGHTPANDA : '/usr/local/bin/lightpanda';
+  const lpPath = (lpRaw && lpRaw !== 'none') ? resolve(lpRaw) : '';
   const bins = {
     marrow: resolve(E.MARROW || resolve(repoRoot, 'build/marrow')),
     marrowd: resolve(E.MARROWD || resolve(repoRoot, 'build/marrowd')),
-    lightpanda: resolve(E.LIGHTPANDA || '/usr/local/bin/lightpanda'),
-    chromium: resolve(E.CHROMIUM || '/usr/local/bin/chrome-headless-shell')
+    lightpanda: (lpPath && existsSync(lpPath)) ? lpPath : '',
+    chromium: resolve(E.CHROMIUM || defaultChrome)
   };
   for (const [k, p] of Object.entries(bins)) {
-    if (!existsSync(p)) {
-      throw new Error(`Missing required binary for ${k}: ${p}`);
+    if (k === 'lightpanda' && opts.optionalLightpanda) continue;
+    if (!p || !existsSync(p)) {
+      throw new Error(`Missing required binary for ${k}: ${p || '(unset)'}`);
     }
   }
   return bins;
@@ -47,7 +53,11 @@ function findGitCommonRoot(dir) {
   return null;
 }
 
+const USER_HOME_RX = new RegExp('^/' + 'Users/[^/]+');
+const LINUX_HOME_RX = new RegExp('^/' + 'home/[^/]+');
+
 function portablePath(filePath) {
+  if (!filePath) return '';
   const abs = resolve(filePath);
   const roots = [repoRoot, findGitCommonRoot(repoRoot)].filter(Boolean);
   for (const root of roots) {
@@ -56,7 +66,9 @@ function portablePath(filePath) {
       return rel.split(sep).join('/');
     }
   }
-  return filePath;
+  return abs
+    .replace(USER_HOME_RX, '$HOME')
+    .replace(LINUX_HOME_RX, '$HOME');
 }
 
 export function collectBinaryMetadata(bins) {
@@ -78,8 +90,9 @@ export function collectBinaryMetadata(bins) {
     return 'unknown';
   })();
 
+  const marrowVer = safeExec(bins.marrow, ['--version']) || 'marrow';
   const marrowHelp = safeExec(bins.marrow, ['--help']);
-  const lpVer = safeExec(bins.lightpanda, ['version']);
+  const lpVer = bins.lightpanda ? safeExec(bins.lightpanda, ['version']) : '';
   const chVer = safeExec(bins.chromium, ['--version']);
 
   return {
@@ -87,7 +100,7 @@ export function collectBinaryMetadata(bins) {
     marrow: {
       path: portablePath(bins.marrow),
       sha256: sha256(readFileSync(bins.marrow)),
-      version: `Marrow/0.1 (${gitRev})`,
+      version: `${marrowVer} (${gitRev})`,
       has_batch: /\bbatch\b/.test(marrowHelp),
       has_checkpoint: /\bcheckpoint\b/.test(marrowHelp)
     },
@@ -95,11 +108,11 @@ export function collectBinaryMetadata(bins) {
       path: portablePath(bins.marrowd),
       sha256: sha256(readFileSync(bins.marrowd))
     },
-    lightpanda: {
+    lightpanda: bins.lightpanda ? {
       path: portablePath(bins.lightpanda),
       sha256: sha256(readFileSync(bins.lightpanda)),
       version: `Lightpanda ${lpVer}`
-    },
+    } : null,
     chromium: {
       path: portablePath(bins.chromium),
       sha256: sha256(readFileSync(bins.chromium)),
@@ -255,11 +268,19 @@ export async function launchEngine(engine, concurrency, bins) {
   const cdps = [];
   let daemon = null;
   let idleMem = null;
+  let idleSampleMs = 0;
   let version = '';
   let connectionModel = '';
   let agents = [];
   const tSpawn = performance.now();
   let bootMs = 0;
+
+  const measureIdle = pids => {
+    const t0 = performance.now();
+    const m = sampleMemory(pids);
+    idleSampleMs += performance.now() - t0;
+    return m;
+  };
 
   try {
     if (engine === 'marrow-mcp') {
@@ -277,7 +298,7 @@ export async function launchEngine(engine, concurrency, bins) {
       }
       if (!existsSync(socket)) throw new Error(`marrowd failed to bind socket: ${daemon.err}`);
       bootMs = performance.now() - tSpawn;
-      idleMem = sampleMemory([daemon.pid]);
+      idleMem = measureIdle([daemon.pid]);
 
       const clients = [];
       for (let i = 0; i < concurrency; i++) {
@@ -310,7 +331,7 @@ export async function launchEngine(engine, concurrency, bins) {
       const ver = await getJson(`http://127.0.0.1:${port}/${token}/json/version`);
       bootMs = performance.now() - tSpawn;
       version = ver.Browser || 'Marrow/0.1';
-      idleMem = sampleMemory([daemon.pid]);
+      idleMem = measureIdle([daemon.pid]);
 
       agents = await Promise.all(Array.from({ length: concurrency }, async (_, i) => {
         const cdp = await CdpClient.connect(ver.webSocketDebuggerUrl);
@@ -343,7 +364,7 @@ export async function launchEngine(engine, concurrency, bins) {
       if (!ver) throw new Error(`lightpanda CDP failed to start: ${daemon.err}`);
       bootMs = performance.now() - tSpawn;
       version = `${ver.Browser || 'Lightpanda'} (${ver['Lightpanda-Version'] || ''})`.trim();
-      idleMem = sampleMemory([daemon.pid]);
+      idleMem = measureIdle([daemon.pid]);
 
       agents = await Promise.all(Array.from({ length: concurrency }, async (_, i) => {
         const cdp = await CdpClient.connect(ver.webSocketDebuggerUrl);
@@ -357,9 +378,11 @@ export async function launchEngine(engine, concurrency, bins) {
     } else if (engine === 'chromium') {
       connectionModel = `1 shared browser WebSocket multiplexing ${concurrency} isolated BrowserContexts (flattened sessions)`;
       const port = await getFreePort();
+      const needsHeadlessNew = !bins.chromium.includes('headless-shell');
       daemon = spawnTracked(
         bins.chromium,
         [
+          ...(needsHeadlessNew ? ['--headless=new'] : []),
           '--no-sandbox',
           '--disable-gpu',
           '--disable-dev-shm-usage',
@@ -387,7 +410,7 @@ export async function launchEngine(engine, concurrency, bins) {
       if (!ver) throw new Error(`chrome-headless-shell CDP failed to start: ${daemon.err}`);
       bootMs = performance.now() - tSpawn;
       version = ver.Browser || 'HeadlessChrome';
-      idleMem = sampleMemory([daemon.pid]);
+      idleMem = measureIdle([daemon.pid]);
 
       const sharedCdp = await CdpClient.connect(ver.webSocketDebuggerUrl);
       cdps.push(sharedCdp);
@@ -408,6 +431,7 @@ export async function launchEngine(engine, concurrency, bins) {
       version,
       connectionModel,
       bootMs: round2(bootMs),
+      idleSampleMs,
       idleMem,
       agents,
       rootPids,
@@ -454,7 +478,7 @@ export async function measureColdStarts(engines, bins, baseUrl, rounds = 4) {
         if (got[0] !== `?cold=${r}` || got[1] !== 'Trail notes' || got[2] !== 3) {
           throw new Error(`Cold-start verification mismatch on ${engine}: ${JSON.stringify(got)}`);
         }
-        firstPageTimes.push(round2(performance.now() - t0));
+        firstPageTimes.push(round2(Math.max(0, performance.now() - t0 - (handle.idleSampleMs || 0))));
       } finally {
         await handle.stop();
       }

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Reproducible Multi-Engine WebArena-Style Agent Benchmark Runner:
-#   Marrow (`build/marrowd` + `build/marrow`) vs. Lightpanda 1.0.11 vs. Headless Chromium 161.
+# Reproducible Protocol-Matched Multi-Engine WebArena-Style Agent Benchmark Runner:
+#   CDP-vs-CDP: Marrow Native CDP vs. Lightpanda 1.0.11 CDP vs. Headless Chromium CDP
+#   MCP-vs-MCP: Marrow Native MCP (compact & default) vs. Headless Chromium @playwright/mcp
+#               vs. Lightpanda 1.0.11 @playwright/mcp --cdp-endpoint
 #
 # Usage:
 #   bash tools/compare_eval.sh          # Full 3-round interleaved run -> compare_results.json + COMPARE_REPORT.md
@@ -44,9 +46,22 @@ if [ -z "${MARROW_DAEMON_BIN:-}" ]; then
 fi
 
 LIGHTPANDA="${LIGHTPANDA:-/usr/local/bin/lightpanda}"
-CHROMIUM="${CHROMIUM:-/usr/local/bin/chrome-headless-shell}"
+if [ "$(uname -s)" = "Darwin" ]; then
+  CHROMIUM="${CHROMIUM:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+else
+  CHROMIUM="${CHROMIUM:-/usr/local/bin/chrome-headless-shell}"
+fi
 
-for bin in "$MARROW_BIN" "$MARROW_DAEMON_BIN" "$LIGHTPANDA" "$CHROMIUM"; do
+PLAYWRIGHT_MCP="${PLAYWRIGHT_MCP:-}"
+if [ -z "$PLAYWRIGHT_MCP" ]; then
+  if [ -x "/tmp/pw-mcp-bench/node_modules/.bin/playwright-mcp" ]; then
+    PLAYWRIGHT_MCP="/tmp/pw-mcp-bench/node_modules/.bin/playwright-mcp"
+  elif command -v playwright-mcp >/dev/null 2>&1; then
+    PLAYWRIGHT_MCP="$(command -v playwright-mcp)"
+  fi
+fi
+
+for bin in "$MARROW_BIN" "$MARROW_DAEMON_BIN" "$CHROMIUM"; do
   if [ ! -x "$bin" ]; then
     echo "ERROR: required executable not found: $bin" >&2
     exit 1
@@ -79,18 +94,32 @@ else
   OUT_MD="${OUTPUT_MD:-$EVAL_DIR/COMPARE_REPORT.md}"
 fi
 
-echo "=== Marrow vs. Lightpanda vs. Headless Chromium — WebArena-Style Agent Benchmark ==="
-echo "Marrow:     $MARROW_BIN + $MARROW_DAEMON_BIN"
-echo "Lightpanda: $LIGHTPANDA ($("$LIGHTPANDA" version 2>/dev/null || echo unknown))"
-echo "Chromium:   $CHROMIUM ($("$CHROMIUM" --version 2>/dev/null || echo unknown))"
-echo "Node:       $(node --version)"
-echo "Host:       $(uname -srm) · $(nproc) cores"
+CORES="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+
+echo "=== Marrow vs. Lightpanda vs. Headless Chromium — Protocol-Matched 15-Task Agent Benchmark ==="
+echo "Marrow:         $MARROW_BIN + $MARROW_DAEMON_BIN"
+if [ -x "$LIGHTPANDA" ]; then
+  echo "Lightpanda:     $LIGHTPANDA ($("$LIGHTPANDA" version 2>/dev/null || echo unknown))"
+else
+  echo "Lightpanda:     not present (skipping Lightpanda modes)"
+  LIGHTPANDA="none"
+fi
+echo "Chromium:       $CHROMIUM ($("$CHROMIUM" --version 2>/dev/null || echo unknown))"
+if [ -n "$PLAYWRIGHT_MCP" ] && [ -x "$PLAYWRIGHT_MCP" ]; then
+  echo "Playwright MCP: $PLAYWRIGHT_MCP ($("$PLAYWRIGHT_MCP" --version 2>/dev/null || echo unknown))"
+else
+  echo "Playwright MCP: not present (install @playwright/mcp in /tmp/pw-mcp-bench to enable @playwright/mcp modes)"
+  PLAYWRIGHT_MCP="none"
+fi
+echo "Node:           $(node --version)"
+echo "Host:           $(uname -srm) · $CORES cores"
 
 node "$EVAL_DIR/compare_engines.mjs" \
   --marrow "$MARROW_BIN" \
   --marrowd "$MARROW_DAEMON_BIN" \
   --lightpanda "$LIGHTPANDA" \
   --chromium "$CHROMIUM" \
+  --playwright-mcp "$PLAYWRIGHT_MCP" \
   --out-json "$OUT_JSON" \
   --out-md "$OUT_MD" \
   "${EXTRA_ARGS[@]}"
