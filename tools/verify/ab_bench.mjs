@@ -211,15 +211,17 @@ async function runFreshTrial({
     const idleMem = sampleTreeMemStrict([handle.rootPids[0]]);
     const initialTreePids = new Set(collectTreePids(handle.rootPids));
 
-    // 1-wave unmeasured warmup (errors still tracked!)
+    // 2-wave unmeasured warmup (stabilizes CPU clocks & JIT; errors still tracked!)
     const warmupErrors = [];
-    await Promise.all(handle.agents.map(async (a, i) => {
-      try {
-        await runScenario(a, task, baseUrl, `warm-${trialTag}-${i}`);
-      } catch (e) {
-        warmupErrors.push(String(e.message || e).slice(0, 200));
-      }
-    }));
+    for (let ww = 0; ww < 2; ww++) {
+      await Promise.all(handle.agents.map(async (a, i) => {
+        try {
+          await runScenario(a, task, baseUrl, `warm-${trialTag}-w${ww}-${i}`);
+        } catch (e) {
+          warmupErrors.push(String(e.message || e).slice(0, 200));
+        }
+      }));
+    }
 
     const preBatchMem = sampleTreeMemStrict(handle.rootPids);
     const cpuBefore = sampleTreeCpuStrict(handle.rootPids);
@@ -389,12 +391,12 @@ function defaultWavesFor(task, concurrency) {
     if (task === 'state') return 40;
     if (task === 'react') return 16;
   }
-  // Larger batches at N=50 give smooth p95/p99 tails and >= 5-15 in-workload PSS samples!
-  if (task === 'read') return 8;   // 400 tasks
-  if (task === 'cart') return 6;   // 300 tasks
-  if (task === 'state') return 6;  // 300 tasks
-  if (task === 'react') return 4;  // 200 tasks (~320 ms -> ~16 PSS samples @ 20 ms)
-  return 4;
+  // ~0.7-1.0s batches at N=50 give smooth p95/p99 tails and ~30-50 in-workload PSS samples!
+  if (task === 'read') return 64;  // 3200 tasks (~600 ms)
+  if (task === 'cart') return 32;  // 1600 tasks (~600 ms)
+  if (task === 'state') return 32; // 1600 tasks (~600 ms)
+  if (task === 'react') return 12; // 600 tasks (~1050 ms -> ~50 PSS samples @ 20 ms)
+  return 12;
 }
 
 function buildManifest(opts, fixtureHashes) {
@@ -426,7 +428,7 @@ function buildManifest(opts, fixtureHashes) {
     aaPairs: opts.aaPairs,
     abPairs: opts.abPairs,
     cadenceMs: opts.cadenceMs,
-    warmupWaves: 1,
+    warmupWaves: 2,
     freshProcessPerTrial: true,
     orderBalancing: 'equal_AB_BA_seeded_shuffle',
     primaryClaim: opts.primaryClaim,
@@ -477,7 +479,6 @@ function parseArgs(argv) {
       'cpu_ms_per_task',
       'pss_mib',
       'sampled_max_pss_mib',
-      'startup_ms',
       'idle_pss_mib',
     ],
     wavesOverride: {},

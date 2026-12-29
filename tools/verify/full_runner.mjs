@@ -539,12 +539,12 @@ function main() {
     }
     trackArtifact(mutOut);
 
-    const mutantsForBundle = (mutDoc?.results || []).map(m => ({
+    const mutantsForBundle = (mutDoc?.ledger || mutDoc?.results || []).map(m => ({
       mutantId: m.mutantId,
       kind: m.kind,
       compileOk: Boolean(m.compileOk),
       verdict: m.verdict,
-      binarySha256: m.binarySha256 || null,
+      binarySha256: m.marrowdSha256 || m.binarySha256 || null,
     }));
 
     // 6. Existing Repository Gates (ALL 42 gates accounted for; verify_gate.sh strictly excluded!)

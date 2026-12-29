@@ -210,6 +210,79 @@ function buildCases() {
         return items.map(readV);
       }`,
     },
+    {
+      caseId: 'ic_09_fast_prologue_params_this_captured_and_dups',
+      expr: `() => {
+        const strictRes = (() => {
+          'use strict';
+          function f(a, b) { var u; return [this, a, b, u]; }
+          function capP(a, b) { var v; return () => [a, b, v]; }
+          function capT(a) { return () => [this?.k, a]; }
+          function withArgs(a, b) { return [a, b, arguments.length, arguments[2]]; }
+          const arr = (a, b) => [a, b];
+          return {
+            f0: f(),
+            f1: f(10),
+            f2: f(10, 20),
+            f3: f(10, 20, 30),
+            fRecv: f.call({ ok: 1 }, 7),
+            capP1: capP(3)(),
+            capP2: capP(3, 4)(),
+            capT: capT.call({ k: 'T' }, 9)(),
+            args1: withArgs(1),
+            args3: withArgs(1, 2, 3),
+            arr0: arr(),
+            arr1: arr(5),
+            arr2: arr(5, 6),
+          };
+        })();
+        function sloppy(a, b) { var u; return [this === globalThis, typeof this, a, b, u]; }
+        function dup(a, a) { return a; }
+        return {
+          strictRes,
+          sloppy0: sloppy(1),
+          sloppyPrim: sloppy.call(42, 1, 2),
+          dup1: dup(10),
+          dup2: dup(10, 20),
+        };
+      }`,
+    },
+    {
+      caseId: 'ic_10_fast_prologue_ctor_derived_gen_async_and_eval',
+      expr: `async () => {
+        'use strict';
+        class Base {
+          tag = 'base';
+          constructor(a, b) { this.pair = [a, b]; }
+        }
+        class Sub extends Base {
+          constructor(a, b) { super(a, b); this.sub = new.target === Sub; }
+        }
+        function* gen(a, b) {
+          var v;
+          yield [a, b, v];
+          yield a + (b ?? 0);
+        }
+        async function af(a, b) {
+          var v;
+          return [a, b, v];
+        }
+        function withEval(a, b) { return eval('[a, b]'); }
+        const s = new Sub(4);
+        const g = gen(7, 8);
+        return {
+          basePair: new Base(1, 2).pair,
+          subTag: s.tag,
+          subPair: s.pair,
+          subTarget: s.sub,
+          g1: g.next().value,
+          g2: g.next().value,
+          af1: await af(11),
+          af2: await af(11, 22),
+          ev: withEval(9, 10),
+        };
+      }`,
+    },
   ];
 }
 

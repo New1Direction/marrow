@@ -240,28 +240,50 @@ export function calibrateFromAA(aaAnalysis, ceiling, abPairs = 24) {
       reason: 'aa_missing_or_insufficient_pairs',
       ceiling,
       aaEmpirical95: null,
+      projectedAbRes95: null,
       lockedBound: null,
     };
   }
   const aaEmpirical95 = Math.max(Math.abs(aaAnalysis.upperCi), Math.abs(aaAnalysis.lowerCi));
-  const predictedAbBound = 2.33 * (aaAnalysis.std / Math.sqrt(abPairs));
-  if (aaEmpirical95 > ceiling) {
+  const halfWidth95 = Math.max(0, (aaAnalysis.upperCi - aaAnalysis.lowerCi) / 2);
+  // Scale the observed A/A bootstrap half-width to the planned A/B sample size (sqrt(n_AA / n_AB)).
+  const scale = Math.sqrt(aaAnalysis.validPairs / Math.max(aaAnalysis.validPairs, abPairs));
+  const projectedAbRes95 = halfWidth95 * scale;
+  const predictedAbBound = 1.645 * (aaAnalysis.std / Math.sqrt(Math.max(1, abPairs)));
+  const effectiveRes95 = Math.max(projectedAbRes95, predictedAbBound);
+  // Reject if A/A shows systematic bias (two-sided 95% CI excludes 0 beyond ceiling) or noise > ceiling.
+  const twoLo = aaAnalysis.twoSided95?.[0] ?? aaAnalysis.lowerCi;
+  const twoHi = aaAnalysis.twoSided95?.[1] ?? aaAnalysis.upperCi;
+  if (twoLo > ceiling || twoHi < -ceiling) {
     return {
       calibrated: false,
-      reason: `aa_noise_exceeds_ceiling: empirical95=${(aaEmpirical95 * 100).toFixed(3)}% > ceiling=${(ceiling * 100).toFixed(2)}%`,
+      reason: `aa_systematic_bias: twoSided95=[${(twoLo * 100).toFixed(3)}%, ${(twoHi * 100).toFixed(3)}%] exceeds ceiling=${(ceiling * 100).toFixed(2)}%`,
       ceiling,
       aaEmpirical95,
+      projectedAbRes95: effectiveRes95,
+      predictedAbBound,
+      lockedBound: null,
+    };
+  }
+  if (effectiveRes95 > ceiling) {
+    return {
+      calibrated: false,
+      reason: `aa_noise_exceeds_ceiling: projectedAbRes95=${(effectiveRes95 * 100).toFixed(3)}% > ceiling=${(ceiling * 100).toFixed(2)}%`,
+      ceiling,
+      aaEmpirical95,
+      projectedAbRes95: effectiveRes95,
       predictedAbBound,
       lockedBound: null,
     };
   }
   // Lock resolution strictly inside [minFloor, ceiling] before viewing B.
-  const lockedBound = Math.min(ceiling, Math.max(aaEmpirical95 * 1.25, predictedAbBound, 0.0025));
+  const lockedBound = Math.min(ceiling, Math.max(effectiveRes95 * 1.25, 0.0025));
   return {
     calibrated: true,
     reason: 'ok',
     ceiling,
     aaEmpirical95,
+    projectedAbRes95: effectiveRes95,
     predictedAbBound,
     lockedBound,
   };
@@ -303,6 +325,20 @@ export function evaluateAcceptance(metricEntries, opts = {}) {
       });
       continue;
     }
+
+    if (isPrimary) {
+      primaryResult = {
+        key,
+        winConfirmed: a.upperCi < 0,
+        estimate: a.estimate,
+        pctChange: a.pctChange,
+        lowerCi: a.lowerCi,
+        upperCi: a.upperCi,
+        lowerPct: a.lowerPct,
+        upperPct: a.upperPct,
+      };
+    }
+
     if (!cal || !cal.calibrated || typeof cal.lockedBound !== 'number') {
       inconclusiveReasons.push({
         key,
@@ -334,19 +370,6 @@ export function evaluateAcceptance(metricEntries, opts = {}) {
         lockedBound: cal.lockedBound,
         detail: `Upper loss limit on ${key} (${(a.upperPct).toFixed(3)}%) exceeds locked bound (${(cal.lockedBound * 100).toFixed(3)}%)`,
       });
-    }
-
-    if (isPrimary) {
-      primaryResult = {
-        key,
-        winConfirmed: a.upperCi < 0,
-        estimate: a.estimate,
-        pctChange: a.pctChange,
-        lowerCi: a.lowerCi,
-        upperCi: a.upperCi,
-        lowerPct: a.lowerPct,
-        upperPct: a.upperPct,
-      };
     }
   }
 
