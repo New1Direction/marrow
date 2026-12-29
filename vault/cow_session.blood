@@ -1,0 +1,801 @@
+/// Copy-on-Write Auth/Session Forking: immutable `SessionSeed` snapshots with AES-256-GCM
+/// encryption at rest (mode 0600) and O(1) isolated per-worker `CowOverlay` forks with
+/// `VerbScope` (`ReadOnly` / `WriteAllowed`) and optional `origin_scope` enforcement.
+namespace marrow.vault
+
+pub const SEED_MAGIC: str = "MRWSEED\0"
+pub const SEED_FORMAT_VER: u16 = 1
+pub const SEED_HEADER_LEN: u64 = 16
+pub const MAX_SEED_FILE_BYTES: u64 = 33_554_432
+
+/// HTTP verb permission scope enforced on a forked CoW worker.
+@derive(Copy, Eq, Show)
+pub enum VerbScope {
+    /// Permits strictly safe read-only HTTP verbs (`GET`, `HEAD`, `OPTIONS`).
+    ReadOnly
+    /// Permits all HTTP verbs (subject to optional `origin_scope`).
+    WriteAllowed
+}
+
+pub fn VerbScope.parse(raw: str) -> Option<VerbScope> {
+    let low: str = ascii_lower(raw.trim())
+    match low {
+        "readonly" | "read_only" | "read-only" | "ro" => .Some(.ReadOnly),
+        "write" | "write_allowed" | "write-allowed" | "rw" | "live" => .Some(.WriteAllowed),
+        _ => .None,
+    }
+}
+
+pub fn VerbScope.as_str(v: VerbScope) -> str {
+    match v {
+        .ReadOnly => "readonly",
+        .WriteAllowed => "write_allowed",
+    }
+}
+
+/// True when `method` is permitted by this verb scope.
+pub fn VerbScope.allows_method(v: VerbScope, method: str) -> bool {
+    match v {
+        .WriteAllowed => true,
+        .ReadOnly => std.text.eq_ignore_ascii_case(method, "GET")
+            || std.text.eq_ignore_ascii_case(method, "HEAD")
+            || std.text.eq_ignore_ascii_case(method, "OPTIONS"),
+    }
+}
+
+/// Normalizes a URL into its canonical lowercase origin `scheme://host[:port]` (omitting default ports).
+pub fn normalize_origin(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let .Some(u) = (try std.url.parse(s)).ok() else { return "" }
+    let scheme: str = ascii_lower(u.scheme)
+    if (scheme != "http" && scheme != "https") || u.host.is_empty() { return "" }
+    let host: str = ascii_lower(u.host)
+    let port_part: str = match u.port {
+        .Some(p) => {
+            let is_def: bool = (scheme == "http" && p == 80) || (scheme == "https" && p == 443)
+            if is_def { "" } else { ":$p" }
+        },
+        .None => "",
+    }
+    "$scheme://$host$port_part"
+}
+
+/// Checks whether `url` is allowed by `origin_scope` (empty scope permits all origins).
+/// Each entry may be a full origin (`https://app.example.com:8443`), a bare host (`app.example.com`),
+/// or a wildcard host suffix (`*.example.com`).
+pub fn origin_scope_allows(scopes: Vec<str>, url: str) -> bool {
+    if scopes.is_empty() { return true }
+    let target_orig: str = normalize_origin(url)
+    if target_orig.is_empty() { return false }
+    let .Some(u) = (try std.url.parse(url)).ok() else { return false }
+    let host: str = ascii_lower(u.host.replace("[", "").replace("]", ""))
+    for raw_pat in scopes {
+        let pat: str = ascii_lower(raw_pat.trim())
+        if pat.is_empty() { continue }
+        if pat.contains("://") {
+            let norm_pat: str = normalize_origin(pat)
+            if !norm_pat.is_empty() && norm_pat == target_orig { return true }
+            continue
+        }
+        if pat.starts_with("*.") {
+            let suffix: str = pat[2..].clone()
+            if !suffix.is_empty() && domain_match(host, suffix) { return true }
+            continue
+        }
+        if host == pat { return true }
+    }
+    false
+}
+
+/// Extracts host patterns suitable for `TabPolicy.allow_domains` from `origin_scope` entries.
+pub fn origin_scope_to_allow_domains(scopes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in scopes {
+        let s: str = ascii_lower(raw.trim())
+        if s.is_empty() { continue }
+        if s.contains("://") {
+            if (try std.url.parse(s)).ok() is .Some(u) {
+                let h: str = ascii_lower(u.host.replace("[", "").replace("]", ""))
+                if !h.is_empty() {
+                    let entry: str = match u.port {
+                        .Some(p) => "$h:$p",
+                        .None => h,
+                    }
+                    if !out.contains(entry) { out.push(entry) }
+                }
+            }
+        } else if !out.contains(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Immutable frozen snapshot of a profile's authenticated state.
+/// Never mutated by forked workers; may be persisted AES-256-GCM encrypted at rest (mode 0600).
+pub struct SessionSeed {
+    pub seed_id: str
+    pub source_profile_id: u64
+    pub label: str
+    pub created_ms: i64
+    pub origin: str
+    pub last_url: str
+    pub proxy_uri: str
+    pub accept_language: str
+    pub timezone: str
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub jar: Jar
+    pub local_storage: Vec<StorageItem>
+    pub session_storage: Vec<StorageItem>
+    pub idb_storage: Vec<StorageItem>
+    pub origins: Vec<str>
+    pub sha256: str
+}
+
+priv fn sha256_hex_vault(data: [u8]) -> str needs { Sys } {
+    let raw: Vec<u8> = Vec.filled(32, 0)
+    Sys.sha256(data, mut raw)
+    let hex: Vec<u8> = Vec.with_capacity(64)
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+priv fn collect_origins(p: Profile) -> (str, Vec<str>) {
+    let primary: str = normalize_origin(p.last_url)
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    if !primary.is_empty() && seen.insert(primary.clone()) {
+        out.push(primary.clone())
+    }
+    for it in p.local_storage {
+        let o: str = normalize_origin(it.origin)
+        let k: str = if !o.is_empty() { o } else { it.origin.clone() }
+        if !k.is_empty() && seen.insert(k.clone()) { out.push(k) }
+    }
+    for it in p.session_storage {
+        let o: str = normalize_origin(it.origin)
+        let k: str = if !o.is_empty() { o } else { it.origin.clone() }
+        if !k.is_empty() && seen.insert(k.clone()) { out.push(k) }
+    }
+    for it in p.idb_storage {
+        let o: str = normalize_origin(it.origin)
+        let k: str = if !o.is_empty() { o } else { it.origin.clone() }
+        if !k.is_empty() && seen.insert(k.clone()) { out.push(k) }
+    }
+    for c in p.jar.cookies {
+        let dom: str = ascii_lower(c.domain)
+        if dom.is_empty() { continue }
+        let o: str = if c.secure { "https://$dom" } else { "http://$dom" }
+        if seen.insert(o.clone()) { out.push(o) }
+    }
+    if primary.is_empty() && !out.is_empty() {
+        primary = out[0].clone()
+    }
+    (primary, out)
+}
+
+/// Freezes a `Profile` into an immutable `SessionSeed` with a SHA-256 content digest.
+pub fn SessionSeed.from_profile(seed_id: str, label: str, created_ms: i64, p: Profile) -> SessionSeed needs { Sys } {
+    let (origin, origins) = collect_origins(p)
+    let seed: SessionSeed = SessionSeed {
+        seed_id: seed_id.clone(),
+        source_profile_id: p.id,
+        label: label.clone(),
+        created_ms,
+        origin,
+        last_url: p.last_url.clone(),
+        proxy_uri: p.proxy_uri.clone(),
+        accept_language: p.accept_language.clone(),
+        timezone: p.timezone.clone(),
+        viewport_w: p.viewport_w,
+        viewport_h: p.viewport_h,
+        jar: Jar { cookies: p.jar.cookies.clone() },
+        local_storage: p.local_storage.clone(),
+        session_storage: p.session_storage.clone(),
+        idb_storage: p.idb_storage.clone(),
+        origins,
+        sha256: "",
+    }
+    let encoded: Vec<u8> = encode_session_seed_body(seed)
+    seed.sha256 = sha256_hex_vault(encoded)
+    seed
+}
+
+/// Returns a full read-only clone of `SessionSeed`.
+pub fn SessionSeed.clone_seed(s: SessionSeed) -> SessionSeed {
+    SessionSeed {
+        seed_id: s.seed_id.clone(),
+        source_profile_id: s.source_profile_id,
+        label: s.label.clone(),
+        created_ms: s.created_ms,
+        origin: s.origin.clone(),
+        last_url: s.last_url.clone(),
+        proxy_uri: s.proxy_uri.clone(),
+        accept_language: s.accept_language.clone(),
+        timezone: s.timezone.clone(),
+        viewport_w: s.viewport_w,
+        viewport_h: s.viewport_h,
+        jar: Jar { cookies: s.jar.cookies.clone() },
+        local_storage: s.local_storage.clone(),
+        session_storage: s.session_storage.clone(),
+        idb_storage: s.idb_storage.clone(),
+        origins: s.origins.clone(),
+        sha256: s.sha256.clone(),
+    }
+}
+
+priv fn seed_put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn seed_put_bytes(mut out: std.bytes.Bytes, data: Vec<u8>) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv struct SeedReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn SeedReader.u8(mut r: SeedReader) -> u8 fails { Corrupt } {
+    if r.pos >= r.data.len() { fail Corrupt {} }
+    r.pos += 1
+    r.data[r.pos - 1]
+}
+
+priv fn SeedReader.u16(mut r: SeedReader) -> u16 fails { Corrupt } {
+    let lo: u16 = r.u8()?.to_u16()
+    let hi: u16 = r.u8()?.to_u16()
+    lo | (hi << 8)
+}
+
+priv fn SeedReader.u32(mut r: SeedReader) -> u32 fails { Corrupt } {
+    let n: u32 = 0
+    for i in 0..4u32 { n = n | (r.u8()?.to_u32() << (i * 8)) }
+    n
+}
+
+priv fn SeedReader.u64(mut r: SeedReader) -> u64 fails { Corrupt } {
+    let lo: u64 = r.u32()?.to_u64()
+    let hi: u64 = r.u32()?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn SeedReader.bytes(mut r: SeedReader) -> Vec<u8> fails { Corrupt } {
+    let n: u64 = r.u32()?.to_u64()
+    if n > r.data.len() - r.pos { fail Corrupt {} }
+    let start: u64 = r.pos
+    r.pos += n
+    r.data.slice(start, start + n)
+}
+
+priv fn SeedReader.text(mut r: SeedReader) -> str fails { Corrupt } {
+    let n: u64 = r.u32()?.to_u64()
+    if n > r.data.len() - r.pos { fail Corrupt {} }
+    let start: u64 = r.pos
+    r.pos += n
+    std.text.from_utf8_slice(r.data.view_of()[start..start + n]) catch { _ => fail Corrupt {} }
+}
+
+/// Encodes the canonical plaintext body of a `SessionSeed` (reusing `encode_secret` for cookies & storage).
+pub fn encode_session_seed_body(seed: SessionSeed) -> Vec<u8> {
+    let p: Profile = Profile {
+        id: seed.source_profile_id,
+        proxy_uri: seed.proxy_uri.clone(),
+        accept_language: seed.accept_language.clone(),
+        timezone: seed.timezone.clone(),
+        viewport_w: seed.viewport_w,
+        viewport_h: seed.viewport_h,
+        jar: Jar { cookies: seed.jar.cookies.clone() },
+        local_storage: seed.local_storage.clone(),
+        session_storage: seed.session_storage.clone(),
+        idb_storage: seed.idb_storage.clone(),
+        last_url: seed.last_url.clone(),
+    }
+    let secret_blob: Vec<u8> = encode_secret(p)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + secret_blob.len())
+    out.push_byte(1)
+    seed_put_str(mut out, seed.seed_id)
+    out.push_u64_le(seed.source_profile_id)
+    seed_put_str(mut out, seed.label)
+    out.push_u64_le(seed.created_ms.to_u64())
+    seed_put_str(mut out, seed.origin)
+    seed_put_str(mut out, seed.accept_language)
+    seed_put_str(mut out, seed.timezone)
+    out.push_u32_le(seed.viewport_w)
+    out.push_u32_le(seed.viewport_h)
+    out.push_u32_le(seed.origins.len().to_u32())
+    for o in seed.origins { seed_put_str(mut out, o) }
+    seed_put_bytes(mut out, secret_blob)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_session_seed_body(move data: Vec<u8>) -> SessionSeed needs { Sys } fails { Corrupt } {
+    let digest: str = sha256_hex_vault(data)
+    let r: SeedReader = SeedReader { data, pos: 0 }
+    if r.u8()? != 1 { fail Corrupt {} }
+    let seed_id: str = r.text()?
+    let source_profile_id: u64 = r.u64()?
+    let label: str = r.text()?
+    let created_ms: i64 = r.u64()?.to_i64()
+    let origin: str = r.text()?
+    let accept_language: str = r.text()?
+    let timezone: str = r.text()?
+    let viewport_w: u32 = r.u32()?
+    let viewport_h: u32 = r.u32()?
+    let orig_n: u32 = r.u32()?
+    if orig_n > 4096 { fail Corrupt {} }
+    let origins: Vec<str> = []
+    for _i in 0..orig_n { origins.push(r.text()?) }
+    let secret_blob: Vec<u8> = r.bytes()?
+    if r.pos != r.data.len() { fail Corrupt {} }
+    let prof: Profile = Profile.new(source_profile_id)
+    prof.accept_language = accept_language.clone()
+    prof.timezone = timezone.clone()
+    prof.viewport_w = viewport_w
+    prof.viewport_h = viewport_h
+    decode_secret(mut prof, move secret_blob)?
+    SessionSeed {
+        seed_id, source_profile_id, label, created_ms, origin,
+        last_url: prof.last_url,
+        proxy_uri: prof.proxy_uri,
+        accept_language, timezone, viewport_w, viewport_h,
+        jar: prof.jar,
+        local_storage: prof.local_storage,
+        session_storage: prof.session_storage,
+        idb_storage: prof.idb_storage,
+        origins,
+        sha256: digest,
+    }
+}
+
+/// Seals a `SessionSeed` with AES-256-GCM under a 32-byte key (16B header bound as AAD + 12B nonce + ciphertext + 16B tag).
+pub fn seal_session_seed(key: Vec<u8>, seed: SessionSeed) -> Vec<u8> needs { Sys } fails { VaultError } {
+    if key.len() != 32 { fail .WeakKey }
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SEED_HEADER_LEN)
+    hdr.push_str(SEED_MAGIC)
+    hdr.push_u16_le(SEED_FORMAT_VER)
+    hdr.push_u16_le(0u16)
+    hdr.push_u32_le(0u32)
+    let aad: Vec<u8> = std.bytes.Bytes.into_vec(move hdr)
+    let plain: Vec<u8> = encode_session_seed_body(seed)
+    let sealed: Vec<u8> = Vec.filled(plain.len() + 28, 0)
+    if Sys.seal(key, aad, plain, mut sealed) < 0 { fail .Sqlite("session seed sealing failed") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(aad.len() + sealed.len())
+    out.push_bytes(aad)
+    out.push_bytes(sealed)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Authenticates and decrypts an AES-256-GCM sealed `SessionSeed`.
+pub fn unseal_session_seed(key: Vec<u8>, data: Vec<u8>) -> SessionSeed needs { Sys } fails { VaultError } {
+    if key.len() != 32 { fail .WeakKey }
+    if data.len() < SEED_HEADER_LEN + 28 || data.len() > MAX_SEED_FILE_BYTES { fail .Damaged(0) }
+    let magic_bytes: [u8] = SEED_MAGIC
+    for i in 0..8u64 {
+        if data[i] != magic_bytes[i] { fail .Damaged(0) }
+    }
+    let ver: u16 = data[8].to_u16() | (data[9].to_u16() << 8)
+    if ver != SEED_FORMAT_VER { fail .Damaged(0) }
+    let aad: Vec<u8> = data.slice(0, SEED_HEADER_LEN)
+    let sealed: Vec<u8> = data.slice(SEED_HEADER_LEN, data.len())
+    let plain: Vec<u8> = Vec.filled(sealed.len() - 28, 0)
+    if Sys.open(key, aad, sealed, mut plain) < 0 { fail .WrongKey }
+    decode_session_seed_body(move plain) catch { _ => fail .Damaged(0) }
+}
+
+/// Persists a `SessionSeed` encrypted with AES-256-GCM at rest with strict `mode 0600`.
+pub fn save_session_seed_file(path: str, key: Vec<u8>, seed: SessionSeed) -> u64 needs { Sys, std.sys.Fs } fails { VaultError } {
+    let sealed: Vec<u8> = seal_session_seed(key, seed)?
+    let n: u64 = sealed.len()
+    let _ = Sys.umask_private()
+    std.sys.Fs.write(path, sealed) catch { _ => fail .Sqlite("cannot write session seed file: $path") }
+    if Sys.chmod_private(std.bytes.of_str(path)) != 0 {
+        fail .Sqlite("cannot set 0600 permissions on session seed file: $path")
+    }
+    n
+}
+
+/// Loads and decrypts an AES-256-GCM encrypted `SessionSeed` from disk.
+pub fn load_session_seed_file(path: str, key: Vec<u8>) -> SessionSeed needs { Sys, std.sys.Fs } fails { VaultError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path) catch { _ => fail .Sqlite("cannot read session seed file: $path") }
+    unseal_session_seed(key, raw)?
+}
+
+// ---- Isolated Copy-on-Write Overlay ----
+
+priv fn cookie_delta_key(domain: str, path: str, name: str) -> str {
+    "${ascii_lower(domain)}\x00$path\x00$name"
+}
+
+priv fn storage_delta_key(origin: str, key: str) -> str {
+    let o: str = normalize_origin(origin)
+    let eff: str = if !o.is_empty() { o } else { origin.clone() }
+    "$eff\x00$key"
+}
+
+/// Isolated per-worker Copy-on-Write overlay backed by an immutable `SessionSeed`.
+/// Forking allocates only empty delta maps (O(1) time and memory; zero seed mutation!).
+pub struct CowOverlay {
+    pub worker_id: u64
+    pub worker_name: str
+    pub seed_id: str
+    pub verb_scope: VerbScope
+    pub origin_scope: Vec<str>
+    pub created_ms: i64
+    /// Cookie overrides/tombstones keyed by `domain\0path\0name`.
+    pub cookie_deltas: Map<str, Option<Cookie>>
+    /// localStorage overrides/tombstones keyed by `origin\0key`.
+    pub local_deltas: Map<str, Option<str>>
+    pub local_cleared: Set<str>
+    /// sessionStorage overrides/tombstones keyed by `origin\0key`.
+    pub session_deltas: Map<str, Option<str>>
+    pub session_cleared: Set<str>
+    pub mutations: u64
+}
+
+/// Forks a lightweight O(1) isolated `CowOverlay` from an immutable `SessionSeed`.
+pub fn CowOverlay.fork(
+    seed: SessionSeed, worker_id: u64, worker_name: str,
+    verb_scope: VerbScope, origin_scope: Vec<str>, created_ms: i64,
+) -> CowOverlay {
+    CowOverlay {
+        worker_id,
+        worker_name: worker_name.clone(),
+        seed_id: seed.seed_id.clone(),
+        verb_scope,
+        origin_scope: origin_scope.clone(),
+        created_ms,
+        cookie_deltas: Map.new(),
+        local_deltas: Map.new(),
+        local_cleared: Set.new(),
+        session_deltas: Map.new(),
+        session_cleared: Set.new(),
+        mutations: 0,
+    }
+}
+
+/// Checks both `verb_scope` (`ReadOnly` rejects `POST`/`PUT`/`PATCH`/`DELETE`) and optional `origin_scope`.
+pub fn CowOverlay.allows_request(ov: CowOverlay, method: str, url: str) -> Result<(), str> {
+    if !ov.verb_scope.allows_method(method) {
+        let m: str = std.text.ascii_upper_str(method)
+        return .Err("VerbScope(${ov.verb_scope.as_str()}) blocked $m $url")
+    }
+    if !origin_scope_allows(ov.origin_scope, url) {
+        return .Err("OriginScope blocked $url (outside worker '${ov.worker_name}' origin_scope)")
+    }
+    .Ok(())
+}
+
+/// Writes or replaces a cookie exclusively inside this worker's CoW delta (never mutates seed!).
+pub fn CowOverlay.set_cookie(mut ov: CowOverlay, move c: Cookie, now: i64) {
+    let k: str = cookie_delta_key(c.domain, c.path, c.name)
+    let expired: bool = if c.expires is .Some(at) { at <= now } else { false }
+    if expired {
+        ov.cookie_deltas.insert(k, .None)
+    } else {
+        ov.cookie_deltas.insert(k, .Some(move c))
+    }
+    ov.mutations += 1
+}
+
+/// Records a cookie deletion tombstone exclusively inside this worker's CoW delta.
+pub fn CowOverlay.delete_cookie(mut ov: CowOverlay, domain: str, path: str, name: str) {
+    ov.cookie_deltas.insert(cookie_delta_key(domain, path, name), .None)
+    ov.mutations += 1
+}
+
+/// Materializes this worker's effective `Jar` by layering `ov.cookie_deltas` over `seed.jar` without mutating `seed`.
+pub fn CowOverlay.effective_jar(ov: CowOverlay, seed: SessionSeed, now: i64) -> Jar {
+    if ov.cookie_deltas.is_empty() {
+        return Jar { cookies: seed.jar.cookies.clone() }
+    }
+    let out: Jar = Jar.new()
+    for c in seed.jar.cookies {
+        let k: str = cookie_delta_key(c.domain, c.path, c.name)
+        if ov.cookie_deltas.contains(k) { continue }
+        let expired: bool = if c.expires is .Some(at) { at <= now } else { false }
+        if !expired { out.cookies.push(c.clone()) }
+    }
+    for k in ov.cookie_deltas.keys_view() {
+        if ov.cookie_deltas.get_view(k) is .Some(opt) {
+            if opt is .Some(c) {
+                let expired: bool = if c.expires is .Some(at) { at <= now } else { false }
+                if !expired { out.cookies.push(c.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Computes the effective RFC 6265 `Cookie` request header for this worker over `seed`.
+pub fn CowOverlay.cookie_header(ov: CowOverlay, seed: SessionSeed, to: Target, now: i64, script: bool, site: Site) -> str {
+    if ov.cookie_deltas.is_empty() {
+        return seed.jar.header_for(to, now, script, site)
+    }
+    ov.effective_jar(seed, now).header_for(to, now, script, site)
+}
+
+/// Reads a `localStorage` entry from this worker's overlay, falling back to the immutable `SessionSeed`.
+pub fn CowOverlay.get_local(ov: CowOverlay, seed: SessionSeed, origin: str, key: str) -> Option<str> {
+    let dk: str = storage_delta_key(origin, key)
+    if ov.local_deltas.get_view(dk) is .Some(v) {
+        return match v { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    let norm: str = normalize_origin(origin)
+    let eff: str = if !norm.is_empty() { norm } else { origin.clone() }
+    if ov.local_cleared.contains(eff) { return .None }
+    for it in seed.local_storage {
+        let io: str = normalize_origin(it.origin)
+        let ie: str = if !io.is_empty() { io } else { it.origin.clone() }
+        if ie == eff && it.key == key { return .Some(it.value.clone()) }
+    }
+    .None
+}
+
+pub fn CowOverlay.set_local(mut ov: CowOverlay, origin: str, key: str, value: str) {
+    ov.local_deltas.insert(storage_delta_key(origin, key), .Some(value.clone()))
+    ov.mutations += 1
+}
+
+pub fn CowOverlay.remove_local(mut ov: CowOverlay, origin: str, key: str) {
+    ov.local_deltas.insert(storage_delta_key(origin, key), .None)
+    ov.mutations += 1
+}
+
+pub fn CowOverlay.clear_local(mut ov: CowOverlay, origin: str) {
+    let norm: str = normalize_origin(origin)
+    let eff: str = if !norm.is_empty() { norm } else { origin.clone() }
+    let _ = ov.local_cleared.insert(eff.clone())
+    let prefix: str = "$eff\x00"
+    for k in ov.local_deltas.keys_view().to_vec() {
+        if k.starts_with(prefix) { let _ = ov.local_deltas.remove(k) }
+    }
+    ov.mutations += 1
+}
+
+/// Reads a `sessionStorage` entry from this worker's overlay, falling back to the immutable `SessionSeed`.
+pub fn CowOverlay.get_session(ov: CowOverlay, seed: SessionSeed, origin: str, key: str) -> Option<str> {
+    let dk: str = storage_delta_key(origin, key)
+    if ov.session_deltas.get_view(dk) is .Some(v) {
+        return match v { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    let norm: str = normalize_origin(origin)
+    let eff: str = if !norm.is_empty() { norm } else { origin.clone() }
+    if ov.session_cleared.contains(eff) { return .None }
+    for it in seed.session_storage {
+        let io: str = normalize_origin(it.origin)
+        let ie: str = if !io.is_empty() { io } else { it.origin.clone() }
+        if ie == eff && it.key == key { return .Some(it.value.clone()) }
+    }
+    .None
+}
+
+pub fn CowOverlay.set_session(mut ov: CowOverlay, origin: str, key: str, value: str) {
+    ov.session_deltas.insert(storage_delta_key(origin, key), .Some(value.clone()))
+    ov.mutations += 1
+}
+
+pub fn CowOverlay.remove_session(mut ov: CowOverlay, origin: str, key: str) {
+    ov.session_deltas.insert(storage_delta_key(origin, key), .None)
+    ov.mutations += 1
+}
+
+pub fn CowOverlay.clear_session(mut ov: CowOverlay, origin: str) {
+    let norm: str = normalize_origin(origin)
+    let eff: str = if !norm.is_empty() { norm } else { origin.clone() }
+    let _ = ov.session_cleared.insert(eff.clone())
+    let prefix: str = "$eff\x00"
+    for k in ov.session_deltas.keys_view().to_vec() {
+        if k.starts_with(prefix) { let _ = ov.session_deltas.remove(k) }
+    }
+    ov.mutations += 1
+}
+
+priv fn materialize_storage(base: Vec<StorageItem>, deltas: Map<str, Option<str>>, cleared: Set<str>) -> Vec<StorageItem> {
+    if deltas.is_empty() && cleared.is_empty() {
+        return base.clone()
+    }
+    let out: Vec<StorageItem> = []
+    for it in base {
+        let norm: str = normalize_origin(it.origin)
+        let eff: str = if !norm.is_empty() { norm } else { it.origin.clone() }
+        if cleared.contains(eff) { continue }
+        let dk: str = "$eff\x00${it.key}"
+        if deltas.contains(dk) { continue }
+        out.push(it.clone())
+    }
+    for k in deltas.keys_view() {
+        if deltas.get_view(k) is .Some(.Some(val)) {
+            if (try k.find("\x00")).ok() is .Some(sep) {
+                out.push(StorageItem { origin: k[0..sep].clone(), key: k[sep + 1..].clone(), value: val.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Materializes an isolated `Profile` for mounting a Tier-2 `Tab` from `(seed, overlay)` without mutating `seed`.
+pub fn CowOverlay.materialize_profile(ov: CowOverlay, seed: SessionSeed, now: i64) -> Profile {
+    Profile {
+        id: ov.worker_id,
+        proxy_uri: seed.proxy_uri.clone(),
+        accept_language: seed.accept_language.clone(),
+        timezone: seed.timezone.clone(),
+        viewport_w: seed.viewport_w,
+        viewport_h: seed.viewport_h,
+        jar: ov.effective_jar(seed, now),
+        local_storage: materialize_storage(seed.local_storage, ov.local_deltas, ov.local_cleared),
+        session_storage: materialize_storage(seed.session_storage, ov.session_deltas, ov.session_cleared),
+        idb_storage: seed.idb_storage.clone(),
+        last_url: seed.last_url.clone(),
+    }
+}
+
+// ---- Daemon-Wide Immutable Seed & CoW Worker Registry ----
+
+/// Internal profile ID base for CoW auth-forked workers (disjoint from vaulted IDs and SPEC_BASE).
+pub const COW_ID_BASE: u64 = 0x4000_0000_0000_0000
+pub const COW_ID_LIMIT: u64 = 0x8000_0000_0000_0000
+
+pub fn is_cow_worker_id(id: u64) -> bool { id >= COW_ID_BASE && id < COW_ID_LIMIT }
+
+pub const MAX_SEEDS: u64 = 128
+pub const MAX_COW_WORKERS: u64 = 1024
+
+pub struct SessionStore {
+    pub seeds: Map<str, SessionSeed>
+    pub workers_by_id: Map<u64, CowOverlay>
+    pub workers_by_name: Map<str, u64>
+    pub next_seed_seq: u64
+    pub next_worker_seq: u64
+    pub total_forks: u64
+}
+
+pub fn SessionStore.new() -> SessionStore {
+    SessionStore {
+        seeds: Map.new(),
+        workers_by_id: Map.new(),
+        workers_by_name: Map.new(),
+        next_seed_seq: 1,
+        next_worker_seq: 1,
+        total_forks: 0,
+    }
+}
+
+/// Freezes `profile` into an immutable `SessionSeed` stored in `SessionStore`.
+pub fn SessionStore.freeze(mut st: SessionStore, label: str, created_ms: i64, p: Profile) -> Result<SessionSeed, str> needs { Sys } {
+    if st.seeds.len() >= MAX_SEEDS {
+        return .Err("session seed limit reached ($MAX_SEEDS); release unused seeds first")
+    }
+    let seq: u64 = st.next_seed_seq
+    st.next_seed_seq += 1
+    let sid: str = "seed$seq"
+    let seed: SessionSeed = SessionSeed.from_profile(sid.clone(), label, created_ms, p)
+    let ret: SessionSeed = seed.clone_seed()
+    st.seeds.insert(sid, seed)
+    .Ok(ret)
+}
+
+/// Inserts an already-loaded `SessionSeed` (e.g. from an AES-256-GCM encrypted seed file).
+pub fn SessionStore.register_seed(mut st: SessionStore, move seed: SessionSeed) -> Result<str, str> {
+    if st.seeds.len() >= MAX_SEEDS {
+        return .Err("session seed limit reached ($MAX_SEEDS)")
+    }
+    let sid: str = if seed.seed_id.is_empty() || st.seeds.contains(seed.seed_id) {
+        let seq: u64 = st.next_seed_seq
+        st.next_seed_seq += 1
+        "seed$seq"
+    } else {
+        seed.seed_id.clone()
+    }
+    let s: SessionSeed = seed
+    s.seed_id = sid.clone()
+    st.seeds.insert(sid.clone(), s)
+    .Ok(sid)
+}
+
+/// Forks `count` isolated CoW workers from `seed_id` in O(count) with zero deep copying of seed data.
+pub fn SessionStore.fork_many(
+    mut st: SessionStore, seed_id: str, count: u64, custom_name: str,
+    verb_scope: VerbScope, origin_scope: Vec<str>, created_ms: i64,
+) -> Result<Vec<(u64, str)>, str> {
+    if count == 0 || count > 256 {
+        return .Err("count must be between 1 and 256")
+    }
+    if st.workers_by_id.len() + count > MAX_COW_WORKERS {
+        return .Err("CoW worker limit reached ($MAX_COW_WORKERS); release unused workers first")
+    }
+    let .Some(seed_v) = st.seeds.get_view(seed_id) else {
+        return .Err("no such session seed: $seed_id")
+    }
+    let seed_id_owned: str = seed_v.seed_id.clone()
+    if count == 1 && !custom_name.is_empty() && st.workers_by_name.contains(custom_name) {
+        return .Err("CoW worker '$custom_name' already exists; release it first")
+    }
+    let out: Vec<(u64, str)> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let seq: u64 = st.next_worker_seq
+        st.next_worker_seq += 1
+        let wid: u64 = COW_ID_BASE + seq
+        let wname: str = if count == 1 && !custom_name.is_empty() { custom_name.clone() } else { "cow_$seq" }
+        let ov: CowOverlay = CowOverlay {
+            worker_id: wid,
+            worker_name: wname.clone(),
+            seed_id: seed_id_owned.clone(),
+            verb_scope,
+            origin_scope: origin_scope.clone(),
+            created_ms,
+            cookie_deltas: Map.new(),
+            local_deltas: Map.new(),
+            local_cleared: Set.new(),
+            session_deltas: Map.new(),
+            session_cleared: Set.new(),
+            mutations: 0,
+        }
+        st.workers_by_name.insert(wname.clone(), wid)
+        st.workers_by_id.insert(wid, ov)
+        st.total_forks += 1
+        out.push((wid, wname))
+    }
+    .Ok(out)
+}
+
+/// Looks up a CoW worker ID by its roster name (`cow_1` etc.).
+pub fn SessionStore.lookup_worker_id(st: SessionStore, name: str) -> Option<u64> {
+    st.workers_by_name.lookup(name)
+}
+
+/// Materializes a CoW worker's isolated `Profile`, `VerbScope`, and `origin_scope`.
+pub fn SessionStore.materialize_worker(st: SessionStore, worker_id: u64, now: i64) -> Option<(Profile, VerbScope, Vec<str>, str)> {
+    let .Some(ov) = st.workers_by_id.get_view(worker_id) else { return .None }
+    let .Some(seed) = st.seeds.get_view(ov.seed_id) else { return .None }
+    let prof: Profile = ov.materialize_profile(seed, now)
+    .Some((prof, ov.verb_scope, ov.origin_scope.clone(), ov.worker_name.clone()))
+}
+
+/// Checks verb/origin scope for a CoW worker request.
+pub fn SessionStore.check_worker_request(st: SessionStore, worker_id: u64, method: str, url: str) -> Result<(), str> {
+    let .Some(ov) = st.workers_by_id.get_view(worker_id) else { return .Err("no such CoW worker") }
+    ov.allows_request(method, url)
+}
+
+/// Stores response cookies exclusively into a CoW worker's isolated delta (never touches seed!).
+pub fn SessionStore.apply_worker_cookies(mut st: SessionStore, worker_id: u64, items: Vec<(str, Target)>, now: i64) -> bool {
+    let .Some(ov0) = st.workers_by_id.remove(worker_id) else { return false }
+    let ov: CowOverlay = ov0
+    for item in items {
+        if parse_set_cookie(item.0, item.1, now) is .Some(ck) {
+            ov.set_cookie(move ck, now)
+        }
+    }
+    st.workers_by_id.insert(worker_id, ov)
+    true
+}
+
+/// Releases a single CoW worker, returning its `(worker_id, worker_name)` if it existed.
+pub fn SessionStore.release_worker(mut st: SessionStore, worker_id: u64) -> Option<(u64, str)> {
+    let .Some(ov) = st.workers_by_id.remove(worker_id) else { return .None }
+    let _ = st.workers_by_name.remove(ov.worker_name)
+    .Some((worker_id, ov.worker_name))
+}
+
+/// Releases a `SessionSeed` and all CoW workers forked from it. Returns released `(worker_id, worker_name)` pairs.
+pub fn SessionStore.release_seed(mut st: SessionStore, seed_id: str) -> Option<Vec<(u64, str)>> {
+    if st.seeds.remove(seed_id).is_none() { return .None }
+    let dropped: Vec<(u64, str)> = []
+    for wid in st.workers_by_id.keys_view().to_vec() {
+        let belongs: bool = if st.workers_by_id.get_view(wid) is .Some(ov) { ov.seed_id == seed_id } else { false }
+        if belongs {
+            if st.workers_by_id.remove(wid) is .Some(ov) {
+                let _ = st.workers_by_name.remove(ov.worker_name)
+                dropped.push((wid, ov.worker_name))
+            }
+        }
+    }
+    .Some(dropped)
+}

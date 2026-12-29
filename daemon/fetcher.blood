@@ -102,6 +102,13 @@ pub fn fetcher(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys } {
 }
 
 priv fn identity(reader: marrow.vault.Vault, hub: Hub, id: u64) -> (marrow.net.Identity, marrow.vault.Jar) needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    if is_cow_id(id) {
+        let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+        let mat: Option<(marrow.vault.Profile, marrow.vault.VerbScope, Vec<str>, str)> = hub.swarm.state.with_mutex { mut sw => sw.sessions.materialize_worker(id, now_s) }
+        let .Some((p, _vs, _os, _nm)) = mat else { fail Failure { code: -32001, message: "no such CoW worker profile" } }
+        let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(p.proxy_uri) catch { e => fail Failure { code: -32010, message: net_text(e) } }
+        return (marrow.net.Identity { proxy, accept_language: p.accept_language.clone() }, p.jar)
+    }
     let p: marrow.vault.Profile = reader.load(id) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
     if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
         p.jar = marrow.vault.Jar.new()
@@ -124,6 +131,12 @@ priv fn identity(reader: marrow.vault.Vault, hub: Hub, id: u64) -> (marrow.net.I
 }
 
 priv fn start(mut c: marrow.net.Client, hub: Hub, mut l: Live) -> Option<Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
+    if is_cow_id(l.job.profile) {
+        let chk: Result<(), str> = hub.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(l.job.profile, l.req.method, l.req.url) }
+        if chk is .Err(reason) {
+            return .Some(speculative_blocked_failure("cow_scope", l.req.method, "${l.req.url} ($reason)"))
+        }
+    }
     let block_priv: bool = false
     let allow_priv: Vec<str> = []
     if hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
@@ -150,6 +163,22 @@ priv fn start(mut c: marrow.net.Client, hub: Hub, mut l: Live) -> Option<Failure
     }
     l.req_count += 1
     marrow.net.dress(mut l.req, l.who, l.jar, marrow.net.Sys.det_unix_ms() / 1000)
+    if marrow.net.Sys.det_mode() == 0 {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let hit: Option<marrow.net.Response> = hub.swarm.state.with_mutex { mut sw => sw.asset_cache.lookup(l.req, now_ms) }
+        if hit is .Some(cached) {
+            l.id = c.push_cached_response(move cached)
+            return .None
+        }
+    }
+    if marrow.dom.swarm_rl_active(hub.swarm.flags.with({ a => a.load(.Acquire) })) {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let wait_ms: i64 = hub.swarm.state.with_mutex { mut sw => sw.origin_sched.check_or_acquire(l.req.url, now_ms) }
+        if wait_ms > 0 {
+            l.id = c.send_delayed(wait_ms, l.req.clone(), l.who.proxy, std.num.max(l.until - now_ms, 1), block_priv, allow_priv)
+            return .None
+        }
+    }
     l.id = c.send_checked(l.req.clone(), l.who.proxy, std.num.max(l.until - marrow.net.Sys.now_ms(), 1), block_priv, allow_priv) catch { e => {
         if e is .PolicyBlocked(rule, pm, pu) {
             return .Some(policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy"))
@@ -161,10 +190,31 @@ priv fn start(mut c: marrow.net.Client, hub: Hub, mut l: Live) -> Option<Failure
 
 priv fn step(mut c: marrow.net.Client, hub: Hub, move l0: Live, id: u64, mut live: Vec<Live>, mut outcomes: Vec<FetchOutcome>) needs { marrow.net.Sys, marrow.vault.Sys } {
     let l: Live = l0
-    let r: marrow.net.Response = c.take(id) catch { e => {
+    let (r, from_cache) = c.take_ex(id) catch { e => {
         outcomes.push(FetchOutcome { job: l.job, result: .Err(Failure { code: -32010, message: "network: ${net_text(e)}" }), got: l.got })
         return
     } }
+    if !from_cache {
+        let rl_on: bool = marrow.dom.swarm_rl_active(hub.swarm.flags.with({ a => a.load(.Acquire) }))
+        if r.status == 429 || rl_on {
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let now_unix_ms: i64 = marrow.net.Sys.unix_ms()
+            let ent_b: Vec<u8> = Vec.filled(8, 0)
+            let _ = marrow.vault.Sys.random(mut ent_b)
+            let ent: u64 = 0
+            for b in ent_b { ent = (ent << 8) | b.to_u64() }
+            let ra: Option<str> = marrow.net.header(r.headers, "retry-after")
+            let next_fl: u64 = hub.swarm.state.with_mutex { mut sw => {
+                let _ = sw.origin_sched.on_response(l.req.url, r.status, ra, now_ms, now_unix_ms, ent)
+                marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+            } }
+            hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+        }
+        if marrow.net.Sys.det_mode() == 0 && r.status == 200 {
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            hub.swarm.state.with_mutex { mut sw => { let _ = sw.asset_cache.store(l.req, r, now_ms) } }
+        }
+    }
     l.eff.record_net(l.req.method, l.req.url, r.status, false)
     let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
     if marrow.net.target_of(r.url) is .Some(t) {
@@ -265,7 +315,7 @@ priv fn settle(reader: marrow.vault.Vault, hub: Hub, cfg: Config, move o: FetchO
             let cookies_dirty: bool = eff.cookies_changed && !got.is_empty()
             let pid: u64 = job.profile
             let replay_nf: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
-            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_spec_id(pid) && !replay_nf
+            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_ephemeral_id(pid) && !replay_nf
             let ikh: str = if want_dur_idem { idem_key_hash(pid, job.idem_key) } else { "" }
             let (im_f, ih_f) = if want_dur_idem { hub.idem.with_mutex { mut st => st.peek_inflight(pid, job.idem_key) } ?? ("fetch", "") } else { ("", "") }
             let inow: i64 = if want_dur_idem { marrow.net.Sys.unix_ms() } else { 0 }
@@ -286,6 +336,14 @@ priv fn settle(reader: marrow.vault.Vault, hub: Hub, cfg: Config, move o: FetchO
             let lane_id: u64 = lane_for(pid, cfg.threads)
             hub.lanes[lane_id].with_mutex { mut box => box.merge_cookies.push((pid, got.clone())) }
             marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            if is_cow_id(pid) {
+                // CoW worker: isolate mutated cookies inside its own CowOverlay delta (NEVER touch seed or SQLite!).
+                let _ = hub.swarm.state.with_mutex { mut sw => sw.sessions.apply_worker_cookies(pid, got, now) }
+                let final_res: str = format_result_with_effects(base_json, eff, true, false, 0, true)
+                if job.conn != 0 { direct.push((job.conn, "{\"jsonrpc\":\"2.0\",\"id\":${job.id},\"result\":$final_res}")) }
+                hub.idem_finish_ok(cfg, pid, job.idem_key, final_res, 0)
+                return
+            }
             if replay_nf {
                 hub.replay_cookies.with_mutex { mut m => {
                     let list: Vec<(str, marrow.vault.Target)> = if m.remove(pid) is .Some(v) { v } else { [] }

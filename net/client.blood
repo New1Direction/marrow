@@ -1,6 +1,16 @@
 /// Runs many exchanges on one thread, and layers cookies, redirects and decompression on top.
 namespace marrow.net
 
+priv struct DelayedSend {
+    id: u64
+    ready_at: i64
+    req: Request
+    proxy: Option<Proxy>
+    timeout_ms: i64
+    block_private_ips: bool
+    allowed_private_hosts: Vec<str>
+}
+
 pub struct Client {
     /// Live exchanges by caller-visible id. Finished ones stay until taken.
     priv live: Vec<(u64, Exchange)>
@@ -12,8 +22,10 @@ pub struct Client {
     priv next: u64
     /// Reusable read scratch buffer shared by all exchanges on this client thread.
     priv read_buf: Vec<u8>
-    /// Completed synthetic responses served from offline ReplayTape (empty when replay is off).
-    priv replayed: Vec<(u64, Result<Response, NetError>)>
+    /// Completed synthetic responses served from offline ReplayTape or SharedAssetCache (`(id, res, from_cache)`).
+    priv replayed: Vec<(u64, Result<Response, NetError>, bool)>
+    /// Cooperatively rate-limited requests waiting for their per-origin schedule slot (empty when unused).
+    priv delayed: Vec<DelayedSend>
     /// Request metadata tracked for in-flight exchanges only during Record mode (`(id, method, url, body_sha)`).
     priv rec_meta: Vec<(u64, str, str, str)>
     /// Explicit per-client active connection cap (prevents unbounded FD growth).
@@ -28,7 +40,24 @@ const MAX_IDLE: u64 = 16
 const IDLE_MS: i64 = 15_000
 const H2_TAG: u64 = 1 << 62
 
-pub fn Client.new() -> Client { Client { live: [], idle: [], h2: [], dns: Map.new(), next: 1, read_buf: Vec.filled(32768, 0), replayed: [], rec_meta: [], max_live: MAX_LIVE_PER_CLIENT, proxy_handshake_ms: PROXY_HANDSHAKE_TIMEOUT_MS } }
+pub fn Client.new() -> Client { Client { live: [], idle: [], h2: [], dns: Map.new(), next: 1, read_buf: Vec.filled(32768, 0), replayed: [], delayed: [], rec_meta: [], max_live: MAX_LIVE_PER_CLIENT, proxy_handshake_ms: PROXY_HANDSHAKE_TIMEOUT_MS } }
+
+/// Immediately completes a request using a daemon-shared public asset cache hit (zero socket/TLS).
+pub fn Client.push_cached_response(mut c: Client, move resp: Response) -> u64 {
+    let id: u64 = c.next
+    c.next += 1
+    c.replayed.push((id, .Ok(move resp), true))
+    id
+}
+
+/// Schedules a request to be dispatched cooperatively after `delay_ms` (used by `OriginScheduler`).
+pub fn Client.send_delayed(mut c: Client, delay_ms: i64, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>) -> u64 needs { Sys } {
+    let id: u64 = c.next
+    c.next += 1
+    let ready_at: i64 = Sys.now_ms() + std.num.max(delay_ms, 1i64)
+    c.delayed.push(DelayedSend { id, ready_at, req, proxy: proxy.clone(), timeout_ms, block_private_ips, allowed_private_hosts: allowed_private_hosts.clone() })
+    id
+}
 
 /// Overrides this client's per-client active connection cap and proxy handshake timeout (ms).
 pub fn Client.set_limits(mut c: Client, max_live: u64, proxy_handshake_ms: i64) {
@@ -41,38 +70,48 @@ pub fn Client.send(mut c: Client, move req: Request, proxy: Option<Proxy>, timeo
     c.send_checked(move req, proxy, timeout_ms, false, [])?
 }
 
-/// Starts a request with optional SSRF private-IP blocking (checked on literal host AND DNS-resolved IP
-/// before reusing pooled connections or dialing a socket). Zero overhead when `block_private_ips == false`.
-pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>) -> u64 needs { Sys } fails { NetError } {
-    if block_private_ips {
-        let (thost, thp) = extract_url_host_port(req.url)
-        let exempt: bool = !thost.is_empty() && host_explicitly_allowed(allowed_private_hosts, thost, thp)
-        if !exempt {
-            if is_private_host(thost) {
-                fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
+priv fn Client.check_ssrf(mut c: Client, req: Request, proxy: Option<Proxy>, block_private_ips: bool, allowed_private_hosts: Vec<str>) needs { Sys } fails { NetError } {
+    if !block_private_ips { return }
+    let (thost, thp) = extract_url_host_port(req.url)
+    let exempt: bool = !thost.is_empty() && host_explicitly_allowed(allowed_private_hosts, thost, thp)
+    if !exempt {
+        if is_private_host(thost) {
+            fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
+        }
+        if proxy.is_none() && !thost.is_empty() {
+            if !c.dns.contains(thost) {
+                let out: Vec<u8> = Vec.filled(64, 0)
+                let n: i64 = Sys.resolve(std.bytes.of_str(thost), mut out)
+                if n > 0 { c.dns.insert(thost.clone(), std.text.from_utf8_lossy(out.view_of()[0..n.to_u64()])) }
             }
-            if proxy.is_none() && !thost.is_empty() {
-                if !c.dns.contains(thost) {
-                    let out: Vec<u8> = Vec.filled(64, 0)
-                    let n: i64 = Sys.resolve(std.bytes.of_str(thost), mut out)
-                    if n > 0 { c.dns.insert(thost.clone(), std.text.from_utf8_lossy(out.view_of()[0..n.to_u64()])) }
-                }
-                if c.dns.lookup(thost) is .Some(resolved_ip) {
-                    if is_private_ip(resolved_ip) {
-                        fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
-                    }
+            if c.dns.lookup(thost) is .Some(resolved_ip) {
+                if is_private_ip(resolved_ip) {
+                    fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
                 }
             }
         }
     }
+}
+
+/// Starts a request with optional SSRF private-IP blocking (checked on literal host AND DNS-resolved IP
+/// before reusing pooled connections or dialing a socket). Zero overhead when `block_private_ips == false`.
+pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>) -> u64 needs { Sys } fails { NetError } {
+    c.check_ssrf(req, proxy, block_private_ips, allowed_private_hosts)?
     let det_mode: i32 = Sys.det_mode()
     if det_mode == 2 {
         let id: u64 = c.next
         c.next += 1
         let res: Result<Response, NetError> = replay_lookup(req)
-        c.replayed.push((id, res))
+        c.replayed.push((id, res, false))
         return id
     }
+    let id: u64 = c.next
+    c.next += 1
+    c.send_with_id(id, move req, proxy, timeout_ms, det_mode)?
+    id
+}
+
+priv fn Client.send_with_id(mut c: Client, id: u64, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, det_mode: i32) needs { Sys } fails { NetError } {
     let rec_method: str = ""
     let rec_url: str = ""
     let rec_sha: str = ""
@@ -87,8 +126,6 @@ pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy
         x.handshake_deadline = std.num.min(now + timeout_ms, now + c.proxy_handshake_ms)
     }
     let key: str = x.key()
-    let id: u64 = c.next
-    c.next += 1
     c.prune(now)
     // Multiplex onto an existing HTTP/2 connection for the same origin + proxy when available.
     if x.is_secure() {
@@ -102,7 +139,7 @@ pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy
                     c.h2[i].step(mut c.read_buf)
                     c.reap_retries(now)
                     if det_mode == 1 { c.rec_meta.push((id, rec_method, rec_url, rec_sha)) }
-                    return id
+                    return
                 }
                 if c.h2[i].is_empty() && (c.h2[i].dead || c.h2[i].closing) {
                     let old: H2Conn = c.h2.remove(i) catch { _ => break }
@@ -121,7 +158,7 @@ pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy
             c.live.push((id, x))
             c.reap_retries(now)
             if det_mode == 1 { c.rec_meta.push((id, rec_method, rec_url, rec_sha)) }
-            return id
+            return
         }
     }
     // Enforce explicit per-client live connection cap before opening a new socket FD.
@@ -139,7 +176,28 @@ pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy
     x.start(c.dns)
     c.live.push((id, x))
     if det_mode == 1 { c.rec_meta.push((id, rec_method, rec_url, rec_sha)) }
-    id
+}
+
+priv fn Client.flush_delayed(mut c: Client, now: i64) needs { Sys } {
+    if c.delayed.is_empty() { return }
+    let i: u64 = 0
+    while i < c.delayed.len() {
+        if now >= c.delayed[i].ready_at {
+            let d: DelayedSend = c.delayed.remove(i) catch { _ => break }
+            let det_mode: i32 = Sys.det_mode()
+            let ssrf: Result<(), NetError> = try c.check_ssrf(d.req, d.proxy, d.block_private_ips, d.allowed_private_hosts)
+            if ssrf is .Err(e) {
+                c.replayed.push((d.id, .Err(e), false))
+                continue
+            }
+            let res: Result<(), NetError> = try c.send_with_id(d.id, move d.req, d.proxy, d.timeout_ms, det_mode)
+            if res is .Err(e) {
+                c.replayed.push((d.id, .Err(e), false))
+            }
+            continue
+        }
+        i += 1
+    }
 }
 
 priv fn Client.prune(mut c: Client, now: i64) needs { Sys } {
@@ -233,7 +291,7 @@ priv fn Client.promote_h2(mut c: Client) needs { Sys } {
 }
 
 pub fn Client.busy(c: Client) -> u64 {
-    let n: u64 = 0
+    let n: u64 = c.delayed.len()
     for l in c.live { if !l.1.finished() { n += 1 } }
     for h in c.h2 { n += h.active_count() }
     n
@@ -244,6 +302,9 @@ pub fn Client.busy(c: Client) -> u64 {
 pub fn Client.collect_poll(c: Client, mut fds: Vec<i32>, mut events: Vec<u8>, mut who: Vec<u64>, now: i64, wait: i64) -> i64 {
     if !c.replayed.is_empty() { return 0 }
     let best: i64 = wait
+    for d in c.delayed {
+        best = std.num.min(best, std.num.max(d.ready_at - now, 0))
+    }
     for i in 0..c.live.len() {
         if c.live[i].1.finished() { continue }
         let (fd, want) = c.live[i].1.poll_fd()
@@ -287,16 +348,18 @@ pub fn Client.apply_poll(mut c: Client, events: [u8], from: u64, who: Vec<u64>, 
     }
     c.promote_h2()
     c.reap_retries(after)
+    c.flush_delayed(after)
 }
 
 /// Waits up to `timeout_ms` for progress, also returning early when `wake` (an event fd, or -1)
 /// is signalled.
 pub fn Client.pump(mut c: Client, timeout_ms: i64, wake: i32) needs { Sys } {
     if !c.replayed.is_empty() { return }
+    let now: i64 = Sys.now_ms()
+    c.flush_delayed(now)
     let fds: Vec<i32> = []
     let events: Vec<u8> = []
     let who: Vec<u64> = []
-    let now: i64 = Sys.now_ms()
     let wait: i64 = c.collect_poll(mut fds, mut events, mut who, now, timeout_ms)
     if wake >= 0 {
         fds.push(wake)
@@ -329,10 +392,15 @@ priv fn Client.pop_rec_meta(mut c: Client, id: u64) -> Option<(str, str, str)> {
 
 /// Removes a finished exchange and returns its result, keeping the connection if it can be reused.
 pub fn Client.take(mut c: Client, id: u64) -> Response needs { Sys } fails { NetError } {
+    c.take_ex(id)?.0
+}
+
+/// Like `Client.take`, also returning `true` when the response came directly from `SharedAssetCache`.
+pub fn Client.take_ex(mut c: Client, id: u64) -> (Response, bool) needs { Sys } fails { NetError } {
     for i in 0..c.replayed.len() {
         if c.replayed[i].0 != id { continue }
-        let entry: (u64, Result<Response, NetError>) = c.replayed.remove(i) catch { _ => fail .Protocol("no such request") }
-        match entry.1 { .Ok(v) => return v, .Err(e) => fail e }
+        let entry: (u64, Result<Response, NetError>, bool) = c.replayed.remove(i) catch { _ => fail .Protocol("no such request") }
+        match entry.1 { .Ok(v) => return (v, entry.2), .Err(e) => fail e }
     }
     let meta: Option<(str, str, str)> = if !c.rec_meta.is_empty() { c.pop_rec_meta(id) } else { .None }
     for i in 0..c.live.len() {
@@ -345,7 +413,7 @@ pub fn Client.take(mut c: Client, id: u64) -> Response needs { Sys } fails { Net
                 if Sys.det_mode() == 1 {
                     if meta is .Some(m) { replay_record_http(m.0, m.1, m.2, v) }
                 }
-                return v
+                return (v, false)
             },
             .Err(e) => fail e,
         }
@@ -362,7 +430,7 @@ pub fn Client.take(mut c: Client, id: u64) -> Response needs { Sys } fails { Net
                     if Sys.det_mode() == 1 {
                         if meta is .Some(m) { replay_record_http(m.0, m.1, m.2, v) }
                     }
-                    return v
+                    return (v, false)
                 },
                 .Err(e) => fail e,
             }
@@ -374,6 +442,12 @@ pub fn Client.take(mut c: Client, id: u64) -> Response needs { Sys } fails { Net
 /// Drops one request, finished or not.
 pub fn Client.cancel(mut c: Client, id: u64) needs { Sys } {
     if !c.rec_meta.is_empty() { let _ = c.pop_rec_meta(id) }
+    for i in 0..c.delayed.len() {
+        if c.delayed[i].id == id {
+            let _ = try c.delayed.remove(i)
+            return
+        }
+    }
     for i in 0..c.replayed.len() {
         if c.replayed[i].0 == id {
             let _ = try c.replayed.remove(i)
@@ -407,6 +481,7 @@ pub fn Client.close(mut c: Client) needs { Sys } {
     c.idle.clear()
     c.h2.clear()
     c.replayed.clear()
+    c.delayed.clear()
     c.rec_meta.clear()
 }
 

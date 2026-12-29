@@ -1,0 +1,215 @@
+/// Unit tests for Copy-on-Write Auth/Session Forking (`SessionSeed`, `CowOverlay`, `VerbScope`,
+/// `origin_scope`, AES-256-GCM at-rest persistence `mode 0600`, and `< 1 ms` fork latency).
+namespace marrow.vault
+
+priv fn make_authed_profile() -> Profile {
+    let p: Profile = Profile.new(1)
+    p.last_url = "https://app.example.com/dashboard"
+    p.accept_language = "en-US,en;q=0.9"
+    p.timezone = "UTC"
+    p.viewport_w = 1280
+    p.viewport_h = 800
+    let target: Target = Target { host: "app.example.com", path: "/", secure: true }
+    if parse_set_cookie("session=tok_master_123; Path=/; Secure; HttpOnly", target, 1000) is .Some(c1) {
+        p.jar.store(move c1, 1000)
+    }
+    if parse_set_cookie("prefs=dark; Path=/", target, 1000) is .Some(c2) {
+        p.jar.store(move c2, 1000)
+    }
+    p.local_storage.push(StorageItem { origin: "https://app.example.com", key: "user", value: "alice" })
+    p.local_storage.push(StorageItem { origin: "https://app.example.com", key: "role", value: "admin" })
+    p.session_storage.push(StorageItem { origin: "https://app.example.com", key: "tab_token", value: "st_0" })
+    p
+}
+
+test "SessionSeed freezes profile and forks 20 isolated CoW workers in under 20ms" {
+    provide { Sys } {
+        let p: Profile = make_authed_profile()
+        let st: SessionStore = SessionStore.new()
+        let seed_res: Result<SessionSeed, str> = st.freeze("logged-in", 1000_000, p)
+        assert seed_res.is_ok()
+        let .Ok(seed) = seed_res else { assert false; return }
+        assert seed.seed_id == "seed1"
+        assert seed.origin == "https://app.example.com"
+        assert seed.jar.cookies.len() == 2
+        assert seed.local_storage.len() == 2
+        assert seed.session_storage.len() == 1
+        assert seed.sha256.len() == 64
+
+        // Fork 20 concurrent CoW workers and verify sub-millisecond per-fork speed.
+        let t0: u64 = std.perf.now_ns()
+        let forked: Result<Vec<(u64, str)>, str> = st.fork_many(
+            "seed1", 20, "", VerbScope.ReadOnly, ["https://app.example.com"], 1000_001,
+        )
+        let elapsed_ns: u64 = std.perf.now_ns() - t0
+        assert forked.is_ok()
+        let .Ok(workers) = forked else { assert false; return }
+        assert workers.len() == 20
+        // 20 forks must take far under 20ms (< 1ms per fork).
+        assert elapsed_ns < 20_000_000u64
+
+        // Every worker starts with identical inherited auth state from the immutable seed.
+        let tgt: Target = Target { host: "app.example.com", path: "/dashboard", secure: true }
+        for w in workers {
+            assert is_cow_worker_id(w.0)
+            let mat: Option<(Profile, VerbScope, Vec<str>, str)> = st.materialize_worker(w.0, 1000)
+            assert mat.is_some()
+            let .Some((wp, vs, _os, _nm)) = mat else { assert false; return }
+            assert vs == VerbScope.ReadOnly
+            let hdr: str = wp.jar.header(tgt, 1000, false)
+            assert hdr.contains("session=tok_master_123")
+            assert hdr.contains("prefs=dark")
+        }
+
+        // Release 1 worker, then release the seed (which releases the remaining 19 workers).
+        let rel1: Option<(u64, str)> = st.release_worker(workers[0].0)
+        assert rel1.is_some()
+        assert st.workers_by_id.len() == 19
+        let rel_all: Option<Vec<(u64, str)>> = st.release_seed("seed1")
+        assert rel_all.is_some()
+        let .Some(dropped) = rel_all else { assert false; return }
+        assert dropped.len() == 19
+        assert st.workers_by_id.is_empty()
+        assert st.seeds.is_empty()
+    }
+}
+
+test "CowOverlay isolates cookie, localStorage, and sessionStorage mutations and deletions across workers" {
+    provide { Sys } {
+        let p: Profile = make_authed_profile()
+        let seed: SessionSeed = SessionSeed.from_profile("seed_iso", "iso", 1000_000, p)
+        let orig_sha: str = seed.sha256.clone()
+
+        let wa: CowOverlay = CowOverlay.fork(seed, COW_ID_BASE + 1, "cow_a", VerbScope.WriteAllowed, [], 1000_001)
+        let wb: CowOverlay = CowOverlay.fork(seed, COW_ID_BASE + 2, "cow_b", VerbScope.WriteAllowed, [], 1000_002)
+
+        let tgt: Target = Target { host: "app.example.com", path: "/", secure: true }
+
+        // Worker A mutates cookies, deletes one seed cookie, mutates localStorage & sessionStorage.
+        if parse_set_cookie("session=tok_worker_A; Path=/; Secure; HttpOnly", tgt, 1005) is .Some(ca) {
+            wa.set_cookie(move ca, 1005)
+        }
+        if parse_set_cookie("worker_tag=A; Path=/", tgt, 1005) is .Some(ct) {
+            wa.set_cookie(move ct, 1005)
+        }
+        wa.delete_cookie("app.example.com", "/", "prefs")
+        wa.set_local("https://app.example.com", "user", "mallory_A")
+        wa.remove_local("https://app.example.com", "role")
+        wa.set_local("https://app.example.com", "extra_a", "only_in_a")
+        wa.set_session("https://app.example.com", "tab_token", "st_A")
+
+        // Worker B writes disjoint values.
+        if parse_set_cookie("worker_tag=B; Path=/", tgt, 1006) is .Some(cb) {
+            wb.set_cookie(move cb, 1006)
+        }
+        wb.set_local("https://app.example.com", "user", "bob_B")
+        wb.clear_session("https://app.example.com")
+
+        // Verify Worker A sees its own mutations + tombstones.
+        let hdr_a: str = wa.cookie_header(seed, tgt, 1010, false, Site.Same)
+        assert hdr_a.contains("session=tok_worker_A")
+        assert hdr_a.contains("worker_tag=A")
+        assert !hdr_a.contains("prefs=dark")
+        assert !hdr_a.contains("worker_tag=B")
+        assert wa.get_local(seed, "https://app.example.com", "user") == .Some("mallory_A")
+        assert wa.get_local(seed, "https://app.example.com", "role").is_none()
+        assert wa.get_local(seed, "https://app.example.com", "extra_a") == .Some("only_in_a")
+        assert wa.get_session(seed, "https://app.example.com", "tab_token") == .Some("st_A")
+
+        // Verify Worker B sees seed values untouched by A + its own mutations.
+        let hdr_b: str = wb.cookie_header(seed, tgt, 1010, false, Site.Same)
+        assert hdr_b.contains("session=tok_master_123")
+        assert hdr_b.contains("prefs=dark")
+        assert hdr_b.contains("worker_tag=B")
+        assert !hdr_b.contains("tok_worker_A")
+        assert !hdr_b.contains("worker_tag=A")
+        assert wb.get_local(seed, "https://app.example.com", "user") == .Some("bob_B")
+        assert wb.get_local(seed, "https://app.example.com", "role") == .Some("admin")
+        assert wb.get_local(seed, "https://app.example.com", "extra_a").is_none()
+        assert wb.get_session(seed, "https://app.example.com", "tab_token").is_none()
+
+        // Verify the immutable seed was NEVER modified!
+        let seed_hdr: str = seed.jar.header(tgt, 1010, false)
+        assert seed_hdr.contains("session=tok_master_123")
+        assert seed_hdr.contains("prefs=dark")
+        assert !seed_hdr.contains("worker_tag")
+        assert seed.local_storage.len() == 2
+        assert seed.session_storage.len() == 1
+        assert sha256_hex_vault(encode_session_seed_body(seed)) == orig_sha
+    }
+}
+
+test "VerbScope ReadOnly rejects mutating verbs and origin_scope enforces origin boundaries" {
+    provide { Sys } {
+        let p: Profile = make_authed_profile()
+        let seed: SessionSeed = SessionSeed.from_profile("seed_vs", "vs", 1000_000, p)
+
+        let ro: CowOverlay = CowOverlay.fork(
+            seed, COW_ID_BASE + 10, "ro_worker", VerbScope.ReadOnly, ["https://app.example.com"], 1000_001,
+        )
+        assert ro.allows_request("GET", "https://app.example.com/api/items").is_ok()
+        assert ro.allows_request("HEAD", "https://app.example.com/api/items").is_ok()
+        assert ro.allows_request("OPTIONS", "https://app.example.com/api/items").is_ok()
+        assert ro.allows_request("POST", "https://app.example.com/api/items").is_err()
+        assert ro.allows_request("PUT", "https://app.example.com/api/items").is_err()
+        assert ro.allows_request("PATCH", "https://app.example.com/api/items").is_err()
+        assert ro.allows_request("DELETE", "https://app.example.com/api/items").is_err()
+        // Origin scope rejects other origins/schemes/ports even for GET.
+        assert ro.allows_request("GET", "https://evil.example.com/steal").is_err()
+        assert ro.allows_request("GET", "http://app.example.com/downgrade").is_err()
+        assert ro.allows_request("GET", "https://app.example.com:8443/otherport").is_err()
+
+        let rw: CowOverlay = CowOverlay.fork(
+            seed, COW_ID_BASE + 11, "rw_worker", VerbScope.WriteAllowed, ["*.example.com"], 1000_002,
+        )
+        assert rw.allows_request("POST", "https://api.example.com/mutate").is_ok()
+        assert rw.allows_request("DELETE", "https://app.example.com/item/1").is_ok()
+        assert rw.allows_request("POST", "https://other.org/mutate").is_err()
+    }
+}
+
+test "SessionSeed persists AES-256-GCM encrypted at rest with mode 0600 and rejects tampering/wrong key" {
+    provide { std.sys.Host, Sys } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-cowseed-")?
+        defer tmp.close() catch { _ => {} }
+        let seed_path: str = "${tmp.path()}/auth.marrowseed"
+
+        let key1: Vec<u8> = Vec.filled(32, 0x42u8)
+        let key2: Vec<u8> = Vec.filled(32, 0x99u8)
+        let p: Profile = make_authed_profile()
+        let seed: SessionSeed = SessionSeed.from_profile("seed_disk", "prod-auth", 1700_000_000, p)
+
+        let written: u64 = save_session_seed_file(seed_path, key1, seed)?
+        assert written > SEED_HEADER_LEN + 28
+
+        // Strict mode 0600 verification.
+        let mode: i32 = Sys.file_mode(std.bytes.of_str(seed_path))
+        assert mode >= 0 && (mode & 0o777) == 0o600
+
+        // Ciphertext must NOT contain plaintext secret cookie or token values.
+        let raw_disk: Vec<u8> = std.sys.Fs.read(seed_path)?
+        let raw_txt: str = std.text.from_utf8_lossy(raw_disk)
+        assert !raw_txt.contains("tok_master_123")
+        assert !raw_txt.contains("tab_token")
+
+        // Roundtrip decrypt under correct key succeeds with exact SHA-256 match.
+        let loaded: SessionSeed = load_session_seed_file(seed_path, key1)?
+        assert loaded.seed_id == "seed_disk"
+        assert loaded.label == "prod-auth"
+        assert loaded.sha256 == seed.sha256
+        assert loaded.jar.cookies.len() == 2
+        assert loaded.local_storage.len() == 2
+        assert loaded.session_storage.len() == 1
+
+        // Wrong key must fail closed.
+        let wrong: Result<SessionSeed, VaultError> = try load_session_seed_file(seed_path, key2)
+        assert wrong.is_err()
+
+        // Bit-flipped ciphertext must fail AES-GCM authentication.
+        let tampered: Vec<u8> = raw_disk.clone()
+        let last_idx: u64 = tampered.len() - 1
+        tampered[last_idx] = tampered[last_idx] ^ 0xFFu8
+        let bad_tag: Result<SessionSeed, VaultError> = try unseal_session_seed(key1, tampered)
+        assert bad_tag.is_err()
+    }
+}

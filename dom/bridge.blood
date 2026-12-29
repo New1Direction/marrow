@@ -231,6 +231,105 @@ pub layer PageHost(boot: BootSnap): marrow.js.Host needs { marrow.net.Sys, marro
     fn wasm_close(mut vm: marrow.js.Vm) { vm.close_wasm_impl() }
     fn wasm_clone_mod(mut vm: marrow.js.Vm, obj_id: u32) -> marrow.js.Val fails { marrow.js.Throw } { vm.wasm_clone_module_impl(obj_id)? }
     fn wasm_clone_rt(src: marrow.js.WasmRuntime) -> marrow.js.WasmRuntime { marrow.js.WasmRuntime.clone_full(src) }
+    fn unit_cache_enabled() -> bool { false }
+    fn unit_cache_get(_source: str, _strict_mode: bool, _is_module: bool) -> Option<marrow.js.Unit> { .None }
+    fn unit_cache_put(_source: str, _strict_mode: bool, _is_module: bool, _unit: marrow.js.Unit) {}
+    fn net_cache_lookup(_req: marrow.net.Request) -> Option<marrow.net.Response> { .None }
+    fn net_cache_store(_req: marrow.net.Request, _resp: marrow.net.Response) {}
+    fn net_rate_check(_url: str) -> i64 { 0 }
+    fn net_rate_observe(_url: str, _status: u32, _retry_after: Option<str>) {}
+}
+
+/// Unified daemon-shared state for Stage 2 / Pillar 1: CoW auth sessions, bounded public
+/// static asset cache (`<= 16 MiB`), per-origin adaptive rate-limiter, and compiled-JS `Unit` cache (`<= 16 MiB`).
+pub struct SwarmCacheState {
+    pub sessions: marrow.vault.SessionStore
+    pub asset_cache: marrow.net.SharedAssetCache
+    pub origin_sched: marrow.net.OriginScheduler
+    pub unit_cache: marrow.js.UnitCache
+}
+
+pub fn SwarmCacheState.new() -> SwarmCacheState {
+    SwarmCacheState {
+        sessions: marrow.vault.SessionStore.new(),
+        asset_cache: marrow.net.SharedAssetCache.default_new(),
+        origin_sched: marrow.net.OriginScheduler.default_new(),
+        unit_cache: marrow.js.UnitCache.default_new(),
+    }
+}
+
+pub fn swarm_pack_flags(cow_workers: u64, rl_active: bool) -> u64 {
+    (cow_workers & 0xFFFF_FFFF) | (if rl_active { 1u64 << 63 } else { 0u64 })
+}
+
+pub fn swarm_cow_count(flags: u64) -> u64 { flags & 0xFFFF_FFFF }
+pub fn swarm_rl_active(flags: u64) -> bool { (flags >> 63) != 0 }
+
+/// Daemon-wide `Host` layer combining `PageHost` with shared content-addressed compiled-JS `Unit` cache,
+/// strictly isolated public static asset cache (`<= 16 MiB`), and per-origin adaptive rate-limiter.
+/// Used exclusively by `marrowd` so the JS/DOM engine monomorphizes exactly once (zero binary bloat).
+pub layer SwarmPageHost(
+    boot: BootSnap,
+    swarm_state: Shared<Mutex<SwarmCacheState>>,
+    swarm_flags: Shared<std.sync.Atomic<u64>>,
+): marrow.js.Host needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+    fn boot(mut vm: marrow.js.Vm) -> Option<u32> { if boot.unit.protos.is_empty() { .None } else { .Some(vm.load(boot.unit, "marrow:prelude", "")) } }
+    fn boot_snap(cap: u64, fuel: u64) -> Option<(marrow.js.Vm, marrow.js.Val)> {
+        if boot.vm is .Some(snap) { .Some((marrow.js.Vm.copy_from(snap, cap, fuel), boot.hooks)) } else { .None }
+    }
+    fn call(mut vm: marrow.js.Vm, id: u32, this_val: marrow.js.Val, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } { dom_native(mut vm, id, this_val, args)? }
+    fn get(mut _vm: marrow.js.Vm, _data: u32, _key: u32) -> Option<marrow.js.Val> { .None }
+    fn set(mut _vm: marrow.js.Vm, _data: u32, _key: u32, _v: marrow.js.Val) -> bool fails { marrow.js.Throw } { false }
+    fn remove(mut _vm: marrow.js.Vm, _data: u32, _key: u32) -> bool { false }
+    fn keys(mut _vm: marrow.js.Vm, _data: u32) -> Vec<str> { [] }
+    fn now_ms() -> f64 { marrow.net.Sys.det_unix_ms().to_f64() }
+    fn random() -> f64 {
+        let v: u64 = if marrow.net.Sys.det_mode() != 0 { marrow.net.Sys.det_random_u64() } else { random_u64() }
+        (v >> 11).to_f64() / 9007199254740992.0
+    }
+    fn cancelled() -> bool { marrow.net.Sys.lane_cancelled() != 0 }
+    fn wasm_call(mut vm: marrow.js.Vm, id: u32, this_val: marrow.js.Val, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+        provide { SwarmPageHost(boot, swarm_state, swarm_flags) } { vm.wasm_native_impl(id, this_val, args)? }
+    }
+    fn wasm_sweep(mut vm: marrow.js.Vm) { vm.sweep_wasm_impl() }
+    fn wasm_close(mut vm: marrow.js.Vm) { vm.close_wasm_impl() }
+    fn wasm_clone_mod(mut vm: marrow.js.Vm, obj_id: u32) -> marrow.js.Val fails { marrow.js.Throw } { vm.wasm_clone_module_impl(obj_id)? }
+    fn wasm_clone_rt(src: marrow.js.WasmRuntime) -> marrow.js.WasmRuntime { marrow.js.WasmRuntime.clone_full(src) }
+    fn unit_cache_enabled() -> bool { true }
+    fn unit_cache_get(source: str, strict_mode: bool, is_module: bool) -> Option<marrow.js.Unit> {
+        let key: str = marrow.js.unit_cache_key(source, strict_mode, is_module)
+        swarm_state.with_mutex { mut sw => sw.unit_cache.get_by_key(key) }
+    }
+    fn unit_cache_put(source: str, strict_mode: bool, is_module: bool, unit: marrow.js.Unit) {
+        let key: str = marrow.js.unit_cache_key(source, strict_mode, is_module)
+        swarm_state.with_mutex { mut sw => { let _ = sw.unit_cache.put_by_key(key, source.len(), strict_mode, is_module, unit) } }
+    }
+    fn net_cache_lookup(req: marrow.net.Request) -> Option<marrow.net.Response> {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        swarm_state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms) }
+    }
+    fn net_cache_store(req: marrow.net.Request, resp: marrow.net.Response) {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        swarm_state.with_mutex { mut sw => { let _ = sw.asset_cache.store(req, resp, now_ms) } }
+    }
+    fn net_rate_check(url: str) -> i64 {
+        let fl: u64 = swarm_flags.with { a => a.load(.Acquire) }
+        if !swarm_rl_active(fl) { return 0 }
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        swarm_state.with_mutex { mut sw => sw.origin_sched.check_or_acquire(url, now_ms) }
+    }
+    fn net_rate_observe(url: str, status: u32, retry_after: Option<str>) {
+        let fl: u64 = swarm_flags.with { a => a.load(.Acquire) }
+        if status != 429 && !swarm_rl_active(fl) { return }
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let now_unix_ms: i64 = marrow.net.Sys.unix_ms()
+        let ent: u64 = random_u64()
+        let next_fl: u64 = swarm_state.with_mutex { mut sw => {
+            let _ = sw.origin_sched.on_response(url, status, retry_after, now_ms, now_unix_ms, ent)
+            swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+        } }
+        swarm_flags.with { a => a.store(next_fl, .Release) }
+    }
 }
 
 priv fn random_u64() -> u64 needs { marrow.vault.Sys } {

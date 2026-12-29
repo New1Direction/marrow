@@ -1,0 +1,184 @@
+/// Content-Addressed Immutable Compiled-JS `Unit` Cache (`<= 16 MiB` bounded LRU).
+///
+/// Security & Isolation Invariants:
+///   - Keyed strictly on `(SHA-256(source_bytes), strict_mode, is_module)`.
+///   - Stores ONLY pure immutable compiled `Unit` bytecode/constant templates
+///     (`protos: Vec<Proto>`, `strs: Vec<Vec<u8>>`, `module: Option<ModuleMeta>`).
+///   - ZERO mutable closures, ZERO heap object IDs, ZERO inline caches, ZERO profile/tab pointers,
+///     ZERO cross-profile state!
+///   - Each tab/VM clones and binds the immutable `Unit` into its own isolated `Heap` / `Vm`
+///     via `Vm.load_owned`, guaranteeing 100% isolated globals, prototypes, closures, and ICs.
+namespace marrow.js
+
+pub const DEFAULT_UNIT_CACHE_MAX_BYTES: u64 = 16_777_216
+pub const DEFAULT_UNIT_CACHE_MAX_ENTRIES: u64 = 256
+pub const DEFAULT_UNIT_CACHE_MAX_ENTRY_BYTES: u64 = 4_194_304
+
+/// Computes the exact content-addressed key `(SHA-256(source_bytes), strict_mode, is_module)`.
+pub fn unit_cache_key(source: str, strict_mode: bool, is_module: bool) -> str needs { marrow.vault.Sys } {
+    let raw: Vec<u8> = Vec.filled(32, 0)
+    marrow.vault.Sys.sha256(std.bytes.of_str(source), mut raw)
+    let hex: Vec<u8> = Vec.with_capacity(68)
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    hex.push_byte('|')
+    hex.push_byte(if strict_mode || is_module { '1' } else { '0' })
+    hex.push_byte('|')
+    hex.push_byte(if is_module { '1' } else { '0' })
+    std.text.from_utf8_lossy(hex)
+}
+
+pub struct UnitCacheEntry {
+    pub key: str
+    pub strict_mode: bool
+    pub is_module: bool
+    pub source_bytes: u64
+    pub approx_bytes: u64
+    pub last_used: u64
+    /// Pure heap-independent compiled bytecode/constant template (ZERO closures or VM pointers).
+    pub unit: Unit
+}
+
+pub struct UnitCacheStats {
+    pub entries: u64
+    pub bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub hits: u64
+    pub misses: u64
+    pub stores: u64
+    pub evictions: u64
+}
+
+/// Bounded LRU content-addressed cache of pure immutable compiled JS `Unit` templates.
+pub struct UnitCache {
+    pub entries: Map<str, UnitCacheEntry>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub max_entry_bytes: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub stores: u64
+    pub evictions: u64
+}
+
+pub fn UnitCache.new(max_bytes: u64, max_entries: u64) -> UnitCache {
+    let cap_b: u64 = if max_bytes == 0 { DEFAULT_UNIT_CACHE_MAX_BYTES } else { max_bytes }
+    let cap_e: u64 = if max_entries == 0 { DEFAULT_UNIT_CACHE_MAX_ENTRIES } else { max_entries }
+    UnitCache {
+        entries: Map.new(),
+        total_bytes: 0,
+        max_bytes: cap_b,
+        max_entries: cap_e,
+        max_entry_bytes: std.num.min(DEFAULT_UNIT_CACHE_MAX_ENTRY_BYTES, cap_b),
+        tick: 0,
+        hits: 0,
+        misses: 0,
+        stores: 0,
+        evictions: 0,
+    }
+}
+
+pub fn UnitCache.default_new() -> UnitCache {
+    UnitCache.new(DEFAULT_UNIT_CACHE_MAX_BYTES, DEFAULT_UNIT_CACHE_MAX_ENTRIES)
+}
+
+priv fn UnitCache.evict_lru_until(mut c: UnitCache, needed: u64) {
+    while !c.entries.is_empty() && (c.entries.len() >= c.max_entries || c.total_bytes + needed > c.max_bytes) {
+        let oldest_k: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        for k in c.entries.keys_view() {
+            let .Some(e) = c.entries.get_view(k) else { continue }
+            if e.last_used < oldest_tick {
+                oldest_tick = e.last_used
+                oldest_k = k.clone()
+            }
+        }
+        if oldest_k.is_empty() { break }
+        if c.entries.remove(oldest_k) is .Some(ev) {
+            if c.total_bytes >= ev.approx_bytes { c.total_bytes -= ev.approx_bytes } else { c.total_bytes = 0 }
+            c.evictions += 1
+        }
+    }
+}
+
+/// Looks up a cached pure immutable `Unit` by pre-computed key `(SHA-256(source), strict_mode, is_module)`.
+/// Returns a clean owned clone ready to bind into any isolated `Vm` via `Vm.load_owned`.
+pub fn UnitCache.get_by_key(mut c: UnitCache, key: str) -> Option<Unit> {
+    let .Some(e0) = c.entries.remove(key) else {
+        c.misses += 1
+        return .None
+    }
+    let e: UnitCacheEntry = e0
+    c.tick += 1
+    e.last_used = c.tick
+    c.hits += 1
+    let cloned: Unit = e.unit.clone_unit()
+    c.entries.insert(e.key.clone(), e)
+    .Some(cloned)
+}
+
+/// Inserts a pure immutable `Unit` under `key`, enforcing bounded LRU byte and entry caps.
+/// Returns `true` if cached, `false` if larger than `max_entry_bytes`.
+pub fn UnitCache.put_by_key(mut c: UnitCache, key: str, source_bytes: u64, strict_mode: bool, is_module: bool, unit: Unit) -> bool {
+    let approx: u64 = unit.approx_bytes() + key.len() + 96
+    if approx > c.max_entry_bytes || approx > c.max_bytes { return false }
+    if c.entries.remove(key) is .Some(old) {
+        if c.total_bytes >= old.approx_bytes { c.total_bytes -= old.approx_bytes } else { c.total_bytes = 0 }
+    }
+    c.evict_lru_until(approx)
+    c.tick += 1
+    let stored: Unit = unit.clone_unit()
+    c.total_bytes += approx
+    c.entries.insert(key.clone(), UnitCacheEntry {
+        key: key.clone(),
+        strict_mode: strict_mode || is_module,
+        is_module,
+        source_bytes,
+        approx_bytes: approx,
+        last_used: c.tick,
+        unit: stored,
+    })
+    c.stores += 1
+    true
+}
+
+/// Convenience SHA-256 lookup by `(source, strict_mode, is_module)`.
+pub fn UnitCache.get(mut c: UnitCache, source: str, strict_mode: bool, is_module: bool) -> Option<Unit> needs { marrow.vault.Sys } {
+    c.get_by_key(unit_cache_key(source, strict_mode, is_module))
+}
+
+/// Convenience SHA-256 store by `(source, strict_mode, is_module)`.
+pub fn UnitCache.put(mut c: UnitCache, source: str, strict_mode: bool, is_module: bool, unit: Unit) -> bool needs { marrow.vault.Sys } {
+    c.put_by_key(unit_cache_key(source, strict_mode, is_module), source.len(), strict_mode, is_module, unit)
+}
+
+/// Compiles `(source, strict_mode, is_module)` through `cache`, skipping lex+parse+compile on hit.
+pub fn compile_unit_with_cache(mut cache: UnitCache, source: str, strict_mode: bool, is_module: bool) -> Unit needs { marrow.vault.Sys } fails { SyntaxError } {
+    let key: str = unit_cache_key(source, strict_mode, is_module)
+    if cache.get_by_key(key) is .Some(hit) {
+        return hit
+    }
+    let unit: Unit = compile_source_with_mode(source, strict_mode, is_module)?
+    let _ = cache.put_by_key(key, source.len(), strict_mode, is_module, unit)
+    unit
+}
+
+pub fn UnitCache.stats(c: UnitCache) -> UnitCacheStats {
+    UnitCacheStats {
+        entries: c.entries.len(),
+        bytes: c.total_bytes,
+        max_bytes: c.max_bytes,
+        max_entries: c.max_entries,
+        hits: c.hits,
+        misses: c.misses,
+        stores: c.stores,
+        evictions: c.evictions,
+    }
+}
+
+pub fn UnitCache.clear(mut c: UnitCache) {
+    c.entries.clear()
+    c.total_bytes = 0
+}
