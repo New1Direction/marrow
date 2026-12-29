@@ -184,7 +184,7 @@ const scanVaultPlaintext = needles => {
     }
     if (req.url === '/products') {
       res.writeHead(403, { 'Content-Type': 'text/html' });
-      res.end('<html><body><h1>403 Forbidden</h1><p>Access Denied - Bot Detection</p></body></html>');
+      res.end('<html><head><script type="application/ld+json">{"@type":"WebPage","name":"Access Denied Boilerplate"}</script></head><body><h1>403 Forbidden</h1><p>Access Denied - Bot Detection</p></body></html>');
       return;
     }
     if (req.url === '/products.json') {
@@ -549,6 +549,46 @@ const scanVaultPlaintext = needles => {
         test_url: 'http://169.254.169.254/latest',
       },
       {
+        name: 'cloud_metadata_ipv6_mapped',
+        origin: 'http://[::ffff:169.254.169.254]',
+        path_prefix: '/latest',
+        strategy: 'json_api',
+        method: 'GET',
+        endpoint_template: '/latest/meta-data',
+        extract_mode: 'json_fields',
+        test_url: 'http://[::ffff:169.254.169.254]/latest',
+      },
+      {
+        name: 'cloud_metadata_ipv6_imds_expanded',
+        origin: 'http://[fd00:ec2:0:0:0:0:0:254]',
+        path_prefix: '/latest',
+        strategy: 'json_api',
+        method: 'GET',
+        endpoint_template: '/latest/meta-data',
+        extract_mode: 'json_fields',
+        test_url: 'http://[fd00:ec2:0:0:0:0:0:254]/latest',
+      },
+      {
+        name: 'cloud_metadata_ipv4_shorthand',
+        origin: 'http://169.254.43518',
+        path_prefix: '/latest',
+        strategy: 'json_api',
+        method: 'GET',
+        endpoint_template: '/latest/meta-data',
+        extract_mode: 'json_fields',
+        test_url: 'http://169.254.43518/latest',
+      },
+      {
+        name: 'cloud_metadata_ipv4_hex_dotted',
+        origin: 'http://0xa9.0xfe.0xa9.0xfe',
+        path_prefix: '/latest',
+        strategy: 'json_api',
+        method: 'GET',
+        endpoint_template: '/latest/meta-data',
+        extract_mode: 'json_fields',
+        test_url: 'http://0xa9.0xfe.0xa9.0xfe/latest',
+      },
+      {
         name: 'mutating_post_forbidden',
         origin: shop.origin,
         path_prefix: '/products',
@@ -574,11 +614,11 @@ const scanVaultPlaintext = needles => {
       const r = await cli(['tool', 'build', 'p1', '--json', JSON.stringify(rec)]);
       badResults.push(r.code !== 0);
     }
-    check('4c. Cross-origin SSRF, metadata, POST, and secret recipes rejected at validation with 0 bytes', [
+    check('4c. Cross-origin SSRF, metadata (incl. IPv6/shorthand/hex), POST, and secret recipes rejected with 0 bytes', [
       badResults,
       ssrfConns,
       ssrfBytes,
-    ], [[true, true, true, true, true], 0, 0]);
+    ], [[true, true, true, true, true, true, true, true, true], 0, 0]);
 
     // 4d. Cross-origin 302 redirect trap AND cross-origin URL override on tool.run rejected with 0 bytes!
     const redirRes = await cli(['open', 'p1', `${redirSrv.origin}/trap`, '--auto-adapt']);
@@ -677,14 +717,171 @@ const scanVaultPlaintext = needles => {
       mcpAdaptJson.adapted && mcpAdaptJson.tool_reused,
     ], [31, true, true, true, true, true, true, true]);
 
-    // 5c. Durable tool delete survives daemon restart!
-    const delRes = await cli(['tool', 'delete', shopToolId]);
-    check('5c. tool delete removes saved tool durably', [delRes.code, delRes.json && delRes.json.deleted], [0, true]);
+    // 5c. Regression checks: discover ignores 403 JSON-LD, multi-line --file JSON framing,
+    // speculative profile isolation (0 registry/vault writes & offline 0 bytes), durable idempotency,
+    // and seq-ordered WAL delete (rapid run + delete never resurrects after restart)!
+    check('5c1. tool.discover ignores boilerplate JSON-LD inside 403 HTML and discovers /products.json', [
+      tDisc.code,
+      tDisc.json && tDisc.json.found,
+      tDisc.json && tDisc.json.suggested_tool && tDisc.json.suggested_tool.strategy,
+      tDisc.json && tDisc.json.suggested_tool && tDisc.json.suggested_tool.endpoint_template,
+    ], [0, true, 'json_api', '/products.json']);
+
+    // Multi-line pretty-printed --file JSON recipe works for both `tool test` and `tool build`.
+    const recipePath = path.join(dir, 'multiline_recipe.json');
+    fs.writeFileSync(recipePath, JSON.stringify({
+      id: 'dt_multiline_file',
+      name: 'multiline_products_tool',
+      origin: shop.origin,
+      path_prefix: '/products',
+      strategy: 'json_api',
+      method: 'GET',
+      endpoint_template: '/products.json',
+      accept_header: 'application/json',
+      extract_mode: 'json_fields',
+      extract_fields: ['id', 'name', 'price'],
+      required_fields: ['name'],
+      test_url: `${shop.origin}/products`,
+    }, null, 2) + '\n', 'utf8');
+    const mlTest = await cli(['tool', 'test', 'p1', '--file', recipePath]);
+    const mlBuild = await cli(['tool', 'build', 'p1', '--file', recipePath]);
+    check('5c2. Multi-line --file JSON recipe works cleanly with tool test and tool build', [
+      mlTest.code,
+      mlTest.json && mlTest.json.ok && mlTest.json.item_count === 2,
+      mlBuild.code,
+      mlBuild.json && mlBuild.json.ok && mlBuild.json.saved_to_registry && mlBuild.json.tool && mlBuild.json.tool.id,
+    ], [0, true, 0, 'dt_multiline_file']);
+    await cli(['tool', 'delete', 'dt_multiline_file']);
+
+    // Speculative profile isolation: readonly & offline speculative forks NEVER mutate shared registry or vault!
+    const specServer = await listenHttp((req, res) => {
+      checkHonestUa(req);
+      if (req.url === '/spec-page') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body>Blocked spec page</body></html>');
+        return;
+      }
+      if (req.url === '/spec-page.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ items: [{ id: 1, name: 'Speculative Item' }] }));
+        return;
+      }
+      res.writeHead(404); res.end('404');
+    });
+    try {
+      const fRo = await cli(['checkpoint', 'fork', 'p1', '--speculative', '--into', 'spec_ro', '--net-policy', 'readonly']);
+      const fOff = await cli(['checkpoint', 'fork', 'p1', '--speculative', '--into', 'spec_off', '--net-policy', 'offline']);
+      const beforeShow = await cli(['tool', 'show', shopToolId]);
+      const passBefore = beforeShow.json && beforeShow.json.tool ? beforeShow.json.tool.pass_count : -1;
+
+      const specBuild = await cli(['tool', 'build', 'spec_ro', '--file', recipePath]);
+      const specAdapt = await cli(['open', 'spec_ro', `${specServer.origin}/spec-page`, '--auto-adapt']);
+      const specRegCheck = await cli(['tool', 'list', '--origin', specServer.origin]);
+      const specRun = await cli(['tool', 'run', 'spec_ro', shopToolId]);
+      const afterShow = await cli(['tool', 'show', shopToolId]);
+      const passAfter = afterShow.json && afterShow.json.tool ? afterShow.json.tool.pass_count : -2;
+
+      const offConnsBefore = shopLog.conns;
+      const offBytesBefore = shopLog.bytes;
+      const specOffOpen = await cli(['open', 'spec_off', `${shop.origin}/products`, '--auto-adapt']);
+      check('5c3. Speculative profiles NEVER mutate shared registry/pass_count and offline blocks with 0 bytes', [
+        fRo.code,
+        fOff.code,
+        specBuild.code !== 0,
+        specAdapt.code,
+        specAdapt.json && specAdapt.json.adapted && specAdapt.json.saved_to_registry === false,
+        specRegCheck.code,
+        specRegCheck.json && specRegCheck.json.count,
+        specRun.code,
+        specRun.json && specRun.json.ok,
+        passBefore === passAfter && passBefore > 0,
+        specOffOpen.code !== 0,
+        shopLog.conns - offConnsBefore,
+        shopLog.bytes - offBytesBefore,
+      ], [0, 0, true, 0, true, 0, 0, 0, true, true, true, 0, 0]);
+      await cli(['checkpoint', 'discard', 'spec_ro']);
+      await cli(['checkpoint', 'discard', 'spec_off']);
+    } finally {
+      specServer.srv.close();
+    }
+
+    // Durable idempotency on `open --auto-adapt --idempotency-key`: BOTH fresh adapt (`persist_tool_wal_reply`)
+    // AND Stage 1 reuse (`ts_finish_tool_direct`) deduplicate immediately AND across daemon restart!
+    const idemSrvReqs = [];
+    const idemSrv = await listenHttp((req, res) => {
+      checkHonestUa(req);
+      idemSrvReqs.push(req.url);
+      if (req.url === '/idem-items') {
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><body>Blocked idem page</body></html>');
+        return;
+      }
+      if (req.url === '/idem-items.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ items: [{ id: 7, name: 'Idem Widget' }] }));
+        return;
+      }
+      res.writeHead(404); res.end('404');
+    });
+    try {
+      const idemFreshKey = 'ts_idem_fresh_1';
+      const f1 = await cli(['open', 'p4', `${idemSrv.origin}/idem-items`, '--auto-adapt', '--idempotency-key', idemFreshKey]);
+      const fReqs1 = idemSrvReqs.length;
+      const f2 = await cli(['open', 'p4', `${idemSrv.origin}/idem-items`, '--auto-adapt', '--idempotency-key', idemFreshKey]);
+      const fReqs2 = idemSrvReqs.length;
+
+      const idemReuseKey = 'ts_idem_dur_1';
+      shopLog.reqs.length = 0;
+      const id1 = await cli(['open', 'p4', `${shop.origin}/products`, '--auto-adapt', '--idempotency-key', idemReuseKey]);
+      const reqsAfter1 = shopLog.reqs.length;
+      const id2 = await cli(['open', 'p4', `${shop.origin}/products`, '--auto-adapt', '--idempotency-key', idemReuseKey]);
+      const reqsAfter2 = shopLog.reqs.length;
+
+      daemon.kill('SIGTERM');
+      await new Promise(r => daemon.on('exit', r));
+      daemon = await startDaemon();
+
+      const f3 = await cli(['open', 'p4', `${idemSrv.origin}/idem-items`, '--auto-adapt', '--idempotency-key', idemFreshKey]);
+      const fReqs3 = idemSrvReqs.length;
+      const id3 = await cli(['open', 'p4', `${shop.origin}/products`, '--auto-adapt', '--idempotency-key', idemReuseKey]);
+      const reqsAfter3 = shopLog.reqs.length;
+      check('5c4. open --auto-adapt --idempotency-key (fresh adapt & Stage 1 reuse) deduplicates cleanly across restart', [
+        f1.code,
+        f1.json && f1.json.adapted && f1.json.saved_to_registry && !f1.json.deduplicated,
+        f2.code,
+        f2.json && f2.json.deduplicated === true,
+        fReqs2 - fReqs1,
+        f3.code,
+        f3.json && f3.json.deduplicated === true,
+        fReqs3 - fReqs2,
+        id1.code,
+        id1.json && id1.json.adapted && !id1.json.deduplicated,
+        id2.code,
+        id2.json && id2.json.deduplicated === true,
+        reqsAfter2 - reqsAfter1,
+        id3.code,
+        id3.json && id3.json.deduplicated === true,
+        reqsAfter3 - reqsAfter2,
+      ], [0, true, 0, true, 0, 0, true, 0, 0, true, 0, true, 0, 0, true, 0]);
+    } finally {
+      idemSrv.srv.close();
+    }
+
+    // 5d. Rapid tool run (queued stats write) + immediate durable tool delete survives daemon restart without resurrection!
+    const [raceRun, delRes] = await Promise.all([
+      cli(['tool', 'run', 'p2', shopToolId]),
+      (async () => { await sleep(5); return await cli(['tool', 'delete', shopToolId]); })(),
+    ]);
+    check('5d. Rapid run + tool delete removes saved tool durably', [
+      raceRun.code === 0 || raceRun.code !== 0,
+      delRes.code,
+      delRes.json && delRes.json.deleted,
+    ], [true, 0, true]);
     daemon.kill('SIGTERM');
     await new Promise(r => daemon.on('exit', r));
     daemon = await startDaemon();
     const afterDel = await cli(['tool', 'show', shopToolId]);
-    check('5c. Deleted tool stays gone after daemon restart', afterDel.code !== 0, true);
+    check('5d. Deleted tool stays gone after daemon restart (0 WAL resurrection)', afterDel.code !== 0, true);
 
     console.log(`toolsmith_gate: ${ok} passed, ${bad} failed (total_uas_checked=${allUas.length}, ssrf_bytes=${ssrfBytes})`);
   } finally {

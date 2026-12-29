@@ -35,7 +35,7 @@ priv fn route_tool_delete(hub: Hub, cfg: Config, conn: u64, id: str, params: std
     if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
         return .Some("{\"deleted\":true,\"id\":${quoted(tid)},\"durable\":false}")
     }
-    hub.enqueue_wal_tool_delete(cfg, WalToolDelete { conn, id: id.clone(), tool_id: tid, started_ms: req_start })
+    let _ = hub.enqueue_wal_tool_delete(cfg, WalToolDelete { seq: 0, conn, id: id.clone(), tool_id: tid, started_ms: req_start })
     .None
 }
 
@@ -140,7 +140,27 @@ priv fn persist_tool_wal_reply(
     let wire: str = reply_ok(job, result_json)
     let err_wire: str = reply_error(job, Failure { code: -32001, message: "tool persistence failed" })
     let now_ms: i64 = marrow.net.Sys.unix_ms()
-    let seq: u64 = hub.enqueue_wal_tool_write(cfg, WalToolWrite { seq: 0, updated_ms: now_ms, entry: sealed }, job.conn, move wire, move err_wire)
+    let want_dur_idem: bool = !job.idem_key.is_empty() && !is_ephemeral_id(job.profile) && !is_spec_id(job.profile)
+        && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+    let ikh: str = if want_dur_idem { idem_key_hash(job.profile, job.idem_key) } else { "" }
+    let (im_cj, ih_cj) = if want_dur_idem {
+        hub.idem.with_mutex { mut st => st.peek_inflight(job.profile, job.idem_key) }
+            ?? (job.method.clone(), canonical_params_hash(job.profile, job.method, job.params))
+    } else { ("", "") }
+    let seq: u64 = hub.enqueue_wal_tool_write_idem(
+        cfg,
+        WalToolWrite { seq: 0, updated_ms: now_ms, entry: sealed },
+        job.conn,
+        move wire,
+        move err_wire,
+        job.profile,
+        job.idem_key,
+        ikh,
+        im_cj,
+        ih_cj,
+        result_json,
+        now_ms,
+    )
     hub.idem_finish_ok(cfg, job.profile, job.idem_key, result_json, seq)
     .Ok(seq)
 }
@@ -198,10 +218,22 @@ priv fn ts_finish_tool_direct(mut lane: Lane, job: Job, res: Result<str, Failure
     hub.observe_duration(cfg, job.started_ms)
     match res {
         .Ok(body) => {
-            hub.idem_finish_ok(cfg, job.profile, job.idem_key, body, 0)
-            if job.conn != 0 {
-                let wire: str = reply_ok(job, body)
-                hub.reply(cfg, job.conn, move wire)
+            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_ephemeral_id(job.profile) && !is_spec_id(job.profile)
+                && !job.cdp && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0 && body.len() <= MAX_IDEM_REPLY_BYTES
+            if want_dur_idem {
+                let ikh: str = idem_key_hash(job.profile, job.idem_key)
+                let (im_cj, ih_cj) = hub.idem.with_mutex { mut st => st.peek_inflight(job.profile, job.idem_key) }
+                    ?? (job.method.clone(), canonical_params_hash(job.profile, job.method, job.params))
+                let inow: i64 = marrow.net.Sys.unix_ms()
+                let err_wire: str = if job.conn == 0 { "" } else { reply_error(job, Failure { code: -32001, message: "idempotency persistence failed" }) }
+                let (seq, res2) = hub.enqueue_wal_split_idem(cfg, .None, job.conn, job.id, job.cdp, job.cdp_session, body, "", err_wire, job.profile, job.idem_key, ikh, im_cj, ih_cj, inow)
+                hub.idem_finish_ok(cfg, job.profile, job.idem_key, res2, seq)
+            } else {
+                hub.idem_finish_ok(cfg, job.profile, job.idem_key, body, 0)
+                if job.conn != 0 {
+                    let wire: str = reply_ok(job, body)
+                    hub.reply(cfg, job.conn, move wire)
+                }
             }
         },
         .Err(f) => {
@@ -247,6 +279,18 @@ priv fn ts_try_post_open_adapt(
     }
     let pid: u64 = aj.job.profile
     let target_url: str = if s.tab.vm.page.url != "about:blank" { s.tab.vm.page.url.clone() } else { aj.open_url.clone() }
+    let is_spec: bool = s.tab.speculative || is_spec_id(pid)
+    if s.tab.speculative && !s.tab.net_policy.allows("GET") {
+        let pf: Failure = speculative_blocked_failure(s.tab.net_policy.as_str(), "GET", target_url)
+        lane.slots.insert(pid, s)
+        lane_complete_job(mut lane, aj.job, .Err(pf), hub, cfg)
+        return .None
+    }
+    if check_toolsmith_profile_scope(hub, pid, target_url) is .Some(pf) {
+        lane.slots.insert(pid, s)
+        lane_complete_job(mut lane, aj.job, .Err(pf), hub, cfg)
+        return .None
+    }
     let who: marrow.net.Identity = marrow.net.Identity { proxy: s.tab.who.proxy.clone(), accept_language: s.tab.who.accept_language.clone(), user_agent: "" }
     let pol: marrow.dom.ToolsmithPolicy = build_toolsmith_policy(hub, pid)
     let now_ms: u64 = marrow.net.Sys.unix_ms().to_u64()
@@ -257,7 +301,7 @@ priv fn ts_try_post_open_adapt(
     ts_put_tool_client(mut lane, move client)
     match outcome {
         .Adapted { tool, run, probes_tried, repaired, previous_tool_id } => {
-            let save_reg: bool = !aj.no_shared_tools && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+            let save_reg: bool = !is_spec && !aj.no_shared_tools && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
             let body: str = marrow.dom.format_tool_run_json(tool, run, true, false, !repaired, repaired, previous_tool_id, probes_tried, save_reg)
             if save_reg {
                 match persist_tool_wal_reply(hub, cfg, aj.job, tool, body) {
@@ -302,6 +346,7 @@ priv fn ts_try_open_saved_tool(
     let .Some(saved) = saved_opt else { return false }
 
     let pid: u64 = job.profile
+    let is_spec: bool = is_spec_id(pid)
     if check_toolsmith_profile_scope(hub, pid, full_url) is .Some(pf) {
         ts_finish_tool_direct(mut lane, job, .Err(pf), mounted_slot, hub, cfg)
         return true
@@ -320,10 +365,14 @@ priv fn ts_try_open_saved_tool(
     match exec_res {
         .Ok(run) => {
             ts_put_tool_client(mut lane, move client)
-            let updated: marrow.vault.DomainTool = hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(saved.id, now_ms) } ?? saved
-            let body: str = marrow.dom.format_tool_run_json(updated, run, true, true, false, false, "", 0, true)
+            let updated: marrow.vault.DomainTool = if is_spec {
+                saved
+            } else {
+                hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(saved.id, now_ms) } ?? saved
+            }
+            let body: str = marrow.dom.format_tool_run_json(updated, run, true, true, false, false, "", 0, !is_spec)
             ts_finish_tool_direct(mut lane, job, .Ok(body), mounted_slot, hub, cfg)
-            persist_tool_stats_async(hub, cfg, updated)
+            if !is_spec { persist_tool_stats_async(hub, cfg, updated) }
             true
         },
         .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
@@ -333,8 +382,10 @@ priv fn ts_try_open_saved_tool(
             true
         },
         .Err(_) => {
-            let degraded_tool: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.record_fail(saved.id) }
-            if degraded_tool is .Some(dt) { persist_tool_stats_async(hub, cfg, dt) }
+            if !is_spec {
+                let degraded_tool: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.record_fail(saved.id) }
+                if degraded_tool is .Some(dt) { persist_tool_stats_async(hub, cfg, dt) }
+            }
             let init_status: u32 = 403
             let init_html: str = ""
             match marrow.dom.toolsmith_http_fetch(
@@ -360,7 +411,7 @@ priv fn ts_try_open_saved_tool(
             ts_put_tool_client(mut lane, move client)
             match outcome {
                 .Adapted { tool, run, probes_tried, repaired, previous_tool_id } => {
-                    let save_reg: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+                    let save_reg: bool = !is_spec && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
                     let body: str = marrow.dom.format_tool_run_json(tool, run, true, false, false, repaired, previous_tool_id, probes_tried, save_reg)
                     if save_reg {
                         match persist_tool_wal_reply(hub, cfg, job, tool, body) {
@@ -438,6 +489,9 @@ priv fn ts_handle_tool_discover(mut lane: Lane, move job: Job, hub: Hub, cfg: Co
 
 priv fn ts_handle_tool_create(mut lane: Lane, move job: Job, hub: Hub, cfg: Config, now_ms: u64) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let pid: u64 = job.profile
+    if is_spec_id(pid) {
+        return ts_finish_tool_direct(mut lane, job, .Err(speculative_blocked_failure("speculative", "TOOL_CREATE", "tool_registry")), false, hub, cfg)
+    }
     let p: std.json.Value = job.params
     let has_recipe: bool = p.get_view("tool").is_some() || p.get_view("endpoint_template").is_some() || p.get_view("strategy").is_some()
     if !has_recipe {
@@ -523,16 +577,17 @@ priv fn ts_handle_tool_test(mut lane: Lane, move job: Job, hub: Hub, cfg: Config
     let client: marrow.net.Client = ts_take_tool_client(mut lane)
     let st_res: Result<(marrow.vault.DomainTool, marrow.dom.ToolRunResult), marrow.dom.ToolsmithFetchErr> = marrow.dom.self_test_domain_tool(mut client, cand, url_ov, who, pol, now_ms)
     ts_put_tool_client(mut lane, move client)
+    let is_spec: bool = is_spec_id(pid)
     match st_res {
         .Ok((verified_tool, run)) => {
-            let final_tool: marrow.vault.DomainTool = if !existing_id.is_empty() {
+            let final_tool: marrow.vault.DomainTool = if !existing_id.is_empty() && !is_spec {
                 let up: marrow.vault.DomainTool = hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(existing_id, now_ms) } ?? verified_tool
                 persist_tool_stats_async(hub, cfg, up)
                 up
             } else {
                 verified_tool
             }
-            let body: str = marrow.dom.format_tool_run_json(final_tool, run, false, !existing_id.is_empty(), false, false, "", 0, !existing_id.is_empty())
+            let body: str = marrow.dom.format_tool_run_json(final_tool, run, false, !existing_id.is_empty(), false, false, "", 0, !existing_id.is_empty() && !is_spec)
             ts_finish_tool_direct(mut lane, job, .Ok(body), false, hub, cfg)
         },
         .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
@@ -541,7 +596,7 @@ priv fn ts_handle_tool_test(mut lane: Lane, move job: Job, hub: Hub, cfg: Config
         },
         .Err(.Invalid(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg),
         .Err(.Net(m)) => {
-            if !existing_id.is_empty() {
+            if !existing_id.is_empty() && !is_spec {
                 if hub.swarm.state.with_mutex({ mut sw => sw.tools.record_fail(existing_id) }) is .Some(dt) {
                     persist_tool_stats_async(hub, cfg, dt)
                 }
@@ -582,12 +637,17 @@ priv fn ts_handle_tool_run(mut lane: Lane, move job: Job, hub: Hub, cfg: Config,
     let client: marrow.net.Client = ts_take_tool_client(mut lane)
     let ex_res: Result<marrow.dom.ToolRunResult, marrow.dom.ToolsmithFetchErr> = marrow.dom.execute_domain_tool(mut client, tool, tgt_u, who, pol)
     ts_put_tool_client(mut lane, move client)
+    let is_spec: bool = is_spec_id(pid)
     match ex_res {
         .Ok(run) => {
-            let updated: marrow.vault.DomainTool = hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(tool.id, now_ms) } ?? tool
-            let body: str = marrow.dom.format_tool_run_json(updated, run, false, true, false, false, "", 0, true)
+            let updated: marrow.vault.DomainTool = if is_spec {
+                tool
+            } else {
+                hub.swarm.state.with_mutex { mut sw => sw.tools.record_pass(tool.id, now_ms) } ?? tool
+            }
+            let body: str = marrow.dom.format_tool_run_json(updated, run, false, true, false, false, "", 0, !is_spec)
             ts_finish_tool_direct(mut lane, job, .Ok(body), false, hub, cfg)
-            persist_tool_stats_async(hub, cfg, updated)
+            if !is_spec { persist_tool_stats_async(hub, cfg, updated) }
         },
         .Err(.PolicyBlocked { rule, method, url: burl, detail }) => {
             record_toolsmith_fw_block(hub, pid, rule, method, burl)
@@ -595,8 +655,10 @@ priv fn ts_handle_tool_run(mut lane: Lane, move job: Job, hub: Hub, cfg: Config,
         },
         .Err(.Invalid(m)) => ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32602, message: m }), false, hub, cfg),
         .Err(.Net(m)) => {
-            if hub.swarm.state.with_mutex({ mut sw => sw.tools.record_fail(tool.id) }) is .Some(dt) {
-                persist_tool_stats_async(hub, cfg, dt)
+            if !is_spec {
+                if hub.swarm.state.with_mutex({ mut sw => sw.tools.record_fail(tool.id) }) is .Some(dt) {
+                    persist_tool_stats_async(hub, cfg, dt)
+                }
             }
             ts_finish_tool_direct(mut lane, job, .Err(Failure { code: -32001, message: "tool execution failed: $m" }), false, hub, cfg)
         },
@@ -649,9 +711,10 @@ priv fn ts_handle_tool_adapt(mut lane: Lane, move job: Job, hub: Hub, cfg: Confi
         mut client, full_url, init_status, init_html, who, pol, now_ms, false, "", "", "",
     )
     ts_put_tool_client(mut lane, move client)
+    let is_spec: bool = is_spec_id(pid)
     match outcome {
         .Adapted { tool, run, probes_tried, repaired, previous_tool_id } => {
-            let save_reg: bool = !no_shared && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
+            let save_reg: bool = !is_spec && !no_shared && hub.replay_noflush.with({ a => a.load(.Acquire) }) == 0
             let body: str = marrow.dom.format_tool_run_json(tool, run, true, false, !repaired, repaired, previous_tool_id, probes_tried, save_reg)
             if save_reg {
                 match persist_tool_wal_reply(hub, cfg, job, tool, body) {

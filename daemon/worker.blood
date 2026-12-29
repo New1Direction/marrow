@@ -612,25 +612,6 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 },
             }
         }
-        for req in tool_deletes {
-            let res: Result<bool, marrow.vault.VaultError> = try vault.tool_delete(req.tool_id)
-            hub.observe_duration(cfg, req.started_ms)
-            match res {
-                .Ok(removed) => {
-                    hub.wal_commits.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                    let body: str = "{\"deleted\":true,\"id\":${quoted(req.tool_id)},\"durable\":$removed}"
-                    if req.conn != 0 {
-                        replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
-                    }
-                },
-                .Err(e) => {
-                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                    if req.conn != 0 {
-                        replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: vault_text(e) }, false)))
-                    }
-                },
-            }
-        }
         for req in target_creates {
             let res: Result<u64, marrow.vault.VaultError> = try vault.create_one(req.proxy, req.width, req.height, req.now)
             match res {
@@ -716,7 +697,27 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         // Coalesce duplicate profile writes in the same batch, keeping the newest blob per profile.
         let latest: Map<u64, u64> = Map.new()
         let latest_idb: Map<u64, u64> = Map.new()
-        let write_count: u64 = cp_writes.len() + idem_writes.len() + tool_writes.len()
+        // Seq-order tool_writes and tool_deletes in the same batch so an earlier queued stats write
+        // can NEVER resurrect a tool deleted later in the same batch (and a newer create after delete survives).
+        let max_tool_del_seq: Map<str, u64> = Map.new()
+        let max_tool_wr_seq: Map<str, u64> = Map.new()
+        for cpw in cp_writes {
+            if cpw.seq > max_seq { max_seq = cpw.seq }
+        }
+        for iw in idem_writes {
+            if iw.seq > max_seq { max_seq = iw.seq }
+        }
+        for tw in tool_writes {
+            if tw.seq > max_seq { max_seq = tw.seq }
+            let prev: u64 = max_tool_wr_seq.lookup(tw.entry.tool_id) ?? 0
+            if tw.seq > prev { max_tool_wr_seq.insert(tw.entry.tool_id.clone(), tw.seq) }
+        }
+        for td in tool_deletes {
+            if td.seq > max_seq { max_seq = td.seq }
+            let prev: u64 = max_tool_del_seq.lookup(td.tool_id) ?? 0
+            if td.seq > prev { max_tool_del_seq.insert(td.tool_id.clone(), td.seq) }
+        }
+        let write_count: u64 = cp_writes.len() + idem_writes.len() + tool_writes.len() + tool_deletes.len()
         for i in 0..items.len() {
             if items[i].seq > max_seq { max_seq = items[i].seq }
             if items[i].write is .Some(w) {
@@ -726,6 +727,8 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             }
         }
         let commit_ok: bool = true
+        let tool_del_results: Vec<bool> = []
+        let tool_del_err: str = ""
         if write_count > 0 {
             let ok: bool = true
             vault.begin() catch { _ => ok = false }
@@ -758,7 +761,22 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 }
             }
             if ok {
+                // Execute deletions first inside the transaction, then apply only writes newer than any delete.
+                for td in tool_deletes {
+                    let removed: bool = vault.tool_delete(td.tool_id) catch { e => {
+                        tool_del_err = vault_text(e)
+                        ok = false
+                        false
+                    } }
+                    if !ok { break }
+                    tool_del_results.push(removed)
+                }
+            }
+            if ok {
                 for tw in tool_writes {
+                    let del_seq: u64 = max_tool_del_seq.lookup(tw.entry.tool_id) ?? 0
+                    let latest_wr: u64 = max_tool_wr_seq.lookup(tw.entry.tool_id) ?? 0
+                    if tw.seq < del_seq || tw.seq < latest_wr { continue }
                     vault.tool_put_sealed(tw.entry, tw.updated_ms, tw.seq) catch { _ => { ok = false } }
                     if !ok { break }
                 }
@@ -779,6 +797,19 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             }
         }
         if max_seq > 0 && commit_ok { hub.wal_done.with { a => a.store(max_seq, .Release) } }
+        for idx in 0..tool_deletes.len() {
+            let req: view WalToolDelete = tool_deletes[idx]
+            hub.observe_duration(cfg, req.started_ms)
+            if req.conn == 0 { continue }
+            if commit_ok {
+                let removed: bool = if idx < tool_del_results.len() { tool_del_results[idx] } else { false }
+                let body: str = "{\"deleted\":true,\"id\":${quoted(req.tool_id)},\"durable\":$removed}"
+                replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
+            } else {
+                let msg: str = if !tool_del_err.is_empty() { tool_del_err.clone() } else { "tool deletion persistence failed" }
+                replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: msg }, false)))
+            }
+        }
         for item in move items {
             let had_write: bool = item.write.is_some() || !item.err_reply.is_empty()
             if !commit_ok && had_write && !item.idem_key.is_empty() {
