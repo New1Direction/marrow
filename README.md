@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Pure Blood + C11</strong> · <strong>Linux x86_64/arm64 &amp; macOS Apple Silicon</strong> · <strong>100% Test262 ES2025</strong> · <strong>100% html5lib</strong> · <strong>Zero Chromium in Tier 1/2</strong>
+  <strong>Pure Blood + C11</strong> · <strong>Linux x86_64/arm64 &amp; macOS Apple Silicon</strong> · <strong>100% Tested Test262 ES2025</strong> · <strong>100% html5lib</strong> · <strong>Zero Chromium in Tier 1/2</strong>
 </p>
 
 ---
@@ -95,7 +95,7 @@ with Marrow() as m:
 - **Honest authentication & identity:** human-in-the-loop `marrow auth mint` ("Mint Once, Vault Forever") imports origin-scoped sessions and demotes immediately to zero-Chromium Tier 2; boringly honest `Marrow/0.1` UA (`navigator.webdriver === true`, `"challenge": true`, zero stealth or CAPTCHA bypasses).
 
 ### 4. Spec-Grade Engine & Native Speed
-- **100.00% Test262 Core (`34,250/34,250`) & 100.00% Expanded ES2025 (`35,844/35,844`)** on a zero-JIT 2-tier PIC bytecode VM with Unicode 17.0.0 `.rodata` tables, circular ESM, `WeakRef`/`FinalizationRegistry`, and `BigInt`.
+- **100% of Tested Test262 Core (`34,250/34,250`; `3,665` unsupported skipped) & Expanded ES2025 (`35,844/35,844`; `2,071` unsupported skipped — `UNSUPPORTED` in [`bench/test262.blood`](bench/test262.blood))** on a zero-JIT 2-tier PIC bytecode VM with Unicode 17.0.0 `.rodata` tables, circular ESM, `WeakRef`/`FinalizationRegistry`, and `BigInt`.
 - **100.00% `html5lib` (`3,549/3,549`) & modern platform APIs:** exact React 18/19 SSR hydration, nested & cross-origin iframes, Custom Elements v1 + Constructable CSSOM, encrypted `IndexedDB` + `BroadcastChannel`, cooperative Web Workers, and Wasm + Fixed-Width SIMD128.
 - **Pure-Blood transport, 250-site honest-UA audit & continuous verification:** pure-Blood RFC 7932 Brotli (`br`), pooled HTTP/2, authenticated HTTPS/SOCKS5 proxies, adaptive per-tab JS heap, `246/250` public sites opened (`0` crashes, `161/219` clean 2xx; [`docs/web_audit.md`](docs/web_audit.md)), and live pinned-Chromium conformance via Blood `pkg/verify` (`tools/verify_gate.sh`).
 
@@ -116,7 +116,7 @@ Measured on the `v0.5.0` engine (`f2fc720`) with `Cache-Control: no-store`, 100%
 
 ### Real Autonomous `claude-sonnet-5-6` Evals & 1,000-Task Reliability Gauntlet
 
-End-to-end autonomous frontier-LLM head-to-head ([`AGENT_EVAL_REPORT.md`](eval/agent-eval/AGENT_EVAL_REPORT.md), identical prompts, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task):
+End-to-end autonomous frontier-LLM head-to-head ([`AGENT_EVAL_REPORT.md`](eval/agent-eval/AGENT_EVAL_REPORT.md), identical prompts, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task): **2.74× fewer input tokens** (`252k` vs `692k`) and **29.3× less RAM** (`10.1` vs `295.6 MiB`), saving **2.33× uncached (`$0.63` vs `$1.47`)** and **1.8% (`$0.389` vs `$0.396`) with 1h prompt caching**.
 
 | Metric (15 Autonomous WebArena-Style Tasks) | Marrow Native MCP (`--profile core`) | Headless Chrome `159` (`@playwright/mcp 0.0.88`) | Marrow Advantage |
 |---|---:|---:|---:|
@@ -124,7 +124,8 @@ End-to-end autonomous frontier-LLM head-to-head ([`AGENT_EVAL_REPORT.md`](eval/a
 | MCP `tools/list` Schema | **5 tools / 2,718 B** | 25 tools / 21,901 B | **8.06× smaller schema** |
 | LLM Turns / Tool Calls (Errors) | **101 / 86** (1 err) | 106 / 91 (0 errs) | **1.05× fewer turns** |
 | Real Effective Input Tokens (`in+cw+cr`) | **252,360** | 692,396 | **2.74× fewer input tok** |
-| Uncached List USD / Cached Provider USD | **$0.6306** / **$0.3893** | $1.4693 / $0.3963 | **2.33×** / **1.02×** lower |
+| Uncached API List-Price USD (`$2/$10`) | **$0.6306** | $1.4693 | **2.33× lower uncached** |
+| Provider-Billed USD (1h Prompt Caching) | **$0.3893** | $0.3963 | **1.8% lower cached** |
 | Local Browser + MCP Overhead (Total Wall) | **3.65 s** (**114.0 s**) | 25.69 s (114.1 s) | **7.03× lower overhead** |
 | Browser + MCP Memory (Med / Peak FP) | **10.09 / 12.61 MiB** (2 procs) | 295.56 / 358.07 MiB (14 procs) | **29.29× less RAM** |
 
@@ -148,7 +149,7 @@ Full benchmark index & reproduce commands: [`docs/benchmarks.md`](docs/benchmark
 
 - **Full pixel painting, WebGL & media:** Tier 1/2 include CSS Flex/Grid layout geometry, headless Canvas 2D metrics & framebuffer, and deterministic Tier-2 Set-of-Marks SVG/PNG wireframes (`marrow visual`), not full GPU/Skia pixel painting, font rasterization, WebGL, inline PDF rendering, or video codecs. Enable opt-in `--tier 3` / `--auto-escalate` when real browser rendering is required (on Ubuntu 24.04 AppArmor hosts, set `MARROW_TIER3_NO_SANDBOX=1`).
 - **Iframe & Worker bounds:** Tier 2 natively runs nested same-origin & cross-origin iframes (`MAX_FRAME_DEPTH=4`, `MAX_FRAMES=64`) and cooperative per-lane Web Workers (`MAX_WORKERS=8`, no `SharedWorker`/`ServiceWorker`). Deeper nesting or cross-origin/opaque `<script type="module">` child frames auto-escalate cleanly to Tier 3; in-page `WebSocket` omits `permessage-deflate`.
-- **Wasm & zero-JIT trade-offs:** Optional C11 Wasm supports Core 1.0 + Fixed-Width SIMD128 under bounded memory/fuel caps and intentionally omits threads/atomics, WasmGC, exceptions, tail calls, memory64, and JIT ([`docs/wasm.md`](docs/wasm.md)). Heavy CPU-only tight JS loops still favor native JIT compilers.
+- **Wasm & zero-JIT trade-offs:** Optional C11 Wasm supports Core 1.0 + Fixed-Width SIMD128 under bounded memory/fuel caps and intentionally omits threads/atomics, WasmGC, exceptions, tail calls, memory64, and JIT ([`docs/wasm.md`](docs/wasm.md)). Heavy CPU-only tight JS loops still favor native JIT compilers, and unimplemented JS proposals are explicitly skipped via `UNSUPPORTED` in [`bench/test262.blood`](bench/test262.blood).
 - **Honest identity & bot gates:** Marrow identifies honestly as `Marrow/0.1` (`navigator.webdriver === true`, `"challenge": true` on bot walls) and never spoofs fingerprints or bypasses CAPTCHAs; use human-interactive `marrow auth mint` for SSO/MFA login handoff.
 - **Operational boundaries:** Live OS sockets are not serialized across checkpoints; CDP `getCookies` redacts `value: ""`; above `--max-rss-mb` (450 MiB default), idle vaulted tabs evict and reload on demand; Intel Macs run the `linux/amd64` OCI image ([`docs/platforms.md`](docs/platforms.md)).
 
