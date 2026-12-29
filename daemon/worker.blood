@@ -499,7 +499,7 @@ pub fn net_text(e: marrow.net.NetError) -> str {
 pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
     let WalArg { vault, hub, cfg } = move arg
     loop {
-        let (creates, target_creates, lease_creates, imports, cp_deletes, cp_writes, idem_writes, items, stopping) = hub.wal.with_mutex { mut w => {
+        let (creates, target_creates, lease_creates, imports, cp_deletes, cp_writes, idem_writes, tool_writes, tool_deletes, items, stopping) = hub.wal.with_mutex { mut w => {
             let c: Vec<CreateReq> = std.mem.take(mut w.creates)
             let tc: Vec<CreateTargetReq> = std.mem.take(mut w.target_creates)
             let lc: Vec<LeaseCreateReq> = std.mem.take(mut w.lease_creates)
@@ -507,10 +507,12 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             let cd: Vec<WalCpDelete> = std.mem.take(mut w.cp_deletes)
             let cw: Vec<WalCpWrite> = std.mem.take(mut w.cp_writes)
             let iw: Vec<WalIdemWrite> = std.mem.take(mut w.idem_writes)
+            let tw: Vec<WalToolWrite> = std.mem.take(mut w.tool_writes)
+            let td: Vec<WalToolDelete> = std.mem.take(mut w.tool_deletes)
             let it: Vec<WalItem> = std.mem.take(mut w.items)
-            (c, tc, lc, im, cd, cw, iw, it, w.stopping)
+            (c, tc, lc, im, cd, cw, iw, tw, td, it, w.stopping)
         } }
-        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && items.is_empty() {
+        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && tool_writes.is_empty() && tool_deletes.is_empty() && items.is_empty() {
             if stopping { break }
             let ev: Vec<u8> = [1]
             let _ = marrow.net.Sys.poll([cfg.wal_wake], mut ev, 1000)
@@ -706,7 +708,27 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         // Coalesce duplicate profile writes in the same batch, keeping the newest blob per profile.
         let latest: Map<u64, u64> = Map.new()
         let latest_idb: Map<u64, u64> = Map.new()
-        let write_count: u64 = cp_writes.len() + idem_writes.len()
+        // Seq-order tool_writes and tool_deletes in the same batch so an earlier queued stats write
+        // can NEVER resurrect a tool deleted later in the same batch (and a newer create after delete survives).
+        let max_tool_del_seq: Map<str, u64> = Map.new()
+        let max_tool_wr_seq: Map<str, u64> = Map.new()
+        for cpw in cp_writes {
+            if cpw.seq > max_seq { max_seq = cpw.seq }
+        }
+        for iw in idem_writes {
+            if iw.seq > max_seq { max_seq = iw.seq }
+        }
+        for tw in tool_writes {
+            if tw.seq > max_seq { max_seq = tw.seq }
+            let prev: u64 = max_tool_wr_seq.lookup(tw.entry.tool_id) ?? 0
+            if tw.seq > prev { max_tool_wr_seq.insert(tw.entry.tool_id.clone(), tw.seq) }
+        }
+        for td in tool_deletes {
+            if td.seq > max_seq { max_seq = td.seq }
+            let prev: u64 = max_tool_del_seq.lookup(td.tool_id) ?? 0
+            if td.seq > prev { max_tool_del_seq.insert(td.tool_id.clone(), td.seq) }
+        }
+        let write_count: u64 = cp_writes.len() + idem_writes.len() + tool_writes.len() + tool_deletes.len()
         for i in 0..items.len() {
             if items[i].seq > max_seq { max_seq = items[i].seq }
             if items[i].write is .Some(w) {
@@ -716,6 +738,8 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             }
         }
         let commit_ok: bool = true
+        let tool_del_results: Vec<bool> = []
+        let tool_del_err: str = ""
         if write_count > 0 {
             let ok: bool = true
             vault.begin() catch { _ => ok = false }
@@ -748,6 +772,27 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 }
             }
             if ok {
+                // Execute deletions first inside the transaction, then apply only writes newer than any delete.
+                for td in tool_deletes {
+                    let removed: bool = vault.tool_delete(td.tool_id) catch { e => {
+                        tool_del_err = vault_text(e)
+                        ok = false
+                        false
+                    } }
+                    if !ok { break }
+                    tool_del_results.push(removed)
+                }
+            }
+            if ok {
+                for tw in tool_writes {
+                    let del_seq: u64 = max_tool_del_seq.lookup(tw.entry.tool_id) ?? 0
+                    let latest_wr: u64 = max_tool_wr_seq.lookup(tw.entry.tool_id) ?? 0
+                    if tw.seq < del_seq || tw.seq < latest_wr { continue }
+                    vault.tool_put_sealed(tw.entry, tw.updated_ms, tw.seq) catch { _ => { ok = false } }
+                    if !ok { break }
+                }
+            }
+            if ok {
                 vault.commit() catch { _ => {
                     vault.rollback()
                     ok = false
@@ -763,6 +808,19 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             }
         }
         if max_seq > 0 && commit_ok { hub.wal_done.with { a => a.store(max_seq, .Release) } }
+        for idx in 0..tool_deletes.len() {
+            let req: view WalToolDelete = tool_deletes[idx]
+            hub.observe_duration(cfg, req.started_ms)
+            if req.conn == 0 { continue }
+            if commit_ok {
+                let removed: bool = if idx < tool_del_results.len() { tool_del_results[idx] } else { false }
+                let body: str = "{\"deleted\":true,\"id\":${quoted(req.tool_id)},\"durable\":$removed}"
+                replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":$body}"))
+            } else {
+                let msg: str = if !tool_del_err.is_empty() { tool_del_err.clone() } else { "tool deletion persistence failed" }
+                replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: msg }, false)))
+            }
+        }
         for item in move items {
             let had_write: bool = item.write.is_some() || !item.err_reply.is_empty()
             if !commit_ok && had_write && !item.idem_key.is_empty() {
@@ -832,6 +890,8 @@ priv struct ActiveJob {
     dry_before_snap: str = ""
     dry_action_hits: Vec<marrow.dom.DryApprovalHit> = []
     auto_escalate: bool = false
+    auto_adapt: bool = false
+    no_shared_tools: bool = false
     demoted: bool = false
     pre_flushed_dirty: bool = false
     pre_suggest_reason: str = ""
@@ -1189,6 +1249,7 @@ priv fn finalize_open_act_reply(
 priv struct Lane {
     id: u64
     reader: Option<marrow.vault.Vault>
+    tool_client: Option<marrow.net.Client>
     slots: Map<u64, LaneSlot>
     /// Pipelined jobs waiting for an in-flight cross-lane speculative fork install to arrive.
     pending_spec_jobs: Map<u64, std.VecDeque<Job>>
@@ -1351,7 +1412,7 @@ priv fn Lane.vault_export_profile(mut lane: Lane, cfg: Config, pid: u64, prof: m
 }
 
 priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
-    let lane: Lane = Lane { id, reader: .None, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, cached_rss: 0, evict_deficit: 0, local_epoch: 0 }
+    let lane: Lane = Lane { id, reader: .None, tool_client: .None, slots: Map.new(), pending_spec_jobs: Map.new(), heavy: Map.new(), auth_mints: Map.new(), dry_tabs: Map.new(), active: [], local_tick: 0, last_rss_ms: 0, cached_rss: 0, evict_deficit: 0, local_epoch: 0 }
     let wake_fd: i32 = cfg.lane_wakes[id]
     loop {
         lane.sync_epoch(hub, cfg)
@@ -1669,6 +1730,10 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
     }
     let hkeys: Vec<u64> = lane.heavy.keys_view().to_vec()
     for hk in hkeys { lane.close_heavy(hk) }
+    if std.mem.replace(mut lane.tool_client, .None) is .Some(tc) {
+        let c: marrow.net.Client = tc
+        c.close()
+    }
     if lane.reader is .Some(r) { marrow.vault.Vault.close(move r) }
 }
 
@@ -2230,12 +2295,24 @@ priv fn Lane.apply_install(mut lane: Lane, move inst0: InstallTab, hub: Hub, cfg
     }
 }
 
+priv fn lane_vault_load(mut lane: Lane, cfg: Config, pid: u64) -> marrow.vault.Profile needs { marrow.vault.Sys } fails { marrow.vault.VaultError } {
+    lane.vault_load(cfg, pid)?
+}
+
+priv fn lane_complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    lane.complete_job(job, r, hub, cfg)
+}
+
 /// Starts or queues a job for its profile in this lane.
 priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     lane.sync_epoch(hub, cfg)
     let pid: u64 = job.profile
     lane.local_tick += 1
     let ltick: u64 = lane.local_tick
+    if job.method == "tool.discover" || job.method == "tool.create" || job.method == "tool.test" || job.method == "tool.run" || job.method == "tool.adapt" {
+        ts_handle_tool_job(mut lane, move job, hub, cfg)
+        return
+    }
     if lane.slots.remove(pid) is .Some(found) {
         let s: LaneSlot = found
         if s.busy {
@@ -2249,6 +2326,17 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         lane.start_job(move job, "", hub, cfg)
         return
+    }
+    // Stage 1 fast-path for `open --auto-adapt` on an unmounted profile: reuse verified shared
+    // tool directly without booting a JS VM (zero discovery probes, < 2 ms, full firewall/SSRF).
+    if job.method == "open" && bool_param(job.params, "auto_adapt", false) && !bool_param(job.params, "no_shared_tools", false) {
+        if marrow.dom.swarm_tools_active(hub.swarm.flags.with({ a => a.load(.Acquire) })) {
+            let raw_u: str = text_param(job.params, "url")
+            let full_u: str = if raw_u.contains("://") || raw_u.starts_with("about:") || raw_u.starts_with("data:") { raw_u } else { "https://$raw_u" }
+            if ts_try_open_saved_tool(mut lane, job, full_u, hub, cfg, false) {
+                return
+            }
+        }
     }
     // Fork from stored checkpoint directly onto target lane (zero SQLite read for live checkpoints;
     // falls back to AES-256-GCM durable checkpoint in vault.db after daemon restarts).
@@ -3019,6 +3107,8 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         }
         let tier: str = text_param(p, "tier")
         let req_auto_esc: bool = bool_param(p, "auto_escalate", false) || tier == "auto-escalate"
+        let want_auto_adapt: bool = bool_param(p, "auto_adapt", false)
+        let no_shared_tools: bool = bool_param(p, "no_shared_tools", false)
         let require_visual: bool = bool_param(p, "require_visual", false)
         let want_snap: bool = bool_param(p, "snapshot", true)
         let want_interactive: bool = bool_param(p, "interactive", false)
@@ -3041,6 +3131,16 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         let auto_esc_on: bool = !explicit_tier2 && (cfg.auto_escalate || req_auto_esc || require_visual || domain_hit)
 
         let open_has_changed: bool = want_snap && want_diff && snap_format == marrow.dom.FMT_A11Y
+
+        // Stage 1 fast-path for already-mounted profile when `open --auto-adapt` has a saved tool.
+        if want_auto_adapt && !no_shared_tools && marrow.dom.swarm_tools_active(hub.swarm.flags.with({ a => a.load(.Acquire) })) {
+            lane.slots.insert(pid, s)
+            if ts_try_open_saved_tool(mut lane, job, full_url, hub, cfg, true) {
+                return
+            }
+            let .Some(s_back) = lane.slots.remove(pid) else { return }
+            s = s_back
+        }
 
         if tier == "3" {
             if is_spec_restricted {
@@ -3144,7 +3244,8 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
                     want_sanitize: want_san, want_boundaries: want_bounds, want_taint_wrap: want_taint, snap_format, main_only,
                     eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
                     eff_base, want_effects: want_eff,
-                    auto_escalate: auto_esc_on, demoted, pre_flushed_dirty: pre_flushed,
+                    auto_escalate: auto_esc_on, auto_adapt: want_auto_adapt, no_shared_tools,
+                    demoted, pre_flushed_dirty: pre_flushed,
                     pre_suggest_reason, open_url: full_url,
                     before_dialog_seq: open_before_dlg, before_download_seq: open_before_dl, before_val_seq: 0,
                 }
@@ -4661,6 +4762,12 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         }
     }
     let pre_flushed: bool = aj.pre_flushed_dirty
+    if aj.kind == 0 && aj.auto_adapt {
+        match ts_try_post_open_adapt(mut lane, aj, move s, hub, cfg) {
+            .None => return .None,
+            .Some(back) => { s = back },
+        }
+    }
     let res: Result<str, Failure> = match aj.kind {
         0 => {
             if aj.tier == "2" { s.tab.wake() }

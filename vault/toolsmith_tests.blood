@@ -1,0 +1,239 @@
+/// Unit tests for `vault/toolsmith.blood`: strict declarative recipe validation, origin pinning,
+/// SSRF/metadata/secret rejection, AES-256-GCM encryption at rest with zero plaintext on disk,
+/// AAD tamper rejection, LRU cap, and shared `ToolRegistry` lookup/health tracking.
+namespace marrow.vault
+
+priv fn sample_verified_tool(id: str, origin: str, path_prefix: str, endpoint: str) -> DomainTool {
+    DomainTool {
+        id: id.clone(),
+        name: "products_json_api",
+        origin: origin.clone(),
+        path_prefix: path_prefix.clone(),
+        strategy: "json_api",
+        method: "GET",
+        endpoint_template: endpoint.clone(),
+        accept_header: "application/json",
+        extract_mode: "json_fields",
+        extract_fields: ["id", "name", "price"],
+        required_fields: ["name", "price"],
+        test_url: "$origin$path_prefix",
+        verified: true,
+        pass_count: 1,
+        fail_count: 0,
+        degraded: false,
+        created_ms: 1_700_000_000_000,
+        last_verified_ms: 1_700_000_000_000,
+        recipe_sha256: "",
+    }
+}
+
+priv fn bytes_contain(hay: [u8], needle: str) -> bool {
+    let n: [u8] = needle
+    if n.is_empty() || n.len() > hay.len() { return false }
+    for i in 0..(hay.len() - n.len() + 1) {
+        let ok: bool = true
+        for j in 0..n.len() {
+            if hay[i + j] != n[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "validate_domain_tool enforces origin pinning, safe methods, declarative schema, and secret isolation" {
+    let good: DomainTool = sample_verified_tool("dt_prod1", "https://shop.example.com", "/products", "/products.json")
+    assert validate_domain_tool(good, true).is_ok()
+    assert resolve_tool_endpoint(good, "https://shop.example.com/products") == .Ok("https://shop.example.com/products.json")
+
+    // Template placeholder `{path}` & `{slug}` work strictly on same origin.
+    let tpl_t: DomainTool = good.clone_full()
+    tpl_t.endpoint_template = "{path}.json"
+    assert validate_domain_tool(tpl_t, true).is_ok()
+    assert resolve_tool_endpoint(tpl_t, "https://shop.example.com/products") == .Ok("https://shop.example.com/products.json")
+    assert resolve_tool_endpoint(tpl_t, "https://evil.example.com/products").is_err()
+
+    // Unverified tools CANNOT enter shared registry.
+    let unv: DomainTool = good.clone_full()
+    unv.verified = false
+    assert validate_domain_tool(unv, false).is_ok()
+    assert validate_domain_tool(unv, true).is_err()
+
+    // Cross-origin SSRF recipe (`origin: A`, `endpoint_template: http://127.0.0.1:...` or origin B) rejected!
+    let ssrf1: DomainTool = good.clone_full()
+    ssrf1.endpoint_template = "http://127.0.0.1:8080/admin"
+    assert validate_domain_tool(ssrf1, false).is_err()
+
+    let ssrf2: DomainTool = good.clone_full()
+    ssrf2.endpoint_template = "https://other.example.com/products.json"
+    assert validate_domain_tool(ssrf2, false).is_err()
+
+    let proto_rel: DomainTool = good.clone_full()
+    proto_rel.endpoint_template = "//evil.example.com/products.json"
+    assert validate_domain_tool(proto_rel, false).is_err()
+
+    // Cloud metadata host rejected in ALL IPv4/IPv6 alternate encodings even if origin matches.
+    for meta_orig in [
+        "http://169.254.169.254",
+        "http://169.254.170.2",
+        "http://169.254.0.1",
+        "http://169.254.43518",
+        "http://0xa9.0xfe.0xa9.0xfe",
+        "http://0251.254.169.254",
+        "http://100.100.100.200",
+        "http://[::ffff:169.254.169.254]",
+        "http://[::ffff:a9fe:a9fe]",
+        "http://[0:0:0:0:0:ffff:169.254.169.254]",
+        "http://[fd00:ec2:0:0:0:0:0:254]",
+        "http://[fe80::1]",
+        "http://metadata.azure.internal",
+    ] {
+        let meta: DomainTool = sample_verified_tool("dt_meta", meta_orig, "/latest", "/latest/meta-data")
+        assert validate_domain_tool(meta, false).is_err()
+    }
+
+    // Non-GET/HEAD methods rejected!
+    let post_t: DomainTool = good.clone_full()
+    post_t.method = "POST"
+    assert validate_domain_tool(post_t, false).is_err()
+
+    // Path traversal rejected!
+    let trav: DomainTool = good.clone_full()
+    trav.endpoint_template = "/products/../admin.json"
+    assert validate_domain_tool(trav, false).is_err()
+
+    let trav_enc: DomainTool = good.clone_full()
+    trav_enc.endpoint_template = "/products/%2e%2e/secret.json"
+    assert validate_domain_tool(trav_enc, false).is_err()
+
+    // Arbitrary strategy / extract_mode rejected (zero code exec!).
+    let bad_strat: DomainTool = good.clone_full()
+    bad_strat.strategy = "shell_exec"
+    assert validate_domain_tool(bad_strat, false).is_err()
+
+    let bad_mode: DomainTool = good.clone_full()
+    bad_mode.extract_mode = "eval_js"
+    assert validate_domain_tool(bad_mode, false).is_err()
+
+    // Secrets / cookies / auth headers in metadata rejected!
+    let sec_name: DomainTool = good.clone_full()
+    sec_name.name = "tool sk-ant-api03_ABCDEFGHIJ0123456789_xy"
+    assert validate_domain_tool(sec_name, false).is_err()
+
+    let sec_q: DomainTool = good.clone_full()
+    sec_q.endpoint_template = "/products.json?api_key=secret123"
+    assert validate_domain_tool(sec_q, false).is_err()
+
+    let sec_hdr: DomainTool = good.clone_full()
+    sec_hdr.name = "Cookie: sid=12345"
+    assert validate_domain_tool(sec_hdr, false).is_err()
+
+    let userinfo: DomainTool = good.clone_full()
+    userinfo.test_url = "https://alice:pw@shop.example.com/products"
+    assert validate_domain_tool(userinfo, false).is_err()
+}
+
+test "tool_registry persists AES-256-GCM encrypted with zero plaintext on disk and survives reopen" {
+    provide { std.sys.Host, Sys } {
+        let dir: str = "/tmp/marrow-toolsmith-vault-test"
+        std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+        let path: str = "$dir/vault.db"
+        let _ = try std.sys.Fs.remove(path)
+        let _ = try std.sys.Fs.remove("$path-wal")
+        let _ = try std.sys.Fs.remove("$path-shm")
+        defer {
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.remove("$path-wal")
+            let _ = try std.sys.Fs.remove("$path-shm")
+        }
+
+        let master: str = "toolsmith-test-master-key-0123456789"
+        let t1: DomainTool = sample_verified_tool("dt_canary_one", "https://canary-origin-xyz.example", "/catalog-canary", "/catalog-canary.json")
+        t1.name = "UniqueCanaryToolName99"
+        t1.recipe_sha256 = compute_recipe_sha256(t1)
+
+        let v: Vault = Vault.open(path, master)?
+        // Reject unverified tool at seal time.
+        let unv: DomainTool = t1.clone_full()
+        unv.verified = false
+        assert (try v.tool_put(unv, 1000, 1)).is_err()
+
+        v.tool_put(t1, 1000, 1)?
+        assert v.tool_count()? == 1
+
+        // Check zero plaintext on disk across vault.db, -wal, and -shm!
+        for fpath in [path.clone(), "$path-wal", "$path-shm"] {
+            if (try std.sys.Fs.read(fpath)).ok() is .Some(raw) {
+                assert !bytes_contain(raw, "canary-origin-xyz.example")
+                assert !bytes_contain(raw, "UniqueCanaryToolName99")
+                assert !bytes_contain(raw, "catalog-canary.json")
+                assert !bytes_contain(raw, "dt_canary_one")
+            }
+        }
+
+        // Verify AAD tamper / row-swap rejection.
+        let key_copy: Vec<u8> = v.key_copy()
+        let sealed1: SealedDomainTool = seal_domain_tool(key_copy, t1)?
+        assert unseal_domain_tool(key_copy, sealed1.tool_hash, sealed1.sealed).is_some()
+        assert unseal_domain_tool(key_copy, "wrong_hash_0000000000000000", sealed1.sealed).is_none()
+
+        Vault.close(move v)
+
+        // Reopen vault (simulating daemon restart) -> decrypted tool is preserved!
+        let v2: Vault = Vault.open(path, master)?
+        let loaded: Vec<DomainTool> = v2.tool_load_all()?
+        assert loaded.len() == 1
+        assert loaded[0].id == "dt_canary_one"
+        assert loaded[0].origin == "https://canary-origin-xyz.example"
+        assert loaded[0].endpoint_template == "/catalog-canary.json"
+        assert loaded[0].verified
+        assert loaded[0].recipe_sha256 == t1.recipe_sha256
+
+        // Delete persists across reopen.
+        assert v2.tool_delete("dt_canary_one")?
+        assert v2.tool_count()? == 0
+        Vault.close(move v2)
+
+        let v3: Vault = Vault.open(path, master)?
+        assert v3.tool_load_all()?.is_empty()
+        Vault.close(move v3)
+    }
+}
+
+test "ToolRegistry lookup prefers longest path_prefix, skips degraded tools, and enforces LRU cap" {
+    let reg: ToolRegistry = ToolRegistry.new()
+    reg.max_tools = 3
+    let root_t: DomainTool = sample_verified_tool("dt_root", "https://site.test", "/", "/llms.txt")
+    root_t.strategy = "llms_txt"
+    root_t.extract_mode = "markdown_sections"
+    let prod_t: DomainTool = sample_verified_tool("dt_prod", "https://site.test", "/products", "/products.json")
+    let sub_t: DomainTool = sample_verified_tool("dt_sub", "https://site.test", "/products/featured", "/products/featured.json")
+
+    assert reg.upsert(root_t).is_ok()
+    assert reg.upsert(prod_t).is_ok()
+    assert reg.upsert(sub_t).is_ok()
+
+    // Longest matching prefix wins!
+    assert (reg.lookup("https://site.test", "/products/featured/123") ?? root_t).id == "dt_sub"
+    assert (reg.lookup("https://site.test", "/products/456") ?? root_t).id == "dt_prod"
+    assert (reg.lookup("https://site.test", "/about") ?? prod_t).id == "dt_root"
+    assert reg.lookup("https://other.test", "/products").is_none()
+
+    // Marking degraded skips that tool and falls back cleanly.
+    let _ = reg.record_fail("dt_sub")
+    let got_after_fail: DomainTool = reg.lookup("https://site.test", "/products/featured/123") ?? root_t
+    assert got_after_fail.id == "dt_prod"
+    assert (reg.get("dt_sub") ?? root_t).degraded
+    assert (reg.get("dt_sub") ?? root_t).fail_count == 1
+
+    // record_pass increments pass_count & clears degraded.
+    let _ = reg.record_pass("dt_prod", 2000)
+    assert (reg.get("dt_prod") ?? root_t).pass_count == 2
+
+    // LRU cap evicts least recently used tool (`dt_sub` was not touched by lookup after failing).
+    let extra: DomainTool = sample_verified_tool("dt_extra", "https://another.test", "/news", "/rss.xml")
+    extra.strategy = "rss_atom"
+    extra.extract_mode = "rss_items"
+    let ev: Vec<str> = match reg.upsert(extra) { .Ok(v) => v, .Err(_) => [] }
+    assert reg.len() == 3
+    assert ev.len() == 1
+}

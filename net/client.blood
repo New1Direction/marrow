@@ -141,6 +141,29 @@ pub fn Client.check_firewall(mut c: Client, req: Request, proxy: Option<Proxy>, 
     c.check_firewall_with(fw_snap, po, req, proxy, bypass_approval)?
 }
 
+/// Always-on cloud metadata SSRF guard (runs even when `block_private_ips == false`).
+/// Checks literal host AND DNS-resolved IP (caching into `c.dns` so subsequent dial uses the
+/// exact verified IP without TOCTOU rebinding).
+pub fn Client.check_metadata_ssrf(mut c: Client, req: Request, proxy: Option<Proxy>) needs { Sys } fails { NetError } {
+    let (thost, _) = extract_url_host_port(req.url)
+    if thost.is_empty() { return }
+    if is_cloud_metadata_host(thost) {
+        fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
+    }
+    if proxy.is_none() && Sys.det_mode() != 2 {
+        if !c.dns.contains(thost) {
+            let out: Vec<u8> = Vec.filled(64, 0)
+            let n: i64 = Sys.resolve(std.bytes.of_str(thost), mut out)
+            if n > 0 { c.dns.insert(thost.clone(), std.text.from_utf8_lossy(out.view_of()[0..n.to_u64()])) }
+        }
+        if c.dns.lookup(thost) is .Some(resolved_ip) {
+            if is_cloud_metadata_ip(resolved_ip) {
+                fail .PolicyBlocked("block_private_ips", std.text.ascii_upper_str(req.method), req.url.clone())
+            }
+        }
+    }
+}
+
 /// Checks SSRF private-IP blocking on literal host AND DNS-resolved IP.
 /// Zero overhead when `block_private_ips == false`. Must run before cache lookup or delayed dispatch.
 pub fn Client.check_ssrf(mut c: Client, req: Request, proxy: Option<Proxy>, block_private_ips: bool, allowed_private_hosts: Vec<str>) needs { Sys } fails { NetError } {
@@ -932,13 +955,74 @@ pub fn is_private_ip(raw_ip: str) -> bool {
     false
 }
 
+priv fn is_cloud_metadata_ipv4_u32(ip: u32) -> bool {
+    let a: u32 = (ip >> 24) & 255
+    let b: u32 = (ip >> 16) & 255
+    let c: u32 = (ip >> 8) & 255
+    let d: u32 = ip & 255
+    // 169.254.0.0/16 covers AWS/GCP/Azure IMDS (169.254.169.254), AWS ECS (169.254.170.2),
+    // Oracle Cloud, DigitalOcean, and IPv4 link-local metadata endpoints.
+    if a == 169 && b == 254 { return true }
+    // Alibaba Cloud IMDS (100.100.100.200).
+    if a == 100 && b == 100 && c == 100 && d == 200 { return true }
+    false
+}
+
+/// True when `raw_ip` parses (in dotted-quad, shorthand, decimal, hex, octal, IPv6, IPv4-mapped,
+/// IPv4-compatible, or NAT64 form) to a cloud instance metadata or IPv6 link-local address.
+pub fn is_cloud_metadata_ip(raw_ip: str) -> bool {
+    let s: str = marrow.vault.ascii_lower(raw_ip.trim()).replace("[", "").replace("]", "")
+    while s.ends_with(".") && s.len() > 1 { s = s[0..s.len() - 1].clone() }
+    if s.is_empty() { return false }
+    if !s.contains(":") {
+        if parse_ipv4_u32(s) is .Some(ip) { return is_cloud_metadata_ipv4_u32(ip) }
+        return false
+    }
+    let .Some(g) = parse_ipv6_groups(s) else { return false }
+    // IPv4-mapped `::ffff:0:0/96` (e.g. `[::ffff:169.254.169.254]`, `[::ffff:a9fe:a9fe]`, `[0:0:0:0:0:ffff:169.254.169.254]`)
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF {
+        let v4: u32 = (g[6].to_u32() << 16) | g[7].to_u32()
+        return is_cloud_metadata_ipv4_u32(v4)
+    }
+    // Deprecated IPv4-compatible `::0:0/96` (excluding `::` and `::1`)
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && (g[6] != 0 || g[7] > 1) {
+        let v4: u32 = (g[6].to_u32() << 16) | g[7].to_u32()
+        return is_cloud_metadata_ipv4_u32(v4)
+    }
+    // Well-known NAT64 prefix `64:ff9b::/96`
+    if g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 {
+        let v4: u32 = (g[6].to_u32() << 16) | g[7].to_u32()
+        return is_cloud_metadata_ipv4_u32(v4)
+    }
+    // AWS IMDSv2 IPv6 (`fd00:ec2::254`, any expanded/zero-padded representation)
+    if g[0] == 0xFD00 && g[1] == 0x0EC2 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0x0254 {
+        return true
+    }
+    // IPv6 link-local `fe80::/10`
+    if (g[0] & 0xFFC0) == 0xFE80 { return true }
+    false
+}
+
+/// True when `host` is a cloud metadata hostname or any IPv4/IPv6 encoding of a cloud metadata IP.
+pub fn is_cloud_metadata_host(host: str) -> bool {
+    let h: str = marrow.vault.ascii_lower(host.trim()).replace("[", "").replace("]", "")
+    while h.ends_with(".") && h.len() > 1 { h = h[0..h.len() - 1].clone() }
+    if h.is_empty() { return false }
+    if h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data"
+        || h == "metadata.azure.internal" {
+        return true
+    }
+    is_cloud_metadata_ip(h)
+}
+
 /// True when `host` is a literal private IP, `localhost`, `*.localhost`, or cloud metadata hostname.
 pub fn is_private_host(host: str) -> bool {
     let h: str = marrow.vault.ascii_lower(host.trim()).replace("[", "").replace("]", "")
     while h.ends_with(".") && h.len() > 1 { h = h[0..h.len() - 1].clone() }
     if h.is_empty() { return false }
     if h == "localhost" || h.ends_with(".localhost")
-        || h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
+        || h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data"
+        || h == "metadata.azure.internal" {
         return true
     }
     is_private_ip(h)
