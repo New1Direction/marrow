@@ -356,7 +356,16 @@ function buildBatchRunnerFn(casesBatch, mode) {
         && gotStartQ.every((x, idx) => x === tc.startQ[idx]);
       if (!startOk) {
         root.remove();
-        throw new Error('Start state validation failed for ' + tc.caseId + ': got P=' + gotStartP + ' Q=' + gotStartQ);
+        out.push({
+          caseId: tc.caseId,
+          setupFailed: { gotStartP, gotStartQ, wantStartP: tc.startP, wantStartQ: tc.startQ },
+          actResult: null,
+          children: null,
+          links: null,
+          deliveryCount: null,
+          records: null,
+        });
+        continue;
       }
       const deliveries = [];
       const observer = new MutationObserver((list) => {
@@ -616,6 +625,7 @@ function compareMapAgainstTarget(cases, gotMap, targetFn, maxDetails) {
     } else {
       mismatched++;
       const diffs = [];
+      if (got.setupFailed) diffs.push('setupFailed');
       if (JSON.stringify(got.actResult) !== JSON.stringify(want.actResult)) diffs.push('actResult');
       if (JSON.stringify(got.children) !== JSON.stringify(want.children)) diffs.push('children');
       if (JSON.stringify(got.links) !== JSON.stringify(want.links)) diffs.push('links');
