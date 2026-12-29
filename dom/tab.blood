@@ -30,7 +30,7 @@ pub struct Limits {
     /// JavaScript heap cap, bytes.
     pub heap: u64 = 33_554_432
     /// Instructions one task may use before it is stopped.
-    pub fuel: u64 = 400_000_000
+    pub fuel: u64 = 600_000_000
     pub load_ms: i64 = 30_000
     /// Bounded per-subresource fetch deadline (scripts, modules, fetch(), iframes, workers), ms.
     pub subresource_ms: i64 = 4_000
@@ -241,6 +241,7 @@ pub struct AsyncRun {
     priv bodies: Map<u32, str>
     priv mod_scripts: Map<u32, u32>
     priv script_until: i64
+    priv open_until: i64 = 0
     priv began: i64
     priv quiet_since: i64
 }
@@ -1119,6 +1120,10 @@ pub fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
 /// while releasing ordinary large bundles immediately, and running relief GC past 60% heap.
 priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
     let source: str = source0
+    if t.vm.h.bytes * 2 >= t.vm.h.cap {
+        t.vm.collect()
+        let _ = t.vm.h.trim_dead_pools()
+    }
     let keep_src: str = if source.len() < 1024
         || (source.len() <= 2_097_152 && source.contains("createObjectURL") && source.contains("Worker"))
         || (source.len() <= 524_288 && (source.contains("createObjectURL") || source.contains("new Worker"))) { source.clone() } else { "" }
@@ -1394,6 +1399,9 @@ priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: 
     page.started = marrow.net.Sys.det_now_ms()
     page.perf_nav_transfer = transfer
     page.content_type = if content_type.is_empty() { "text/html" } else { content_type.clone() }
+    let was_big: bool = old.h.bytes >= 4_194_304 || old.codes.len() >= 1024
+    old.release_memory()
+    if was_big { marrow.net.Sys.trim() }
     page
 }
 
@@ -1532,6 +1540,10 @@ pub fn prelude_boot_with_host() -> BootSnap needs { marrow.js.Host } {
     let hooks: marrow.js.Val = vm.call(make, marrow.js.UNDEF, [dollar, global]) catch { _ => return BootSnap { unit, vm: .None, hooks: marrow.js.UNDEF } }
     vm.pinned.push(hooks)
     vm.roots.clear()
+    vm.collect()
+    vm.ics.clear()
+    vm.poly_ics.clear()
+    vm.h.compact_boot_shapes()
     vm.collect()
     // Drop one-shot startup bytecode unreachable from any live closure in BootSnap,
     // so `Vm.copy_from` does not duplicate startup-only ops/consts into every live tab.
@@ -3132,7 +3144,11 @@ priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs
     if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
     if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
     if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
-    let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
+    let now_ms: i64 = marrow.net.Sys.now_ms()
+    let until: i64 = now_ms + t.limits.load_ms
+    if r.open_until == 0 {
+        r.open_until = now_ms + std.num.max(t.limits.load_ms - 10_000, 2_000)
+    }
     let same: bool = from.is_empty() || site_between(from, req.url)
     let po: str = if !from.is_empty() { marrow.net.canonical_origin(from) } else { "" }
     let ch: str = if !from.is_empty() && n.method != "GET" { "form" } else { "navigation" }
@@ -3443,7 +3459,8 @@ priv fn Tab.commit_async_with_type(mut t: Tab, url: str, referrer: str, status: 
     r.bodies = Map.new()
     r.mod_scripts = Map.new()
     t.prepare_scripts(list, mut r.now_scripts, mut r.later_scripts, mut r.mod_scripts)
-    r.script_until = marrow.net.Sys.now_ms() + t.subresource_budget()
+    let s_until: i64 = marrow.net.Sys.now_ms() + t.subresource_budget()
+    r.script_until = if r.open_until > 0 { std.num.min(s_until, r.open_until) } else { s_until }
     r.stage = 2
 }
 
@@ -3528,7 +3545,7 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
                 t.run_script(id, mut r.bodies)
             }
             t.relief_gc_if_needed()
-            if t.vm.page.nav.is_some() { break }
+            if t.vm.page.nav.is_some() || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
         }
         r.bodies = Map.new()
         r.mod_scripts = Map.new()
@@ -3538,14 +3555,16 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         let inter: marrow.js.Val = t.vm.h.str("interactive")
         let _ = t.hook("ready", [inter])
-        if !t.frames.is_empty() || !t.vm.page.frame_cmds.is_empty() {
-            t.finish_deferred_iframes()
-            t.land_frame_flights()
-            let _ = t.pump_frames()
-        }
-        if !t.workers.is_empty() || !t.worker_flights.is_empty() || !t.vm.page.worker_cmds.is_empty() {
-            t.land_worker_flights()
-            let _ = t.pump_workers()
+        if r.open_until == 0 || marrow.net.Sys.now_ms() < r.open_until {
+            if !t.frames.is_empty() || !t.vm.page.frame_cmds.is_empty() {
+                t.finish_deferred_iframes()
+                t.land_frame_flights()
+                let _ = t.pump_frames()
+            }
+            if !t.workers.is_empty() || !t.worker_flights.is_empty() || !t.vm.page.worker_cmds.is_empty() {
+                t.land_worker_flights()
+                let _ = t.pump_workers()
+            }
         }
         if t.cdp_active {
             let ts1: str = cdp_ts()
@@ -3553,6 +3572,12 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             t.emit_lifecycle("DOMContentLoaded")
         }
         if t.vm.page.nav.is_some() {
+            r.stage = 0
+            return .None
+        }
+        if r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until {
+            t.cancel_stalled_subresources()
+            t.refresh_tag()
             r.stage = 0
             return .None
         }
@@ -3601,7 +3626,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         // r.stage == 3: settle
         let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
-        if marrow.net.Sys.det_now_ms() - r.began > settle_budget {
+        if marrow.net.Sys.det_now_ms() - r.began > settle_budget || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
             t.cancel_stalled_subresources()
             r.stage = 0
             continue
@@ -3611,8 +3636,10 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         t.land_worker_flights()
         for k in r.bodies.keys_view().to_vec() {
             t.run_script(k, mut r.bodies)
+            if t.vm.page.nav.is_some() || t.halted || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
         }
-        if t.vm.page.nav.is_some() || t.halted {
+        if t.vm.page.nav.is_some() || t.halted || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
+            if r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until { t.cancel_stalled_subresources() }
             r.stage = 0
             continue
         }
@@ -3646,7 +3673,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         let (w_busy, w_next) = t.worker_work_status(now)
         if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() { r.quiet_since = now }
         let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
-        if now - r.began > settle_budget {
+        if now - r.began > settle_budget || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
             t.cancel_stalled_subresources()
             r.stage = 0
             continue
