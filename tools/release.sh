@@ -1,17 +1,103 @@
 #!/usr/bin/env bash
-# Reproducible local release build & packaging verification.
+# Reproducible local release build & packaging verification (Linux & macOS).
 # Produces all 4 release archives + SHA256SUMS in build/dist/:
-#   1. marrow-v<VERSION>-linux-<arch>.tar.gz  (stripped marrow + marrowd + docs, root 0/0 ownership)
-#   2. marrow-sdk-<VERSION>.tgz               (@marrow/sdk packed from sdk/js/)
-#   3. marrow-connectors-<VERSION>.tgz        (@marrow/connectors packed from connectors/)
-#   4. marrow-browser-<VERSION>.tar.gz        (deterministic Python sdist from sdk/python/, root 0/0)
-#   5. SHA256SUMS                             (covering all 4 tarballs)
+#   1. marrow-v<VERSION>-<os>-<arch>.tar.gz  (stripped marrow + marrowd + docs, root 0/0 ownership)
+#   2. marrow-sdk-<VERSION>.tgz              (@marrow/sdk packed from sdk/js/)
+#   3. marrow-connectors-<VERSION>.tgz       (@marrow/connectors packed from connectors/)
+#   4. marrow-browser-<VERSION>.tar.gz       (deterministic Python sdist from sdk/python/, root 0/0)
+#   5. SHA256SUMS                            (covering all 4 tarballs)
 # Usage: tools/release.sh [--check] [--clean] [--skip-build]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 DIST="$ROOT/build/dist"
+BLOOD="${BLOOD:-blood}"
+
+sha256_of_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+sha256_write_and_check() {
+  local dir="$1"
+  shift
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dir" && sha256sum "$@" > SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
+  else
+    (cd "$dir" && shasum -a 256 "$@" > SHA256SUMS && shasum -a 256 -c SHA256SUMS >/dev/null)
+  fi
+}
+
+make_det_tar_gz() {
+  local parent="$1"
+  local dirname="$2"
+  local dest="$3"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="UTC 2026-01-01" \
+      -cf - -C "$parent" "$dirname" | gzip -n -9 > "$dest"
+  else
+    python3 - "$parent" "$dirname" "$dest" <<'PY'
+import gzip, os, pathlib, sys, tarfile
+
+parent = pathlib.Path(sys.argv[1])
+dirname = sys.argv[2]
+dest = pathlib.Path(sys.argv[3])
+root = parent / dirname
+mtime = 1767225600  # 2026-01-01T00:00:00Z
+
+entries = []
+for cur, dirs, files in os.walk(root):
+    dirs.sort()
+    files.sort()
+    cur_p = pathlib.Path(cur)
+    entries.append(cur_p)
+    for f in files:
+        entries.append(cur_p / f)
+entries.sort(key=lambda p: p.relative_to(parent).as_posix())
+
+with open(dest, "wb") as raw:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for p in entries:
+                arc = p.relative_to(parent).as_posix()
+                ti = tf.gettarinfo(str(p), arcname=arc)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                ti.mtime = mtime
+                if ti.isreg():
+                    with open(p, "rb") as fh:
+                        tf.addfile(ti, fh)
+                else:
+                    tf.addfile(ti)
+PY
+  fi
+}
+
+verify_root_tarball() {
+  local tarball="$1"
+  shift
+  python3 - "$tarball" "$@" <<'PY'
+import sys, tarfile
+
+tarball = sys.argv[1]
+required = sys.argv[2:]
+names = set()
+with tarfile.open(tarball, "r:gz") as tf:
+    for m in tf.getmembers():
+        if m.uid != 0 or m.gid != 0:
+            raise SystemExit(f"release.sh: non-root ownership {m.uid}/{m.gid} on {m.name}")
+        names.add(m.name)
+for req in required:
+    if req not in names:
+        raise SystemExit(f"release.sh: missing required entry {req} in {tarball}")
+PY
+}
 
 CHECK=0
 CLEAN=0
@@ -49,6 +135,16 @@ if [ -z "$VERSION" ]; then
   echo "release.sh: failed to parse version from package.blood" >&2
   exit 1
 fi
+
+RAW_OS="$(uname -s)"
+case "$RAW_OS" in
+  Linux) OS="linux" ;;
+  Darwin) OS="darwin" ;;
+  *)
+    echo "release.sh: unsupported operating system: $RAW_OS" >&2
+    exit 1
+    ;;
+esac
 
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
@@ -88,16 +184,16 @@ PY
 
 mkdir -p "$ROOT/build"
 if [ "$SKIP_BUILD" -eq 0 ] || [ ! -x "$ROOT/build/marrow" ] || [ ! -x "$ROOT/build/marrowd" ]; then
-  blood build marrow.main -o "$ROOT/build/marrow" >"$ROOT/build/marrow.log" 2>&1 || { cat "$ROOT/build/marrow.log" >&2; exit 1; }
-  blood build marrow.daemon.main -o "$ROOT/build/marrowd" >"$ROOT/build/marrowd.log" 2>&1 || { cat "$ROOT/build/marrowd.log" >&2; exit 1; }
+  "$BLOOD" build marrow.main -o "$ROOT/build/marrow" >"$ROOT/build/marrow.log" 2>&1 || { cat "$ROOT/build/marrow.log" >&2; exit 1; }
+  "$BLOOD" build marrow.daemon.main -o "$ROOT/build/marrowd" >"$ROOT/build/marrowd.log" 2>&1 || { cat "$ROOT/build/marrowd.log" >&2; exit 1; }
 fi
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
 STAGE_TMP="$(mktemp -d)"
 
-# 1. Stripped binary release tarball: marrow-v<VERSION>-linux-<ARCH>.tar.gz (root 0/0 ownership)
-BIN_DIR_NAME="marrow-v${VERSION}-linux-${ARCH}"
+# 1. Stripped binary release tarball: marrow-v<VERSION>-<OS>-<ARCH>.tar.gz (root 0/0 ownership)
+BIN_DIR_NAME="marrow-v${VERSION}-${OS}-${ARCH}"
 BIN_TARBALL="${BIN_DIR_NAME}.tar.gz"
 BIN_STAGE="$STAGE_TMP/$BIN_DIR_NAME"
 mkdir -p "$BIN_STAGE"
@@ -110,12 +206,19 @@ chmod 0755 "$BIN_STAGE/marrow" "$BIN_STAGE/marrowd"
 UNSTRIP_MARROW="$(wc -c < "$BIN_STAGE/marrow" | tr -d ' ')"
 UNSTRIP_MARROWD="$(wc -c < "$BIN_STAGE/marrowd" | tr -d ' ')"
 
-strip "$BIN_STAGE/marrow" "$BIN_STAGE/marrowd"
+if [ "$OS" = "darwin" ]; then
+  strip -x "$BIN_STAGE/marrow" "$BIN_STAGE/marrowd"
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$BIN_STAGE/marrow" "$BIN_STAGE/marrowd" 2>/dev/null
+  fi
+else
+  strip "$BIN_STAGE/marrow" "$BIN_STAGE/marrowd"
+fi
 
 STRIP_MARROW="$(wc -c < "$BIN_STAGE/marrow" | tr -d ' ')"
 STRIP_MARROWD="$(wc -c < "$BIN_STAGE/marrowd" | tr -d ' ')"
-MARROW_SHA="$(sha256sum "$BIN_STAGE/marrow" | awk '{print $1}')"
-MARROWD_SHA="$(sha256sum "$BIN_STAGE/marrowd" | awk '{print $1}')"
+MARROW_SHA="$(sha256_of_file "$BIN_STAGE/marrow")"
+MARROWD_SHA="$(sha256_of_file "$BIN_STAGE/marrowd")"
 
 # Verify stripped binaries execute cleanly and report the exact target version.
 "$BIN_STAGE/marrow" --help >/dev/null
@@ -134,15 +237,13 @@ fi
 cp "$ROOT/LICENSE" "$ROOT/SECURITY.md" "$ROOT/README.md" "$BIN_STAGE/"
 chmod 0644 "$BIN_STAGE/LICENSE" "$BIN_STAGE/SECURITY.md" "$BIN_STAGE/README.md"
 
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="UTC 2026-01-01" \
-  -cf - -C "$STAGE_TMP" "$BIN_DIR_NAME" | gzip -n -9 > "$DIST/$BIN_TARBALL"
-
-BIN_TAR_LIST="$(tar -tvzf "$DIST/$BIN_TARBALL")"
-grep -q " 0/0 .* ${BIN_DIR_NAME}/marrow$" <<< "$BIN_TAR_LIST"
-grep -q " 0/0 .* ${BIN_DIR_NAME}/marrowd$" <<< "$BIN_TAR_LIST"
-grep -q " 0/0 .* ${BIN_DIR_NAME}/LICENSE$" <<< "$BIN_TAR_LIST"
-grep -q " 0/0 .* ${BIN_DIR_NAME}/SECURITY.md$" <<< "$BIN_TAR_LIST"
-grep -q " 0/0 .* ${BIN_DIR_NAME}/README.md$" <<< "$BIN_TAR_LIST"
+make_det_tar_gz "$STAGE_TMP" "$BIN_DIR_NAME" "$DIST/$BIN_TARBALL"
+verify_root_tarball "$DIST/$BIN_TARBALL" \
+  "${BIN_DIR_NAME}/marrow" \
+  "${BIN_DIR_NAME}/marrowd" \
+  "${BIN_DIR_NAME}/LICENSE" \
+  "${BIN_DIR_NAME}/SECURITY.md" \
+  "${BIN_DIR_NAME}/README.md"
 BIN_TAR_BYTES="$(wc -c < "$DIST/$BIN_TARBALL" | tr -d ' ')"
 
 # 2. @marrow/sdk npm tarball: marrow-sdk-<VERSION>.tgz
@@ -255,14 +356,13 @@ lines.append(readme)
 PY
 chmod 0644 "$PY_STAGE/PKG-INFO"
 
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="UTC 2026-01-01" \
-  -cf - -C "$STAGE_TMP" "$PY_DIR_NAME" | gzip -n -9 > "$DIST/$PY_TARBALL"
-
-PY_TAR_LIST="$(tar -tvzf "$DIST/$PY_TARBALL")"
-grep -q " 0/0 .* ${PY_DIR_NAME}/pyproject.toml$" <<< "$PY_TAR_LIST"
-grep -q " 0/0 .* ${PY_DIR_NAME}/PKG-INFO$" <<< "$PY_TAR_LIST"
-grep -q " 0/0 .* ${PY_DIR_NAME}/marrow_browser/__init__.py$" <<< "$PY_TAR_LIST"
-grep -q " 0/0 .* ${PY_DIR_NAME}/marrow_browser/py.typed$" <<< "$PY_TAR_LIST"
+make_det_tar_gz "$STAGE_TMP" "$PY_DIR_NAME" "$DIST/$PY_TARBALL"
+verify_root_tarball "$DIST/$PY_TARBALL" \
+  "${PY_DIR_NAME}/pyproject.toml" \
+  "${PY_DIR_NAME}/PKG-INFO" \
+  "${PY_DIR_NAME}/marrow_browser/__init__.py" \
+  "${PY_DIR_NAME}/marrow_browser/py.typed"
+PY_TAR_LIST="$(tar -tzf "$DIST/$PY_TARBALL")"
 if grep -qE '__pycache__|\.pyc$|/tests/' <<< "$PY_TAR_LIST"; then
   echo "release.sh: Python tarball contains forbidden __pycache__/.pyc/tests entries" >&2
   exit 1
@@ -277,7 +377,7 @@ assert marrow_browser.__version__ == sys.argv[1], marrow_browser.__version__
 PY
 
 # 5. Generate and verify SHA-256 checksums covering all 4 release tarballs.
-(cd "$DIST" && sha256sum "$BIN_TARBALL" "$SDK_TGZ" "$CONN_TGZ" "$PY_TARBALL" > SHA256SUMS && sha256sum -c SHA256SUMS >/dev/null)
+sha256_write_and_check "$DIST" "$BIN_TARBALL" "$SDK_TGZ" "$CONN_TGZ" "$PY_TARBALL"
 
 if [ "$CHECK" -eq 1 ]; then
   BIN_TAR_SHA="$(awk -v f="$BIN_TARBALL" '$2==f{print $1}' "$DIST/SHA256SUMS")"

@@ -1,4 +1,8 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _GNU_SOURCE
+#endif
 #include "shim.h"
 
 #include <arpa/inet.h>
@@ -14,17 +18,75 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+
+#ifdef __APPLE__
+static int32_t heavy_portable_errno(int e) {
+    switch (e) {
+    case EAGAIN: return 11;
+    case ELOOP:  return 40;
+    default:     return (int32_t)e;
+    }
+}
+
+static int heavy_socket_nb_cloexec(int family) {
+    int fd = socket(family, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    int nosig = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+    return fd;
+}
+
+static int heavy_pipe_cloexec(int pfd[2]) {
+    if (pipe(pfd) != 0) return -1;
+    if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(pfd[1], F_SETFD, FD_CLOEXEC) != 0) {
+        int e = errno;
+        close(pfd[0]);
+        close(pfd[1]);
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+#else
+static int32_t heavy_portable_errno(int e) { return (int32_t)e; }
+
+static int heavy_socket_nb_cloexec(int family) {
+    return socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+}
+
+static int heavy_pipe_cloexec(int pfd[2]) {
+    return pipe2(pfd, O_CLOEXEC);
+}
+#endif
 
 #define HEAVY_MAX_WS_MSG   (32u * 1024u * 1024u)
 #define HEAVY_MAX_RX_BUF   (34u * 1024u * 1024u)
@@ -35,6 +97,7 @@
 typedef struct {
     pid_t    pid;
     int      stderr_fd;
+    int      death_fd;
     char     user_data_dir[512];
     int      owns_user_data_dir;
     char     ws_url[1024];
@@ -90,11 +153,11 @@ int32_t mw_write_file_private(const uint8_t *path, size_t path_len,
     memcpy(pbuf, path, path_len);
     pbuf[path_len] = 0;
     int fd = open(pbuf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return -errno;
+    if (fd < 0) return -heavy_portable_errno(errno);
     if (fchmod(fd, 0600) != 0) {
         int e = errno;
         close(fd);
-        return -e;
+        return -heavy_portable_errno(e);
     }
     size_t at = 0;
     while (at < data_len) {
@@ -106,9 +169,9 @@ int32_t mw_write_file_private(const uint8_t *path, size_t path_len,
         if (w < 0 && errno == EINTR) continue;
         int e = w < 0 ? errno : EIO;
         close(fd);
-        return -e;
+        return -heavy_portable_errno(e);
     }
-    if (close(fd) != 0) return -errno;
+    if (close(fd) != 0) return -heavy_portable_errno(errno);
     return 0;
 }
 
@@ -533,7 +596,7 @@ static int discover_ws_from_http(const char *http_url, int32_t timeout_ms,
             break;
         }
     }
-    int fd = socket(pick->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int fd = heavy_socket_nb_cloexec(pick->ai_family);
     if (fd < 0) {
         freeaddrinfo(res);
         write_err(err_out, err_cap, "cannot create socket for Tier 3 HTTP CDP discovery");
@@ -718,7 +781,11 @@ static int ensure_buf(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
 static int send_all_fd(int fd, const uint8_t *data, size_t len, int64_t deadline) {
     size_t at = 0;
     while (at < len) {
+#ifdef __APPLE__
+        ssize_t w = send(fd, data + at, len - at, 0);
+#else
         ssize_t w = send(fd, data + at, len - at, MSG_NOSIGNAL);
+#endif
         if (w > 0) {
             at += (size_t)w;
             continue;
@@ -796,7 +863,7 @@ static int ws_connect(HeavyConn *c, const char *url, int32_t timeout_ms,
             break;
         }
     }
-    int fd = socket(pick->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int fd = heavy_socket_nb_cloexec(pick->ai_family);
     if (fd < 0) {
         freeaddrinfo(res);
         write_err(err_out, err_cap, "cannot create Tier 3 WebSocket socket");
@@ -1120,17 +1187,33 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
     }
 
     int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) {
+    if (heavy_pipe_cloexec(pfd) != 0) {
         if (owns_dir) rm_rf_temp_dir(dir_buf);
         write_err(err_out, err_cap, "cannot create stderr pipe for Tier 3 browser");
         return 0;
     }
+
+    int death_fd = -1;
+#ifdef __APPLE__
+    int dpipe[2];
+    if (heavy_pipe_cloexec(dpipe) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        if (owns_dir) rm_rf_temp_dir(dir_buf);
+        write_err(err_out, err_cap, "cannot create parent-death watchdog pipe for Tier 3 browser");
+        return 0;
+    }
+#endif
 
     pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(pfd[0]);
         close(pfd[1]);
+#ifdef __APPLE__
+        close(dpipe[0]);
+        close(dpipe[1]);
+#endif
         if (owns_dir) rm_rf_temp_dir(dir_buf);
         write_err(err_out, err_cap, "fork failed while launching Tier 3 browser");
         return 0;
@@ -1138,9 +1221,109 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
 
     if (pid == 0) {
         close(pfd[0]);
+#ifdef __APPLE__
+        /* macOS lacks PR_SET_PDEATHSIG: run a tiny async-signal-safe kqueue watchdog that monitors
+         * the parent-death pipe (EOF on parent exit/SIGKILL), browser exit (EVFILT_PROC), and
+         * SIGTERM, tearing down the browser's entire process group (-bpid) so zero orphans survive. */
+        close(dpipe[1]);
+        (void)setsid();
+        pid_t bpid = fork();
+        if (bpid < 0) _exit(127);
+        if (bpid > 0) {
+            close(pfd[1]);
+            (void)signal(SIGTERM, SIG_IGN);
+            (void)signal(SIGINT, SIG_IGN);
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                (void)dup2(dn, 0);
+                (void)dup2(dn, 1);
+                (void)dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+            for (int fd = 3; fd < (int)max_fd; fd++) {
+                if (fd != dpipe[0]) (void)close(fd);
+            }
+            int kq = kqueue();
+            if (kq >= 0) {
+                struct kevent evs[3];
+                EV_SET(&evs[0], (uintptr_t)dpipe[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+                EV_SET(&evs[1], (uintptr_t)bpid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+                EV_SET(&evs[2], SIGTERM, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
+                (void)kevent(kq, evs, 3, NULL, 0, NULL);
+            }
+            int st = 0;
+            int child_gone = (waitpid(bpid, &st, WNOHANG) == bpid);
+            if (!child_gone && getppid() == parent_pid) {
+                if (kq >= 0) {
+                    struct kevent fired;
+                    for (;;) {
+                        int n = kevent(kq, NULL, 0, &fired, 1, NULL);
+                        if (n < 0 && errno == EINTR) continue;
+                        if (n <= 0) break;
+                        if (fired.filter == EVFILT_PROC) {
+                            (void)waitpid(bpid, &st, WNOHANG);
+                            child_gone = 1;
+                            break;
+                        }
+                        if (fired.filter == EVFILT_SIGNAL) break;
+                        if (fired.filter == EVFILT_READ) {
+                            uint8_t tmp[16];
+                            ssize_t rr = read(dpipe[0], tmp, sizeof tmp);
+                            if (rr <= 0) break;
+                        }
+                    }
+                } else {
+                    uint8_t tmp[16];
+                    while (read(dpipe[0], tmp, sizeof tmp) > 0 || (errno == EINTR)) { }
+                }
+            }
+            if (kq >= 0) close(kq);
+            close(dpipe[0]);
+            if (!child_gone) {
+                (void)kill(-bpid, SIGTERM);
+                (void)kill(bpid, SIGTERM);
+                int reaped = 0;
+                int64_t dl = mono_ms() + 600;
+                for (;;) {
+                    pid_t r = waitpid(bpid, &st, WNOHANG);
+                    if (r == bpid || (r < 0 && errno == ECHILD)) {
+                        reaped = 1;
+                        break;
+                    }
+                    if (mono_ms() >= dl) break;
+                    struct timespec ts = {0, 10 * 1000 * 1000};
+                    nanosleep(&ts, NULL);
+                }
+                if (!reaped) {
+                    (void)kill(-bpid, SIGKILL);
+                    (void)kill(bpid, SIGKILL);
+                    while (waitpid(bpid, &st, 0) < 0 && errno == EINTR) { }
+                }
+                int64_t pg0 = mono_ms();
+                int pg_k = 0;
+                while (kill(-bpid, 0) == 0) {
+                    int64_t el = mono_ms() - pg0;
+                    if (!pg_k && el >= 150) {
+                        (void)kill(-bpid, SIGKILL);
+                        pg_k = 1;
+                    }
+                    if (el >= 450) break;
+                    struct timespec ts = {0, 10 * 1000 * 1000};
+                    nanosleep(&ts, NULL);
+                }
+            }
+            _exit(0);
+        }
+        /* Browser grandchild: own session/process group so watchdog can signal -bpid safely. */
+        close(dpipe[0]);
+        (void)setsid();
+#else
         (void)setsid();
         (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() != parent_pid) _exit(127);
+#endif
 
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
@@ -1211,6 +1394,10 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
     }
 
     close(pfd[1]);
+#ifdef __APPLE__
+    close(dpipe[0]);
+    death_fd = dpipe[1];
+#endif
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
 
@@ -1218,6 +1405,7 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
     char *sbuf = malloc(HEAVY_STDERR_CAP + 1);
     if (sbuf == NULL) {
         close(pfd[0]);
+        if (death_fd >= 0) close(death_fd);
         reap_child(pid);
         if (owns_dir) rm_rf_temp_dir(dir_buf);
         write_err(err_out, err_cap, "out of memory reading Tier 3 stderr");
@@ -1249,6 +1437,7 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
         if (left <= 0) {
             free(sbuf);
             close(pfd[0]);
+            if (death_fd >= 0) close(death_fd);
             reap_child(pid);
             if (owns_dir) rm_rf_temp_dir(dir_buf);
             write_err(err_out, err_cap, "timed out waiting for Tier 3 DevTools endpoint on stderr");
@@ -1292,6 +1481,7 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
                 }
                 free(sbuf);
                 close(pfd[0]);
+                if (death_fd >= 0) close(death_fd);
                 reap_child(pid);
                 if (owns_dir) rm_rf_temp_dir(dir_buf);
                 write_err(err_out, err_cap, "Tier 3 browser exited before announcing DevTools URL");
@@ -1303,6 +1493,7 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
 
     if (!is_loopback_ws_url(ws_url)) {
         close(pfd[0]);
+        if (death_fd >= 0) close(death_fd);
         reap_child(pid);
         if (owns_dir) rm_rf_temp_dir(dir_buf);
         write_err(err_out, err_cap, "Tier 3 browser announced non-loopback DevTools URL");
@@ -1312,6 +1503,7 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
     HeavyConn *c = calloc(1, sizeof(*c));
     if (c == NULL) {
         close(pfd[0]);
+        if (death_fd >= 0) close(death_fd);
         reap_child(pid);
         if (owns_dir) rm_rf_temp_dir(dir_buf);
         write_err(err_out, err_cap, "out of memory allocating Tier 3 handle");
@@ -1319,6 +1511,7 @@ uint64_t mw_heavy_spawn_ex(const uint8_t *bin, size_t bin_len,
     }
     c->pid = pid;
     c->stderr_fd = pfd[0];
+    c->death_fd = death_fd;
     c->ws_fd = -1;
     c->owns_user_data_dir = owns_dir;
     if (owns_dir) {
@@ -1372,6 +1565,7 @@ uint64_t mw_heavy_connect(const uint8_t *ws_url, size_t ws_url_len,
     }
     c->pid = 0;
     c->stderr_fd = -1;
+    c->death_fd = -1;
     c->ws_fd = -1;
     int64_t elapsed = mono_ms() - t0;
     int32_t rem = (int32_t)((int64_t)budget - elapsed);
@@ -1646,6 +1840,10 @@ void mw_heavy_close(uint64_t h) {
     if (c->stderr_fd >= 0) {
         close(c->stderr_fd);
         c->stderr_fd = -1;
+    }
+    if (c->death_fd >= 0) {
+        close(c->death_fd);
+        c->death_fd = -1;
     }
     if (c->pid > 0) {
         reap_child(c->pid);
