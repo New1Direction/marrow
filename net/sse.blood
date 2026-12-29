@@ -11,6 +11,7 @@ pub enum SseEvent {
 @derive(Copy, Eq)
 priv enum SsePhase {
     Dial
+    ProxyTls
     SocksHello
     SocksAuth
     SocksReply
@@ -46,6 +47,7 @@ pub struct SseClient {
     priv body_mode: SseBodyMode
     priv chunk_left: u64
     priv fd: i32
+    priv outer_tls: u64 = 0
     priv tls: u64
     priv secure: bool
     priv host: str
@@ -244,12 +246,12 @@ priv fn SseClient.start_request(mut sse: SseClient, req_url: str, jar: marrow.va
     }
 
     // Pre-build HTTP request headers (used once transport connects).
-    let absolute: bool = !sse.secure && (if sse.proxy is .Some(p) { p.kind is .Http } else { false })
+    let absolute: bool = !sse.secure && (if sse.proxy is .Some(p) { p.kind is .Http || p.kind is .Https } else { false })
     let line: str = if absolute { "http://${sse.authority}${sse.target}" } else { sse.target.clone() }
     let ua: str = if !sse.who.user_agent.is_empty() { sse.who.user_agent.clone() } else { marrow.vault.USER_AGENT.clone() }
     let head: str = "GET $line HTTP/1.1\r\nHost: ${sse.authority}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nUser-Agent: $ua\r\nAccept-Language: ${sse.who.accept_language}\r\n"
     if absolute {
-        if sse.proxy is .Some(p) { if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
+        if sse.proxy is .Some(p) { if !p.user.is_empty() || !p.pass.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
     }
     if sse.crossed && !sse.page_origin.is_empty() && sse.page_origin != "null" {
         head.push("Origin: ${sse.page_origin}\r\n")
@@ -295,8 +297,10 @@ priv fn SseClient.start_request(mut sse: SseClient, req_url: str, jar: marrow.va
 
 priv fn SseClient.close_fd(mut sse: SseClient) needs { Sys } {
     if sse.tls != 0 { Sys.tls_free(sse.tls) }
+    if sse.outer_tls != 0 { Sys.tls_free(sse.outer_tls) }
     if sse.fd >= 0 { Sys.close(sse.fd) }
     sse.tls = 0
+    sse.outer_tls = 0
     sse.fd = -1
     sse.want = 0
 }
@@ -352,6 +356,28 @@ pub fn SseClient.step(mut sse: SseClient, mut rbuf: Vec<u8>, jar: marrow.vault.J
                 if e < 0 { return sse.schedule_reconnect("EventSource connect failed") }
                 sse.after_dial()
             },
+            .ProxyTls => {
+                let r: i32 = Sys.tls_step(sse.outer_tls)
+                if r == 1 || r == 2 {
+                    sse.want = r.to_u8()
+                    return
+                }
+                if r < 0 {
+                    let buf: Vec<u8> = Vec.filled(200, 0)
+                    let n: u64 = Sys.tls_error(sse.outer_tls, mut buf)
+                    return sse.fail_permanent("EventSource proxy TLS error: ${std.text.from_utf8_lossy(buf.view_of()[0..n])}")
+                }
+                if !sse.secure {
+                    sse.tls = sse.outer_tls
+                    sse.outer_tls = 0
+                    sse.phase = .Head
+                    sse.want = 3
+                } else if sse.proxy is .Some(p) {
+                    sse.queue_connect(p)
+                } else {
+                    sse.fail_permanent("missing proxy")
+                }
+            },
             .Tls => {
                 let r: i32 = Sys.tls_step(sse.tls)
                 if r == 1 || r == 2 {
@@ -384,13 +410,26 @@ pub fn SseClient.check_timeout(mut sse: SseClient, now: i64) needs { Sys } {
     }
 }
 
+priv fn SseClient.queue_connect(mut sse: SseClient, p: Proxy) {
+    let at: str = if sse.host.contains(":") { "[${sse.host}]:${sse.port}" } else { "${sse.host}:${sse.port}" }
+    let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+    if !p.user.is_empty() || !p.pass.is_empty() {
+        head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n")
+    }
+    head.push("\r\n")
+    sse.out = std.bytes.of_str(head)
+    sse.out_at = 0
+    sse.phase = .HttpConnect
+    sse.want = 2
+}
+
 priv fn SseClient.after_dial(mut sse: SseClient) needs { Sys } {
     let .Some(p) = sse.proxy.clone() else { return sse.secure_or_head() }
     match p.kind {
         .Socks5 => {
             let saved: Vec<u8> = std.mem.take(mut sse.out)
             let _ = saved
-            sse.out = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+            sse.out = if p.user.is_empty() && p.pass.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
             sse.out_at = 0
             sse.phase = .SocksHello
             sse.want = 2
@@ -401,25 +440,24 @@ priv fn SseClient.after_dial(mut sse: SseClient) needs { Sys } {
                 sse.want = 3
                 return
             }
-            let at: str = if sse.host.contains(":") { "[${sse.host}]:${sse.port}" } else { "${sse.host}:${sse.port}" }
-            let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
-            if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") }
-            head.push("\r\n")
-            sse.out = std.bytes.of_str(head)
-            sse.out_at = 0
-            sse.phase = .HttpConnect
+            sse.queue_connect(p)
+        },
+        .Https => {
+            sse.outer_tls = Sys.tls_new(sse.fd, std.bytes.of_str(p.host), 0)
+            if sse.outer_tls == 0 { return sse.fail_permanent("cannot start proxy TLS for EventSource") }
+            sse.phase = .ProxyTls
             sse.want = 2
         },
     }
 }
 
 priv fn SseClient.rebuild_http_req(mut sse: SseClient, jar: marrow.vault.Jar, now_s: i64) {
-    let absolute: bool = !sse.secure && (if sse.proxy is .Some(p) { p.kind is .Http } else { false })
+    let absolute: bool = !sse.secure && (if sse.proxy is .Some(p) { p.kind is .Http || p.kind is .Https } else { false })
     let line: str = if absolute { "http://${sse.authority}${sse.target}" } else { sse.target.clone() }
     let ua: str = if !sse.who.user_agent.is_empty() { sse.who.user_agent.clone() } else { marrow.vault.USER_AGENT.clone() }
     let head: str = "GET $line HTTP/1.1\r\nHost: ${sse.authority}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nUser-Agent: $ua\r\nAccept-Language: ${sse.who.accept_language}\r\n"
     if absolute {
-        if sse.proxy is .Some(p) { if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
+        if sse.proxy is .Some(p) { if !p.user.is_empty() || !p.pass.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
     }
     if sse.crossed && !sse.page_origin.is_empty() && sse.page_origin != "null" {
         head.push("Origin: ${sse.page_origin}\r\n")
@@ -447,17 +485,26 @@ priv fn SseClient.secure_or_head(mut sse: SseClient) needs { Sys } {
         sse.want = 3
         return
     }
-    sse.tls = Sys.tls_new(sse.fd, std.bytes.of_str(sse.host), 0)
+    sse.tls = if sse.outer_tls != 0 {
+        Sys.tls_new_over_tls(sse.outer_tls, std.bytes.of_str(sse.host), 0)
+    } else {
+        Sys.tls_new(sse.fd, std.bytes.of_str(sse.host), 0)
+    }
     if sse.tls == 0 { return sse.fail_permanent("cannot start TLS for EventSource") }
     sse.phase = .Tls
     sse.want = 2
 }
 
 priv fn SseClient.flush(mut sse: SseClient) -> bool needs { Sys } {
-    let use_tls: bool = sse.tls != 0 && (sse.phase == SsePhase.Head || sse.phase == SsePhase.Streaming)
+    let active_tls: u64 = if sse.phase == SsePhase.Head || sse.phase == SsePhase.Streaming {
+        sse.tls
+    } else if sse.phase == SsePhase.HttpConnect {
+        sse.outer_tls
+    } else { 0 }
+    let use_tls: bool = active_tls != 0
     while sse.out_at < sse.out.len() {
         let rest: [u8] = sse.out.view_of()[sse.out_at..std.num.min(sse.out_at + 65536, sse.out.len())]
-        let n: i64 = if use_tls { Sys.tls_write(sse.tls, rest) } else { Sys.send(sse.fd, rest) }
+        let n: i64 = if use_tls { Sys.tls_write(active_tls, rest) } else { Sys.send(sse.fd, rest) }
         if n > 0 {
             sse.out_at += n.to_u64()
             continue
@@ -480,8 +527,13 @@ priv fn SseClient.flush(mut sse: SseClient) -> bool needs { Sys } {
 }
 
 priv fn SseClient.fill(mut sse: SseClient, mut buf: Vec<u8>) -> bool needs { Sys } {
-    let use_tls: bool = sse.tls != 0 && (sse.phase == SsePhase.Head || sse.phase == SsePhase.Streaming)
-    let n: i64 = if use_tls { Sys.tls_read(sse.tls, mut buf) } else { Sys.recv(sse.fd, mut buf) }
+    let active_tls: u64 = if sse.phase == SsePhase.Head || sse.phase == SsePhase.Streaming {
+        sse.tls
+    } else if sse.phase == SsePhase.HttpConnect {
+        sse.outer_tls
+    } else { 0 }
+    let use_tls: bool = active_tls != 0
+    let n: i64 = if use_tls { Sys.tls_read(active_tls, mut buf) } else { Sys.recv(sse.fd, mut buf) }
     if n > 0 {
         sse.inp.push_bytes(buf.view_of()[0..n.to_u64()])
         return true

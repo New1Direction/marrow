@@ -1,0 +1,563 @@
+/// Unit & loopback integration tests for Feature 3: authenticated HTTP, HTTPS (TLS-over-TLS),
+/// and SOCKS5/SOCKS5h proxies, fail-closed routing, connection limits, handshake timeouts,
+/// and zero password leakage.
+namespace marrow.net
+
+priv fn net_err_str(e: NetError) -> str {
+    match e {
+        .BadUrl => "BadUrl",
+        .BadProxy => "BadProxy",
+        .NoAddress(h) => "NoAddress($h)",
+        .Connect(m) => "Connect($m)",
+        .ProxyRefused(m) => "ProxyRefused($m)",
+        .Tls(m) => "Tls($m)",
+        .Protocol(m) => "Protocol($m)",
+        .TooLarge => "TooLarge",
+        .Timeout => "Timeout",
+        .TooManyRedirects => "TooManyRedirects",
+        .PolicyBlocked(r, m, u) => "PolicyBlocked($r,$m,$u)",
+    }
+}
+
+priv fn make_loopback_cert(dir_path: str) -> (str, str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cert: str = "$dir_path/cert.pem"
+    let key: str = "$dir_path/key.pem"
+    let cmd: std.sys.Command = std.sys.command("openssl")
+    cmd.args = [
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-days", "2",
+        "-keyout", key.clone(), "-out", cert.clone(),
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,DNS:site.test,IP:127.0.0.1",
+    ]
+    let _ = std.sys.Process.run(cmd)?
+    (cert, key)
+}
+
+priv fn send_all_nb(fd: i32, data: [u8]) needs { Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = Sys.send(fd, data[at..])
+        if n > 0 {
+            at += n.to_u64()
+        } else {
+            let fds: Vec<i32> = [fd]
+            let ev: Vec<u8> = [2]
+            let _ = Sys.poll(fds, mut ev, 20)
+        }
+    }
+}
+
+priv fn tls_write_all_nb(t: u64, fd: i32, data: [u8]) needs { Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n: i64 = Sys.tls_write(t, data[at..])
+        if n > 0 {
+            at += n.to_u64()
+        } else if n == -1 || n == -2 {
+            let fds: Vec<i32> = [fd]
+            let ev: Vec<u8> = [if n == -1 { 1 } else { 2 }]
+            let _ = Sys.poll(fds, mut ev, 20)
+        } else {
+            return
+        }
+    }
+}
+
+test "proxy URI parsing covers http, https, socks5, socks5h, defaults, invalid URIs, and redacted_uri" {
+    assert parse_proxy("")?.is_none()
+    assert parse_proxy("   ")?.is_none()
+
+    let .Some(h) = parse_proxy("http://alice:p%40ss@proxy.test")? else { assert false; return }
+    assert h.kind is .Http && h.host == "proxy.test" && h.port == 80 && h.user == "alice" && h.pass == "p@ss"
+    assert h.redacted_uri() == "http://[redacted]@proxy.test:80" && !h.redacted_uri().contains("p@ss")
+
+    let .Some(hs) = parse_proxy("https://bob:s3cr3t!@secure-proxy.test")? else { assert false; return }
+    assert hs.kind is .Https && hs.host == "secure-proxy.test" && hs.port == 443 && hs.user == "bob" && hs.pass == "s3cr3t!"
+    assert hs.redacted_uri() == "https://[redacted]@secure-proxy.test:443" && !hs.redacted_uri().contains("s3cr3t")
+
+    let .Some(hs2) = parse_proxy("https://127.0.0.1:8443")? else { assert false; return }
+    assert hs2.kind is .Https && hs2.host == "127.0.0.1" && hs2.port == 8443 && hs2.user.is_empty() && hs2.pass.is_empty()
+    assert hs2.redacted_uri() == "https://127.0.0.1:8443"
+
+    let .Some(s5) = parse_proxy("socks5h://u:pw@127.0.0.1")? else { assert false; return }
+    assert s5.kind is .Socks5 && s5.port == 1080 && s5.redacted_uri() == "socks5h://[redacted]@127.0.0.1:1080"
+
+    let long_pw: str = ""
+    for _i in 0..260 { long_pw.push("x") }
+    for bad in [
+        "ftp://u:p@127.0.0.1:21",
+        "socks4://127.0.0.1:1080",
+        "127.0.0.1:8080",
+        "http://u:secret_pw@",
+        "https://",
+        "https://127.0.0.1:0",
+        "http://u:$long_pw@127.0.0.1:8080",
+    ] {
+        let r: Result<Option<Proxy>, NetError> = try parse_proxy(bad)
+        assert r is .Err(.BadProxy)
+        if r is .Err(e) {
+            let es: str = net_err_str(e)
+            assert !es.contains("secret_pw") && !es.contains("xxxxx")
+        }
+    }
+}
+
+test "HTTP proxy with login: success, 407 wrong password (zero leak), and mid-handshake drop" {
+    provide { Sys } {
+        Sys.init()
+        let lfd: i32 = Sys.listen_tcp(0)
+        assert lfd >= 0
+        defer Sys.close(lfd)
+        let port: u32 = Sys.port(lfd).to_u32()
+        let want_auth: str = "Proxy-Authorization: Basic ${base64(std.bytes.of_str("alice:s3cr3t_http_pw"))}"
+
+        // 1) Normal authenticated HTTP proxy request (verifies hostname-only absolute URI + Basic auth).
+        let c: Client = Client.new()
+        defer c.close()
+        let px_ok: Option<Proxy> = parse_proxy("http://alice:s3cr3t_http_pw@127.0.0.1:$port")?
+        let id1: u64 = c.send(Request { method: "GET", url: "http://site.test/ok", headers: [], body: [] }, px_ok, 5_000)?
+        let sfd: i32 = -1
+        let req_buf: Vec<u8> = []
+        let replied: bool = false
+        let scratch: Vec<u8> = Vec.filled(4096, 0)
+        let deadline: i64 = Sys.now_ms() + 3_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if sfd < 0 { sfd = Sys.accept(lfd) }
+            if sfd >= 0 && !replied {
+                let n: i64 = Sys.recv(sfd, mut scratch)
+                if n > 0 { req_buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                let txt: str = std.text.from_utf8_lossy(req_buf)
+                if txt.contains("\r\n\r\n") {
+                    assert txt.starts_with("GET http://site.test/ok HTTP/1.1\r\n")
+                    assert txt.contains(want_auth)
+                    send_all_nb(sfd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nhttp-ok"))
+                    replied = true
+                }
+            }
+        }
+        if sfd >= 0 { Sys.close(sfd) }
+        let res1: Response = c.take(id1)?
+        assert res1.status == 200 && std.text.from_utf8_lossy(res1.body) == "http-ok"
+
+        // 2) Wrong proxy password on CONNECT -> 407 ProxyRefused, zero password leakage.
+        let px_bad: Option<Proxy> = parse_proxy("http://alice:wrong_http_pw_999@127.0.0.1:$port")?
+        let id2: u64 = c.send(Request { method: "GET", url: "https://site.test/secret", headers: [], body: [] }, px_bad, 5_000)?
+        sfd = -1
+        req_buf.clear()
+        replied = false
+        deadline = Sys.now_ms() + 3_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if sfd < 0 { sfd = Sys.accept(lfd) }
+            if sfd >= 0 && !replied {
+                let n: i64 = Sys.recv(sfd, mut scratch)
+                if n > 0 { req_buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                let txt: str = std.text.from_utf8_lossy(req_buf)
+                if txt.contains("\r\n\r\n") {
+                    assert txt.starts_with("CONNECT site.test:443 HTTP/1.1\r\n")
+                    assert !txt.contains(want_auth)
+                    send_all_nb(sfd, std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                    replied = true
+                }
+            }
+        }
+        if sfd >= 0 { Sys.close(sfd) }
+        let r2: Result<Response, NetError> = try c.take(id2)
+        assert r2 is .Err(.ProxyRefused(_))
+        if r2 is .Err(e) {
+            let es: str = net_err_str(e)
+            assert es.contains("407") && !es.contains("wrong_http_pw_999")
+        }
+
+        // 3) Dropped proxy connection mid-CONNECT handshake -> ProxyRefused.
+        let id3: u64 = c.send(Request { method: "GET", url: "https://site.test/drop", headers: [], body: [] }, px_bad, 5_000)?
+        sfd = -1
+        deadline = Sys.now_ms() + 3_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if sfd < 0 {
+                sfd = Sys.accept(lfd)
+                if sfd >= 0 {
+                    Sys.close(sfd)
+                    sfd = -2
+                }
+            }
+        }
+        let r3: Result<Response, NetError> = try c.take(id3)
+        assert r3 is .Err(.ProxyRefused(_))
+        if r3 is .Err(e) { assert !net_err_str(e).contains("wrong_http_pw_999") }
+    }
+}
+
+test "SOCKS5 proxy with login enforces ATYP=0x03 hostname-only, rejects wrong password, and handles mid-handshake drop" {
+    provide { Sys } {
+        Sys.init()
+        let lfd: i32 = Sys.listen_tcp(0)
+        assert lfd >= 0
+        defer Sys.close(lfd)
+        let port: u32 = Sys.port(lfd).to_u32()
+
+        let c: Client = Client.new()
+        defer c.close()
+
+        // 1) Normal authenticated SOCKS5h request: verify ATYP=0x03 hostname "remote-only.test".
+        let px_ok: Option<Proxy> = parse_proxy("socks5h://alice:s5_secret_pw@127.0.0.1:$port")?
+        let id1: u64 = c.send(Request { method: "GET", url: "http://remote-only.test/ping", headers: [], body: [] }, px_ok, 5_000)?
+        let sfd: i32 = -1
+        let stage: u32 = 0
+        let buf: Vec<u8> = []
+        let scratch: Vec<u8> = Vec.filled(4096, 0)
+        let saw_atyp_domain: bool = false
+        let saw_host: str = ""
+        let deadline: i64 = Sys.now_ms() + 3_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if sfd < 0 { sfd = Sys.accept(lfd) }
+            if sfd >= 0 {
+                let n: i64 = Sys.recv(sfd, mut scratch)
+                if n > 0 { buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                if stage == 0 && buf.len() >= 4 {
+                    assert buf[0] == 5 && buf[1] == 2 && buf[2] == 0 && buf[3] == 2
+                    buf.drop_front(4)
+                    send_all_nb(sfd, [5, 2])
+                    stage = 1
+                } else if stage == 1 && buf.len() >= 2 {
+                    let ulen: u64 = buf[1].to_u64()
+                    if buf.len() >= 3 + ulen {
+                        let plen: u64 = buf[2 + ulen].to_u64()
+                        if buf.len() >= 3 + ulen + plen {
+                            let u: str = std.text.from_utf8_lossy(buf.view_of()[2..2 + ulen])
+                            let p: str = std.text.from_utf8_lossy(buf.view_of()[3 + ulen..3 + ulen + plen])
+                            assert u == "alice" && p == "s5_secret_pw"
+                            buf.drop_front(3 + ulen + plen)
+                            send_all_nb(sfd, [1, 0])
+                            stage = 2
+                        }
+                    }
+                } else if stage == 2 && buf.len() >= 5 {
+                    assert buf[0] == 5 && buf[1] == 1 && buf[3] == 3
+                    saw_atyp_domain = true
+                    let hlen: u64 = buf[4].to_u64()
+                    if buf.len() >= 7 + hlen {
+                        saw_host = std.text.from_utf8_lossy(buf.view_of()[5..5 + hlen])
+                        buf.drop_front(7 + hlen)
+                        send_all_nb(sfd, [5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                        stage = 3
+                    }
+                } else if stage == 3 {
+                    let txt: str = std.text.from_utf8_lossy(buf)
+                    if txt.contains("\r\n\r\n") {
+                        send_all_nb(sfd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nsocks-ok"))
+                        stage = 4
+                    }
+                }
+            }
+        }
+        if sfd >= 0 { Sys.close(sfd) }
+        let res1: Response = c.take(id1)?
+        assert saw_atyp_domain && saw_host == "remote-only.test"
+        assert res1.status == 200 && std.text.from_utf8_lossy(res1.body) == "socks-ok"
+
+        // 2) Wrong SOCKS5 password -> ProxyRefused, zero password leakage.
+        let px_bad: Option<Proxy> = parse_proxy("socks5://alice:wrong_s5_pw_777@127.0.0.1:$port")?
+        let id2: u64 = c.send(Request { method: "GET", url: "http://remote-only.test/fail", headers: [], body: [] }, px_bad, 5_000)?
+        sfd = -1
+        stage = 0
+        buf.clear()
+        deadline = Sys.now_ms() + 3_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if sfd < 0 { sfd = Sys.accept(lfd) }
+            if sfd >= 0 {
+                let n: i64 = Sys.recv(sfd, mut scratch)
+                if n > 0 { buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                if stage == 0 && buf.len() >= 4 {
+                    buf.drop_front(4)
+                    send_all_nb(sfd, [5, 2])
+                    stage = 1
+                } else if stage == 1 && buf.len() >= 3 {
+                    send_all_nb(sfd, [1, 1])
+                    stage = 2
+                }
+            }
+        }
+        if sfd >= 0 { Sys.close(sfd) }
+        let r2: Result<Response, NetError> = try c.take(id2)
+        assert r2 is .Err(.ProxyRefused(_))
+        if r2 is .Err(e) { assert !net_err_str(e).contains("wrong_s5_pw_777") }
+
+        // 3) Dropped SOCKS5 proxy mid-greeting -> ProxyRefused.
+        let id3: u64 = c.send(Request { method: "GET", url: "http://remote-only.test/drop", headers: [], body: [] }, px_bad, 5_000)?
+        sfd = -1
+        deadline = Sys.now_ms() + 3_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if sfd < 0 {
+                sfd = Sys.accept(lfd)
+                if sfd >= 0 {
+                    send_all_nb(sfd, [5])
+                    Sys.close(sfd)
+                    sfd = -2
+                }
+            }
+        }
+        let r3: Result<Response, NetError> = try c.take(id3)
+        assert r3 is .Err(.ProxyRefused(_))
+    }
+}
+
+test "HTTPS proxy with login: HTTP over TLS proxy, nested TLS-over-TLS CONNECT, 407 auth failure, and drop" {
+    provide { std.sys.Host, Sys } {
+        Sys.init()
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("marrow-https-proxy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (cert, key) = make_loopback_cert(dir.path())?
+        assert Sys.tls_trust(std.bytes.of_str(cert)) == 0
+
+        let err_buf: Vec<u8> = Vec.filled(256, 0)
+        let sctx: u64 = Sys.tls_server_ctx_new(std.bytes.of_str(cert), std.bytes.of_str(key), [], mut err_buf)
+        assert sctx != 0
+        defer Sys.tls_server_ctx_free(sctx)
+
+        let p_lfd: i32 = Sys.listen_tcp(0)
+        assert p_lfd >= 0
+        defer Sys.close(p_lfd)
+        let p_port: u32 = Sys.port(p_lfd).to_u32()
+
+        let o_lfd: i32 = Sys.listen_tcp(0)
+        assert o_lfd >= 0
+        defer Sys.close(o_lfd)
+        let o_port: u32 = Sys.port(o_lfd).to_u32()
+
+        let want_auth: str = "Proxy-Authorization: Basic ${base64(std.bytes.of_str("alice:https_proxy_pw"))}"
+        let c: Client = Client.new()
+        defer c.close()
+        let px_ok: Option<Proxy> = parse_proxy("https://alice:https_proxy_pw@127.0.0.1:$p_port")?
+
+        // 1) Plain HTTP target over encrypted HTTPS proxy tunnel (outer BoringSSL TLS + Basic auth).
+        let id1: u64 = c.send(Request { method: "GET", url: "http://site.test/via-https-proxy", headers: [], body: [] }, px_ok, 8_000)?
+        let pfd: i32 = -1
+        let ptls: u64 = 0
+        let ptls_ok: bool = false
+        let req_buf: Vec<u8> = []
+        let replied: bool = false
+        let scratch: Vec<u8> = Vec.filled(8192, 0)
+        let deadline: i64 = Sys.now_ms() + 6_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if pfd < 0 {
+                pfd = Sys.accept(p_lfd)
+                if pfd >= 0 { ptls = Sys.tls_accept(sctx, pfd) }
+            }
+            if ptls != 0 && !ptls_ok {
+                if Sys.tls_step(ptls) == 0 { ptls_ok = true }
+            }
+            if ptls_ok && !replied {
+                let n: i64 = Sys.tls_read(ptls, mut scratch)
+                if n > 0 { req_buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                let txt: str = std.text.from_utf8_lossy(req_buf)
+                if txt.contains("\r\n\r\n") {
+                    assert txt.starts_with("GET http://site.test/via-https-proxy HTTP/1.1\r\n")
+                    assert txt.contains(want_auth)
+                    tls_write_all_nb(ptls, pfd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nhttps-proxy-ok"))
+                    replied = true
+                }
+            }
+        }
+        if ptls != 0 { Sys.tls_free(ptls) }
+        if pfd >= 0 { Sys.close(pfd) }
+        let res1: Response = c.take(id1)?
+        assert res1.status == 200 && std.text.from_utf8_lossy(res1.body) == "https-proxy-ok"
+
+        // 2) HTTPS target over HTTPS proxy: real nested TLS-over-TLS (`CONNECT` over outer TLS -> inner TLS to origin).
+        let id2: u64 = c.send(Request { method: "GET", url: "https://site.test:$o_port/nested", headers: [], body: [] }, px_ok, 10_000)?
+        pfd = -1
+        ptls = 0
+        ptls_ok = false
+        let tunnel_up: bool = false
+        let up_fd: i32 = -1
+        let ofd: i32 = -1
+        let otls: u64 = 0
+        let otls_ok: bool = false
+        let o_replied: bool = false
+        let o_req: Vec<u8> = []
+        req_buf.clear()
+        deadline = Sys.now_ms() + 8_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(5, -1)
+            // Proxy accept + outer TLS handshake.
+            if pfd < 0 {
+                pfd = Sys.accept(p_lfd)
+                if pfd >= 0 { ptls = Sys.tls_accept(sctx, pfd) }
+            }
+            if ptls != 0 && !ptls_ok {
+                if Sys.tls_step(ptls) == 0 { ptls_ok = true }
+            }
+            // Read CONNECT over outer TLS, dial origin TCP, reply 200.
+            if ptls_ok && !tunnel_up {
+                let n: i64 = Sys.tls_read(ptls, mut scratch)
+                if n > 0 { req_buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                let txt: str = std.text.from_utf8_lossy(req_buf)
+                if txt.contains("\r\n\r\n") {
+                    assert txt.starts_with("CONNECT site.test:$o_port HTTP/1.1\r\n")
+                    assert txt.contains(want_auth)
+                    up_fd = Sys.dial(std.bytes.of_str("127.0.0.1"), o_port)
+                    assert up_fd >= 0
+                    tls_write_all_nb(ptls, pfd, std.bytes.of_str("HTTP/1.1 200 Connection Established\r\n\r\n"))
+                    tunnel_up = true
+                }
+            }
+            // Bidirectional tunnel relay between outer TLS stream (ptls) and origin TCP socket (up_fd).
+            if tunnel_up && up_fd >= 0 {
+                let r_in: i64 = Sys.tls_read(ptls, mut scratch)
+                if r_in > 0 { send_all_nb(up_fd, scratch.view_of()[0..r_in.to_u64()]) }
+                let r_out: i64 = Sys.recv(up_fd, mut scratch)
+                if r_out > 0 { tls_write_all_nb(ptls, pfd, scratch.view_of()[0..r_out.to_u64()]) }
+            }
+            // Origin TLS server accept + inner TLS handshake + HTTP/1.1 response.
+            if ofd < 0 {
+                ofd = Sys.accept(o_lfd)
+                if ofd >= 0 { otls = Sys.tls_accept(sctx, ofd) }
+            }
+            if otls != 0 && !otls_ok {
+                if Sys.tls_step(otls) == 0 { otls_ok = true }
+            }
+            if otls_ok && !o_replied {
+                let n: i64 = Sys.tls_read(otls, mut scratch)
+                if n > 0 { o_req.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                let txt: str = std.text.from_utf8_lossy(o_req)
+                if txt.contains("\r\n\r\n") {
+                    assert txt.starts_with("GET /nested HTTP/1.1\r\n")
+                    tls_write_all_nb(otls, ofd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nnested-tls-ok"))
+                    o_replied = true
+                }
+            }
+        }
+        if otls != 0 { Sys.tls_free(otls) }
+        if ofd >= 0 { Sys.close(ofd) }
+        if up_fd >= 0 { Sys.close(up_fd) }
+        if ptls != 0 { Sys.tls_free(ptls) }
+        if pfd >= 0 { Sys.close(pfd) }
+        let res2: Response = c.take(id2)?
+        assert res2.status == 200 && std.text.from_utf8_lossy(res2.body) == "nested-tls-ok"
+
+        // 3) Wrong password over HTTPS proxy -> 407 ProxyRefused, zero password leakage.
+        let px_bad: Option<Proxy> = parse_proxy("https://alice:wrong_https_pw_555@127.0.0.1:$p_port")?
+        let id3: u64 = c.send(Request { method: "GET", url: "https://site.test:$o_port/secret", headers: [], body: [] }, px_bad, 8_000)?
+        pfd = -1
+        ptls = 0
+        ptls_ok = false
+        req_buf.clear()
+        replied = false
+        deadline = Sys.now_ms() + 6_000
+        while c.ready().is_empty() && Sys.now_ms() < deadline {
+            c.pump(10, -1)
+            if pfd < 0 {
+                pfd = Sys.accept(p_lfd)
+                if pfd >= 0 { ptls = Sys.tls_accept(sctx, pfd) }
+            }
+            if ptls != 0 && !ptls_ok {
+                if Sys.tls_step(ptls) == 0 { ptls_ok = true }
+            }
+            if ptls_ok && !replied {
+                let n: i64 = Sys.tls_read(ptls, mut scratch)
+                if n > 0 { req_buf.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+                let txt: str = std.text.from_utf8_lossy(req_buf)
+                if txt.contains("\r\n\r\n") {
+                    tls_write_all_nb(ptls, pfd, std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                    replied = true
+                }
+            }
+        }
+        if ptls != 0 { Sys.tls_free(ptls) }
+        if pfd >= 0 { Sys.close(pfd) }
+        let r3: Result<Response, NetError> = try c.take(id3)
+        assert r3 is .Err(.ProxyRefused(_))
+        if r3 is .Err(e) {
+            let es: str = net_err_str(e)
+            assert es.contains("407") && !es.contains("wrong_https_pw_555")
+        }
+    }
+}
+
+test "unreachable proxy is fail-closed (never falls back to direct) and never leaks password" {
+    provide { Sys } {
+        Sys.init()
+        // Reachable origin on loopback: must receive ZERO connections when proxy is dead.
+        let origin_lfd: i32 = Sys.listen_tcp(0)
+        assert origin_lfd >= 0
+        defer Sys.close(origin_lfd)
+        let origin_port: u32 = Sys.port(origin_lfd).to_u32()
+
+        let c: Client = Client.new()
+        defer c.close()
+
+        for uri in [
+            "http://u:never_leak_dead_pw@127.0.0.1:1",
+            "https://u:never_leak_dead_pw@127.0.0.1:1",
+            "socks5://u:never_leak_dead_pw@127.0.0.1:1",
+        ] {
+            let px: Option<Proxy> = parse_proxy(uri)?
+            let id: u64 = c.send(Request { method: "GET", url: "http://127.0.0.1:$origin_port/should-not-hit", headers: [], body: [] }, px, 3_000)?
+            let deadline: i64 = Sys.now_ms() + 3_000
+            while c.ready().is_empty() && Sys.now_ms() < deadline {
+                c.pump(10, -1)
+            }
+            let r: Result<Response, NetError> = try c.take(id)
+            assert r is .Err(.Connect(_))
+            if r is .Err(e) {
+                let es: str = net_err_str(e)
+                assert !es.contains("never_leak_dead_pw")
+            }
+            // Origin must NOT have received any direct fallback connection!
+            assert Sys.accept(origin_lfd) < 0
+        }
+    }
+}
+
+test "Client enforces explicit connection limits and bounded proxy handshake timeout" {
+    provide { Sys } {
+        Sys.init()
+        // Silent proxy listener: accepts TCP connections and never sends any handshake reply.
+        let silent_lfd: i32 = Sys.listen_tcp(0)
+        assert silent_lfd >= 0
+        defer Sys.close(silent_lfd)
+        let port: u32 = Sys.port(silent_lfd).to_u32()
+
+        let c: Client = Client.new()
+        defer c.close()
+        c.set_limits(3, 150)
+
+        let px: Option<Proxy> = parse_proxy("socks5://u:silent_secret_pw@127.0.0.1:$port")?
+        let ids: Vec<u64> = []
+        let accepted: Vec<i32> = []
+        for i in 0..3u64 {
+            let id: u64 = c.send(Request { method: "GET", url: "http://stalled$i.test/", headers: [], body: [] }, px, 30_000)?
+            ids.push(id)
+        }
+        // 4th concurrent live connection exceeds max_live=3 -> rejected immediately without opening an FD!
+        let over: Result<u64, NetError> = try c.send(Request { method: "GET", url: "http://stalled3.test/", headers: [], body: [] }, px, 30_000)
+        assert over is .Err(.Connect(_))
+        if over is .Err(e) {
+            let es: str = net_err_str(e)
+            assert es.contains("too many active connections") && !es.contains("silent_secret_pw")
+        }
+
+        // Bounded proxy handshake timeout (150ms) fires well before the 30,000ms request timeout!
+        let t0: i64 = Sys.now_ms()
+        while c.ready().len() < 3 && Sys.now_ms() - t0 < 2_000 {
+            let afd: i32 = Sys.accept(silent_lfd)
+            if afd >= 0 { accepted.push(afd) }
+            c.pump(20, -1)
+        }
+        let elapsed: i64 = Sys.now_ms() - t0
+        assert elapsed < 1_500
+        for id in ids {
+            let r: Result<Response, NetError> = try c.take(id)
+            assert r is .Err(.Timeout)
+        }
+        for afd in accepted { Sys.close(afd) }
+    }
+}

@@ -43,6 +43,7 @@ pub fn header(headers: Vec<(str, str)>, name: str) -> Option<str> {
 @derive(Copy, Eq)
 priv enum Phase {
     Dial
+    ProxyTls
     SocksHello
     SocksAuth
     SocksReply
@@ -71,6 +72,7 @@ const H2_WINDOW: u64 = 1_048_576
 pub struct Exchange {
     priv phase: Phase
     priv fd: i32
+    priv outer_tls: u64
     priv tls: u64
     priv secure: bool
     priv host: str
@@ -87,6 +89,8 @@ pub struct Exchange {
     /// 1 = waiting to read, 2 = to write.
     priv want: u8
     pub deadline: i64
+    /// Optional tighter deadline while completing the proxy dial/TLS/CONNECT/SOCKS5 handshake.
+    pub handshake_deadline: i64 = 0
     priv res: Response
     priv mode: BodyMode
     priv left: u64
@@ -107,10 +111,41 @@ pub struct Exchange {
     pub result: Option<NetError>
 }
 
+@overflow(wrap)
+priv fn pool_cred_tag(user: str, pass: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let ub: [u8] = user
+    for i in 0..ub.len() { h = (h ^ ub[i].to_u64()) * 0x100000001b3u64 }
+    h = (h ^ 0x1fu64) * 0x100000001b3u64
+    let pb: [u8] = pass
+    for i in 0..pb.len() { h = (h ^ pb[i].to_u64()) * 0x100000001b3u64 }
+    h
+}
+
 /// Where a connection leads: two exchanges with equal keys may share one.
 pub fn Exchange.key(x: Exchange) -> str {
-    let via: str = if x.proxy is .Some(p) { "${p.user}:${p.pass}@${p.host}:${p.port}/${if p.kind is .Http { "h" } else { "s" }}" } else { "" }
+    let via: str = if x.proxy is .Some(p) {
+        let kind_tag: str = match p.kind { .Http => "h", .Https => "t", .Socks5 => "s" }
+        let cred_h: u64 = pool_cred_tag(p.user, p.pass)
+        "$cred_h@${p.host}:${p.port}/$kind_tag"
+    } else { "" }
     "${if x.secure { "s" } else { "p" }}|${x.host}|${x.port}|$via"
+}
+
+pub fn Exchange.in_proxy_handshake(x: Exchange) -> bool {
+    if x.proxy.is_none() { return false }
+    match x.phase {
+        .Dial | .ProxyTls | .SocksHello | .SocksAuth | .SocksReply | .HttpConnect => true,
+        _ => false,
+    }
+}
+
+pub fn Exchange.effective_deadline(x: Exchange) -> i64 {
+    if x.in_proxy_handshake() && x.handshake_deadline > 0 {
+        std.num.min(x.deadline, x.handshake_deadline)
+    } else {
+        x.deadline
+    }
 }
 
 pub fn Exchange.quit(mut x: Exchange, move e: NetError) {
@@ -135,15 +170,17 @@ pub fn Exchange.take_parts(mut x: Exchange) -> (Request, str, i64) {
 pub fn Exchange.into_h2(mut x: Exchange, req_id: u64) -> H2Conn {
     let key: str = x.key()
     let fd: i32 = x.fd
+    let outer_tls: u64 = x.outer_tls
     let tls: u64 = x.tls
     x.fd = -1
+    x.outer_tls = 0
     x.tls = 0
     x.phase = .Done
     let empty: Request = Request { method: "", url: "", headers: [], body: [] }
     let req: Request = std.mem.replace(mut x.req, empty)
     let target: str = std.mem.replace(mut x.target, "")
     let authority: str = std.mem.replace(mut x.authority, "")
-    let conn: H2Conn = H2Conn.new(key, fd, tls, authority)
+    let conn: H2Conn = H2Conn.new(key, fd, outer_tls, tls, authority)
     conn.open_stream(req_id, move req, target, x.deadline)
     conn
 }
@@ -159,8 +196,8 @@ pub fn Exchange.new(move req: Request, proxy: Option<Proxy>, deadline: i64) -> E
     for h in req.headers { if !clean(h.0, true) || !clean(h.1, false) { fail .Protocol("invalid header") } }
     if !clean(req.method, true) { fail .Protocol("invalid method") }
     Exchange {
-        phase: .Dial, fd: -1, tls: 0, secure, host: u.host.replace("[", "").replace("]", ""), port,
-        authority: marrow.js.url_host(u), target, proxy: proxy.clone(), out: [], out_at: 0, inp: [], want: 2, deadline,
+        phase: .Dial, fd: -1, outer_tls: 0, tls: 0, secure, host: u.host.replace("[", "").replace("]", ""), port,
+        authority: marrow.js.url_host(u), target, proxy: proxy.clone(), out: [], out_at: 0, inp: [], want: 2, deadline, handshake_deadline: 0,
         res: Response { status: 0, headers: [], body: [], url: u.text.clone(), http2: false },
         req, mode: .Head, left: 0, h2: false, hpack: .None, block: [], end_stream: false, send_window: 65535,
         stream_window: 65535, peer_initial: 65535, peer_frame: 16384, body_at: 0, reusable: false, closing: false, next_stream: 1, result: .None,
@@ -194,6 +231,7 @@ pub fn Exchange.dial_host(x: Exchange) -> str { if x.proxy is .Some(p) { p.host.
 /// Continues on a connection another exchange finished with.
 pub fn Exchange.adopt(mut x: Exchange, mut old: Exchange) needs { Sys } {
     x.fd = old.fd
+    x.outer_tls = old.outer_tls
     x.tls = old.tls
     x.h2 = old.h2
     x.hpack = std.mem.replace(mut old.hpack, .None)
@@ -204,6 +242,7 @@ pub fn Exchange.adopt(mut x: Exchange, mut old: Exchange) needs { Sys } {
     x.peer_frame = old.peer_frame
     x.inp = std.mem.take(mut old.inp)
     old.fd = -1
+    old.outer_tls = 0
     old.tls = 0
     x.phase = .Talk
     x.begin()
@@ -211,8 +250,10 @@ pub fn Exchange.adopt(mut x: Exchange, mut old: Exchange) needs { Sys } {
 
 pub fn Exchange.close(mut x: Exchange) needs { Sys } {
     if x.tls != 0 { Sys.tls_free(x.tls) }
+    if x.outer_tls != 0 { Sys.tls_free(x.outer_tls) }
     if x.fd >= 0 { Sys.close(x.fd) }
     x.tls = 0
+    x.outer_tls = 0
     x.fd = -1
 }
 
@@ -244,6 +285,19 @@ pub fn Exchange.step(mut x: Exchange, mut rbuf: Vec<u8>) needs { Sys } {
                 let e: i32 = Sys.sock_error(x.fd)
                 if e < 0 { return x.quit(.Connect("connection to ${x.dial_host()} failed (errno ${-e})")) }
                 x.after_dial()
+            },
+            .ProxyTls => {
+                let r: i32 = Sys.tls_step(x.outer_tls)
+                if r == 1 || r == 2 {
+                    x.want = r.to_u8()
+                    return
+                }
+                if r < 0 {
+                    let buf: Vec<u8> = Vec.filled(200, 0)
+                    let n: u64 = Sys.tls_error(x.outer_tls, mut buf)
+                    return x.quit(.Tls("proxy TLS: ${std.text.from_utf8_lossy(buf.view_of()[0..n])}"))
+                }
+                x.after_proxy_tls()
             },
             .Tls => {
                 let r: i32 = Sys.tls_step(x.tls)
@@ -280,25 +334,26 @@ pub fn Exchange.step(mut x: Exchange, mut rbuf: Vec<u8>) needs { Sys } {
 
 /// Sends what is queued. False when the socket is full or failed.
 priv fn Exchange.flush(mut x: Exchange) -> bool needs { Sys } {
+    let active_tls: u64 = if x.tls != 0 { x.tls } else { x.outer_tls }
     while x.out_at < x.out.len() {
         let rest: [u8] = x.out.view_of()[x.out_at..std.num.min(x.out_at + 65536, x.out.len())]
-        let n: i64 = if x.tls != 0 { Sys.tls_write(x.tls, rest) } else { Sys.send(x.fd, rest) }
+        let n: i64 = if active_tls != 0 { Sys.tls_write(active_tls, rest) } else { Sys.send(x.fd, rest) }
         if n > 0 {
             x.out_at += n.to_u64()
             continue
         }
-        if (x.tls != 0 && n == -2) || (x.tls == 0 && (n == -11 || n == -4)) {
+        if (active_tls != 0 && n == -2) || (active_tls == 0 && (n == -11 || n == -4)) {
             // An HTTP/2 upload can stall on the peer's window update, so read too.
             x.want = 3
             if x.h2 { return true }
             x.want = 2
             return false
         }
-        if x.tls != 0 && n == -1 {
+        if active_tls != 0 && n == -1 {
             x.want = 1
             return false
         }
-        x.quit(.Connect("connection lost while sending"))
+        x.quit(if x.phase == Phase.Talk { .Connect("connection lost while sending") } else { .ProxyRefused("proxy closed the connection") })
         return false
     }
     x.out.clear()
@@ -308,12 +363,13 @@ priv fn Exchange.flush(mut x: Exchange) -> bool needs { Sys } {
 
 /// Reads once into the caller's reusable scratch buffer. False when nothing is ready, or ended.
 priv fn Exchange.fill(mut x: Exchange, mut buf: Vec<u8>) -> bool needs { Sys } {
-    let n: i64 = if x.tls != 0 && x.phase == Phase.Talk { Sys.tls_read(x.tls, mut buf) } else { Sys.recv(x.fd, mut buf) }
+    let active_tls: u64 = if x.phase == Phase.Talk { x.tls } else if x.phase == Phase.HttpConnect { x.outer_tls } else { 0 }
+    let n: i64 = if active_tls != 0 { Sys.tls_read(active_tls, mut buf) } else { Sys.recv(x.fd, mut buf) }
     if n > 0 {
         x.inp.push_bytes(buf.view_of()[0..n.to_u64()])
         return true
     }
-    let tls: bool = x.tls != 0 && x.phase == Phase.Talk
+    let tls: bool = active_tls != 0
     if (tls && n == -1) || (!tls && (n == -11 || n == -4)) {
         x.want = if x.out_at < x.out.len() { 3 } else { 1 }
         return false
@@ -329,25 +385,51 @@ priv fn Exchange.fill(mut x: Exchange, mut buf: Vec<u8>) -> bool needs { Sys } {
     false
 }
 
+priv fn Exchange.queue_http_connect(mut x: Exchange, p: Proxy) {
+    let at: str = if x.host.contains(":") { "[${x.host}]:${x.port}" } else { "${x.host}:${x.port}" }
+    let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+    if !p.user.is_empty() || !p.pass.is_empty() {
+        head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n")
+    }
+    head.push("\r\n")
+    x.out = std.bytes.of_str(head)
+    x.out_at = 0
+    x.phase = .HttpConnect
+}
+
 priv fn Exchange.after_dial(mut x: Exchange) needs { Sys } {
     let .Some(p) = x.proxy.clone() else { return x.secure_or_talk() }
     match p.kind {
         .Socks5 => {
-            // Offer password authentication only when we have a password.
-            x.out = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+            // Offer username/password authentication whenever credentials are provided.
+            x.out = if p.user.is_empty() && p.pass.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
             x.phase = .SocksHello
         },
         .Http => {
             // Plain HTTP through an HTTP proxy uses the absolute form; TLS needs a tunnel.
             if !x.secure { return x.secure_or_talk() }
-            let at: str = if x.host.contains(":") { "[${x.host}]:${x.port}" } else { "${x.host}:${x.port}" }
-            let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
-            if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") }
-            head.push("\r\n")
-            x.out = std.bytes.of_str(head)
-            x.phase = .HttpConnect
+            x.queue_http_connect(p)
+        },
+        .Https => {
+            // Establish outer BoringSSL TLS tunnel to the HTTPS proxy first (HTTP/1.1 ALPN).
+            x.outer_tls = Sys.tls_new(x.fd, std.bytes.of_str(p.host), 0)
+            if x.outer_tls == 0 { return x.quit(.Tls("cannot start proxy TLS")) }
+            x.phase = .ProxyTls
         },
     }
+}
+
+priv fn Exchange.after_proxy_tls(mut x: Exchange) needs { Sys } {
+    let .Some(p) = x.proxy.clone() else { return x.quit(.BadProxy) }
+    if !x.secure {
+        // Plain HTTP target over an HTTPS proxy: send absolute-URI request directly over outer TLS.
+        x.tls = x.outer_tls
+        x.outer_tls = 0
+        x.phase = .Talk
+        return x.begin()
+    }
+    // HTTPS target over an HTTPS proxy: send CONNECT over the encrypted outer proxy tunnel.
+    x.queue_http_connect(p)
 }
 
 priv fn Exchange.secure_or_talk(mut x: Exchange) needs { Sys } {
@@ -355,7 +437,11 @@ priv fn Exchange.secure_or_talk(mut x: Exchange) needs { Sys } {
         x.phase = .Talk
         return x.begin()
     }
-    x.tls = Sys.tls_new(x.fd, std.bytes.of_str(x.host), 1)
+    x.tls = if x.outer_tls != 0 {
+        Sys.tls_new_over_tls(x.outer_tls, std.bytes.of_str(x.host), 1)
+    } else {
+        Sys.tls_new(x.fd, std.bytes.of_str(x.host), 1)
+    }
     if x.tls == 0 { return x.quit(.Tls("cannot start TLS")) }
     x.phase = .Tls
 }
@@ -429,11 +515,15 @@ priv fn head_end(b: Vec<u8>) -> Option<u64> {
 priv fn Exchange.begin(mut x: Exchange) {
     x.want = 3
     if x.h2 { return x.h2_begin() }
-    let absolute: bool = !x.secure && (if x.proxy is .Some(p) { p.kind is .Http } else { false })
+    let absolute: bool = !x.secure && (if x.proxy is .Some(p) { p.kind is .Http || p.kind is .Https } else { false })
     let line: str = if absolute { "http://${x.authority}${x.target}" } else { x.target.clone() }
     let head: str = "${x.req.method} $line HTTP/1.1\r\nHost: ${x.authority}\r\n"
     if absolute {
-        if x.proxy is .Some(p) { if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") } }
+        if x.proxy is .Some(p) {
+            if !p.user.is_empty() || !p.pass.is_empty() {
+                head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n")
+            }
+        }
     }
     for h in x.req.headers {
         if hop_by_hop(h.0) { continue }
@@ -741,6 +831,7 @@ priv struct H2Stream {
 pub struct H2Conn {
     pub key: str
     priv fd: i32
+    priv outer_tls: u64
     priv tls: u64
     priv authority: str
     priv out: Vec<u8>
@@ -762,7 +853,7 @@ pub struct H2Conn {
     priv streams: Vec<H2Stream>
 }
 
-pub fn H2Conn.new(key: str, fd: i32, tls: u64, authority: str) -> H2Conn {
+pub fn H2Conn.new(key: str, fd: i32, outer_tls: u64, tls: u64, authority: str) -> H2Conn {
     let out: Vec<u8> = []
     out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
     let settings: Vec<u8> = []
@@ -775,7 +866,7 @@ pub fn H2Conn.new(key: str, fd: i32, tls: u64, authority: str) -> H2Conn {
     grow.push_u32_be((H2_WINDOW - 65535).to_u32())
     frame(mut out, 8, 0, 0, grow)
     H2Conn {
-        key: key.clone(), fd, tls, authority: authority.clone(), out, out_at: 0, inp: [], want: 3, hpack: Hpack.new(),
+        key: key.clone(), fd, outer_tls, tls, authority: authority.clone(), out, out_at: 0, inp: [], want: 3, hpack: Hpack.new(),
         hdr_stream: 0, hdr_end_stream: false, hdr_block: [],
         send_window: 65535, peer_initial: 65535, peer_frame: 16384, max_streams: 100,
         next_stream: 1, closing: false, dead: false, idle_since: 0, streams: [],
@@ -871,8 +962,10 @@ priv fn H2Conn.fail_all(mut c: H2Conn, e: NetError) needs { Sys } {
 
 priv fn H2Conn.close_sock(mut c: H2Conn) needs { Sys } {
     if c.tls != 0 { Sys.tls_free(c.tls) }
+    if c.outer_tls != 0 { Sys.tls_free(c.outer_tls) }
     if c.fd >= 0 { Sys.close(c.fd) }
     c.tls = 0
+    c.outer_tls = 0
     c.fd = -1
 }
 

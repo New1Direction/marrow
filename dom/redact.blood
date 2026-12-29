@@ -1,0 +1,555 @@
+/// High-confidence secret redactor for untrusted page text, snapshots, markdown, tables, and logs.
+/// Pure Blood port inspired by Moltskin's `redact_sensitive_text` and `redact_snapshot_payload`.
+namespace marrow.dom
+
+pub const REDACTED_SECRET: str = "[REDACTED_SECRET]"
+priv const MAX_REDACT_DEPTH: u32 = 12
+
+priv fn is_ascii_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_ascii_upper_digit(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_token_dash_byte(c: u8) -> bool {
+    is_ascii_word(c) || c == '-'
+}
+
+priv fn is_slack_tok_byte(c: u8) -> bool {
+    is_ascii_alnum(c) || c == '-'
+}
+
+priv fn is_moltskin_tok_byte(c: u8) -> bool {
+    is_ascii_word(c) || c == '-' || c == '.'
+}
+
+priv fn is_pem_label_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' '
+}
+
+priv fn is_ws_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+priv fn match_lit(b: [u8], pos: u64, lit: str) -> bool {
+    let k: [u8] = lit
+    if pos + k.len() > b.len() { return false }
+    for j in 0..k.len() {
+        if b[pos + j] != k[j] { return false }
+    }
+    true
+}
+
+priv fn match_lit_ci(b: [u8], pos: u64, lower_lit: str) -> bool {
+    let k: [u8] = lower_lit
+    if pos + k.len() > b.len() { return false }
+    for j in 0..k.len() {
+        let ch: u8 = b[pos + j]
+        let lo: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+        if lo != k[j] { return false }
+    }
+    true
+}
+
+/// Matches `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----` or `-----END [A-Z0-9 ]*PRIVATE KEY-----`.
+priv fn match_pem_marker(b: [u8], pos: u64, prefix: str) -> Option<u64> {
+    if !match_lit(b, pos, prefix) { return .None }
+    let start: u64 = pos + prefix.len()
+    let j: u64 = start
+    while j < b.len() && is_pem_label_byte(b[j]) { j += 1 }
+    if j < start + 11 { return .None }
+    if !match_lit(b, j - 11, "PRIVATE KEY-----") { return .None }
+    .Some(j + 5)
+}
+
+/// Matches a PEM private key block with at least 16 body bytes between BEGIN and END markers.
+priv fn match_pem_block(b: [u8], pos: u64, mut no_more_end: bool) -> Option<u64> {
+    if no_more_end { return .None }
+    let .Some(body_start) = match_pem_marker(b, pos, "-----BEGIN ") else { return .None }
+    if body_start + 16 + 25 > b.len() {
+        no_more_end = true
+        return .None
+    }
+    let scan: u64 = body_start + 16
+    while scan + 25 <= b.len() {
+        if b[scan] == '-' {
+            if match_pem_marker(b, scan, "-----END ") is .Some(end_pos) {
+                return .Some(end_pos)
+            }
+        }
+        scan += 1
+    }
+    no_more_end = true
+    .None
+}
+
+/// Scans a `[A-Za-z0-9_-]{min_len,}` token ending on an ASCII word boundary.
+priv fn scan_word_dash_min(b: [u8], start: u64, min_len: u64) -> Option<u64> {
+    let j: u64 = start
+    while j < b.len() && is_token_dash_byte(b[j]) { j += 1 }
+    while j > start && b[j - 1] == '-' { j -= 1 }
+    if j - start < min_len { return .None }
+    if j < b.len() && is_ascii_word(b[j]) { return .None }
+    .Some(j)
+}
+
+/// Matches a high-confidence secret starting at byte index `pos`, returning its exclusive end index.
+priv fn match_secret_at(b: [u8], pos: u64, mut no_more_pem_end: bool) -> Option<u64> {
+    let ch: u8 = b[pos]
+    // 1) PEM private keys (no leading word boundary since '-' is non-word).
+    if ch == '-' {
+        return match_pem_block(b, pos, mut no_more_pem_end)
+    }
+    // Remaining patterns require a leading word boundary `\b`.
+    if pos > 0 && is_ascii_word(b[pos - 1]) { return .None }
+
+    if ch == 's' {
+        // 2) Anthropic: \bsk-ant-[A-Za-z0-9_-]{20,}\b
+        if match_lit(b, pos, "sk-ant-") {
+            if scan_word_dash_min(b, pos + 7, 20) is .Some(end_pos) { return .Some(end_pos) }
+        }
+        // 3) OpenAI / Stripe: \bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b
+        if match_lit(b, pos, "sk-") {
+            let after_sk: u64 = pos + 3
+            let pref_len: u64 = if match_lit(b, after_sk, "svcacct-") { 8 }
+                else if match_lit(b, after_sk, "proj-") || match_lit(b, after_sk, "live-") || match_lit(b, after_sk, "test-") { 5 }
+                else { 0 }
+            if pref_len > 0 {
+                if scan_word_dash_min(b, after_sk + pref_len, 20) is .Some(end_pos) { return .Some(end_pos) }
+            }
+            if scan_word_dash_min(b, after_sk, 20) is .Some(end_pos) { return .Some(end_pos) }
+        }
+        return .None
+    }
+
+    if ch == 'g' {
+        // 4) GitHub classic / OAuth / server tokens: \b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b
+        if pos + 24 <= b.len() && b[pos + 1] == 'h' && b[pos + 3] == '_' {
+            let t: u8 = b[pos + 2]
+            if t == 'p' || t == 'o' || t == 'u' || t == 's' || t == 'r' {
+                let start: u64 = pos + 4
+                let j: u64 = start
+                while j < b.len() && is_ascii_alnum(b[j]) { j += 1 }
+                if j - start >= 20 && (j == b.len() || !is_ascii_word(b[j])) {
+                    return .Some(j)
+                }
+            }
+        }
+        // 5) GitHub fine-grained PAT: \bgithub_pat_[A-Za-z0-9_]{22,}\b
+        if match_lit(b, pos, "github_pat_") {
+            let start: u64 = pos + 11
+            let j: u64 = start
+            while j < b.len() && is_ascii_word(b[j]) { j += 1 }
+            if j - start >= 22 { return .Some(j) }
+        }
+        return .None
+    }
+
+    if ch == 'A' {
+        // 6) AWS access key IDs: \b(?:AKIA|ASIA)[0-9A-Z]{16}\b
+        if match_lit(b, pos, "AKIA") || match_lit(b, pos, "ASIA") {
+            if pos + 20 <= b.len() {
+                let ok: bool = true
+                for k in (pos + 4)..(pos + 20) {
+                    if !is_ascii_upper_digit(b[k]) { ok = false; break }
+                }
+                if ok && (pos + 20 == b.len() || !is_ascii_word(b[pos + 20])) {
+                    return .Some(pos + 20)
+                }
+            }
+        }
+        // 7) Google API keys: \bAIza[0-9A-Za-z_-]{32,45}\b
+        if match_lit(b, pos, "AIza") {
+            let start: u64 = pos + 4
+            let raw_end: u64 = start
+            while raw_end < b.len() && is_token_dash_byte(b[raw_end]) { raw_end += 1 }
+            let hi: u64 = std.num.min(raw_end, start + 45)
+            let cand: u64 = hi
+            while cand >= start + 32 {
+                if is_ascii_word(b[cand - 1]) && (cand == b.len() || !is_ascii_word(b[cand])) {
+                    return .Some(cand)
+                }
+                cand -= 1
+            }
+        }
+        return .None
+    }
+
+    if ch == 'x' {
+        // 8) Slack tokens: \bxox[baprs]-[0-9A-Za-z-]{15,}\b
+        if pos + 20 <= b.len() && b[pos + 1] == 'o' && b[pos + 2] == 'x' && b[pos + 4] == '-' {
+            let t: u8 = b[pos + 3]
+            if t == 'b' || t == 'a' || t == 'p' || t == 'r' || t == 's' {
+                let start: u64 = pos + 5
+                let j: u64 = start
+                while j < b.len() && is_slack_tok_byte(b[j]) { j += 1 }
+                while j > start && b[j - 1] == '-' { j -= 1 }
+                if j - start >= 15 && (j == b.len() || !is_ascii_word(b[j])) {
+                    return .Some(j)
+                }
+            }
+        }
+        return .None
+    }
+
+    if ch == 'm' {
+        // 9) Token prefixes: \b(?:msk|mtr)_[A-Za-z0-9_.-]{20,}\b
+        if match_lit(b, pos, "msk_") || match_lit(b, pos, "mtr_") {
+            let start: u64 = pos + 4
+            let j: u64 = start
+            while j < b.len() && is_moltskin_tok_byte(b[j]) { j += 1 }
+            while j > start && (b[j - 1] == '-' || b[j - 1] == '.') { j -= 1 }
+            if j - start >= 20 && (j == b.len() || !is_ascii_word(b[j])) {
+                return .Some(j)
+            }
+        }
+        return .None
+    }
+
+    if ch == 'B' {
+        // 10) Bearer JWT: \bBearer\s+eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b
+        if match_lit(b, pos, "Bearer") {
+            let j: u64 = pos + 6
+            if j >= b.len() || !is_ws_byte(b[j]) { return .None }
+            while j < b.len() && is_ws_byte(b[j]) { j += 1 }
+            if !match_lit(b, j, "eyJ") { return .None }
+            let s1: u64 = j + 3
+            let p1: u64 = s1
+            while p1 < b.len() && is_token_dash_byte(b[p1]) { p1 += 1 }
+            if p1 - s1 < 8 || p1 >= b.len() || b[p1] != '.' { return .None }
+            let s2: u64 = p1 + 1
+            let p2: u64 = s2
+            while p2 < b.len() && is_token_dash_byte(b[p2]) { p2 += 1 }
+            if p2 - s2 < 8 || p2 >= b.len() || b[p2] != '.' { return .None }
+            let s3: u64 = p2 + 1
+            let p3: u64 = s3
+            while p3 < b.len() && is_token_dash_byte(b[p3]) { p3 += 1 }
+            while p3 > s3 && b[p3 - 1] == '-' { p3 -= 1 }
+            if p3 - s3 < 8 { return .None }
+            if p3 < b.len() && is_ascii_word(b[p3]) { return .None }
+            return .Some(p3)
+        }
+    }
+
+    .None
+}
+
+/// Replaces high-confidence API keys, private keys, and bearer JWTs with `[REDACTED_SECRET]`.
+/// Returns `(redacted_text, redaction_count)` without mutating caller input.
+pub fn redact_sensitive_text(text: str) -> (str, u64) {
+    if text.is_empty() { return ("", 0) }
+    let b: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0)
+    let count: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    let no_more_pem_end: bool = false
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == '-' || ch == 's' || ch == 'g' || ch == 'A' || ch == 'x' || ch == 'm' || ch == 'B' {
+            if match_secret_at(b, i, mut no_more_pem_end) is .Some(end_pos) {
+                if count == 0 {
+                    out = std.bytes.Bytes.with_capacity(b.len())
+                }
+                if i > from { out.push_bytes(b[from..i]) }
+                out.push_str(REDACTED_SECRET)
+                count += 1
+                i = end_pos
+                from = end_pos
+                continue
+            }
+        }
+        i += 1
+    }
+    if count == 0 { return (text.clone(), 0) }
+    if from < b.len() { out.push_bytes(b[from..]) }
+    (std.bytes.Bytes.into_str_lossy(move out), count)
+}
+
+priv fn is_skip_redact_key(key: str) -> bool {
+    match key {
+        "target_id" | "ref" | "tag" | "type" | "role" => true,
+        _ => false,
+    }
+}
+
+/// Fast sound pre-check: returns `false` only when no secret token pattern, `"password"`, or
+/// JSON `\u` escape appears anywhere in `raw`, guaranteeing zero redactions without JSON parsing.
+priv fn may_contain_snapshot_secret(raw: str) -> bool {
+    let b: [u8] = raw
+    let i: u64 = 0
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 's' && match_lit(b, i, "sk-") { return true }
+        if ch == 'g' && (match_lit(b, i, "ghp_") || match_lit(b, i, "gho_") || match_lit(b, i, "ghu_") || match_lit(b, i, "ghs_") || match_lit(b, i, "ghr_") || match_lit(b, i, "github_pat_")) { return true }
+        if ch == 'A' && (match_lit(b, i, "AKIA") || match_lit(b, i, "ASIA") || match_lit(b, i, "AIza")) { return true }
+        if ch == 'x' && match_lit(b, i, "xox") { return true }
+        if ch == 'm' && (match_lit(b, i, "msk_") || match_lit(b, i, "mtr_")) { return true }
+        if ch == 'B' && match_lit(b, i, "Bearer") { return true }
+        if ch == '-' && match_lit(b, i, "-----BEGIN ") { return true }
+        if (ch == 'p' || ch == 'P') && match_lit_ci(b, i, "password") { return true }
+        if ch == '\\' && i + 1 < b.len() && b[i + 1] == 'u' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn redact_json_node(v: view std.json.Value, key: str, depth: u32, extra_top: u64, mut out: std.bytes.Bytes) -> u64 {
+    if depth > MAX_REDACT_DEPTH {
+        out.push_str(v.encode())
+        return 0
+    }
+    match v {
+        .Null => {
+            out.push_str("null")
+            0
+        },
+        .Str(s) => {
+            if is_skip_redact_key(key) || s.is_empty() {
+                push_json_str(mut out, s)
+                return 0
+            }
+            let (red, n) = redact_sensitive_text(s)
+            push_json_str(mut out, red)
+            n
+        },
+        .Object { keys, .. } => {
+            let is_pw: bool = match v.get_view("type") {
+                .Some(tv) => match tv.as_str() {
+                    .Some(ts) => std.text.eq_ignore_ascii_case(ts, "password"),
+                    .None => false,
+                },
+                .None => false,
+            }
+            out.push_byte('{')
+            let first: bool = true
+            let total: u64 = 0
+            for i in 0..keys.len() {
+                let k: view str = keys[i]
+                if depth == 0 && k == "secrets_redacted" { continue }
+                let .Some(child) = v.get_view(k) else { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                push_json_str(mut out, k)
+                out.push_byte(':')
+                if is_pw && k == "value" {
+                    if child is .Null {
+                        out.push_str("null")
+                    } else if child.as_str() is .Some(sv) {
+                        if sv.is_empty() || sv == "***" || sv == "•••" {
+                            push_json_str(mut out, sv)
+                        } else {
+                            out.push_str("\"***\"")
+                            total += 1
+                        }
+                    } else {
+                        out.push_str("\"***\"")
+                        total += 1
+                    }
+                } else {
+                    total += redact_json_node(child, k.clone(), depth + 1, 0, mut out)
+                }
+            }
+            if depth == 0 {
+                let combined: u64 = total + extra_top
+                if combined > 0 {
+                    if !first { out.push_byte(',') }
+                    out.push_str("\"secrets_redacted\":")
+                    out.push_u64(combined)
+                }
+            }
+            out.push_byte('}')
+            total
+        },
+        _ => {
+            if v.at_view(0).is_some() {
+                out.push_byte('[')
+                let total: u64 = 0
+                let i: u64 = 0
+                while v.at_view(i) is .Some(item) {
+                    if i > 0 { out.push_byte(',') }
+                    total += redact_json_node(item, "", depth + 1, 0, mut out)
+                    i += 1
+                }
+                out.push_byte(']')
+                return total
+            }
+            out.push_str(v.encode())
+            0
+        },
+    }
+}
+
+/// Non-mutating recursive JSON snapshot redactor (up to depth 12).
+/// Skips structural keys (`target_id`, `ref`, `tag`, `type`, `role`), masks unmasked `"value"`
+/// on `"type": "password"` objects as `"***"` (preserving already-masked `"***"` and `"•••"`),
+/// runs `redact_sensitive_text` on every other non-empty string value, and inserts
+/// `"secrets_redacted": <count>` on the top-level JSON object when `count > 0`.
+pub fn redact_snapshot_payload(json_payload: str) -> (str, u64) {
+    redact_snapshot_payload_extra(json_payload, 0)
+}
+
+/// Same as `redact_snapshot_payload`, folding `extra_count` pre-redacted secrets into the
+/// top-level `"secrets_redacted"` total when non-zero.
+pub fn redact_snapshot_payload_extra(json_payload: str, extra_count: u64) -> (str, u64) {
+    if json_payload.is_empty() { return ("", extra_count) }
+    if extra_count == 0 && !may_contain_snapshot_secret(json_payload) {
+        return (json_payload.clone(), 0)
+    }
+    let .Some(root) = (try std.json.decode_value_bytes(std.bytes.of_str(json_payload), 512)).ok() else {
+        let (red, n) = redact_sensitive_text(json_payload)
+        return (red, n + extra_count)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json_payload.len() + 32)
+    let found: u64 = redact_json_node(root, "", 0, extra_count, mut out)
+    let total: u64 = found + extra_count
+    if total == 0 {
+        return (json_payload.clone(), 0)
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), total)
+}
+
+// ---- Unit Tests ----
+
+test "redact_sensitive_text handles empty, benign text, and every high-confidence secret pattern" {
+    let (e_out, e_n) = redact_sensitive_text("")
+    assert e_out == "" && e_n == 0
+
+    let clean: str = "Hello world, no secrets here: sk-short123 AKIA12345 AIzaShort xoxb-short Bearer notajwt"
+    let (c_out, c_n) = redact_sensitive_text(clean)
+    assert c_out == clean && c_n == 0
+
+    // 1) PEM private key (RSA + generic)
+    let pem: str = "before -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0123456789abcdef\n-----END RSA PRIVATE KEY----- after"
+    let (p_out, p_n) = redact_sensitive_text(pem)
+    assert p_n == 1 && p_out == "before [REDACTED_SECRET] after"
+
+    let pem_short: str = "-----BEGIN PRIVATE KEY-----short-----END PRIVATE KEY-----"
+    let (ps_out, ps_n) = redact_sensitive_text(pem_short)
+    assert ps_n == 0 && ps_out == pem_short
+
+    // 2) Anthropic
+    let (a_out, a_n) = redact_sensitive_text("key=sk-ant-api03_ABCDEFGHIJ0123456789_xy end")
+    assert a_n == 1 && a_out == "key=[REDACTED_SECRET] end"
+
+    // 3) OpenAI / Stripe variants
+    let (o_out, o_n) = redact_sensitive_text("sk-proj-0123456789abcdefghij sk-live-ABCDEFGHIJ0123456789 sk-test-zyxwvutsrqponmlkjihg sk-svcacct-0123456789abcdefghij sk-0123456789abcdefghij")
+    assert o_n == 5 && o_out == "[REDACTED_SECRET] [REDACTED_SECRET] [REDACTED_SECRET] [REDACTED_SECRET] [REDACTED_SECRET]"
+
+    // 4) GitHub classic & fine-grained PAT
+    let (g_out, g_n) = redact_sensitive_text("ghp_0123456789abcdefghij gho_0123456789abcdefghij ghu_0123456789abcdefghij ghs_0123456789abcdefghij ghr_0123456789abcdefghij github_pat_0123456789abcdefghij_KL")
+    assert g_n == 6 && !g_out.contains("ghp_") && !g_out.contains("github_pat_")
+
+    // 5) AWS AKIA / ASIA (exact 16 uppercase/digit chars)
+    let (w_out, w_n) = redact_sensitive_text("aws=AKIAIOSFODNN7EXAMPLE and ASIA0123456789ABCDEF but not AKIA0123456789ABCDEFG")
+    assert w_n == 2 && w_out == "aws=[REDACTED_SECRET] and [REDACTED_SECRET] but not AKIA0123456789ABCDEFG"
+
+    // 6) Google AIza (32..45 chars)
+    let (gg_out, gg_n) = redact_sensitive_text("g=AIzaSyA0123456789_abcdefghijklmnopQRSTU!")
+    assert gg_n == 1 && gg_out == "g=[REDACTED_SECRET]!"
+
+    // 7) Slack xox[baprs]-
+    let (sl_out, sl_n) = redact_sensitive_text("xoxb-1234567890-abcdef12345 xoxp-1234567890123456 xoxr-1234567890123456")
+    assert sl_n == 3 && sl_out == "[REDACTED_SECRET] [REDACTED_SECRET] [REDACTED_SECRET]"
+
+    // 8) Moltskin / token prefixes msk_ / mtr_
+    let (mk_out, mk_n) = redact_sensitive_text("tok msk_0123456789.abcdefghij_k and mtr_ABCDEFGHIJ0123456789-z.")
+    assert mk_n == 2 && mk_out == "tok [REDACTED_SECRET] and [REDACTED_SECRET]."
+
+    // 9) Bearer JWT
+    let (jw_out, jw_n) = redact_sensitive_text("Authorization: Bearer   eyJ01234567.abcdefghij.klmnopqrst_1")
+    assert jw_n == 1 && jw_out == "Authorization: [REDACTED_SECRET]"
+}
+
+test "redact_snapshot_payload walks nested JSON, skips structural keys, masks passwords, and handles malformed/empty inputs" {
+    // Empty & malformed inputs
+    let (e_out, e_n) = redact_snapshot_payload("")
+    assert e_out == "" && e_n == 0
+
+    let (m_clean, m_cn) = redact_snapshot_payload("{not valid json")
+    assert m_clean == "{not valid json" && m_cn == 0
+
+    let (m_sec, m_sn) = redact_snapshot_payload("{broken sk-ant-0123456789abcdefghij")
+    assert m_sn == 1 && m_sec == "{broken [REDACTED_SECRET]"
+
+    // Skipped structural keys are never redacted
+    let skip_in: str = "{\"target_id\":\"sk-ant-0123456789abcdefghij\",\"ref\":\"ghp_0123456789abcdefghij\",\"tag\":\"AKIAIOSFODNN7EXAMPLE\",\"type\":\"xoxb-123456789012345\",\"role\":\"msk_0123456789abcdefghij\"}"
+    let (sk_out, sk_n) = redact_snapshot_payload(skip_in)
+    assert sk_n == 0 && sk_out == skip_in
+
+    // Password masking (case-insensitive type, preserves *** and ••• and empty)
+    let pw_in: str = "{\"nodes\":[{\"type\":\"Password\",\"value\":\"hunter2\"},{\"type\":\"password\",\"value\":\"***\"},{\"type\":\"password\",\"value\":\"•••\"},{\"type\":\"password\",\"value\":\"\"},{\"type\":\"text\",\"value\":\"ghp_0123456789abcdefghij\"}]}"
+    let (pw_out, pw_n) = redact_snapshot_payload(pw_in)
+    assert pw_n == 2
+    assert !pw_out.contains("hunter2") && !pw_out.contains("ghp_")
+    assert pw_out.contains("\"value\":\"***\"") && pw_out.contains("\"value\":\"•••\"")
+    assert pw_out.contains("\"secrets_redacted\":2")
+    let parsed: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(pw_out), 128)?
+    assert ((parsed.get_view("secrets_redacted") ?? { assert false; return }).as_u64() ?? 0) == 2
+
+    // Depth limit (> 12 stops walking safely without crashing)
+    let deep: str = "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"v\":\"sk-ant-0123456789abcdefghij\"}}}}}}}}}}}}}}"
+    let (dp_out, dp_n) = redact_snapshot_payload(deep)
+    assert dp_n == 0 && dp_out == deep
+
+    // Non-mutating verification: caller string remains unchanged
+    assert pw_in.contains("hunter2") && pw_in.contains("ghp_0123456789abcdefghij")
+}
+
+test "secret redactor is wired into snapshots, markdown, tables, page text, titles, and console logs" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let prelude: BootSnap = prelude_boot()
+        provide { PageHost(prelude) } {
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(1)
+            let t: Tab = Tab.new(p, Limits {})?
+            let html: str = """
+                <!doctype html><html><head><title>App sk-ant-api03_ABCDEFGHIJ0123456789_xy</title></head><body>
+                <main>
+                  <p>AWS key AKIAIOSFODNN7EXAMPLE and GitHub ghp_0123456789abcdefghij</p>
+                  <input type="password" value="Hunter2Secret!">
+                  <table>
+                    <thead><tr><th>Service</th><th>Token</th></tr></thead>
+                    <tbody><tr><td>Slack</td><td>xoxb-1234567890-abcdef12345</td></tr></tbody>
+                  </table>
+                </main></body></html>
+                """
+            t.commit("https://redact.test/", "", 200, html)
+            t.vm.log.push("leaked msk_0123456789abcdefghij_z")
+            t.vm.log.push("Uncaught Error: Bearer eyJ01234567.abcdefghij.klmnopqrst_1")
+
+            let snap: str = t.snapshot()
+            assert !snap.contains("sk-ant-") && !snap.contains("AKIAIOSFODNN7EXAMPLE") && !snap.contains("ghp_") && !snap.contains("xoxb-") && !snap.contains("Hunter2Secret!")
+            assert snap.contains("[REDACTED_SECRET]") && snap.contains("\"secrets_redacted\":") && snap.contains("•••")
+
+            let md: str = t.snapshot_opts(SnapOpts { format: FMT_MARKDOWN })
+            assert !md.contains("sk-ant-") && !md.contains("AKIAIOSFODNN7EXAMPLE") && !md.contains("xoxb-") && !md.contains("Hunter2Secret!")
+            assert md.contains("[REDACTED_SECRET]") && md.contains("\"secrets_redacted\":")
+
+            let tbl: str = t.snapshot_opts(SnapOpts { format: FMT_TABLES })
+            assert !tbl.contains("sk-ant-") && !tbl.contains("xoxb-") && tbl.contains("[REDACTED_SECRET]") && tbl.contains("\"secrets_redacted\":")
+
+            let txt: str = t.visible_text()
+            assert !txt.contains("AKIAIOSFODNN7EXAMPLE") && !txt.contains("ghp_") && txt.contains("[REDACTED_SECRET]")
+
+            let title: str = t.page_title()
+            assert !title.contains("sk-ant-") && title == "App [REDACTED_SECRET]"
+
+            let lines: Vec<str> = t.console_lines()
+            assert lines.len() == 2
+            assert !lines[0].contains("msk_") && lines[0].contains("[REDACTED_SECRET]")
+            assert !lines[1].contains("eyJ01234567") && lines[1].contains("[REDACTED_SECRET]")
+
+            let err_opt: Option<str> = t.first_new_script_error(t.page_gen, 0)
+            assert err_opt is .Some(err_s) && !err_s.contains("eyJ01234567") && err_s.contains("[REDACTED_SECRET]")
+
+            t.close()
+        }
+    }
+}
+

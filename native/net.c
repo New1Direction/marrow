@@ -338,6 +338,70 @@ int32_t mw_tls_trust(const uint8_t *path, size_t n) {
 
 static SSL *ssl_of(uint64_t t) { return (SSL *)(uintptr_t)t; }
 
+static BIO_METHOD *g_ssl_bio_meth;
+static pthread_once_t g_bio_once = PTHREAD_ONCE_INIT;
+
+static int ssl_bio_read(BIO *b, char *buf, int len) {
+    BIO_clear_retry_flags(b);
+    SSL *outer = (SSL *)BIO_get_data(b);
+    if (outer == NULL || buf == NULL || len <= 0) return -1;
+    ERR_clear_error();
+    int r = SSL_read(outer, buf, len);
+    if (r > 0) return r;
+    int err = SSL_get_error(outer, r);
+    if (err == SSL_ERROR_WANT_READ) {
+        BIO_set_retry_read(b);
+        return -1;
+    }
+    if (err == SSL_ERROR_WANT_WRITE) {
+        BIO_set_retry_write(b);
+        return -1;
+    }
+    if (err == SSL_ERROR_ZERO_RETURN) return 0;
+    return -1;
+}
+
+static int ssl_bio_write(BIO *b, const char *buf, int len) {
+    BIO_clear_retry_flags(b);
+    SSL *outer = (SSL *)BIO_get_data(b);
+    if (outer == NULL || buf == NULL || len <= 0) return -1;
+    ERR_clear_error();
+    int r = SSL_write(outer, buf, len);
+    if (r > 0) return r;
+    int err = SSL_get_error(outer, r);
+    if (err == SSL_ERROR_WANT_READ) {
+        BIO_set_retry_read(b);
+        return -1;
+    }
+    if (err == SSL_ERROR_WANT_WRITE) {
+        BIO_set_retry_write(b);
+        return -1;
+    }
+    return -1;
+}
+
+static long ssl_bio_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    (void)b;
+    (void)num;
+    (void)ptr;
+    switch (cmd) {
+    case BIO_CTRL_FLUSH:
+    case BIO_CTRL_DUP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void make_ssl_bio_meth(void) {
+    BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "mw_outer_tls");
+    if (m == NULL) return;
+    BIO_meth_set_read(m, ssl_bio_read);
+    BIO_meth_set_write(m, ssl_bio_write);
+    BIO_meth_set_ctrl(m, ssl_bio_ctrl);
+    g_ssl_bio_meth = m;
+}
+
 uint64_t mw_tls_new(int32_t fd, const uint8_t *host, size_t n, int32_t offer_h2) {
     char s[256];
     unsigned char addr[16];
@@ -357,6 +421,42 @@ uint64_t mw_tls_new(int32_t fd, const uint8_t *host, size_t n, int32_t offer_h2)
         ERR_clear_error();
         return 0;
     }
+    SSL_set_connect_state(ssl);
+    return (uint64_t)(uintptr_t)ssl;
+}
+
+uint64_t mw_tls_new_over_tls(uint64_t outer_tls, const uint8_t *host, size_t n, int32_t offer_h2) {
+    char s[256];
+    unsigned char addr[16];
+    static const uint8_t both[] = "\x02h2\x08http/1.1", one[] = "\x08http/1.1";
+    pthread_once(&g_once, make_ctx);
+    pthread_once(&g_bio_once, make_ssl_bio_meth);
+    if (g_ctx == NULL || g_ssl_bio_meth == NULL || outer_tls == 0 || !cstr(host, n, s, sizeof s))
+        return 0;
+    SSL *ssl = SSL_new(g_ctx);
+    if (ssl == NULL) return 0;
+    BIO *bio = BIO_new(g_ssl_bio_meth);
+    if (bio == NULL) {
+        SSL_free(ssl);
+        ERR_clear_error();
+        return 0;
+    }
+    BIO_set_data(bio, (void *)ssl_of(outer_tls));
+    BIO_set_init(bio, 1);
+    int is_ip = inet_pton(AF_INET, s, addr) == 1 || inet_pton(AF_INET6, s, addr) == 1;
+    int ok = is_ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), s) == 1
+                   : SSL_set_tlsext_host_name(ssl, s) == 1 && SSL_set1_host(ssl, s) == 1;
+    ok = ok && (offer_h2 ? SSL_set_alpn_protos(ssl, both, sizeof both - 1)
+                         : SSL_set_alpn_protos(ssl, one, sizeof one - 1)) == 0;
+    if (!ok) {
+        BIO_free(bio);
+        SSL_free(ssl);
+        ERR_clear_error();
+        return 0;
+    }
+    BIO_up_ref(bio);
+    SSL_set0_rbio(ssl, bio);
+    SSL_set0_wbio(ssl, bio);
     SSL_set_connect_state(ssl);
     return (uint64_t)(uintptr_t)ssl;
 }

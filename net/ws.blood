@@ -13,6 +13,7 @@ pub enum WsEvent {
 @derive(Copy, Eq)
 priv enum WsPhase {
     Dial
+    ProxyTls
     SocksHello
     SocksAuth
     SocksReply
@@ -35,6 +36,7 @@ pub struct WsClient {
     priv protocols: Vec<str>
     priv phase: WsPhase
     priv fd: i32
+    priv outer_tls: u64 = 0
     priv tls: u64
     priv secure: bool
     priv host: str
@@ -237,8 +239,10 @@ priv fn WsClient.fail_now(mut ws: WsClient, msg: str) needs { Sys } {
 
 priv fn WsClient.close_fd(mut ws: WsClient) needs { Sys } {
     if ws.tls != 0 { Sys.tls_free(ws.tls) }
+    if ws.outer_tls != 0 { Sys.tls_free(ws.outer_tls) }
     if ws.fd >= 0 { Sys.close(ws.fd) }
     ws.tls = 0
+    ws.outer_tls = 0
     ws.fd = -1
     ws.want = 0
 }
@@ -333,6 +337,23 @@ pub fn WsClient.step(mut ws: WsClient, mut rbuf: Vec<u8>) needs { Sys } {
                 if e < 0 { return ws.fail_now("WebSocket connect failed (errno ${-e})") }
                 ws.after_dial()
             },
+            .ProxyTls => {
+                let r: i32 = Sys.tls_step(ws.outer_tls)
+                if r == 1 || r == 2 {
+                    ws.want = r.to_u8()
+                    return
+                }
+                if r < 0 {
+                    let buf: Vec<u8> = Vec.filled(200, 0)
+                    let n: u64 = Sys.tls_error(ws.outer_tls, mut buf)
+                    return ws.fail_now("WebSocket proxy TLS error: ${std.text.from_utf8_lossy(buf.view_of()[0..n])}")
+                }
+                if ws.proxy is .Some(p) {
+                    ws.queue_connect(p)
+                } else {
+                    ws.fail_now("missing proxy")
+                }
+            },
             .Tls => {
                 let r: i32 = Sys.tls_step(ws.tls)
                 if r == 1 || r == 2 {
@@ -371,33 +392,55 @@ pub fn WsClient.check_timeout(mut ws: WsClient, now: i64) needs { Sys } {
     }
 }
 
+priv fn WsClient.queue_connect(mut ws: WsClient, p: Proxy) {
+    let at: str = if ws.host.contains(":") { "[${ws.host}]:${ws.port}" } else { "${ws.host}:${ws.port}" }
+    let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
+    if !p.user.is_empty() || !p.pass.is_empty() {
+        head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n")
+    }
+    head.push("\r\n")
+    ws.out = std.bytes.of_str(head)
+    ws.out_at = 0
+    ws.phase = .HttpConnect
+    ws.want = 2
+}
+
 priv fn WsClient.after_dial(mut ws: WsClient) needs { Sys } {
     let .Some(p) = ws.proxy.clone() else { return ws.secure_or_handshake() }
     match p.kind {
         .Socks5 => {
-            ws.out = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+            ws.out = if p.user.is_empty() && p.pass.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
             ws.out_at = 0
             ws.phase = .SocksHello
             ws.want = 2
         },
         .Http => {
             // Both ws:// and wss:// tunnel through HTTP proxies via CONNECT.
-            let at: str = if ws.host.contains(":") { "[${ws.host}]:${ws.port}" } else { "${ws.host}:${ws.port}" }
-            let head: str = "CONNECT $at HTTP/1.1\r\nHost: $at\r\n"
-            if !p.user.is_empty() { head.push("Proxy-Authorization: Basic ${base64(std.bytes.of_str("${p.user}:${p.pass}"))}\r\n") }
-            head.push("\r\n")
-            ws.out = std.bytes.of_str(head)
-            ws.out_at = 0
-            ws.phase = .HttpConnect
+            ws.queue_connect(p)
+        },
+        .Https => {
+            ws.outer_tls = Sys.tls_new(ws.fd, std.bytes.of_str(p.host), 0)
+            if ws.outer_tls == 0 { return ws.fail_now("cannot start proxy TLS for WebSocket") }
+            ws.phase = .ProxyTls
             ws.want = 2
         },
     }
 }
 
 priv fn WsClient.secure_or_handshake(mut ws: WsClient) needs { Sys } {
-    if !ws.secure { return ws.begin_handshake() }
+    if !ws.secure {
+        if ws.outer_tls != 0 {
+            ws.tls = ws.outer_tls
+            ws.outer_tls = 0
+        }
+        return ws.begin_handshake()
+    }
     // offer_h2 = 0 so ALPN selects http/1.1 for RFC 6455 Upgrade.
-    ws.tls = Sys.tls_new(ws.fd, std.bytes.of_str(ws.host), 0)
+    ws.tls = if ws.outer_tls != 0 {
+        Sys.tls_new_over_tls(ws.outer_tls, std.bytes.of_str(ws.host), 0)
+    } else {
+        Sys.tls_new(ws.fd, std.bytes.of_str(ws.host), 0)
+    }
     if ws.tls == 0 { return ws.fail_now("cannot start TLS for WebSocket") }
     ws.phase = .Tls
     ws.want = 2
@@ -426,10 +469,15 @@ priv fn WsClient.begin_handshake(mut ws: WsClient) needs { Sys } {
 }
 
 priv fn WsClient.flush(mut ws: WsClient) -> bool needs { Sys } {
-    let use_tls: bool = ws.tls != 0 && (ws.phase == WsPhase.Handshake || ws.phase == WsPhase.Open || ws.phase == WsPhase.Closing)
+    let active_tls: u64 = if ws.phase == WsPhase.Handshake || ws.phase == WsPhase.Open || ws.phase == WsPhase.Closing {
+        ws.tls
+    } else if ws.phase == WsPhase.HttpConnect {
+        ws.outer_tls
+    } else { 0 }
+    let use_tls: bool = active_tls != 0
     while ws.out_at < ws.out.len() {
         let rest: [u8] = ws.out.view_of()[ws.out_at..std.num.min(ws.out_at + 65536, ws.out.len())]
-        let n: i64 = if use_tls { Sys.tls_write(ws.tls, rest) } else { Sys.send(ws.fd, rest) }
+        let n: i64 = if use_tls { Sys.tls_write(active_tls, rest) } else { Sys.send(ws.fd, rest) }
         if n > 0 {
             ws.out_at += n.to_u64()
             continue
@@ -459,8 +507,13 @@ priv fn WsClient.flush(mut ws: WsClient) -> bool needs { Sys } {
 }
 
 priv fn WsClient.fill(mut ws: WsClient, mut buf: Vec<u8>) -> bool needs { Sys } {
-    let use_tls: bool = ws.tls != 0 && (ws.phase == WsPhase.Handshake || ws.phase == WsPhase.Open || ws.phase == WsPhase.Closing)
-    let n: i64 = if use_tls { Sys.tls_read(ws.tls, mut buf) } else { Sys.recv(ws.fd, mut buf) }
+    let active_tls: u64 = if ws.phase == WsPhase.Handshake || ws.phase == WsPhase.Open || ws.phase == WsPhase.Closing {
+        ws.tls
+    } else if ws.phase == WsPhase.HttpConnect {
+        ws.outer_tls
+    } else { 0 }
+    let use_tls: bool = active_tls != 0
+    let n: i64 = if use_tls { Sys.tls_read(active_tls, mut buf) } else { Sys.recv(ws.fd, mut buf) }
     if n > 0 {
         ws.inp.push_bytes(buf.view_of()[0..n.to_u64()])
         return true
