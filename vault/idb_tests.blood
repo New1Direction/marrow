@@ -1,0 +1,105 @@
+/// Unit tests for encrypted persistent `vault/idb.blood` strictly keyed by `(profile_id, origin, db_name)`.
+namespace marrow.vault
+
+const IDB_TEST_KEY: str = "idb-vault-master-key-0123456789"
+
+test "idb vault: AES-256-GCM CRUD, 0600 mode, zero plaintext on disk, origin & profile isolation, and reopen" {
+    provide { std.sys.Host, Sys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("vault-idb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(dir.path(), "idb.db")
+        let v: Vault = Vault.open(path, IDB_TEST_KEY)?
+        assert v.create(2, [], 10)? == 1
+
+        let orig_a: str = "https://shop-alpha.example"
+        let orig_b: str = "https://pay-beta.example"
+        let payload_a1: str = r##"{"v":1,"s":[{"n":"orders","r":[["1",{"secret":"IDB_PLAIN_SECRET_ALPHA_111"}]]}]}"##
+        let payload_a2: str = r##"{"v":2,"s":[{"n":"cache","r":[["k",{"secret":"IDB_PLAIN_SECRET_CACHE_222"}]]}]}"##
+        let payload_b1: str = r##"{"v":1,"s":[{"n":"cards","r":[["c1",{"secret":"IDB_PLAIN_SECRET_BETA_333"}]]}]}"##
+
+        v.idb_put(1, orig_a, "orders_db", payload_a1, 1001)?
+        v.idb_put(1, orig_a, "cache_db", payload_a2, 1002)?
+        v.idb_put(1, orig_b, "orders_db", payload_b1, 1003)?
+
+        // Exact (profile_id, origin, db_name) lookups + cross-origin & cross-profile isolation.
+        assert v.idb_get(1, orig_a, "orders_db")? == .Some(payload_a1.clone())
+        assert v.idb_get(1, orig_b, "orders_db")? == .Some(payload_b1.clone())
+        assert v.idb_get(1, "https://other.example", "orders_db")?.is_none()
+        assert v.idb_get(2, orig_a, "orders_db")?.is_none()
+        assert v.idb_list_origin(1, orig_a)?.len() == 2
+        assert v.idb_list_origin(1, orig_b)?.len() == 1
+        assert v.idb_list_origin(2, orig_a)?.is_empty()
+
+        // Verify 0600 permissions and ZERO plaintext leakage (origin, db_name, payload) in db/wal/shm!
+        for suffix in ["", "-wal", "-shm"] {
+            let fpath: str = "$path$suffix"
+            assert Sys.file_mode(std.bytes.of_str(fpath)) == 0x180
+            let raw: str = std.text.from_utf8_lossy(std.sys.Fs.read(fpath)?)
+            assert !raw.contains("IDB_PLAIN_SECRET_ALPHA_111")
+            assert !raw.contains("IDB_PLAIN_SECRET_CACHE_222")
+            assert !raw.contains("IDB_PLAIN_SECRET_BETA_333")
+            assert !raw.contains("shop-alpha.example")
+            assert !raw.contains("pay-beta.example")
+            assert !raw.contains("orders_db")
+            assert !raw.contains("cache_db")
+        }
+        Vault.close(move v)
+
+        // Reopen vault: profile 1 restores all 3 IDB rows across 2 origins; profile 2 stays empty!
+        let v2: Vault = Vault.open(path, IDB_TEST_KEY)?
+        let p1: Profile = v2.load(1)?
+        let p2: Profile = v2.load(2)?
+        assert p1.idb_storage.len() == 3
+        assert p2.idb_storage.is_empty()
+        assert v2.idb_get(1, orig_a, "orders_db")? == .Some(payload_a1.clone())
+        assert v2.idb_get(1, orig_b, "orders_db")? == .Some(payload_b1.clone())
+
+        // Delete one DB and verify persistence across reopen.
+        assert v2.idb_delete(1, orig_a, "cache_db")?
+        assert !v2.idb_delete(1, orig_a, "cache_db")?
+        assert v2.idb_get(1, orig_a, "cache_db")?.is_none()
+        assert v2.idb_list_origin(1, orig_a)?.len() == 1
+        Vault.close(move v2)
+
+        let v3: Vault = Vault.open(path, IDB_TEST_KEY)?
+        assert v3.idb_load_profile(1)?.len() == 2
+        assert v3.idb_get(1, orig_a, "cache_db")?.is_none()
+        Vault.close(move v3)
+    }
+}
+
+test "idb vault: AAD prevents cross-profile and cross-key ciphertext swapping and profile save syncs cleanly" {
+    provide { std.sys.Host, Sys } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("vault-idb-aad")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(dir.path(), "aad.db")
+        let v: Vault = Vault.open(path, IDB_TEST_KEY)?
+        assert v.create(2, [], 10)? == 1
+
+        let key: Vec<u8> = v.key_copy()
+        let sealed_p1: SealedIdbEntry = seal_idb_entry(key, 1, "https://app.test", "main_db", "{\"k\":\"v1\"}")?
+        // Valid unseal under exact (profile_id=1, entry_hash) succeeds.
+        assert unseal_idb_entry(key, 1, sealed_p1.entry_hash, sealed_p1.sealed) == .Some(("https://app.test", "main_db", "{\"k\":\"v1\"}"))
+        // Swapping ciphertext to profile_id=2 MUST fail GCM AAD authentication!
+        assert unseal_idb_entry(key, 2, sealed_p1.entry_hash, sealed_p1.sealed).is_none()
+        // Swapping ciphertext under another entry_hash MUST fail GCM AAD authentication!
+        let other_hash: str = idb_entry_hash(key, 1, "https://other.test", "main_db")
+        assert unseal_idb_entry(key, 1, other_hash, sealed_p1.sealed).is_none()
+
+        // Profile.save atomically syncs idb_storage into idb_store and removes deleted DBs.
+        let p1: Profile = v.load(1)?
+        p1.idb_storage.push(StorageItem { origin: "https://app.test", key: "db_keep", value: "{\"secret\":\"KEEP_99\"}" })
+        p1.idb_storage.push(StorageItem { origin: "https://app.test", key: "db_drop", value: "{\"secret\":\"DROP_88\"}" })
+        v.save(p1, 20)?
+        assert v.idb_get(1, "https://app.test", "db_keep")? == .Some("{\"secret\":\"KEEP_99\"}")
+        assert v.idb_get(1, "https://app.test", "db_drop")? == .Some("{\"secret\":\"DROP_88\"}")
+
+        let p1_edit: Profile = v.load(1)?
+        p1_edit.idb_storage = [StorageItem { origin: "https://app.test", key: "db_keep", value: "{\"secret\":\"UPDATED_100\"}" }]
+        v.save(p1_edit, 30)?
+        assert v.idb_get(1, "https://app.test", "db_keep")? == .Some("{\"secret\":\"UPDATED_100\"}")
+        assert v.idb_get(1, "https://app.test", "db_drop")?.is_none()
+        assert v.load(2)?.idb_storage.is_empty()
+        Vault.close(move v)
+    }
+}

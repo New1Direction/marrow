@@ -1,0 +1,244 @@
+/// Encrypted per-`(profile_id, origin, db_name)` IndexedDB persistence inside `vault.db`.
+///
+/// Every database payload (along with its `origin` and `db_name`) is sealed with AES-256-GCM
+/// using AAD bound to `(profile_id, keyed_entry_hash)`. The SQLite primary key stores only
+/// `(profile_id, keyed_entry_hash)` where `keyed_entry_hash = SHA-256(vault_key || domain ||
+/// profile_id || origin || db_name)`, so ZERO plaintext of origins, database names, keys, or
+/// values ever touches `vault.db`, `-wal`, or `-shm`, and swapping ciphertext blobs across
+/// profiles, origins, or database names fails GCM authentication.
+namespace marrow.vault
+
+/// Per-origin IndexedDB persistence quota (50 MiB, aligned with `dom/bridge.blood:IDB_QUOTA`).
+pub const MAX_IDB_ORIGIN_BYTES: u64 = 52_428_800
+/// Per-profile cap on distinct IndexedDB databases stored in `vault.db`.
+pub const MAX_IDB_DBS_PER_PROFILE: u64 = 256
+
+/// One pre-encrypted IndexedDB database row ready for atomic WAL persistence.
+pub struct SealedIdbEntry {
+    pub entry_hash: str
+    pub plain_bytes: u64
+    pub sealed: Vec<u8>
+}
+
+/// Computes a vault-keyed SHA-256 hex lookup key strictly scoped to `(profile_id, origin, db_name)`.
+pub fn idb_entry_hash(vault_key: Vec<u8>, profile_id: u64, origin: str, db_name: str) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vault_key.len() + origin.len() + db_name.len() + 64)
+    buf.push_bytes(vault_key)
+    buf.push_str("|marrow.idb.key.v1|")
+    buf.push_u64(profile_id)
+    buf.push_byte('|')
+    buf.push_u64(origin.len())
+    buf.push_byte(':')
+    buf.push_str(origin)
+    buf.push_byte('|')
+    buf.push_u64(db_name.len())
+    buf.push_byte(':')
+    buf.push_str(db_name)
+    let raw_in: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    Sys.sha256(raw_in, mut digest)
+    let hex: Vec<u8> = Vec.with_capacity(64)
+    for b in digest { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+priv fn idb_aad(profile_id: u64, entry_hash: str) -> Vec<u8> {
+    std.bytes.of_str("idb:$profile_id:$entry_hash")
+}
+
+/// Encodes `(origin, db_name, payload)` in compact length-prefixed binary form before AES-256-GCM sealing.
+pub fn encode_idb_entry(origin: str, db_name: str, payload: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16 + origin.len() + db_name.len() + payload.len())
+    out.push_byte(1)
+    out.push_u32_le(origin.len().to_u32())
+    out.push_str(origin)
+    out.push_u32_le(db_name.len().to_u32())
+    out.push_str(db_name)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_str(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u32_le(data: Vec<u8>, mut pos: u64) -> u32 fails { Corrupt } {
+    if pos + 4 > data.len() { fail Corrupt {} }
+    let n: u32 = 0
+    for i in 0..4u32 {
+        n = n | (data[pos].to_u32() << (i * 8))
+        pos += 1
+    }
+    n
+}
+
+priv fn read_len_str(data: Vec<u8>, mut pos: u64) -> str fails { Corrupt } {
+    let n: u64 = read_u32_le(data, mut pos)?.to_u64()
+    if n > data.len() - pos { fail Corrupt {} }
+    let start: u64 = pos
+    pos += n
+    std.text.from_utf8_slice(data.view_of()[start..start + n]) catch { _ => fail Corrupt {} }
+}
+
+/// Decodes a decrypted binary IndexedDB entry into `(origin, db_name, payload)`.
+pub fn decode_idb_entry(move data: Vec<u8>) -> (str, str, str) fails { Corrupt } {
+    if data.is_empty() || data[0] != 1 { fail Corrupt {} }
+    let pos: u64 = 1
+    let origin: str = read_len_str(data, mut pos)?
+    let db_name: str = read_len_str(data, mut pos)?
+    let payload: str = read_len_str(data, mut pos)?
+    if pos != data.len() { fail Corrupt {} }
+    (origin, db_name, payload)
+}
+
+/// Encrypts one `(profile_id, origin, db_name, payload)` IndexedDB entry off the SQLite writer thread.
+pub fn seal_idb_entry(vault_key: Vec<u8>, profile_id: u64, origin: str, db_name: str, payload: str) -> SealedIdbEntry needs { Sys } fails { VaultError } {
+    if origin.is_empty() || origin == "null" { fail .Sqlite("invalid IndexedDB origin") }
+    if db_name.len() + payload.len() > MAX_IDB_ORIGIN_BYTES { fail .Sqlite("IndexedDB entry exceeds quota") }
+    let ehash: str = idb_entry_hash(vault_key, profile_id, origin, db_name)
+    let plain: Vec<u8> = encode_idb_entry(origin, db_name, payload)
+    let plain_bytes: u64 = plain.len()
+    let sealed: Vec<u8> = seal(vault_key, idb_aad(profile_id, ehash), plain)?
+    SealedIdbEntry { entry_hash: ehash, plain_bytes, sealed }
+}
+
+/// Decrypts and strictly verifies `(profile_id, entry_hash, origin, db_name)` binding on an IndexedDB row.
+pub fn unseal_idb_entry(vault_key: Vec<u8>, profile_id: u64, entry_hash: str, sealed: Vec<u8>) -> Option<(str, str, str)> needs { Sys } {
+    let .Some(plain) = unseal(vault_key, idb_aad(profile_id, entry_hash), sealed) else { return .None }
+    let .Some((origin, db_name, payload)) = (try decode_idb_entry(move plain)).ok() else { return .None }
+    let expected: str = idb_entry_hash(vault_key, profile_id, origin, db_name)
+    if expected != entry_hash { return .None }
+    .Some((origin, db_name, payload))
+}
+
+/// Pre-encrypts all IndexedDB items of a profile off the SQLite writer thread, enforcing per-origin quota.
+pub fn seal_profile_idb(vault_key: Vec<u8>, profile_id: u64, items: Vec<StorageItem>) -> Vec<SealedIdbEntry> needs { Sys } fails { VaultError } {
+    if items.is_empty() { return [] }
+    let origin_totals: Map<str, u64> = Map.new()
+    let out: Vec<SealedIdbEntry> = Vec.with_capacity(items.len())
+    for it in items {
+        if out.len() >= MAX_IDB_DBS_PER_PROFILE { fail .Sqlite("IndexedDB database count limit exceeded") }
+        if it.origin.is_empty() || it.origin == "null" { continue }
+        let used: u64 = (origin_totals.lookup(it.origin) ?? 0) + it.key.len() + it.value.len()
+        if used > MAX_IDB_ORIGIN_BYTES { fail .Sqlite("IndexedDB origin quota exceeded") }
+        origin_totals.insert(it.origin.clone(), used)
+        out.push(seal_idb_entry(vault_key, profile_id, it.origin, it.key, it.value)?)
+    }
+    out
+}
+
+/// Encrypts a profile's core secret blob (without duplicating IDB bytes) AND its per-`(profile_id, origin, db_name)`
+/// encrypted IndexedDB entries off the SQLite writer thread for atomic WAL commits.
+pub fn seal_profile_split(key: Vec<u8>, p: Profile) -> (Vec<u8>, Vec<SealedIdbEntry>) needs { Sys } fails { VaultError } {
+    let idb_entries: Vec<SealedIdbEntry> = seal_profile_idb(key, p.id, p.idb_storage)?
+    let core_p: Profile = Profile {
+        id: p.id,
+        proxy_uri: p.proxy_uri.clone(),
+        accept_language: p.accept_language.clone(),
+        timezone: p.timezone.clone(),
+        viewport_w: p.viewport_w,
+        viewport_h: p.viewport_h,
+        jar: Jar { cookies: p.jar.cookies.clone() },
+        local_storage: p.local_storage.clone(),
+        session_storage: p.session_storage.clone(),
+        idb_storage: [],
+        last_url: p.last_url.clone(),
+    }
+    let sealed_core: Vec<u8> = seal(key, aad(p.id), encode_secret(core_p))?
+    (sealed_core, idb_entries)
+}
+
+/// Persists one encrypted `(profile_id, origin, db_name)` IndexedDB database inside `vault.db`.
+pub fn Vault.idb_put(v: Vault, profile_id: u64, origin: str, db_name: str, payload: str, now_ms: i64) needs { Sys } fails { VaultError } {
+    let entry: SealedIdbEntry = seal_idb_entry(v.key, profile_id, origin, db_name, payload)?
+    let st: StmtHandle = prepare(v.db, "INSERT OR REPLACE INTO idb_store(profile_id,entry_hash,updated_ms,plain_bytes,sealed) VALUES(?1,?2,?3,?4,?5)")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_text(st, 2, std.bytes.of_str(entry.entry_hash)))?
+    ok(v.db, Sys.bind_i64(st, 3, now_ms))?
+    ok(v.db, Sys.bind_i64(st, 4, entry.plain_bytes.to_i64()))?
+    ok(v.db, Sys.bind_blob(st, 5, entry.sealed))?
+    ok(v.db, Sys.step(st))?
+}
+
+/// Loads and AES-256-GCM decrypts a single IndexedDB database keyed strictly by `(profile_id, origin, db_name)`.
+pub fn Vault.idb_get(v: Vault, profile_id: u64, origin: str, db_name: str) -> Option<str> needs { Sys } fails { VaultError } {
+    if origin.is_empty() || origin == "null" { return .None }
+    let ehash: str = idb_entry_hash(v.key, profile_id, origin, db_name)
+    let st: StmtHandle = prepare(v.db, "SELECT sealed FROM idb_store WHERE profile_id=?1 AND entry_hash=?2")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_text(st, 2, std.bytes.of_str(ehash)))?
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 0 { return .None }
+    let sealed: Vec<u8> = column(st, 0)
+    let .Some((got_orig, got_name, payload)) = unseal_idb_entry(v.key, profile_id, ehash, sealed) else { fail .Damaged(profile_id) }
+    if got_orig != origin || got_name != db_name { fail .Damaged(profile_id) }
+    .Some(payload)
+}
+
+/// Deletes a single IndexedDB database keyed by `(profile_id, origin, db_name)`. Returns `true` if deleted.
+pub fn Vault.idb_delete(v: Vault, profile_id: u64, origin: str, db_name: str) -> bool needs { Sys } fails { VaultError } {
+    if origin.is_empty() || origin == "null" { return false }
+    let ehash: str = idb_entry_hash(v.key, profile_id, origin, db_name)
+    let st: StmtHandle = prepare(v.db, "DELETE FROM idb_store WHERE profile_id=?1 AND entry_hash=?2")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.bind_text(st, 2, std.bytes.of_str(ehash)))?
+    ok(v.db, Sys.step(st))?
+    Sys.db_changes(v.db) > 0
+}
+
+/// Lists and decrypts all IndexedDB databases for `(profile_id, origin)` as `(db_name, payload)` pairs.
+pub fn Vault.idb_list_origin(v: Vault, profile_id: u64, origin: str) -> Vec<(str, str)> needs { Sys } fails { VaultError } {
+    if origin.is_empty() || origin == "null" { return [] }
+    let all: Vec<StorageItem> = v.idb_load_profile(profile_id)?
+    let out: Vec<(str, str)> = []
+    for it in all {
+        if it.origin == origin { out.push((it.key.clone(), it.value.clone())) }
+    }
+    out
+}
+
+/// Loads and AES-256-GCM decrypts every IndexedDB database belonging to `profile_id`.
+pub fn Vault.idb_load_profile(v: Vault, profile_id: u64) -> Vec<StorageItem> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT entry_hash,sealed FROM idb_store WHERE profile_id=?1 ORDER BY updated_ms ASC, entry_hash ASC")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_i64(st, 1, profile_id.to_i64()))?
+    let out: Vec<StorageItem> = []
+    loop {
+        let rc: i32 = Sys.step(st)
+        ok(v.db, rc)?
+        if rc == 0 { break }
+        let ehash: str = std.text.from_utf8_lossy(column(st, 0))
+        let sealed: Vec<u8> = column(st, 1)
+        let .Some((origin, db_name, payload)) = unseal_idb_entry(v.key, profile_id, ehash, sealed) else { fail .Damaged(profile_id) }
+        out.push(StorageItem { origin, key: db_name, value: payload })
+    }
+    out
+}
+
+/// Atomically replaces all `idb_store` rows for `profile_id` with pre-encrypted `entries`
+/// inside the caller's active SQLite transaction.
+pub fn Vault.idb_sync_profile_sealed(v: Vault, profile_id: u64, entries: Vec<SealedIdbEntry>, now_ms: i64) needs { Sys } fails { VaultError } {
+    let del: StmtHandle = prepare(v.db, "DELETE FROM idb_store WHERE profile_id=?1")?
+    defer Sys.finalize(del)
+    ok(v.db, Sys.bind_i64(del, 1, profile_id.to_i64()))?
+    ok(v.db, Sys.step(del))?
+    if entries.is_empty() { return }
+    let ins: StmtHandle = prepare(v.db, "INSERT OR REPLACE INTO idb_store(profile_id,entry_hash,updated_ms,plain_bytes,sealed) VALUES(?1,?2,?3,?4,?5)")?
+    defer Sys.finalize(ins)
+    for e in entries {
+        ok(v.db, Sys.bind_i64(ins, 1, profile_id.to_i64()))?
+        ok(v.db, Sys.bind_text(ins, 2, std.bytes.of_str(e.entry_hash)))?
+        ok(v.db, Sys.bind_i64(ins, 3, now_ms))?
+        ok(v.db, Sys.bind_i64(ins, 4, e.plain_bytes.to_i64()))?
+        ok(v.db, Sys.bind_blob(ins, 5, e.sealed))?
+        ok(v.db, Sys.step(ins))?
+        ok(v.db, Sys.reset(ins))?
+    }
+}
+
+/// Encrypts and syncs all IndexedDB items for `profile_id` inside the caller's active SQLite transaction.
+pub fn Vault.idb_sync_profile(v: Vault, profile_id: u64, items: Vec<StorageItem>, now_ms: i64) needs { Sys } fails { VaultError } {
+    let entries: Vec<SealedIdbEntry> = seal_profile_idb(v.key, profile_id, items)?
+    v.idb_sync_profile_sealed(profile_id, entries, now_ms)?
+}
