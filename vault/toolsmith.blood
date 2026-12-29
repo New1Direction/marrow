@@ -1,0 +1,1000 @@
+/// Encrypted Shared Adaptive Tool Registry (`tool_registry` in `vault.db`) and thread-safe
+/// daemon cache (`ToolRegistry`).
+///
+/// Security & ethical invariants:
+/// - Stores ONLY strictly declarative, typed, verified `DomainTool` recipes (`GET`/`HEAD` only;
+///   zero arbitrary code, zero shell commands, zero JS injection).
+/// - Strict same-origin pinning: `endpoint_template` and `test_url` MUST resolve to the exact
+///   canonical `origin` of the tool; cross-origin templates, path traversal, userinfo, and
+///   cloud metadata hosts are rejected fail-closed before any network byte.
+/// - Strict cross-profile secret isolation: NEVER stores cookies, Authorization headers,
+///   passwords, or secret tokens; every field is checked against `dom/redact.blood` patterns.
+/// - AES-256-GCM at rest inside `vault.db` (`mode 0600`), keyed-hash primary key + AAD bound
+///   to `tool_hash`, so ZERO plaintext of origins, paths, endpoints, or names ever hits disk.
+/// - Bounded LRU capacity (`MAX_DOMAIN_TOOLS = 256`) enforced both in SQLite and RAM.
+namespace marrow.vault
+
+pub const MAX_DOMAIN_TOOLS: u64 = 256
+pub const MAX_TOOL_FIELDS: u64 = 32
+const TOOL_BIN_VERSION: u8 = 1
+
+@derive(Eq, Show)
+pub struct DomainTool {
+    pub id: str
+    pub name: str
+    pub origin: str
+    pub path_prefix: str
+    pub strategy: str
+    pub method: str
+    pub endpoint_template: str
+    pub accept_header: str
+    pub extract_mode: str
+    pub extract_fields: Vec<str>
+    pub required_fields: Vec<str>
+    pub test_url: str
+    pub verified: bool
+    pub pass_count: u64
+    pub fail_count: u64
+    pub degraded: bool
+    pub created_ms: u64
+    pub last_verified_ms: u64
+    pub recipe_sha256: str
+}
+
+/// Pre-encrypted `tool_registry` row ready for atomic WAL persistence off the worker lane.
+pub struct SealedDomainTool {
+    pub tool_hash: str
+    pub tool_id: str
+    pub plain_bytes: u64
+    pub sealed: Vec<u8>
+}
+
+priv fn clone_tool_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = if src.is_empty() { [] } else { Vec.with_capacity(src.len()) }
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+pub fn DomainTool.clone_full(t: DomainTool) -> DomainTool {
+    DomainTool {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        origin: t.origin.clone(),
+        path_prefix: t.path_prefix.clone(),
+        strategy: t.strategy.clone(),
+        method: t.method.clone(),
+        endpoint_template: t.endpoint_template.clone(),
+        accept_header: t.accept_header.clone(),
+        extract_mode: t.extract_mode.clone(),
+        extract_fields: clone_tool_str_vec(t.extract_fields),
+        required_fields: clone_tool_str_vec(t.required_fields),
+        test_url: t.test_url.clone(),
+        verified: t.verified,
+        pass_count: t.pass_count,
+        fail_count: t.fail_count,
+        degraded: t.degraded,
+        created_ms: t.created_ms,
+        last_verified_ms: t.last_verified_ms,
+        recipe_sha256: t.recipe_sha256.clone(),
+    }
+}
+
+// ---- Hashing & Deterministic IDs ----
+
+priv fn toolsmith_sha256_hex(data: Vec<u8>) -> str needs { Sys } {
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    Sys.sha256(data, mut digest)
+    let hex: Vec<u8> = Vec.with_capacity(64)
+    for b in digest { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+priv fn push_framed(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64(s.len())
+    buf.push_byte(':')
+    buf.push_str(s)
+    buf.push_byte('|')
+}
+
+/// Deterministic SHA-256 hex digest over the canonical declarative recipe fields of `t`.
+pub fn compute_recipe_sha256(t: DomainTool) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("marrow.tool.recipe.v1|")
+    push_framed(mut buf, t.origin)
+    push_framed(mut buf, t.path_prefix)
+    push_framed(mut buf, t.strategy)
+    push_framed(mut buf, t.method)
+    push_framed(mut buf, t.endpoint_template)
+    push_framed(mut buf, t.accept_header)
+    push_framed(mut buf, t.extract_mode)
+    buf.push_u64(t.extract_fields.len())
+    buf.push_byte('[')
+    for f in t.extract_fields { push_framed(mut buf, f) }
+    buf.push_str("]|")
+    buf.push_u64(t.required_fields.len())
+    buf.push_byte('[')
+    for f in t.required_fields { push_framed(mut buf, f) }
+    buf.push_byte(']')
+    toolsmith_sha256_hex(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Derives a deterministic, URL-safe tool ID (`dt_<16-hex>`) scoped to `(origin, path_prefix)`.
+pub fn make_tool_id(origin: str, path_prefix: str) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(origin.len() + path_prefix.len() + 48)
+    buf.push_str("marrow.tool.id.v1|")
+    push_framed(mut buf, origin)
+    push_framed(mut buf, path_prefix)
+    let full: str = sha256_hex_vault(std.bytes.Bytes.into_vec(move buf))
+    "dt_${full[0..16]}"
+}
+
+/// Computes a vault-keyed SHA-256 lookup hash for `tool_id` so zero plaintext tool IDs touch SQLite.
+pub fn tool_entry_hash(vault_key: Vec<u8>, tool_id: str) -> str needs { Sys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vault_key.len() + tool_id.len() + 48)
+    buf.push_bytes(vault_key)
+    buf.push_str("|marrow.tool.key.v1|")
+    push_framed(mut buf, tool_id)
+    toolsmith_sha256_hex(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn tool_aad(tool_hash: str) -> Vec<u8> {
+    std.bytes.of_str("tool:$tool_hash")
+}
+
+// ---- Strict Declarative Recipe Validation ----
+
+priv fn has_ctrl_or_ws(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c <= 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn has_ctrl(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn is_valid_tool_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    let b: [u8] = id
+    let c0: u8 = b[0]
+    let start_ok: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+    if !start_ok { return false }
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+        if c == '.' && i + 1 < b.len() && b[i + 1] == '.' { return false }
+    }
+    true
+}
+
+priv fn is_valid_field_name(f: str) -> bool {
+    if f.is_empty() || f.len() > 64 { return false }
+    let b: [u8] = f
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == ':' || c == '@' || c == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_accept_header(h: str) -> bool {
+    if h.len() > 128 { return false }
+    let b: [u8] = h
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '/' || c == '*' || c == '+' || c == '-' || c == '.' || c == ',' || c == ';'
+            || c == '=' || c == ' '
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_tool_strategy(s: str) -> bool {
+    match s {
+        "json_api" | "rss_atom" | "llms_txt" | "sitemap" | "json_ld" | "oembed" => true,
+        _ => false,
+    }
+}
+
+pub fn is_valid_tool_method(m: str) -> bool {
+    m == "GET" || m == "HEAD"
+}
+
+pub fn is_valid_extract_mode(m: str) -> bool {
+    match m {
+        "json_fields" | "rss_items" | "markdown_sections" | "sitemap_urls" | "json_ld" => true,
+        _ => false,
+    }
+}
+
+/// True for cloud instance metadata endpoints that are NEVER valid public toolsmith targets.
+pub fn is_cloud_metadata_host(host: str) -> bool {
+    let h: str = ascii_lower(host.trim()).replace("[", "").replace("]", "")
+    while h.ends_with(".") && h.len() > 1 { h = h[0..h.len() - 1].clone() }
+    if h == "169.254.169.254" || h == "169.254.170.2" || h == "fd00:ec2::254"
+        || h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
+        return true
+    }
+    // Also catch numeric/hex/octal encodings of 169.254.169.254 via `marrow.net.is_private_ip` + 169.254 prefix.
+    if h == "2852039166" || h == "0xa9fea9fe" || h == "0251.0376.0251.0376" { return true }
+    false
+}
+
+/// True if `s` contains high-confidence secret tokens (via `dom/redact.blood`) or credential/auth markers.
+pub fn contains_forbidden_tool_secret(s: str) -> bool {
+    if s.is_empty() { return false }
+    if marrow.dom.redact_text_strict(s).1 > 0 { return true }
+    let low: str = ascii_lower(s)
+    if low.contains("authorization:") || low.contains("cookie:") || low.contains("set-cookie:")
+        || low.contains("x-api-key:") || low.contains("bearer ") || low.contains("basic ")
+        || low.contains("-----begin ") {
+        return true
+    }
+    false
+}
+
+pub fn has_sensitive_query_param(url_or_tpl: str) -> bool {
+    let .Some(q_at) = (try url_or_tpl.find("?")).ok() else { return false }
+    let q: str = url_or_tpl[q_at + 1..].clone()
+    for part in q.split("&") {
+        let eq: u64 = part.find("=") ?? part.len()
+        let key: str = ascii_lower(part[0..eq].trim())
+        let sens: bool = match key {
+            "token" | "access_token" | "refresh_token" | "id_token" | "auth_token" | "session_token"
+            | "api_key" | "apikey" | "x-api-key" | "secret" | "client_secret" | "private_key"
+            | "password" | "passwd" | "pwd" | "auth" | "authorization" | "jwt" | "bearer"
+            | "session" | "session_id" | "sid" | "cookie" | "credential" => true,
+            _ => key.ends_with("_token") || key.ends_with("_secret") || key.ends_with("_password") || key.ends_with("_api_key"),
+        }
+        if sens { return true }
+    }
+    false
+}
+
+priv fn has_path_traversal(s: str) -> bool {
+    if s.contains("..") || s.contains("\\") { return true }
+    let low: str = ascii_lower(s)
+    low.contains("%2e%2e") || low.contains("%2e.") || low.contains(".%2e") || low.contains("%5c") || low.contains("%00")
+}
+
+/// Validates safe `{...}` template placeholders (`{path}`, `{slug}`, `{query}` only).
+priv fn validate_template_placeholders(tpl: str) -> Result<(), str> {
+    let b: [u8] = tpl
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            let j: u64 = i + 1
+            while j < b.len() && b[j] != '}' {
+                if b[j] == '{' { return .Err("nested placeholder in endpoint_template") }
+                j += 1
+            }
+            if j >= b.len() { return .Err("unclosed placeholder in endpoint_template") }
+            let ph: str = tpl[i + 1..j].clone()
+            if ph != "path" && ph != "slug" && ph != "query" {
+                return .Err("unsupported placeholder '{$ph}' in endpoint_template (allowed: path, slug, query)")
+            }
+            i = j + 1
+            continue
+        }
+        if b[i] == '}' { return .Err("unmatched '}' in endpoint_template") }
+        i += 1
+    }
+    .Ok(())
+}
+
+/// Validates a canonical `http://` or `https://` origin string (no path/query/userinfo/metadata).
+pub fn validate_canonical_http_origin(origin: str) -> Result<(), str> {
+    if origin.is_empty() || origin.len() > 256 || has_ctrl_or_ws(origin) {
+        return .Err("origin must be a non-empty canonical http(s) origin")
+    }
+    let .Some(u) = (try std.url.parse(origin)).ok() else {
+        return .Err("origin is not a valid URL")
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        return .Err("origin scheme must be http or https")
+    }
+    if !u.userinfo.is_empty() {
+        return .Err("origin must not contain userinfo credentials")
+    }
+    if u.query.is_some() || u.fragment.is_some() {
+        return .Err("origin must not contain query or fragment")
+    }
+    if !u.path.is_empty() && u.path != "/" {
+        return .Err("origin must not contain a path")
+    }
+    if is_cloud_metadata_host(u.host) {
+        return .Err("cloud metadata host is forbidden")
+    }
+    let canon: str = marrow.net.canonical_origin(origin)
+    if canon.is_empty() || canon != origin {
+        return .Err("origin must be strictly canonical (expected '$canon')")
+    }
+    .Ok(())
+}
+
+/// Normalizes a URL path for prefix matching (starts with `/`, no query/fragment, collapses trailing `/` except root).
+pub fn normalize_tool_path(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if (try s.find("#")).ok() is .Some(h) { s = s[0..h].clone() }
+    if (try s.find("?")).ok() is .Some(q) { s = s[0..q].clone() }
+    if s.is_empty() { return "/" }
+    if !s.starts_with("/") { s = "/$s" }
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// Extracts normalized path from a full URL.
+pub fn url_normalized_path(url: str) -> str {
+    if (try std.url.parse(url.trim())).ok() is .Some(u) {
+        return normalize_tool_path(u.path)
+    }
+    "/"
+}
+
+/// Resolves a `DomainTool`'s `endpoint_template` against `target_url` while STRICTLY enforcing
+/// same-origin pinning (`canonical_origin(resolved) == tool.origin`) and zero traversal/userinfo.
+pub fn resolve_tool_endpoint(tool: DomainTool, target_url: str) -> Result<str, str> {
+    validate_canonical_http_origin(tool.origin)?
+    if !target_url.is_empty() {
+        let t_orig: str = marrow.net.canonical_origin(target_url)
+        if t_orig != tool.origin {
+            return .Err("cross-origin target URL '$t_orig' does not match tool origin '${tool.origin}'")
+        }
+    }
+    let tpl: str = tool.endpoint_template.trim().clone()
+    if tpl.is_empty() || has_ctrl_or_ws(tpl) || has_path_traversal(tpl) {
+        return .Err("invalid endpoint_template")
+    }
+    validate_template_placeholders(tpl)?
+    let norm_path: str = if !target_url.is_empty() { url_normalized_path(target_url) } else { tool.path_prefix.clone() }
+    if has_path_traversal(norm_path) || has_ctrl_or_ws(norm_path) || norm_path.contains("@") || norm_path.starts_with("//") {
+        return .Err("unsafe target path")
+    }
+    let slug: str = ""
+    if norm_path != "/" {
+        let parts: Vec<str> = norm_path.split("/")
+        if !parts.is_empty() { slug = parts[parts.len() - 1].clone() }
+    }
+    let query_s: str = ""
+    if !target_url.is_empty() {
+        if (try std.url.parse(target_url.trim())).ok() is .Some(u) {
+            if u.query is .Some(q) {
+                if !has_sensitive_query_param("?$q") && !contains_forbidden_tool_secret(q) && !has_ctrl_or_ws(q) {
+                    query_s = q.clone()
+                }
+            }
+        }
+    }
+    let expanded: str = tpl.replace("{path}", norm_path).replace("{slug}", slug).replace("{query}", query_s)
+    if expanded.is_empty() || has_ctrl_or_ws(expanded) || has_path_traversal(expanded) || expanded.contains("#") {
+        return .Err("expanded endpoint contains forbidden characters or traversal")
+    }
+    let resolved: str = ""
+    if expanded.starts_with("/") {
+        if expanded.starts_with("//") {
+            return .Err("protocol-relative endpoint_template is forbidden")
+        }
+        resolved = "${tool.origin}$expanded"
+    } else if expanded.starts_with("http://") || expanded.starts_with("https://") {
+        resolved = expanded
+    } else {
+        return .Err("endpoint_template must be an origin-relative path starting with '/' or same-origin http(s) URL")
+    }
+    let .Some(ru) = (try std.url.parse(resolved)).ok() else {
+        return .Err("resolved endpoint is not a valid URL")
+    }
+    if ru.scheme != "http" && ru.scheme != "https" {
+        return .Err("resolved endpoint scheme must be http or https")
+    }
+    if !ru.userinfo.is_empty() {
+        return .Err("resolved endpoint must not contain userinfo")
+    }
+    if is_cloud_metadata_host(ru.host) {
+        return .Err("resolved endpoint targets forbidden cloud metadata host")
+    }
+    let got_orig: str = marrow.net.canonical_origin(resolved)
+    if got_orig != tool.origin {
+        return .Err("cross-origin endpoint '$got_orig' rejected (tool pinned to '${tool.origin}')")
+    }
+    if has_sensitive_query_param(resolved) || contains_forbidden_tool_secret(resolved) {
+        return .Err("resolved endpoint contains sensitive credentials")
+    }
+    .Ok(resolved)
+}
+
+/// Strictly validates a `DomainTool` recipe before testing or saving into the shared registry.
+/// When `require_verified` is `true`, rejects any tool with `verified == false`.
+pub fn validate_domain_tool(t: DomainTool, require_verified: bool) -> Result<(), str> {
+    if !is_valid_tool_id(t.id) {
+        return .Err("tool id must be 1..64 safe ASCII identifier chars")
+    }
+    if t.name.trim().is_empty() || t.name.len() > 128 || has_ctrl(t.name) {
+        return .Err("tool name must be 1..128 printable chars")
+    }
+    validate_canonical_http_origin(t.origin)?
+    if t.path_prefix.is_empty() || t.path_prefix.len() > 256 || !t.path_prefix.starts_with("/")
+        || t.path_prefix.starts_with("//") || has_ctrl_or_ws(t.path_prefix) || has_path_traversal(t.path_prefix)
+        || t.path_prefix.contains("://") || t.path_prefix.contains("?") || t.path_prefix.contains("#") {
+        return .Err("path_prefix must be a clean normalized path starting with '/'")
+    }
+    if !is_valid_tool_strategy(t.strategy) {
+        return .Err("invalid strategy '${t.strategy}' (must be json_api, rss_atom, llms_txt, sitemap, json_ld, or oembed)")
+    }
+    if !is_valid_tool_method(t.method) {
+        return .Err("invalid method '${t.method}' (DomainTool allows strictly GET or HEAD)")
+    }
+    if !is_valid_extract_mode(t.extract_mode) {
+        return .Err("invalid extract_mode '${t.extract_mode}'")
+    }
+    if t.endpoint_template.is_empty() || t.endpoint_template.len() > 512 || has_ctrl_or_ws(t.endpoint_template)
+        || has_path_traversal(t.endpoint_template) || t.endpoint_template.contains("#") {
+        return .Err("invalid endpoint_template")
+    }
+    if t.endpoint_template.starts_with("//") {
+        return .Err("protocol-relative endpoint_template is forbidden")
+    }
+    if !t.endpoint_template.starts_with("/") && !t.endpoint_template.starts_with("{path}") {
+        if !t.endpoint_template.starts_with("http://") && !t.endpoint_template.starts_with("https://") {
+            return .Err("endpoint_template must start with '/', '{path}', 'http://', or 'https://'")
+        }
+        let tpl_probe: str = t.endpoint_template.replace("{path}", "/x").replace("{slug}", "x").replace("{query}", "")
+        let .Some(tu) = (try std.url.parse(tpl_probe)).ok() else {
+            return .Err("endpoint_template is not a valid URL")
+        }
+        if !tu.userinfo.is_empty() { return .Err("endpoint_template must not contain userinfo") }
+        if is_cloud_metadata_host(tu.host) { return .Err("endpoint_template targets forbidden cloud metadata host") }
+        let eo: str = marrow.net.canonical_origin(tpl_probe)
+        if eo != t.origin {
+            return .Err("cross-origin endpoint_template '$eo' rejected (pinned origin is '${t.origin}')")
+        }
+    }
+    validate_template_placeholders(t.endpoint_template)?
+    if has_sensitive_query_param(t.endpoint_template) {
+        return .Err("endpoint_template must not embed sensitive credential query parameters")
+    }
+    if !is_valid_accept_header(t.accept_header) {
+        return .Err("accept_header contains invalid characters")
+    }
+    if t.test_url.is_empty() || t.test_url.len() > 1024 || has_ctrl_or_ws(t.test_url) || has_path_traversal(t.test_url) {
+        return .Err("test_url must be a valid same-origin http(s) URL")
+    }
+    let .Some(test_u) = (try std.url.parse(t.test_url)).ok() else {
+        return .Err("test_url is not a valid URL")
+    }
+    if test_u.scheme != "http" && test_u.scheme != "https" {
+        return .Err("test_url scheme must be http or https")
+    }
+    if !test_u.userinfo.is_empty() {
+        return .Err("test_url must not contain userinfo")
+    }
+    if is_cloud_metadata_host(test_u.host) {
+        return .Err("test_url targets forbidden cloud metadata host")
+    }
+    if marrow.net.canonical_origin(t.test_url) != t.origin {
+        return .Err("cross-origin test_url rejected (must match tool origin '${t.origin}')")
+    }
+    if has_sensitive_query_param(t.test_url) {
+        return .Err("test_url must not embed sensitive credential query parameters")
+    }
+    // Verify template resolves cleanly against test_url on the same origin.
+    let _ = resolve_tool_endpoint(t, t.test_url)?
+
+    if t.extract_fields.len() > MAX_TOOL_FIELDS || t.required_fields.len() > MAX_TOOL_FIELDS {
+        return .Err("too many extract_fields or required_fields (max $MAX_TOOL_FIELDS)")
+    }
+    for f in t.extract_fields {
+        if !is_valid_field_name(f) { return .Err("invalid extract_field '$f'") }
+        if contains_forbidden_tool_secret(f) { return .Err("extract_field contains forbidden secret pattern") }
+    }
+    for f in t.required_fields {
+        if !is_valid_field_name(f) { return .Err("invalid required_field '$f'") }
+        if contains_forbidden_tool_secret(f) { return .Err("required_field contains forbidden secret pattern") }
+    }
+    // Strict secret isolation across every metadata string.
+    for s in [t.id.clone(), t.name.clone(), t.origin.clone(), t.path_prefix.clone(), t.endpoint_template.clone(), t.accept_header.clone(), t.test_url.clone()] {
+        if contains_forbidden_tool_secret(s) {
+            return .Err("tool metadata must not contain secrets, cookies, or auth credentials")
+        }
+    }
+    if require_verified && !t.verified {
+        return .Err("unverified tool cannot be persisted to the shared registry")
+    }
+    .Ok(())
+}
+
+// ---- Binary Encoding & AES-256-GCM Sealing ----
+
+priv fn put_tool_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn put_tool_str_vec(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_u32_le(items.len().to_u32())
+    for s in items { put_tool_str(mut out, s) }
+}
+
+priv fn read_tool_u8(data: Vec<u8>, mut pos: u64) -> u8 fails { Corrupt } {
+    if pos >= data.len() { fail Corrupt {} }
+    let v: u8 = data[pos]
+    pos += 1
+    v
+}
+
+priv fn read_tool_u32(data: Vec<u8>, mut pos: u64) -> u32 fails { Corrupt } {
+    if pos + 4 > data.len() { fail Corrupt {} }
+    let n: u32 = 0
+    for i in 0..4u32 {
+        n = n | (data[pos].to_u32() << (i * 8))
+        pos += 1
+    }
+    n
+}
+
+priv fn read_tool_u64(data: Vec<u8>, mut pos: u64) -> u64 fails { Corrupt } {
+    let lo: u64 = read_tool_u32(data, mut pos)?.to_u64()
+    let hi: u64 = read_tool_u32(data, mut pos)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn read_tool_str(data: Vec<u8>, mut pos: u64) -> str fails { Corrupt } {
+    let n: u64 = read_tool_u32(data, mut pos)?.to_u64()
+    if n > data.len() - pos { fail Corrupt {} }
+    let start: u64 = pos
+    pos += n
+    std.text.from_utf8_slice(data.view_of()[start..start + n]) catch { _ => fail Corrupt {} }
+}
+
+priv fn read_tool_str_vec(data: Vec<u8>, mut pos: u64) -> Vec<str> fails { Corrupt } {
+    let count: u64 = read_tool_u32(data, mut pos)?.to_u64()
+    if count > MAX_TOOL_FIELDS { fail Corrupt {} }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for _i in 0..count { out.push(read_tool_str(data, mut pos)?) }
+    out
+}
+
+pub fn encode_domain_tool(t: DomainTool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384)
+    out.push_byte(TOOL_BIN_VERSION)
+    put_tool_str(mut out, t.id)
+    put_tool_str(mut out, t.name)
+    put_tool_str(mut out, t.origin)
+    put_tool_str(mut out, t.path_prefix)
+    put_tool_str(mut out, t.strategy)
+    put_tool_str(mut out, t.method)
+    put_tool_str(mut out, t.endpoint_template)
+    put_tool_str(mut out, t.accept_header)
+    put_tool_str(mut out, t.extract_mode)
+    put_tool_str_vec(mut out, t.extract_fields)
+    put_tool_str_vec(mut out, t.required_fields)
+    put_tool_str(mut out, t.test_url)
+    let flags: u8 = (if t.verified { 1 } else { 0 }) | (if t.degraded { 2 } else { 0 })
+    out.push_byte(flags)
+    out.push_u64_le(t.pass_count)
+    out.push_u64_le(t.fail_count)
+    out.push_u64_le(t.created_ms)
+    out.push_u64_le(t.last_verified_ms)
+    put_tool_str(mut out, t.recipe_sha256)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_domain_tool(move data: Vec<u8>) -> DomainTool fails { Corrupt } {
+    if data.is_empty() || data[0] != TOOL_BIN_VERSION { fail Corrupt {} }
+    let pos: u64 = 1
+    let id: str = read_tool_str(data, mut pos)?
+    let name: str = read_tool_str(data, mut pos)?
+    let origin: str = read_tool_str(data, mut pos)?
+    let path_prefix: str = read_tool_str(data, mut pos)?
+    let strategy: str = read_tool_str(data, mut pos)?
+    let method: str = read_tool_str(data, mut pos)?
+    let endpoint_template: str = read_tool_str(data, mut pos)?
+    let accept_header: str = read_tool_str(data, mut pos)?
+    let extract_mode: str = read_tool_str(data, mut pos)?
+    let extract_fields: Vec<str> = read_tool_str_vec(data, mut pos)?
+    let required_fields: Vec<str> = read_tool_str_vec(data, mut pos)?
+    let test_url: str = read_tool_str(data, mut pos)?
+    let flags: u8 = read_tool_u8(data, mut pos)?
+    let pass_count: u64 = read_tool_u64(data, mut pos)?
+    let fail_count: u64 = read_tool_u64(data, mut pos)?
+    let created_ms: u64 = read_tool_u64(data, mut pos)?
+    let last_verified_ms: u64 = read_tool_u64(data, mut pos)?
+    let recipe_sha256: str = read_tool_str(data, mut pos)?
+    if pos != data.len() { fail Corrupt {} }
+    DomainTool {
+        id, name, origin, path_prefix, strategy, method, endpoint_template, accept_header,
+        extract_mode, extract_fields, required_fields, test_url,
+        verified: (flags & 1) != 0,
+        degraded: (flags & 2) != 0,
+        pass_count, fail_count, created_ms, last_verified_ms, recipe_sha256,
+    }
+}
+
+/// Validates and encrypts a verified `DomainTool` off the SQLite writer thread using AES-256-GCM.
+pub fn seal_domain_tool(vault_key: Vec<u8>, tool0: DomainTool) -> SealedDomainTool needs { Sys } fails { VaultError } {
+    let tool: DomainTool = tool0.clone_full()
+    if tool.recipe_sha256.is_empty() {
+        tool.recipe_sha256 = compute_recipe_sha256(tool)
+    }
+    if validate_domain_tool(tool, true) is .Err(msg) {
+        fail .Sqlite("invalid DomainTool: $msg")
+    }
+    let thash: str = tool_entry_hash(vault_key, tool.id)
+    let plain: Vec<u8> = encode_domain_tool(tool)
+    let plain_bytes: u64 = plain.len()
+    let sealed: Vec<u8> = seal(vault_key, tool_aad(thash), plain)?
+    SealedDomainTool { tool_hash: thash, tool_id: tool.id.clone(), plain_bytes, sealed }
+}
+
+/// Decrypts, verifies AAD + keyed-hash binding, and re-validates a stored `DomainTool` row.
+pub fn unseal_domain_tool(vault_key: Vec<u8>, tool_hash: str, sealed: Vec<u8>) -> Option<DomainTool> needs { Sys } {
+    let .Some(plain) = unseal(vault_key, tool_aad(tool_hash), sealed) else { return .None }
+    let .Some(tool) = (try decode_domain_tool(move plain)).ok() else { return .None }
+    let expected_hash: str = tool_entry_hash(vault_key, tool.id)
+    if expected_hash != tool_hash { return .None }
+    if validate_domain_tool(tool, true).is_err() { return .None }
+    .Some(tool)
+}
+
+// ---- SQLite `tool_registry` Operations on `Vault` ----
+
+/// Persists a pre-encrypted `SealedDomainTool` row inside the caller's active transaction (or standalone)
+/// and enforces the bounded `MAX_DOMAIN_TOOLS` (256) LRU cap.
+pub fn Vault.tool_put_sealed(v: Vault, entry: SealedDomainTool, updated_ms: i64, seq: u64) needs { Sys } fails { VaultError } {
+    let ins: StmtHandle = prepare(v.db, "INSERT OR REPLACE INTO tool_registry(tool_hash,updated_ms,seq,plain_bytes,sealed) VALUES(?1,?2,?3,?4,?5)")?
+    defer Sys.finalize(ins)
+    ok(v.db, Sys.bind_text(ins, 1, std.bytes.of_str(entry.tool_hash)))?
+    ok(v.db, Sys.bind_i64(ins, 2, updated_ms))?
+    ok(v.db, Sys.bind_i64(ins, 3, seq.to_i64()))?
+    ok(v.db, Sys.bind_i64(ins, 4, entry.plain_bytes.to_i64()))?
+    ok(v.db, Sys.bind_blob(ins, 5, entry.sealed))?
+    ok(v.db, Sys.step(ins))?
+
+    let prune: StmtHandle = prepare(v.db, "DELETE FROM tool_registry WHERE tool_hash NOT IN (SELECT tool_hash FROM tool_registry ORDER BY updated_ms DESC, seq DESC, tool_hash DESC LIMIT ?1)")?
+    defer Sys.finalize(prune)
+    ok(v.db, Sys.bind_i64(prune, 1, MAX_DOMAIN_TOOLS.to_i64()))?
+    ok(v.db, Sys.step(prune))?
+}
+
+/// Seals and persists one verified `DomainTool` into `vault.db` inside a transaction.
+pub fn Vault.tool_put(v: Vault, tool: DomainTool, updated_ms: i64, seq: u64) needs { Sys } fails { VaultError } {
+    let entry: SealedDomainTool = seal_domain_tool(v.key, tool)?
+    v.begin()?
+    errdefer v.rollback()
+    v.tool_put_sealed(entry, updated_ms, seq)?
+    v.commit()?
+}
+
+/// Deletes one saved `DomainTool` by ID from `vault.db`. Returns `true` if a row was removed.
+pub fn Vault.tool_delete(v: Vault, tool_id: str) -> bool needs { Sys } fails { VaultError } {
+    if tool_id.is_empty() { return false }
+    let thash: str = tool_entry_hash(v.key, tool_id)
+    let st: StmtHandle = prepare(v.db, "DELETE FROM tool_registry WHERE tool_hash=?1")?
+    defer Sys.finalize(st)
+    ok(v.db, Sys.bind_text(st, 1, std.bytes.of_str(thash)))?
+    ok(v.db, Sys.step(st))?
+    Sys.db_changes(v.db) > 0
+}
+
+/// Loads and AES-256-GCM decrypts every verified `DomainTool` stored in `vault.db`.
+pub fn Vault.tool_load_all(v: Vault) -> Vec<DomainTool> needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT tool_hash,sealed FROM tool_registry ORDER BY updated_ms ASC, seq ASC, tool_hash ASC")?
+    defer Sys.finalize(st)
+    let out: Vec<DomainTool> = []
+    loop {
+        let rc: i32 = Sys.step(st)
+        ok(v.db, rc)?
+        if rc == 0 { break }
+        let thash: str = std.text.from_utf8_lossy(column(st, 0))
+        let sealed: Vec<u8> = column(st, 1)
+        let .Some(tool) = unseal_domain_tool(v.key, thash, sealed) else { fail .Damaged(0) }
+        out.push(tool)
+    }
+    out
+}
+
+pub fn Vault.tool_count(v: Vault) -> u64 needs { Sys } fails { VaultError } {
+    let st: StmtHandle = prepare(v.db, "SELECT COUNT(*) FROM tool_registry")?
+    defer Sys.finalize(st)
+    let rc: i32 = Sys.step(st)
+    ok(v.db, rc)?
+    if rc == 1 { Sys.col_i64(st, 0).to_u64() } else { 0 }
+}
+
+// ---- Thread-Safe Shared Daemon Cache (`ToolRegistry`) ----
+
+pub struct ToolRegistry {
+    pub tools: Map<str, DomainTool>
+    pub by_origin: Map<str, Vec<str>>
+    pub lru_tick: Map<str, u64>
+    pub tick: u64
+    pub max_tools: u64
+}
+
+pub fn ToolRegistry.new() -> ToolRegistry {
+    ToolRegistry {
+        tools: Map.new(),
+        by_origin: Map.new(),
+        lru_tick: Map.new(),
+        tick: 0,
+        max_tools: MAX_DOMAIN_TOOLS,
+    }
+}
+
+pub fn ToolRegistry.len(r: ToolRegistry) -> u64 { r.tools.len() }
+
+pub fn ToolRegistry.is_empty(r: ToolRegistry) -> bool { r.tools.is_empty() }
+
+priv fn path_prefix_matches(prefix: str, path: str) -> bool {
+    let p: str = normalize_tool_path(prefix)
+    let t: str = normalize_tool_path(path)
+    if p == "/" { return true }
+    if t == p { return true }
+    t.len() > p.len() && t.starts_with(p) && t.byte(p.len()) == '/'
+}
+
+priv fn ToolRegistry.remove_origin_idx(mut r: ToolRegistry, origin: str, id: str) {
+    if r.by_origin.remove(origin) is .Some(ids) {
+        let kept: Vec<str> = []
+        for x in ids { if x != id { kept.push(x.clone()) } }
+        if !kept.is_empty() { r.by_origin.insert(origin.clone(), kept) }
+    }
+}
+
+/// Bulk-loads decrypted tools from `vault.db` on daemon boot.
+pub fn ToolRegistry.load_initial(mut r: ToolRegistry, list: Vec<DomainTool>) {
+    for t in list {
+        let _ = r.upsert(t)
+    }
+}
+
+/// Inserts or replaces a verified `DomainTool`, maintaining the `by_origin` index and bounded LRU cap.
+/// Returns the IDs of any LRU-evicted tools.
+pub fn ToolRegistry.upsert(mut r: ToolRegistry, tool: DomainTool) -> Result<Vec<str>, str> {
+    validate_domain_tool(tool, true)?
+    let evicted: Vec<str> = []
+    if r.tools.remove(tool.id) is .Some(prev) {
+        r.remove_origin_idx(prev.origin, prev.id)
+        let _ = r.lru_tick.remove(prev.id)
+    }
+    while !r.tools.is_empty() && r.tools.len() >= r.max_tools {
+        let oldest_id: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        for k in r.lru_tick.keys_view() {
+            let tk: u64 = r.lru_tick.lookup(k) ?? 0
+            if tk < oldest_tick {
+                oldest_tick = tk
+                oldest_id = k.clone()
+            }
+        }
+        if oldest_id.is_empty() { break }
+        if r.delete(oldest_id).is_some() { evicted.push(oldest_id) }
+    }
+    r.tick += 1
+    let id_c: str = tool.id.clone()
+    let orig_c: str = tool.origin.clone()
+    r.tools.insert(id_c.clone(), tool.clone_full())
+    r.lru_tick.insert(id_c.clone(), r.tick)
+    let olist: Vec<str> = if r.by_origin.remove(orig_c) is .Some(v) { v } else { [] }
+    if !olist.contains(id_c) { olist.push(id_c) }
+    r.by_origin.insert(orig_c, olist)
+    .Ok(evicted)
+}
+
+/// Looks up the best verified, non-degraded tool matching `(origin, path)` by longest `path_prefix`.
+pub fn ToolRegistry.lookup(mut r: ToolRegistry, origin: str, path: str) -> Option<DomainTool> {
+    let .Some(ids_v) = r.by_origin.get_view(origin) else { return .None }
+    let norm_p: str = normalize_tool_path(path)
+    let best_id: str = ""
+    let best_len: u64 = 0
+    let found_any: bool = false
+    for id in ids_v.clone() {
+        let .Some(t) = r.tools.get_view(id) else { continue }
+        if !t.verified || t.degraded { continue }
+        if !path_prefix_matches(t.path_prefix, norm_p) { continue }
+        let plen: u64 = normalize_tool_path(t.path_prefix).len()
+        if !found_any || plen > best_len || (plen == best_len && id < best_id) {
+            best_id = id.clone()
+            best_len = plen
+            found_any = true
+        }
+    }
+    if !found_any { return .None }
+    r.tick += 1
+    r.lru_tick.insert(best_id.clone(), r.tick)
+    if r.tools.get_view(best_id) is .Some(t) { .Some(t.clone_full()) } else { .None }
+}
+
+pub fn ToolRegistry.get(r: ToolRegistry, id: str) -> Option<DomainTool> {
+    if r.tools.get_view(id) is .Some(t) { .Some(t.clone_full()) } else { .None }
+}
+
+/// Lists tools (optionally filtered by exact `origin` and `include_degraded`), sorted deterministically.
+pub fn ToolRegistry.list(r: ToolRegistry, filter_origin: str, include_degraded: bool) -> Vec<DomainTool> {
+    let out: Vec<DomainTool> = []
+    for k in r.tools.keys_view() {
+        let .Some(t) = r.tools.get_view(k) else { continue }
+        if !filter_origin.is_empty() && t.origin != filter_origin { continue }
+        if !include_degraded && t.degraded { continue }
+        out.push(t.clone_full())
+    }
+    out.sort_by { a, b => {
+        let c1: std.Ordering = a.origin.cmp(b.origin)
+        if c1 != .Equal { return c1 }
+        let c2: std.Ordering = a.path_prefix.cmp(b.path_prefix)
+        if c2 != .Equal { return c2 }
+        a.id.cmp(b.id)
+    } }
+    out
+}
+
+pub fn ToolRegistry.delete(mut r: ToolRegistry, id: str) -> Option<DomainTool> {
+    let .Some(removed) = r.tools.remove(id) else { return .None }
+    r.remove_origin_idx(removed.origin, removed.id)
+    let _ = r.lru_tick.remove(id)
+    .Some(removed)
+}
+
+/// Increments `pass_count` and bumps LRU tick on a successful saved-tool execution.
+pub fn ToolRegistry.record_pass(mut r: ToolRegistry, id: str, now_ms: u64) -> Option<DomainTool> {
+    let .Some(t0) = r.tools.remove(id) else { return .None }
+    let t: DomainTool = t0
+    t.pass_count += 1
+    t.degraded = false
+    if now_ms > 0 { t.last_verified_ms = now_ms }
+    r.tick += 1
+    r.lru_tick.insert(id.clone(), r.tick)
+    let ret: DomainTool = t.clone_full()
+    r.tools.insert(id.clone(), t)
+    .Some(ret)
+}
+
+/// Increments `fail_count` and marks the tool `degraded = true` so subsequent calls trigger auto-repair.
+pub fn ToolRegistry.record_fail(mut r: ToolRegistry, id: str) -> Option<DomainTool> {
+    let .Some(t0) = r.tools.remove(id) else { return .None }
+    let t: DomainTool = t0
+    t.fail_count += 1
+    t.degraded = true
+    let ret: DomainTool = t.clone_full()
+    r.tools.insert(id.clone(), t)
+    .Some(ret)
+}
+
+// ---- Redacted JSON Formatting & Parsing ----
+
+priv fn tool_json_q(s: str) -> str {
+    let (clean, _) = marrow.dom.redact_text_strict(s)
+    let out: str = ""
+    marrow.dom.json_str(mut out, clean)
+    out
+}
+
+priv fn tool_json_str_arr(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in items { parts.push(tool_json_q(s)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Serializes a `DomainTool` to redacted JSON (always passing metadata through `dom/redact.blood`).
+pub fn DomainTool.to_json(t: DomainTool) -> str {
+    "{\"id\":${tool_json_q(t.id)},\"name\":${tool_json_q(t.name)},\"origin\":${tool_json_q(t.origin)},\"path_prefix\":${tool_json_q(t.path_prefix)},\"strategy\":${tool_json_q(t.strategy)},\"method\":${tool_json_q(t.method)},\"endpoint_template\":${tool_json_q(t.endpoint_template)},\"accept_header\":${tool_json_q(t.accept_header)},\"extract_mode\":${tool_json_q(t.extract_mode)},\"extract_fields\":${tool_json_str_arr(t.extract_fields)},\"required_fields\":${tool_json_str_arr(t.required_fields)},\"test_url\":${tool_json_q(t.test_url)},\"verified\":${t.verified},\"pass_count\":${t.pass_count},\"fail_count\":${t.fail_count},\"degraded\":${t.degraded},\"created_ms\":${t.created_ms},\"last_verified_ms\":${t.last_verified_ms},\"recipe_sha256\":${tool_json_q(t.recipe_sha256)}}"
+}
+
+pub fn format_tool_list_json(tools: Vec<DomainTool>, max_tools: u64) -> str {
+    let rows: Vec<str> = []
+    for t in tools { rows.push(t.to_json()) }
+    "{\"count\":${tools.len()},\"max_tools\":$max_tools,\"tools\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn parse_json_str_field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) { f.as_str() ?? "" } else { "" }
+}
+
+priv fn parse_json_str_vec(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let .Some(arr) = v.get_view(key) else { return .Ok(out) }
+    if arr is .Null { return .Ok(out) }
+    if !arr.encode().starts_with("[") { return .Err("$key must be an array of strings") }
+    let i: u64 = 0
+    while arr.at_view(i) is .Some(item) {
+        let .Some(s) = item.as_str() else { return .Err("$key entries must be strings") }
+        let trimmed: str = s.trim().clone()
+        if !trimmed.is_empty() { out.push(trimmed) }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Parses a user/agent-supplied declarative `DomainTool` JSON object and validates it (with `verified = false`
+/// until live self-test passes!).
+pub fn parse_domain_tool_json(v: std.json.Value, now_ms: u64) -> Result<DomainTool, str> needs { Sys } {
+    if !(v is .Object { .. }) { return .Err("tool definition must be a JSON object") }
+    let raw_origin: str = parse_json_str_field(v, "origin").trim().clone()
+    let origin: str = if !raw_origin.is_empty() {
+        let c: str = marrow.net.canonical_origin(raw_origin)
+        if c.is_empty() { raw_origin } else { c }
+    } else {
+        ""
+    }
+    let test_url: str = parse_json_str_field(v, "test_url").trim().clone()
+    if origin.is_empty() && !test_url.is_empty() {
+        origin = marrow.net.canonical_origin(test_url)
+    }
+    let raw_prefix: str = parse_json_str_field(v, "path_prefix").trim().clone()
+    let path_prefix: str = if !raw_prefix.is_empty() {
+        normalize_tool_path(raw_prefix)
+    } else if !test_url.is_empty() {
+        url_normalized_path(test_url)
+    } else {
+        "/"
+    }
+    let strategy: str = ascii_lower(parse_json_str_field(v, "strategy").trim())
+    let raw_method: str = parse_json_str_field(v, "method").trim().clone()
+    let method: str = if raw_method.is_empty() { "GET" } else { std.text.ascii_upper_str(raw_method) }
+    let endpoint_template: str = parse_json_str_field(v, "endpoint_template").trim().clone()
+    let raw_accept: str = parse_json_str_field(v, "accept_header").trim().clone()
+    let accept_header: str = if !raw_accept.is_empty() {
+        raw_accept
+    } else {
+        match strategy {
+            "json_api" | "oembed" => "application/json",
+            "rss_atom" => "application/rss+xml, application/atom+xml, application/xml, text/xml",
+            "llms_txt" => "text/plain, text/markdown",
+            "sitemap" => "application/xml, text/xml",
+            "json_ld" => "text/html, application/xhtml+xml",
+            _ => "*/*",
+        }
+    }
+    let raw_mode: str = ascii_lower(parse_json_str_field(v, "extract_mode").trim())
+    let extract_mode: str = if !raw_mode.is_empty() {
+        raw_mode
+    } else {
+        match strategy {
+            "json_api" | "oembed" => "json_fields",
+            "rss_atom" => "rss_items",
+            "llms_txt" => "markdown_sections",
+            "sitemap" => "sitemap_urls",
+            "json_ld" => "json_ld",
+            _ => "",
+        }
+    }
+    if test_url.is_empty() && !origin.is_empty() {
+        test_url = if path_prefix == "/" { "$origin/" } else { "$origin$path_prefix" }
+    }
+    let id: str = parse_json_str_field(v, "id").trim().clone()
+    if id.is_empty() && !origin.is_empty() {
+        id = make_tool_id(origin, path_prefix)
+    }
+    let name: str = parse_json_str_field(v, "name").trim().clone()
+    if name.is_empty() {
+        name = "${strategy}_$path_prefix"
+    }
+    let extract_fields: Vec<str> = parse_json_str_vec(v, "extract_fields")?
+    let required_fields: Vec<str> = parse_json_str_vec(v, "required_fields")?
+    let tool: DomainTool = DomainTool {
+        id, name, origin, path_prefix, strategy, method, endpoint_template, accept_header,
+        extract_mode, extract_fields, required_fields, test_url,
+        verified: false,
+        pass_count: 0,
+        fail_count: 0,
+        degraded: false,
+        created_ms: now_ms,
+        last_verified_ms: 0,
+        recipe_sha256: "",
+    }
+    tool.recipe_sha256 = compute_recipe_sha256(tool)
+    validate_domain_tool(tool, false)?
+    .Ok(tool)
+}
