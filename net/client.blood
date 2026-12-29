@@ -20,6 +20,10 @@ pub struct Client {
     priv max_live: u64 = MAX_LIVE_PER_CLIENT
     /// Explicit upper bound on proxy dial/TLS/CONNECT/SOCKS5 handshake duration (ms).
     priv proxy_handshake_ms: i64 = PROXY_HANDSHAKE_TIMEOUT_MS
+    /// Optional capability-scoped egress firewall (None when unset -> zero hot-path overhead).
+    priv firewall: Option<CapabilityPolicy> = .None
+    /// Page origin associated with in-page requests for third-party exfil detection.
+    priv firewall_page_origin: str = ""
 }
 
 pub const MAX_LIVE_PER_CLIENT: u64 = 64
@@ -28,7 +32,21 @@ const MAX_IDLE: u64 = 16
 const IDLE_MS: i64 = 15_000
 const H2_TAG: u64 = 1 << 62
 
-pub fn Client.new() -> Client { Client { live: [], idle: [], h2: [], dns: Map.new(), next: 1, read_buf: Vec.filled(32768, 0), replayed: [], rec_meta: [], max_live: MAX_LIVE_PER_CLIENT, proxy_handshake_ms: PROXY_HANDSHAKE_TIMEOUT_MS } }
+pub fn Client.new() -> Client { Client { live: [], idle: [], h2: [], dns: Map.new(), next: 1, read_buf: Vec.filled(32768, 0), replayed: [], rec_meta: [], max_live: MAX_LIVE_PER_CLIENT, proxy_handshake_ms: PROXY_HANDSHAKE_TIMEOUT_MS, firewall: .None, firewall_page_origin: "" } }
+
+/// Arms or clears a capability-scoped egress firewall on this client.
+pub fn Client.set_firewall(mut c: Client, pol: Option<CapabilityPolicy>, page_origin: str) {
+    c.firewall = match pol {
+        .Some(p) => if p.active { .Some(p.clone_full()) } else { .None },
+        .None => .None,
+    }
+    c.firewall_page_origin = page_origin.clone()
+}
+
+pub fn Client.clear_firewall(mut c: Client) {
+    c.firewall = .None
+    c.firewall_page_origin = ""
+}
 
 /// Overrides this client's per-client active connection cap and proxy handshake timeout (ms).
 pub fn Client.set_limits(mut c: Client, max_live: u64, proxy_handshake_ms: i64) {
@@ -42,8 +60,43 @@ pub fn Client.send(mut c: Client, move req: Request, proxy: Option<Proxy>, timeo
 }
 
 /// Starts a request with optional SSRF private-IP blocking (checked on literal host AND DNS-resolved IP
-/// before reusing pooled connections or dialing a socket). Zero overhead when `block_private_ips == false`.
+/// before reusing pooled connections or dialing a socket). Zero overhead when `block_private_ips == false`
+/// and `c.firewall` is unset.
 pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>) -> u64 needs { Sys } fails { NetError } {
+    c.send_with_firewall(move req, proxy, timeout_ms, block_private_ips, allowed_private_hosts, false)?
+}
+
+/// Starts a request enforcing any armed `CapabilityPolicy` (and optional SSRF private-IP checks)
+/// BEFORE DNS resolution, connection-pool reuse, or socket dialing.
+pub fn Client.send_with_firewall(mut c: Client, move req: Request, proxy: Option<Proxy>, timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>, bypass_approval: bool) -> u64 needs { Sys } fails { NetError } {
+    if c.firewall is .Some(fw) {
+        if fw.active {
+            match fw.check_request(req.method, req.url, c.firewall_page_origin, "http") {
+                .Allow => {},
+                .Block { rule, .. } => fail .PolicyBlocked(rule, std.text.ascii_upper_str(req.method), req.url.clone()),
+                .RequireApproval { rule } => {
+                    if !bypass_approval {
+                        fail .PolicyBlocked("approval_required:$rule", std.text.ascii_upper_str(req.method), req.url.clone())
+                    }
+                },
+            }
+            if fw.block_private_ips && proxy.is_none() {
+                let (thost, _) = extract_url_host_port(req.url)
+                if !thost.is_empty() && !is_explicit_private_origin_allowed(fw.allowed_origins, req.url) {
+                    if !c.dns.contains(thost) {
+                        let out: Vec<u8> = Vec.filled(64, 0)
+                        let n: i64 = Sys.resolve(std.bytes.of_str(thost), mut out)
+                        if n > 0 { c.dns.insert(thost.clone(), std.text.from_utf8_lossy(out.view_of()[0..n.to_u64()])) }
+                    }
+                    if c.dns.lookup(thost) is .Some(resolved_ip) {
+                        if fw.check_resolved_ip(req.url, resolved_ip) is .Some((rule, _)) {
+                            fail .PolicyBlocked(rule, std.text.ascii_upper_str(req.method), req.url.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
     if block_private_ips {
         let (thost, thp) = extract_url_host_port(req.url)
         let exempt: bool = !thost.is_empty() && host_explicitly_allowed(allowed_private_hosts, thost, thp)
@@ -82,7 +135,7 @@ pub fn Client.send_checked(mut c: Client, move req: Request, proxy: Option<Proxy
         if !req.body.is_empty() { rec_sha = sha256_hex(req.body) }
     }
     let now: i64 = Sys.now_ms()
-    let x: Exchange = Exchange.new(move req, proxy, now + timeout_ms)?
+    let x: Exchange = Exchange.new_with_policy(move req, proxy, now + timeout_ms, c.firewall, c.firewall_page_origin, bypass_approval)?
     if x.in_proxy_handshake() {
         x.handshake_deadline = std.num.min(now + timeout_ms, now + c.proxy_handshake_ms)
     }
@@ -520,24 +573,37 @@ pub fn redirect(r: Response, req: Request) -> Option<Request> {
     .Some(Request { method: if keep { req.method.clone() } else { "GET" }, url: next.text, headers, body: if keep { req.body.clone() } else { [] } })
 }
 
-/// One request start to finish on this thread, following redirects.
+/// One request start to finish on this thread, following redirects (re-checking firewall on every hop).
 pub fn Client.fetch(mut c: Client, move first: Request, who: Identity, mut jar: marrow.vault.Jar, timeout_ms: i64) -> Response needs { Sys } fails { NetError } {
     let req: Request = first
+    let first_origin: str = canonical_origin(req.url)
+    let saved_page_origin: str = c.firewall_page_origin.clone()
     let until: i64 = Sys.now_ms() + timeout_ms
-    for _hop in 0..20u32 {
+    for hop in 0..20u32 {
+        if hop > 0 && c.firewall_page_origin.is_empty() && !first_origin.is_empty() {
+            c.firewall_page_origin = first_origin.clone()
+        }
         let now: i64 = Sys.unix_ms() / 1000
         dress(mut req, who, jar, now)
-        let id: u64 = c.send(req.clone(), who.proxy, std.num.max(until - Sys.now_ms(), 1))?
+        let id: u64 = c.send(req.clone(), who.proxy, std.num.max(until - Sys.now_ms(), 1)) catch { e => {
+            c.firewall_page_origin = saved_page_origin
+            fail e
+        } }
         while !c.ready().contains(id) { c.pump(1000, -1) }
-        let r: Response = c.take(id)?
+        let r: Response = c.take(id) catch { e => {
+            c.firewall_page_origin = saved_page_origin
+            fail e
+        } }
         let _ = absorb(mut jar, r, now)
         if redirect(r, req) is .Some(next) {
             req = next.clone()
             continue
         }
+        c.firewall_page_origin = saved_page_origin
         decompress(mut r)?
         return r
     }
+    c.firewall_page_origin = saved_page_origin
     fail .TooManyRedirects
 }
 

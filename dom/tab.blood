@@ -303,19 +303,110 @@ pub fn Tab.is_dirty(t: Tab) -> bool {
 /// Arms an optional session policy and/or speculative dry-run interception for one action.
 pub fn Tab.arm_policy(mut t: Tab, pol: Option<TabPolicy>, dry_run: bool) {
     if pol.is_none() && !dry_run {
-        if !t.guard.is_empty() { t.guard.clear() }
+        if !t.guard.is_empty() {
+            if t.guard[0].firewall.is_none() {
+                t.guard.clear()
+                t.client.clear_firewall()
+            } else {
+                t.guard[0].policy = .None
+                t.guard[0].dry_run = false
+                t.guard[0].action_net_count = 0
+                t.guard[0].approval_consumed = false
+                t.guard[0].policy_violation = .None
+                t.guard[0].dry_run_intercepted.clear()
+                t.guard[0].dry_run_approvals.clear()
+                t.guard[0].dry_run_target_url = ""
+            }
+        }
         return
     }
     if t.guard.is_empty() {
         t.guard.push(TabGuard.new(pol, dry_run))
     } else {
+        let prev_fw: Option<marrow.net.CapabilityPolicy> = t.guard[0].firewall.clone()
         t.guard[0] = TabGuard.new(pol, dry_run)
+        t.guard[0].firewall = prev_fw
     }
 }
 
-/// Clears transient per-action policy/dry-run state after a job finishes.
+/// Arms an optional capability-scoped egress firewall (`net/firewall.blood`) on this tab & client.
+pub fn Tab.arm_firewall(mut t: Tab, fw: Option<marrow.net.CapabilityPolicy>) {
+    let active_fw: Option<marrow.net.CapabilityPolicy> = match fw {
+        .Some(p) => if p.active { .Some(p.clone_full()) } else { .None },
+        .None => .None,
+    }
+    if active_fw.is_none() {
+        t.client.clear_firewall()
+        if !t.guard.is_empty() {
+            t.guard[0].firewall = .None
+            t.guard[0].fw_blocks.clear()
+            t.guard[0].fw_pending_req = .None
+            if t.guard[0].policy.is_none() && !t.guard[0].dry_run { t.guard.clear() }
+        }
+        return
+    }
+    if t.guard.is_empty() {
+        t.guard.push(TabGuard.new(.None, false))
+    }
+    t.guard[0].firewall = active_fw.clone()
+    t.guard[0].fw_blocks.clear()
+    t.guard[0].fw_pending_req = .None
+    t.client.set_firewall(active_fw, t.vm.page.origin())
+}
+
+/// Clears transient per-action policy/firewall/dry-run state after a job finishes.
 pub fn Tab.clear_policy(mut t: Tab) {
     if !t.guard.is_empty() { t.guard.clear() }
+    t.client.clear_firewall()
+}
+
+pub fn Tab.take_fw_blocks(mut t: Tab) -> Vec<FwBlockRecord> {
+    if t.guard.is_empty() { return [] }
+    std.mem.take(mut t.guard[0].fw_blocks)
+}
+
+pub fn Tab.take_fw_pending(mut t: Tab) -> Option<FwPendingCapture> {
+    if t.guard.is_empty() { return .None }
+    std.mem.replace(mut t.guard[0].fw_pending_req, .None)
+}
+
+priv fn Tab.record_fw_block(mut t: Tab, method: str, url: str, rule: str, channel: str) {
+    t.blocked_requests += 1
+    let m: str = std.text.ascii_upper_str(method)
+    t.vm.page.effects.record_net_blocked(m, url, "firewall_blocked")
+    t.vm.log.push("FirewallBlocked: $rule blocked $m ${scrub_origin_path(url)} ($channel)")
+    if !t.guard.is_empty() && t.guard[0].fw_blocks.len() < 128 {
+        t.guard[0].fw_blocks.push(FwBlockRecord {
+            method: m, url: url.clone(), rule: rule.clone(), channel: channel.clone(),
+        })
+    }
+}
+
+/// Scans `<img src>` elements in the current document when a `CapabilityPolicy` is active,
+/// recording any disallowed / third-party exfil image URLs without sending a single byte to `net/`.
+pub fn Tab.scan_blocked_imgs(mut t: Tab) {
+    if t.guard.is_empty() { return }
+    let .Some(fw) = t.guard[0].firewall.clone() else { return }
+    if !fw.active { return }
+    let base: str = t.base_url()
+    let page_origin: str = t.vm.page.origin()
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "img") {
+            if t.vm.page.dom.attr(n, "src") is .Some(raw_src) {
+                let s: str = raw_src.trim().clone()
+                if !s.is_empty() && !s.starts_with("data:") && !s.starts_with("blob:") {
+                    if (try std.url.resolve(base, s)).ok() is .Some(u) {
+                        match fw.check_request("GET", u.text, page_origin, "img") {
+                            .Block { rule, .. } => t.record_fw_block("GET", u.text, rule, "img"),
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
 }
 
 pub fn Tab.is_dry_run(t: Tab) -> bool { !t.guard.is_empty() && t.guard[0].dry_run }
@@ -360,6 +451,9 @@ priv fn Tab.record_dry_intercept(mut t: Tab, method: str, url: str, reason: str,
 
 pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms: i64) -> u64 needs { marrow.net.Sys } fails { marrow.net.NetError } {
     if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+        }
         if t.guard[0].policy is .Some(pol) {
             if pol.block_private_ips {
                 return t.client.send_checked(move req, t.who.proxy, timeout_ms, true, pol.allow_domains.clone())?
@@ -386,6 +480,22 @@ pub fn Tab.check_guard_subreq(mut t: Tab, method: str, url: str, is_ws: bool) ->
             return .Some(msg)
         }
         return .None
+    }
+    if t.guard[0].firewall is .Some(fw) {
+        if fw.active {
+            let chan: str = if is_ws { "websocket" } else { "subresource" }
+            match fw.check_request(m, url, t.vm.page.origin(), chan) {
+                .Allow => {},
+                .Block { rule, detail } => {
+                    t.record_fw_block(m, url, rule.clone(), chan)
+                    return .Some("FirewallBlocked: $rule blocked $m $scrubbed ($detail)")
+                },
+                .RequireApproval { rule } => {
+                    t.record_fw_block(m, url, "approval_required:$rule", chan)
+                    return .Some("FirewallApprovalRequired: $rule blocked $m $scrubbed")
+                },
+            }
+        }
     }
     let appr_match: Option<str> = match t.guard[0].policy {
         .Some(pol) => pol.match_http_approval(m, url),
@@ -458,6 +568,38 @@ pub fn Tab.record_subreq_policy_block(mut t: Tab, rule: str, method: str, url: s
     t.vm.page.effects.record_net_blocked(m, url, "policy_blocked")
     t.vm.log.push("PolicyBlocked: $rule blocked $m ${scrub_origin_path(url)}")
     t.set_violation_if_none(PolicyViolation { is_approval: false, rule: rule.clone(), method: m, url: url.clone(), detail: detail.clone() })
+}
+
+/// Checks `t.net_policy`, `t.guard` firewall, and `t.guard` policy before any external HTTP navigation.
+/// Returns `true` when the request may proceed, or `false` when dry-run or transactional firewall intercepted it cleanly (0 bytes sent).
+priv fn Tab.check_net_nav_req(mut t: Tab, req: marrow.net.Request, page_origin: str, channel: str) -> bool fails { TabError } {
+    let m: str = std.text.ascii_upper_str(req.method)
+    let url: str = req.url.clone()
+    let scrubbed: str = scrub_origin_path(url)
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            if fw.active {
+                match fw.check_request(m, url, page_origin, channel) {
+                    .Allow => {},
+                    .Block { rule, detail } => {
+                        t.record_fw_block(m, url, rule.clone(), channel)
+                        fail .PolicyBlocked(rule, m, scrubbed, detail)
+                    },
+                    .RequireApproval { .. } => {
+                        if t.guard[0].fw_pending_req.is_none() {
+                            let hdrs: Vec<(str, str)> = Vec.with_capacity(req.headers.len())
+                            for h in req.headers { hdrs.push((h.0.clone(), h.1.clone())) }
+                            t.guard[0].fw_pending_req = .Some(FwPendingCapture {
+                                method: m, url: url.clone(), headers: hdrs, body: req.body.clone(), channel: channel.clone(),
+                            })
+                        }
+                        return false
+                    },
+                }
+            }
+        }
+    }
+    t.check_net_nav(req.method, req.url)?
 }
 
 /// Checks `t.net_policy` and `t.guard` policy before any external HTTP request.
@@ -957,8 +1099,13 @@ priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> m
     let req: marrow.net.Request = first
     let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
     let same: bool = from.is_empty() || site_between(from, req.url)
-    for _hop in 0..20u32 {
-        t.check_net(req.method, req.url)?
+    let first_origin: str = marrow.net.canonical_origin(req.url)
+    for hop in 0..20u32 {
+        let po: str = if hop > 0 { first_origin.clone() } else if !from.is_empty() { marrow.net.canonical_origin(from) } else { "" }
+        let ch: str = if hop > 0 { "redirect" } else { "navigation" }
+        if !t.check_net_nav_req(req, po, ch)? {
+            return marrow.net.Response { status: 204, headers: [], body: [], url: req.url.clone(), http2: false }
+        }
         let now: i64 = marrow.net.Sys.det_unix_ms() / 1000
         // A cross-site POST is a forgery risk, so it carries only `SameSite=None` cookies.
         let site: marrow.vault.Site = if same { .Same } else if req.method == "GET" { .CrossNavigation } else { .CrossResource }
@@ -1611,6 +1758,47 @@ priv fn Tab.launch(mut t: Tab, call: Call, script: u32) needs { marrow.net.Sys }
     t.launch_ex(call, script, marrow.js.NONE, false)
 }
 
+priv fn Tab.check_inpage_net_req(mut t: Tab, method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, call_id: u64, script: u32, mod_id: u32, channel: str) -> bool {
+    let m: str = std.text.ascii_upper_str(method)
+    let scrubbed: str = scrub_origin_path(url)
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            if fw.active {
+                match fw.check_request(m, url, t.vm.page.origin(), channel) {
+                    .Allow => {},
+                    .Block { rule, detail } => {
+                        let msg: str = "FirewallBlocked: $rule blocked $m $scrubbed ($detail)"
+                        t.record_fw_block(m, url, rule, channel)
+                        if mod_id != marrow.js.NONE {
+                            t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                        } else if script == NIL {
+                            t.blocked_fetches.push((call_id, msg))
+                        }
+                        return false
+                    },
+                    .RequireApproval { rule } => {
+                        let msg: str = "FirewallApprovalRequired: $rule intercepted $m $scrubbed"
+                        if t.guard[0].fw_pending_req.is_none() {
+                            let hdrs: Vec<(str, str)> = Vec.with_capacity(headers.len())
+                            for h in headers { hdrs.push((h.0.clone(), h.1.clone())) }
+                            t.guard[0].fw_pending_req = .Some(FwPendingCapture {
+                                method: m, url: url.clone(), headers: hdrs, body: body.clone(), channel: channel.clone(),
+                            })
+                        }
+                        if mod_id != marrow.js.NONE {
+                            t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                        } else if script == NIL {
+                            t.blocked_fetches.push((call_id, msg))
+                        }
+                        return false
+                    },
+                }
+            }
+        }
+    }
+    t.check_inpage_net(method, url, call_id, script, mod_id)
+}
+
 priv fn Tab.check_inpage_net(mut t: Tab, method: str, url: str, call_id: u64, script: u32, mod_id: u32) -> bool {
     let m: str = std.text.ascii_upper_str(method)
     let scrubbed: str = scrub_origin_path(url)
@@ -1722,7 +1910,8 @@ priv fn Tab.check_inpage_net(mut t: Tab, method: str, url: str, call_id: u64, sc
 }
 
 priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_creds: bool) needs { marrow.net.Sys } {
-    if !t.check_inpage_net(call.method, call.url, call.id, script, mod_id) {
+    let ch: str = if script != NIL || mod_id != marrow.js.NONE { "script" } else { "fetch" }
+    if !t.check_inpage_net_req(call.method, call.url, call.headers, call.body, call.id, script, mod_id, ch) {
         return
     }
     let own: str = t.vm.page.origin()
@@ -1852,7 +2041,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         if f.call.credentials { t.absorb_cookies(r, marrow.net.Sys.det_unix_ms() / 1000) }
         let readable: bool = f.call.mode == 2 || !f.crossed || allowed(r, own, f.call.credentials)
         if marrow.net.redirect(r, f.req) is .Some(next) {
-            if !t.check_inpage_net(next.method, next.url, f.call.id, f.script, f.mod_id) {
+            if !t.check_inpage_net_req(next.method, next.url, next.headers, next.body, f.call.id, f.script, f.mod_id, "redirect") {
                 continue
             }
             let away: bool = f.crossed || origin_of(next.url) != own
@@ -2007,14 +2196,22 @@ priv fn Tab.drain_stream_cmds(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
                 }
                 let block_priv: bool = false
                 let allow_priv: Vec<str> = []
+                let fw_opt: Option<marrow.net.CapabilityPolicy> = .None
                 if !t.guard.is_empty() {
+                    if t.guard[0].firewall is .Some(fw) { fw_opt = .Some(fw.clone_full()) }
                     if t.guard[0].policy is .Some(pol) {
                         block_priv = pol.block_private_ips
                         if block_priv { allow_priv = pol.allow_domains.clone() }
                     }
                 }
-                let ws: marrow.net.WsClient = marrow.net.WsClient.connect_checked(id, url.clone(), t.vm.page.origin(), protocols, t.who, t.vm.page.jar, now_s, t.limits.load_ms, block_priv, allow_priv)
-                if ws.ssrf_blocked {
+                let ws: marrow.net.WsClient = marrow.net.WsClient.connect_with_firewall(id, url.clone(), t.vm.page.origin(), protocols, t.who, t.vm.page.jar, now_s, t.limits.load_ms, block_priv, allow_priv, fw_opt)
+                if !ws.policy_blocked_rule.is_empty() {
+                    if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                        t.record_fw_block("WS", url, ws.policy_blocked_rule.clone(), "websocket")
+                    } else if ws.ssrf_blocked {
+                        t.record_subreq_policy_block("block_private_ips", "WS", url, "private/internal IP address blocked by SSRF policy")
+                    }
+                } else if ws.ssrf_blocked {
                     t.record_subreq_policy_block("block_private_ips", "WS", url, "private/internal IP address blocked by SSRF policy")
                 }
                 t.ws_list.push(ws)
@@ -2055,18 +2252,25 @@ priv fn Tab.drain_stream_cmds(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
                 let block_priv: bool = false
                 let allow_doms: Vec<str> = []
                 let deny_doms: Vec<str> = []
+                let fw_opt: Option<marrow.net.CapabilityPolicy> = .None
                 if !t.guard.is_empty() {
+                    if t.guard[0].firewall is .Some(fw) { fw_opt = .Some(fw.clone_full()) }
                     if t.guard[0].policy is .Some(pol) {
                         block_priv = pol.block_private_ips
                         allow_doms = pol.allow_domains.clone()
                         deny_doms = pol.deny_domains.clone()
                     }
                 }
-                let sse: marrow.net.SseClient = marrow.net.SseClient.connect_checked(id, url.clone(), t.vm.page.url, t.vm.page.origin(), with_credentials, t.who, t.vm.page.jar, now_s, t.limits.load_ms, block_priv, allow_doms, deny_doms)
+                let sse: marrow.net.SseClient = marrow.net.SseClient.connect_with_firewall(id, url.clone(), t.vm.page.url, t.vm.page.origin(), with_credentials, t.who, t.vm.page.jar, now_s, t.limits.load_ms, block_priv, allow_doms, deny_doms, fw_opt)
                 if !sse.policy_blocked_rule.is_empty() {
                     let rname: str = sse.policy_blocked_rule.clone()
                     let rurl: str = if !sse.policy_blocked_url.is_empty() { sse.policy_blocked_url.clone() } else { url }
-                    t.record_subreq_policy_block(rname, "GET", rurl, "EventSource blocked by session policy")
+                    sse.policy_blocked_rule = ""
+                    if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                        t.record_fw_block("GET", rurl, rname, "sse")
+                    } else {
+                        t.record_subreq_policy_block(rname, "GET", rurl, "EventSource blocked by session policy")
+                    }
                 }
                 t.sse_list.push(sse)
             },
@@ -2129,7 +2333,12 @@ priv fn Tab.deliver_stream_events(mut t: Tab) needs { marrow.js.Host, marrow.net
         let pb_url: str = t.sse_list[si].policy_blocked_url.clone()
         if !pb_rule.is_empty() {
             t.sse_list[si].policy_blocked_rule = ""
-            t.record_subreq_policy_block(pb_rule, "GET", if !pb_url.is_empty() { pb_url } else { surl.clone() }, "EventSource blocked by session policy")
+            let blk_url: str = if !pb_url.is_empty() { pb_url } else { surl.clone() }
+            if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                t.record_fw_block("GET", blk_url, pb_rule, "sse")
+            } else {
+                t.record_subreq_policy_block(pb_rule, "GET", blk_url, "EventSource blocked by session policy")
+            }
         }
         let evs: Vec<marrow.net.SseEvent> = t.sse_list[si].take_events()
         for ev in move evs {
@@ -2587,8 +2796,8 @@ priv fn drop_pins(mut vm: marrow.js.Vm, keep: u64) { if vm.pinned.len() > keep {
 
 // ---- Non-blocking async progression for sharded daemon lanes ----
 
-priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64) -> Option<u64> needs { marrow.net.Sys } fails { TabError } {
-    if !t.check_net_nav(req.method, req.url)? {
+priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64, page_origin: str, channel: str) -> Option<u64> needs { marrow.net.Sys } fails { TabError } {
+    if !t.check_net_nav_req(req, page_origin, channel)? {
         return .None
     }
     let now: i64 = marrow.net.Sys.det_unix_ms() / 1000
@@ -2603,12 +2812,15 @@ priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, un
                 t.guard[0].dry_run_target_url = scrub_nav_url(pu)
                 return .None
             }
+            if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                t.record_fw_block(pm, pu, rule.clone(), channel)
+            }
             t.vm.page.effects.record_net_blocked(pm, pu, "policy_blocked")
             let rn: str = rule.clone()
             let rm: str = pm.clone()
             let su: str = scrub_origin_path(pu)
-            t.set_violation_if_none(PolicyViolation { is_approval: false, rule: rn.clone(), method: rm.clone(), url: pu.clone(), detail: "private/internal IP address blocked by SSRF policy" })
-            fail .PolicyBlocked(rn, rm, su, "private/internal IP address blocked by SSRF policy")
+            t.set_violation_if_none(PolicyViolation { is_approval: false, rule: rn.clone(), method: rm.clone(), url: pu.clone(), detail: "blocked by network policy ($rn)" })
+            fail .PolicyBlocked(rn, rm, su, "blocked by network policy ($rn)")
         }
         t.vm.page.effects.record_net(req.method, req.url, 0, true)
         fail .Net(e)
@@ -2623,8 +2835,10 @@ priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs
     if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
     let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
     let same: bool = from.is_empty() || site_between(from, req.url)
-    let .Some(id) = t.send_doc_hop(mut req, same, until)? else {
-        // Intercepted cleanly in dry-run preview mode (0 requests sent).
+    let po: str = if !from.is_empty() { marrow.net.canonical_origin(from) } else { "" }
+    let ch: str = if !from.is_empty() && n.method != "GET" { "form" } else { "navigation" }
+    let .Some(id) = t.send_doc_hop(mut req, same, until, po, ch)? else {
+        // Intercepted cleanly in dry-run preview or transactional firewall mode (0 requests sent).
         r.stage = 0
         return
     }
@@ -2966,8 +3180,9 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             r.doc_hop += 1
             t.vm.page.effects.record_nav_hop()
             if r.doc_hop >= 20 { fail .Net(.TooManyRedirects) }
+            let orig_po: str = marrow.net.canonical_origin(r.doc_nav_url)
             r.doc_req = next.clone()
-            let .Some(next_id) = t.send_doc_hop(mut r.doc_req, r.doc_same, r.doc_until)? else {
+            let .Some(next_id) = t.send_doc_hop(mut r.doc_req, r.doc_same, r.doc_until, orig_po, "redirect")? else {
                 r.stage = 0
                 return .None
             }
