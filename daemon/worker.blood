@@ -499,10 +499,11 @@ pub fn net_text(e: marrow.net.NetError) -> str {
 pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
     let WalArg { vault, hub, cfg } = move arg
     loop {
-        let (creates, target_creates, lease_creates, imports, cp_deletes, cp_writes, idem_writes, tool_writes, tool_deletes, items, stopping) = hub.wal.with_mutex { mut w => {
+        let (creates, target_creates, lease_creates, default_opens, imports, cp_deletes, cp_writes, idem_writes, tool_writes, tool_deletes, items, stopping) = hub.wal.with_mutex { mut w => {
             let c: Vec<CreateReq> = std.mem.take(mut w.creates)
             let tc: Vec<CreateTargetReq> = std.mem.take(mut w.target_creates)
             let lc: Vec<LeaseCreateReq> = std.mem.take(mut w.lease_creates)
+            let dops: Vec<DefaultOpenReq> = std.mem.take(mut w.default_opens)
             let im: Vec<WalImportReq> = std.mem.take(mut w.imports)
             let cd: Vec<WalCpDelete> = std.mem.take(mut w.cp_deletes)
             let cw: Vec<WalCpWrite> = std.mem.take(mut w.cp_writes)
@@ -510,9 +511,9 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             let tw: Vec<WalToolWrite> = std.mem.take(mut w.tool_writes)
             let td: Vec<WalToolDelete> = std.mem.take(mut w.tool_deletes)
             let it: Vec<WalItem> = std.mem.take(mut w.items)
-            (c, tc, lc, im, cd, cw, iw, tw, td, it, w.stopping)
+            (c, tc, lc, dops, im, cd, cw, iw, tw, td, it, w.stopping)
         } }
-        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && tool_writes.is_empty() && tool_deletes.is_empty() && items.is_empty() {
+        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && default_opens.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && tool_writes.is_empty() && tool_deletes.is_empty() && items.is_empty() {
             if stopping { break }
             let ev: Vec<u8> = [1]
             let _ = marrow.net.Sys.poll([cfg.wal_wake], mut ev, 1000)
@@ -565,6 +566,56 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 .Err(e) => {
                     hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                     replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: vault_text(e) }, false)))
+                },
+            }
+        }
+        for req in default_opens {
+            let existing: Option<u64> = (try vault.next_profile_id(0)).ok() ?? .None
+            let pid_res: Result<u64, marrow.vault.VaultError> = if existing is .Some(ep) {
+                .Ok(ep)
+            } else {
+                let cr: Result<u64, marrow.vault.VaultError> = try vault.create_one("", 0, 0, req.now_s)
+                if cr.is_ok() {
+                    hub.wal_commits.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    hub.meta.with_mutex { mut m => m.vaulted += 1 }
+                }
+                cr
+            }
+            match pid_res {
+                .Err(e) => {
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: vault_text(e) }, false)))
+                },
+                .Ok(pid) => {
+                    if (try hub.check_lease(pid, req.params)) is .Err(lf) {
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        replies.push((req.conn, error_text(req.id, lf, false)))
+                        continue
+                    }
+                    if !req.idem_key.is_empty() {
+                        let ihash: str = canonical_params_hash(pid, "open", req.params)
+                        let ichk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(pid, req.idem_key, "open", ihash, req.conn, req.id) }
+                        match ichk {
+                            .Proceed => {},
+                            .Coalesced => continue,
+                            .Conflict { original_method, in_flight } => {
+                                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                                replies.push((req.conn, error_text(req.id, idempotency_conflict_error(pid, req.idem_key, "open", original_method, in_flight), false)))
+                                continue
+                            },
+                            .Hit { result_json, persisted_seq: _ } => {
+                                replies.push((req.conn, "{\"jsonrpc\":\"2.0\",\"id\":${req.id},\"result\":${inject_deduplicated(result_json)}}"))
+                                continue
+                            },
+                        }
+                    }
+                    let lane_id: u64 = lane_for(pid, cfg.threads)
+                    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+                        conn: req.conn, id: req.id.clone(), method: "open", profile: pid, params: req.params.clone(),
+                        cdp: false, idem_key: req.idem_key.clone(), want_effects: req.want_effects, started_ms: req.started_ms,
+                    }) }
+                    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
                 },
             }
         }
@@ -855,6 +906,34 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
 /// 0 = open, 1 = act, 2 = eval, 3 = resume-then-run, 4 = wait, 5 = cdp_nav, 6 = cdp_eval, 7 = cdp_input,
 /// 8 = dry-run act preview, 9 = dry-run eval preview, 10 = cooperative Tier-3 auth.mint handoff,
 /// 11 = deterministic quiesce `act --settled`.
+priv struct ActStep {
+    op: str
+    target: str
+    value: str
+    check_occlusion: bool
+    force: bool
+}
+
+priv struct ActBatch {
+    steps: Vec<ActStep>
+    idx: u64 = 0
+    eval_results: Vec<str> = []
+    any_navigated: bool = false
+    step_log: u64 = 0
+    step_gen: u64 = 0
+    want_settled: bool = false
+    max_ms: i64 = 5_000
+    quiet_ms: i64 = 50
+    any_secret: bool = false
+}
+
+priv enum BatchDrive {
+    Next(ActiveJob)
+    Pending(ActiveJob)
+    FinishAll(ActiveJob)
+    Done
+}
+
 priv struct ActiveJob {
     job: Job
     kind: u8
@@ -899,6 +978,7 @@ priv struct ActiveJob {
     before_dialog_seq: u64 = 0
     before_download_seq: u64 = 0
     before_val_seq: u64 = 0
+    batch: Vec<ActBatch> = []
 }
 
 priv const MAX_PROFILE_TABS: u64 = 16
@@ -1170,15 +1250,133 @@ priv fn decorate_open_act_json(
     out
 }
 
-/// Runs pre-action occlusion detection (with auto-scroll) for `act`, returning `.Ok(.Some(blocked_json))`
-/// when refused, `.Ok(.None)` when clear, or `.Err(Failure)` on target resolution failure.
+/// Parses an optional `steps: [...]` array on `act` / `preview`.
 @inline(never)
-priv fn check_act_occlusion_pre(
-    mut s: LaneSlot, action: str, on: str, p: view std.json.Value,
+priv fn parse_act_steps(p: view std.json.Value) -> Result<Option<Vec<ActStep>>, Failure> {
+    let .Some(sv) = p.get_view("steps") else { return .Ok(.None) }
+    if sv is .Null { return .Ok(.None) }
+    if !sv.encode().starts_with("[") {
+        return .Err(Failure { code: -32602, message: "steps must be an array of step objects" })
+    }
+    let def_occ: bool = bool_param(p, "check_occlusion", false)
+    let def_force: bool = bool_param(p, "force", false)
+    let steps: Vec<ActStep> = []
+    let idx: u64 = 0
+    while sv.at_view(idx) is .Some(item) {
+        if idx >= 64 {
+            return .Err(Failure { code: -32602, message: "steps supports at most 64 actions per batch" })
+        }
+        if !(item is .Object { .. }) {
+            return .Err(Failure { code: -32602, message: "steps[$idx] must be a JSON object" })
+        }
+        let op: str = text_param(item, "op")
+        if op.is_empty() { op = text_param(item, "action") }
+        if op != "click" && op != "type" && op != "clear" && op != "select" && op != "submit" && op != "eval" {
+            return .Err(Failure { code: -32602, message: "steps[$idx].op must be click, type, clear, select, submit or eval" })
+        }
+        let target: str = text_param(item, "target")
+        if target.is_empty() { target = text_param(item, "ref") }
+        if target.is_empty() {
+            return .Err(Failure { code: -32602, message: "steps[$idx].target (or ref) is required" })
+        }
+        let val: str = ""
+        if item.get_view("value") is .Some(vv) {
+            if !(vv is .Null) {
+                let .Some(vs) = vv.as_str() else {
+                    return .Err(Failure { code: -32602, message: "steps[$idx].value must be a string" })
+                }
+                val = vs.clone()
+            }
+        }
+        let step_occ: bool = bool_param(item, "check_occlusion", def_occ)
+        let step_force: bool = bool_param(item, "force", def_force)
+        steps.push(ActStep { op, target, value: val, check_occlusion: step_occ, force: step_force })
+        idx += 1
+    }
+    if steps.is_empty() {
+        return .Err(Failure { code: -32602, message: "steps must contain at least 1 action" })
+    }
+    .Ok(.Some(steps))
+}
+
+priv fn inject_failed_step_json(base_json: str, idx: u64, total: u64) -> str {
+    let s1: str = marrow.dom.inject_json_field(base_json, "failed_step_index", "$idx")
+    let s2: str = marrow.dom.inject_json_field(s1, "completed_steps", "$idx")
+    marrow.dom.inject_json_field(s2, "total_steps", "$total")
+}
+
+priv fn inject_failed_step_failure(f: Failure, idx: u64, total: u64) -> Failure {
+    let data0: str = if !f.data.is_empty() && f.data.starts_with("{") && f.data.ends_with("}") {
+        f.data.clone()
+    } else {
+        "{}"
+    }
+    let data: str = inject_failed_step_json(data0, idx, total)
+    Failure { code: f.code, message: f.message.clone(), data }
+}
+
+priv fn inject_batch_ok_json(base_json: str, steps_executed: u64, eval_results: Vec<str>) -> str {
+    let out: str = marrow.dom.inject_json_field(base_json, "steps_executed", "$steps_executed")
+    if !eval_results.is_empty() {
+        let arr: str = "[${std.text.join(eval_results, ",")}]"
+        out = marrow.dom.inject_json_field(out, "eval_results", arr)
+    }
+    out
+}
+
+@inline(never)
+priv fn run_heavy_act_steps(
+    mut hs: HeavySession, mut tab: marrow.dom.Tab, steps: Vec<ActStep>,
+    want_snap_h: bool, hopts: HeavySnapOpts, trace_red_h: bool, want_taint: bool,
+) -> Result<str, Failure> needs { marrow.net.Sys, marrow.vault.Sys, HeavySys } {
+    let last_raw: str = "{\"ok\":true}"
+    let eval_vals: Vec<str> = []
+    for si in 0..steps.len() {
+        let st: view ActStep = steps[si]
+        let is_last: bool = si + 1 == steps.len()
+        match try hs.act_opts(mut tab, st.op, st.target, st.value, is_last && want_snap_h, hopts, trace_red_h) {
+            .Ok(raw) => {
+                if st.op == "eval" { eval_vals.push(raw.clone()) }
+                last_raw = raw
+            },
+            .Err(e) => return .Err(inject_failed_step_failure(e, si, steps.len())),
+        }
+    }
+    .Ok(apply_heavy_taint_wrap(inject_batch_ok_json(last_raw, steps.len(), eval_vals), tab.vm.page.url, want_taint))
+}
+
+@inline(never)
+priv fn check_step_action_approval(
+    hub: Hub, pid: u64, mut s: LaneSlot, action: str, on: str, p: view std.json.Value,
+) -> Option<Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
+    if action == "eval" || hub.policy_active.with({ a => a.load(.Acquire) }) == 0 { return .None }
+    let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
+    let .Some(sp) = eff_pol else { return .None }
+    if sp.require_approval.is_empty() { return .None }
+    let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
+    if (try s.tab.target_action_info(on)).ok() is .Some((role, label)) {
+        if tp.match_action_approval(action, role, label) is .Some(rule) {
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let sig: str = marrow.dom.action_approval_sig(rule, action, on, role, label, s.tab.vm.page.url)
+            let appr_tok: str = text_param(p, "approval_token")
+            let ok_a: bool = hub.policy.with_mutex { mut st => st.consume_approval(appr_tok, pid, rule, sig, now_ms) }
+            if !ok_a {
+                let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
+                let su: str = marrow.dom.scrub_origin_path(s.tab.vm.page.url)
+                let tj: str = format_action_target_json(action, on, role, label, su)
+                let sum: str = "$action $role '$label' on $su"
+                return .Some(approval_required_failure(tok, rule, tj, sum))
+            }
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn check_act_occlusion_opts(
+    mut s: LaneSlot, action: str, on: str, explicit_occ: bool, force_act: bool,
     before_log: u64, before_dialog_seq: u64, before_val_seq: u64,
 ) -> Result<Option<str>, Failure> {
-    let explicit_occ: bool = bool_param(p, "check_occlusion", false)
-    let force_act: bool = bool_param(p, "force", false)
     let auto_occ: bool = action == "click" && !force_act && marrow.dom.may_scroll_or_occlude(s.tab.vm.page)
     if action == "eval" || (!explicit_occ && !auto_occ) { return .Ok(.None) }
     let occ_res: Result<Option<marrow.dom.OcclusionInfo>, marrow.dom.TabError> = try s.tab.check_target_occlusion(on)
@@ -1195,6 +1393,18 @@ priv fn check_act_occlusion_pre(
         },
         .Ok(.None) => .Ok(.None),
     }
+}
+
+priv fn check_act_occlusion_pre(
+    mut s: LaneSlot, action: str, on: str, p: view std.json.Value,
+    before_log: u64, before_dialog_seq: u64, before_val_seq: u64,
+) -> Result<Option<str>, Failure> {
+    check_act_occlusion_opts(
+        mut s, action, on,
+        bool_param(p, "check_occlusion", false),
+        bool_param(p, "force", false),
+        before_log, before_dialog_seq, before_val_seq,
+    )
 }
 
 /// Processes queued `<a download>` and popup requests after `open`/`act`/`eval` settles,
@@ -1237,8 +1447,10 @@ priv fn finalize_open_act_reply(
         let val_fail: bool = s.tab.vm.page.validation_seq > aj.before_val_seq && !s.tab.vm.page.last_validation_errors.is_empty()
         let act_ch: bool = dom_ch || popup.is_some() || !dls.is_empty()
         if !act_ch || val_fail {
+            let diag_ref: str = if !aj.batch.is_empty() && !aj.batch[0].steps.is_empty() { aj.batch[0].steps[aj.batch[0].steps.len() - 1].target.clone() } else { text_param(aj.job.params, "ref") }
+            let diag_act: str = if !aj.batch.is_empty() && !aj.batch[0].steps.is_empty() { aj.batch[0].steps[aj.batch[0].steps.len() - 1].op.clone() } else { text_param(aj.job.params, "action") }
             diag_opt = .Some(s.tab.build_act_diagnostics(
-                text_param(aj.job.params, "ref"), marrow.dom.NIL, text_param(aj.job.params, "action"),
+                diag_ref, marrow.dom.NIL, diag_act,
                 aj.before_dialog_seq, aj.before_val_seq, .None,
             ))
         }
@@ -1488,11 +1700,11 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                             let am: AuthMintState = am0
                             am.close()
                         }
-                    } else if aj.kind == 8 || aj.kind == 9 {
+                    } else if aj.kind == 8 || aj.kind == 9 || aj.kind == 13 {
                         if lane.dry_tabs.remove(pid) is .Some(dt) {
                             let clone: marrow.dom.Tab = dt
                             clone.cancel_run(mut aj.run)
-                            if aj.kind == 9 { clone.drop_eval_pins(aj.eval_keep) }
+                            if aj.kind == 9 || (aj.kind == 13 && aj.eval_keep != 0) { clone.drop_eval_pins(aj.eval_keep) }
                             clone.close()
                         }
                     } else if lane.slots.remove(pid) is .Some(found) {
@@ -1501,7 +1713,7 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                         if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) }
                         else if aj.kind == 11 { s.tab.cancel_quiesce(mut aj.quiesce_run) }
                         else { s.tab.cancel_run(mut aj.run) }
-                        if aj.kind == 2 || aj.kind == 6 || (aj.kind == 11 && aj.settled_is_eval) { s.tab.drop_eval_pins(aj.eval_keep) }
+                        if aj.kind == 2 || aj.kind == 6 || (aj.kind == 11 && aj.settled_is_eval) || (aj.kind == 12 && aj.eval_keep != 0) { s.tab.drop_eval_pins(aj.eval_keep) }
                         lane.slots.insert(pid, s)
                     }
                     lane.complete_job(aj.job, .Err(cancelled_failure()), hub, cfg)
@@ -1629,7 +1841,7 @@ priv fn serve_lane(id: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marro
                 }
                 continue
             }
-            let is_dry: bool = lane.active[k].kind == 8 || lane.active[k].kind == 9
+            let is_dry: bool = lane.active[k].kind == 8 || lane.active[k].kind == 9 || lane.active[k].kind == 13
             let from: u64 = fds.len()
             let who: Vec<u64> = []
             let s_from: u64 = 0
@@ -3587,17 +3799,25 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             },
             "act" => {
                 let hopts: HeavySnapOpts = heavy_snap_opts_for(want_inter, want_diff, marrow.dom.FMT_A11Y, false, "", 3, want_san, want_bounds)
-                match try hs.act_opts(
-                    mut s.tab,
-                    text_param(p, "action"),
-                    text_param(p, "ref"),
-                    text_param(p, "value"),
-                    bool_param(p, "snapshot", true),
-                    hopts,
-                    bool_param(p, "trace_redact", false),
-                ) {
-                    .Ok(raw) => .Ok(apply_heavy_taint_wrap(raw, s.tab.vm.page.url, want_taint)),
+                let want_snap_h: bool = bool_param(p, "snapshot", true)
+                let trace_red_h: bool = bool_param(p, "trace_redact", false)
+                match parse_act_steps(p) {
                     .Err(e) => .Err(e),
+                    .Ok(.Some(steps)) => run_heavy_act_steps(mut hs, mut s.tab, steps, want_snap_h, hopts, trace_red_h, want_taint),
+                    .Ok(.None) => {
+                        match try hs.act_opts(
+                            mut s.tab,
+                            text_param(p, "action"),
+                            text_param(p, "ref"),
+                            text_param(p, "value"),
+                            want_snap_h,
+                            hopts,
+                            trace_red_h,
+                        ) {
+                            .Ok(raw) => .Ok(apply_heavy_taint_wrap(raw, s.tab.vm.page.url, want_taint)),
+                            .Err(e) => .Err(e),
+                        }
+                    },
                 }
             },
             "eval" => try hs.eval(mut s.tab, text_param(p, "expression")),
@@ -3903,6 +4123,17 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             if bool_param(p, "dry_run", false) {
                 return lane.start_dry_run_preview(move job, move s, hub, cfg)
             }
+            let steps_opt: Option<Vec<ActStep>> = match parse_act_steps(p) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    lane.slots.insert(pid, s)
+                    return lane.complete_job(job, .Err(e), hub, cfg)
+                },
+            }
+            if steps_opt is .Some(steps) {
+                lane.start_act_batch(move job, move s, move steps, hub, cfg)
+                return
+            }
             let action: str = text_param(p, "action")
             let on: str = text_param(p, "ref")
             let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
@@ -3910,29 +4141,9 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_taint: bool = bool_param(p, "taint_wrap", false)
             let before_log: u64 = s.tab.vm.log.len()
             // Check action-level `require_approval` rules BEFORE mutating DOM or running scripts.
-            if action != "eval" && hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
-                let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
-                if eff_pol is .Some(sp) {
-                    if !sp.require_approval.is_empty() {
-                        let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
-                        if (try s.tab.target_action_info(on)).ok() is .Some((role, label)) {
-                            if tp.match_action_approval(action, role, label) is .Some(rule) {
-                                let now_ms: i64 = marrow.net.Sys.now_ms()
-                                let sig: str = marrow.dom.action_approval_sig(rule, action, on, role, label, s.tab.vm.page.url)
-                                let appr_tok: str = text_param(p, "approval_token")
-                                let ok_a: bool = hub.policy.with_mutex { mut st => st.consume_approval(appr_tok, pid, rule, sig, now_ms) }
-                                if !ok_a {
-                                    let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
-                                    let su: str = marrow.dom.scrub_origin_path(s.tab.vm.page.url)
-                                    let tj: str = format_action_target_json(action, on, role, label, su)
-                                    let sum: str = "$action $role '$label' on $su"
-                                    lane.slots.insert(pid, s)
-                                    return lane.complete_job(job, .Err(approval_required_failure(tok, rule, tj, sum)), hub, cfg)
-                                }
-                            }
-                        }
-                    }
-                }
+            if check_step_action_approval(hub, pid, mut s, action, on, p) is .Some(af) {
+                lane.slots.insert(pid, s)
+                return lane.complete_job(job, .Err(af), hub, cfg)
             }
             let req_dl_dir: str = text_param(p, "download_dir")
             if s.tab.speculative && !req_dl_dir.is_empty() {
@@ -4072,6 +4283,9 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let want_diff: bool = bool_param(p, "diff", false)
             let trace_redact: bool = bool_param(p, "trace_redact", false)
             let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || !want_snap
+            if want_snap && want_diff && !want_interactive {
+                s.tab.prepare_full_diff_baseline(want_san)
+            }
             let before_ver: u64 = s.tab.total_dom_version()
             let before_gen: u64 = s.tab.page_gen
             let before_url: str = s.tab.vm.page.url.clone()
@@ -4263,18 +4477,623 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     }
 }
 
+@inline(never)
+priv fn Lane.start_act_batch(mut lane: Lane, move job: Job, move s0: LaneSlot, move steps: Vec<ActStep>, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let s: LaneSlot = s0
+    let pid: u64 = job.profile
+    let p: view std.json.Value = job.params
+    let want_san: bool = bool_param(p, "sanitize", cfg.sanitize_default)
+    let want_bounds: bool = bool_param(p, "untrusted_boundaries", false)
+    let want_taint: bool = bool_param(p, "taint_wrap", false)
+    let want_settled: bool = bool_param(p, "settled", false)
+    let want_snap: bool = bool_param(p, "snapshot", true)
+    let want_interactive: bool = bool_param(p, "interactive", false)
+    let want_diff: bool = bool_param(p, "diff", false)
+    let trace_redact: bool = bool_param(p, "trace_redact", false)
+    let max_ms: i64 = if p.get_view("max_ms") is .Some(v) {
+        (v.as_u64() ?? 5_000).to_i64()
+    } else if p.get_view("timeout_ms") is .Some(v) {
+        (v.as_u64() ?? 5_000).to_i64()
+    } else {
+        marrow.dom.QUIESCE_DEFAULT_MAX_MS
+    }
+    let quiet_ms: i64 = if p.get_view("quiet_ms") is .Some(v) {
+        (v.as_u64() ?? 50).to_i64()
+    } else {
+        marrow.dom.QUIESCE_DEFAULT_QUIET_MS
+    }
+    let req_dl_dir: str = text_param(p, "download_dir")
+    if s.tab.speculative && !req_dl_dir.is_empty() {
+        s.tab.download_dir = ""
+        let sp_pol: str = s.tab.net_policy.as_str()
+        lane.slots.insert(pid, s)
+        return lane.complete_job(job, .Err(speculative_blocked_failure(sp_pol, "DOWNLOAD", req_dl_dir)), hub, cfg)
+    }
+    arm_tab_policy(hub, pid, mut s.tab, job.params, false)
+    s.tab.download_dir = req_dl_dir
+    let before_log: u64 = s.tab.vm.log.len()
+    let before_dialog_seq: u64 = s.tab.vm.page.dialog_seq
+    let before_download_seq: u64 = s.tab.download_seq
+    let before_val_seq: u64 = s.tab.vm.page.validation_seq
+    let before_ver: u64 = s.tab.total_dom_version()
+    let before_gen: u64 = s.tab.page_gen
+    let before_url: str = s.tab.vm.page.url.clone()
+    let before_api_seq: u64 = s.tab.api_cursor()
+    let settled_before: str = if want_settled { s.tab.capture_before_snap(want_interactive, want_san) } else { "" }
+    if !want_settled && want_snap && want_diff && !want_interactive {
+        s.tab.prepare_full_diff_baseline(want_san)
+    }
+    let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
+    let want_eff: bool = job.want_effects || !job.idem_key.is_empty() || (!want_settled && !want_snap)
+    lane.slots.insert(pid, s)
+    let ab: ActBatch = ActBatch {
+        steps, step_log: before_log, step_gen: before_gen,
+        want_settled, max_ms, quiet_ms,
+    }
+    let aj: ActiveJob = ActiveJob {
+        job, kind: 12, run: marrow.dom.AsyncRun.done(), wait_run: marrow.dom.WaitRun.empty(), tier: "",
+        want_snap, want_interactive, want_diff,
+        want_sanitize: want_san, want_boundaries: want_bounds, want_taint_wrap: want_taint, trace_redact,
+        eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
+        settled_before_snap: settled_before, settled_before_api_seq: before_api_seq, settled_is_eval: false,
+        eff_base, want_effects: want_eff,
+        auto_escalate: cfg.auto_escalate || bool_param(p, "auto_escalate", false),
+        before_dialog_seq, before_download_seq, before_val_seq,
+        batch: [ab],
+    }
+    if lane.drive_act_batch(move aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+}
+
+/// Trampoline driving a live multi-step `act` batch (`steps: [...]`) one step at a time.
+@inline(never)
+priv fn Lane.drive_act_batch(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let cur: ActiveJob = aj0
+    loop {
+        match lane.run_one_act_batch_step(move cur, hub, cfg) {
+            .Next(nxt) => cur = nxt,
+            .Pending(p) => return .Some(p),
+            .FinishAll(fin) => return lane.finish_act_batch_all(move fin, hub, cfg),
+            .Done => return .None,
+        }
+    }
+}
+
+/// Executes ONE step of a live multi-step `act` batch without holding `LaneSlot` across loop iterations.
+/// Stops cleanly on first error, stale ref, occlusion block, policy block, or firewall approval hold,
+/// reporting exact `failed_step_index`, `completed_steps`, and `total_steps`.
+@inline(never)
+priv fn Lane.run_one_act_batch_step(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> BatchDrive needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    if aj.batch.is_empty() { return .FinishAll(aj) }
+    let idx: u64 = aj.batch[0].idx
+    let total: u64 = aj.batch[0].steps.len()
+    if idx >= total { return .FinishAll(aj) }
+    let .Some(found) = lane.slots.remove(pid) else { return .Done }
+    let s: LaneSlot = found
+    let step: ActStep = aj.batch[0].steps[idx].clone()
+    // 1. Action-level `require_approval` check BEFORE mutating DOM or running scripts.
+    if check_step_action_approval(hub, pid, mut s, step.op, step.target, aj.job.params) is .Some(af) {
+        s.tab.download_dir = ""
+        lane.slots.insert(pid, s)
+        lane.complete_job(aj.job, .Err(inject_failed_step_failure(af, idx, total)), hub, cfg)
+        return .Done
+    }
+    // 2. Occlusion check (and ref/safe_ref/locator resolution when occlusion guard applies).
+    let step_log: u64 = s.tab.vm.log.len()
+    let step_gen: u64 = s.tab.page_gen
+    aj.batch[0].step_log = step_log
+    aj.batch[0].step_gen = step_gen
+    match check_act_occlusion_opts(mut s, step.op, step.target, step.check_occlusion, step.force, step_log, aj.before_dialog_seq, aj.before_val_seq) {
+        .Err(fail_err) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(inject_failed_step_failure(fail_err, idx, total)), hub, cfg)
+            return .Done
+        },
+        .Ok(.Some(blocked)) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Ok(inject_failed_step_json(blocked, idx, total)), hub, cfg)
+            return .Done
+        },
+        .Ok(.None) => {},
+    }
+    // 3. Start this step.
+    if step.op == "eval" {
+        let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try s.tab.start_eval(step.target)
+        match start_res {
+            .Err(e) => {
+                s.tab.download_dir = ""
+                let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { act_failure(s.tab, "eval", "", e, step_log) }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(inject_failed_step_failure(fail_err, idx, total)), hub, cfg)
+                return .Done
+            },
+            .Ok(triple) => {
+                aj.run = triple.0
+                aj.eval_keep = triple.1
+                aj.eval_val = triple.2
+            },
+        }
+    } else {
+        let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_act(step.op, step.target, step.value)
+        match start_res {
+            .Err(e) => {
+                s.tab.download_dir = ""
+                let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") { cancelled_failure() } else { attach_error_diagnostics(mut s.tab, act_failure(s.tab, step.op, step.target, e, step_log), aj.before_dialog_seq) }
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(inject_failed_step_failure(fail_err, idx, total)), hub, cfg)
+                return .Done
+            },
+            .Ok(run) => {
+                aj.run = run
+                aj.eval_keep = 0
+                aj.eval_val = marrow.js.UNDEF
+            },
+        }
+    }
+    // 4. Step cooperatively until done or waiting on I/O/timer.
+    let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
+    if cfg.cdp_port != 0 && s.tab.cdp_active { drain_cdp_events(pid, mut s.tab, hub, cfg) }
+    match step_res {
+        .Ok(.Some(_wait)) => {
+            lane.slots.insert(pid, s)
+            return .Pending(aj)
+        },
+        .Err(e) => {
+            s.tab.download_dir = ""
+            if aj.eval_keep != 0 { s.tab.drop_eval_pins(aj.eval_keep); aj.eval_keep = 0 }
+            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                cancelled_failure()
+            } else if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
+                policy_or_tab_failure(hub, pid, e)
+            } else if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+                pf
+            } else {
+                act_failure(s.tab, step.op, if step.op == "eval" { "" } else { step.target }, e, step_log)
+            }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(inject_failed_step_failure(fail_err, idx, total)), hub, cfg)
+            return .Done
+        },
+        .Ok(.None) => {},
+    }
+    // 5. Post-step firewall, policy, eval, and script error guards.
+    match lane.finish_act_batch_step(mut s, mut aj, hub) {
+        .Continue => {},
+        .StopOk(ok_json) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Ok(ok_json), hub, cfg)
+            return .Done
+        },
+        .StopErr(f) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(f), hub, cfg)
+            return .Done
+        },
+    }
+    lane.slots.insert(pid, s)
+    aj.batch[0].idx += 1
+    if aj.batch[0].idx < total { .Next(aj) } else { .FinishAll(aj) }
+}
+
+/// Resumes a pending async step in a live multi-step `act` batch (`kind == 12`).
+@inline(never)
+priv fn Lane.resume_act_batch(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    let .Some(found) = lane.slots.remove(pid) else { return .None }
+    let s: LaneSlot = found
+    let idx: u64 = aj.batch[0].idx
+    let total: u64 = aj.batch[0].steps.len()
+    let step: ActStep = aj.batch[0].steps[idx].clone()
+    let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
+    if cfg.cdp_port != 0 && s.tab.cdp_active { drain_cdp_events(pid, mut s.tab, hub, cfg) }
+    match step_res {
+        .Ok(.Some(_wait)) => {
+            lane.slots.insert(pid, s)
+            return .Some(aj)
+        },
+        .Err(e) => {
+            s.tab.download_dir = ""
+            if aj.eval_keep != 0 { s.tab.drop_eval_pins(aj.eval_keep); aj.eval_keep = 0 }
+            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                cancelled_failure()
+            } else if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
+                policy_or_tab_failure(hub, pid, e)
+            } else if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+                pf
+            } else {
+                act_failure(s.tab, step.op, if step.op == "eval" { "" } else { step.target }, e, aj.batch[0].step_log)
+            }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(inject_failed_step_failure(fail_err, idx, total)), hub, cfg)
+            return .None
+        },
+        .Ok(.None) => {},
+    }
+    match lane.finish_act_batch_step(mut s, mut aj, hub) {
+        .Continue => {},
+        .StopOk(ok_json) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Ok(ok_json), hub, cfg)
+            return .None
+        },
+        .StopErr(f) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(f), hub, cfg)
+            return .None
+        },
+    }
+    lane.slots.insert(pid, s)
+    aj.batch[0].idx += 1
+    if aj.batch[0].idx < total {
+        lane.drive_act_batch(move aj, hub, cfg)
+    } else {
+        lane.finish_act_batch_all(move aj, hub, cfg)
+    }
+}
+
+priv enum BatchStepPost {
+    Continue
+    StopOk(str)
+    StopErr(Failure)
+}
+
+/// Runs post-step guards after one batch step's `AsyncRun` finishes.
+@inline(never)
+priv fn Lane.finish_act_batch_step(mut lane: Lane, mut s: LaneSlot, mut aj: ActiveJob, hub: Hub) -> BatchStepPost needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys } {
+    let pid: u64 = aj.job.profile
+    let idx: u64 = aj.batch[0].idx
+    let total: u64 = aj.batch[0].steps.len()
+    let step: ActStep = aj.batch[0].steps[idx].clone()
+    if s.tab.last_typed_secret { aj.batch[0].any_secret = true }
+    flush_tab_firewall_blocks(hub, pid, mut s.tab)
+    if take_tab_fw_staged_json(hub, pid, mut s.tab) is .Some(fw_staged_json) {
+        s.tab.download_dir = ""
+        if aj.eval_keep != 0 { s.tab.drop_eval_pins(aj.eval_keep); aj.eval_keep = 0 }
+        return .StopOk(inject_failed_step_json(fw_staged_json, idx, total))
+    }
+    if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+        s.tab.download_dir = ""
+        if aj.eval_keep != 0 { s.tab.drop_eval_pins(aj.eval_keep); aj.eval_keep = 0 }
+        return .StopErr(inject_failed_step_failure(pf, idx, total))
+    }
+    if aj.run.navigated { aj.batch[0].any_navigated = true }
+    if step.op == "eval" {
+        let ev: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
+        aj.eval_keep = 0
+        aj.eval_val = marrow.js.UNDEF
+        match ev {
+            .Ok(v) => aj.batch[0].eval_results.push(v),
+            .Err(e) => {
+                s.tab.download_dir = ""
+                let f: Failure = act_failure(s.tab, "eval", "", e, aj.batch[0].step_log)
+                return .StopErr(inject_failed_step_failure(f, idx, total))
+            },
+        }
+    } else if !aj.run.navigated {
+        if s.tab.first_new_script_error(aj.batch[0].step_gen, aj.batch[0].step_log) is .Some(err) {
+            s.tab.download_dir = ""
+            let f: Failure = act_failure(s.tab, step.op, step.target, .Script(err), aj.batch[0].step_log)
+            return .StopErr(inject_failed_step_failure(f, idx, total))
+        }
+    }
+    .Continue
+}
+
+/// Finalizes a completed multi-step `act` batch: either hands off to `settled` quiesce (`kind == 11`)
+/// or emits ONE single final snapshot/diff/compact result with `steps_executed` and full effects/WAL.
+@inline(never)
+priv fn Lane.finish_act_batch_all(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    let .Some(found) = lane.slots.remove(pid) else { return .None }
+    let s: LaneSlot = found
+    let total_steps: u64 = aj.batch[0].steps.len()
+    let eval_results: Vec<str> = aj.batch[0].eval_results.clone()
+    let batch_any_nav: bool = aj.batch[0].any_navigated
+    let batch_any_sec: bool = aj.batch[0].any_secret
+    if aj.batch[0].want_settled {
+        let qrun: marrow.dom.QuiesceRun = s.tab.start_quiesce(aj.batch[0].max_ms, aj.batch[0].quiet_ms)
+        qrun.seed_before_dom(aj.before_gen, aj.before_ver)
+        if batch_any_nav { qrun.navigated = true }
+        aj.kind = 11
+        aj.quiesce_run = qrun
+        aj.settled_is_eval = false
+        lane.slots.insert(pid, s)
+        return lane.step_quiesce_job(move aj, hub, cfg)
+    }
+    let job_popup: Option<marrow.dom.PopupOpened> = match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
+        .Ok(.Done(po)) => po,
+        .Ok(.FwStaged(fw_staged_json)) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
+            return .None
+        },
+        .Err(pf) => {
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(pf), hub, cfg)
+            return .None
+        },
+    }
+    let pre_flushed: bool = aj.pre_flushed_dirty
+    let any_nav: bool = batch_any_nav || s.tab.page_gen != aj.before_gen
+    let wall_opt: Option<WallDetection> = if any_nav && aj.auto_escalate {
+        detect_tier2_wall(mut s.tab, cfg.escalate_domains)
+    } else if any_nav && !cfg.escalate_domains.is_empty() && matches_escalate_domains(cfg.escalate_domains, s.tab.vm.page.url) {
+        .Some(WallDetection { reason: REASON_DOMAIN_RULE, detail: "navigated into escalate_domains rule" })
+    } else {
+        .None
+    }
+    let res: Result<str, Failure> = if wall_opt is .Some(wall) {
+        let target_url: str = s.tab.vm.page.url.clone()
+        if s.tab.speculative && s.tab.net_policy != marrow.dom.NetPolicy.Live {
+            .Err(speculative_blocked_failure(s.tab.net_policy.as_str(), "TIER3", target_url))
+        } else if check_tier3_policy(hub, pid, target_url, aj.job.params, false, s.tab.who.proxy.is_some()) is .Some(pf) {
+            .Err(pf)
+        } else if tier3_configured(cfg) {
+            let from_tier: u8 = if s.tab.awake { 2 } else { 1 }
+            let (next_seq, flushed) = lane.flush_dirty_to_vault(pid, mut s.tab, hub, cfg, s.last_wal_seq)
+            s.last_wal_seq = next_seq
+            if flushed { pre_flushed = true }
+            let hopts: HeavySnapOpts = heavy_snap_opts_for(aj.want_interactive, aj.want_diff, marrow.dom.FMT_A11Y, false, "", 3, aj.want_sanitize, aj.want_boundaries)
+            let hres: Result<str, Failure> = lane.run_heavy_open(pid, mut s.tab, cfg, target_url, aj.want_snap, hopts, true)
+            match hres {
+                .Ok(raw) => {
+                    s.tab.vm.page.effects.record_escalation(from_tier, 3, wall.reason)
+                    hub.escalations.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    .Ok(inject_batch_ok_json(format_escalated_json(raw, wall.reason, false), total_steps, eval_results))
+                },
+                .Err(e) => .Err(e),
+            }
+        } else {
+            let base0: str = if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries, aj.want_taint_wrap) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, any_nav) }
+            let base: str = inject_batch_ok_json(base0, total_steps, eval_results)
+            s.tab.vm.page.effects.record_escalation_suggestion(wall.reason)
+            hub.escalation_suggestions.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            .Ok(finalize_open_act_reply(mut s, aj, job_popup, format_suggested_json(base, wall.reason), true, any_nav))
+        }
+    } else {
+        let base0: str = if aj.want_snap { summary_opts(mut s.tab, true, aj.want_interactive, aj.want_diff, aj.want_sanitize, aj.want_boundaries, aj.want_taint_wrap) } else { compact_act_base(s.tab, aj.before_gen, aj.before_url, aj.before_log, any_nav) }
+        let base: str = inject_batch_ok_json(base0, total_steps, eval_results)
+        if aj.trace_redact && (s.tab.last_typed_secret || batch_any_sec) && base.ends_with("}") {
+            base = "${base[0..base.len() - 1]},\"secret_input\":true}"
+        }
+        .Ok(finalize_open_act_reply(mut s, aj, job_popup, base, true, any_nav))
+    }
+    let has_changed: bool = aj.want_snap && aj.want_diff && aj.snap_format == marrow.dom.FMT_A11Y
+    lane.slots.insert(pid, s)
+    lane.complete_job_ex(aj.job, res, .Some(aj.eff_base), aj.want_effects, has_changed, pre_flushed, hub, cfg)
+    .None
+}
+
+/// Trampoline driving a speculative dry-run `steps: [...]` batch one step at a time.
+@inline(never)
+priv fn Lane.drive_dry_batch(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let cur: ActiveJob = aj0
+    loop {
+        match lane.run_one_dry_batch_step(move cur, hub, cfg) {
+            .Next(nxt) => cur = nxt,
+            .Pending(p) => return .Some(p),
+            .FinishAll(fin) => {
+                lane.finish_dry_batch_all(move fin, hub, cfg)
+                return .None
+            },
+            .Done => return .None,
+        }
+    }
+}
+
+/// Executes ONE step of a speculative dry-run `steps: [...]` batch on the ephemeral readonly clone.
+@inline(never)
+priv fn Lane.run_one_dry_batch_step(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> BatchDrive needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    if aj.batch.is_empty() { return .FinishAll(aj) }
+    let idx: u64 = aj.batch[0].idx
+    let total: u64 = aj.batch[0].steps.len()
+    if idx >= total { return .FinishAll(aj) }
+    let .Some(dt) = lane.dry_tabs.remove(pid) else {
+        lane.complete_job(aj.job, .Err(Failure { code: -32603, message: "dry-run clone vanished" }), hub, cfg)
+        return .Done
+    }
+    let clone: marrow.dom.Tab = dt
+    let step: ActStep = aj.batch[0].steps[idx].clone()
+    let step_log: u64 = clone.vm.log.len()
+    aj.batch[0].step_log = step_log
+    // Record action-level `require_approval` hits without blocking the preview.
+    if step.op != "eval" && hub.policy_active.with({ a => a.load(.Acquire) }) != 0 {
+        let eff_pol: Option<SessionPolicy> = hub.policy.with_mutex { mut st => st.effective_for(pid) }
+        if eff_pol is .Some(sp) {
+            if !sp.require_approval.is_empty() {
+                let tp: marrow.dom.TabPolicy = sp.to_tab_policy("", "")
+                if (try clone.target_action_info(step.target)).ok() is .Some((role, label)) {
+                    if tp.match_action_approval(step.op, role, label) is .Some(rule) {
+                        let su: str = marrow.dom.scrub_origin_path(clone.vm.page.url)
+                        aj.dry_action_hits.push(marrow.dom.DryApprovalHit {
+                            rule, kind: "action", summary: "${step.op} $role '$label' on $su",
+                            action: step.op.clone(), role, label, method: "", url: su,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if step.op == "eval" {
+        let start_res: Result<(marrow.dom.AsyncRun, u64, marrow.js.Val), marrow.dom.TabError> = try clone.start_eval(step.target)
+        match start_res {
+            .Err(e) => {
+                let f: Failure = inject_failed_step_failure(act_failure(clone, "eval", "", e, step_log), idx, total)
+                clone.close()
+                marrow.net.Sys.trim()
+                lane.complete_job(aj.job, .Err(f), hub, cfg)
+                return .Done
+            },
+            .Ok(triple) => {
+                aj.run = triple.0
+                aj.eval_keep = triple.1
+                aj.eval_val = triple.2
+            },
+        }
+    } else {
+        let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try clone.start_act(step.op, step.target, step.value)
+        match start_res {
+            .Err(e) => {
+                let f: Failure = inject_failed_step_failure(act_failure(clone, step.op, step.target, e, step_log), idx, total)
+                clone.close()
+                marrow.net.Sys.trim()
+                lane.complete_job(aj.job, .Err(f), hub, cfg)
+                return .Done
+            },
+            .Ok(run) => {
+                aj.run = run
+                aj.eval_keep = 0
+                aj.eval_val = marrow.js.UNDEF
+            },
+        }
+    }
+    let step_res: Result<Option<i64>, marrow.dom.TabError> = try clone.step_run(mut aj.run)
+    match step_res {
+        .Ok(.Some(_wait)) => {
+            lane.dry_tabs.insert(pid, clone)
+            return .Pending(aj)
+        },
+        .Err(e) => {
+            if aj.eval_keep != 0 { clone.drop_eval_pins(aj.eval_keep); aj.eval_keep = 0 }
+            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                cancelled_failure()
+            } else {
+                inject_failed_step_failure(act_failure(clone, step.op, if step.op == "eval" { "" } else { step.target }, e, step_log), idx, total)
+            }
+            clone.close()
+            marrow.net.Sys.trim()
+            lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
+            return .Done
+        },
+        .Ok(.None) => {},
+    }
+    if step.op == "eval" {
+        let ev_res: Result<str, marrow.dom.TabError> = try clone.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
+        aj.eval_keep = 0
+        aj.eval_val = marrow.js.UNDEF
+        match ev_res {
+            .Ok(v) => aj.batch[0].eval_results.push(v),
+            .Err(e) => {
+                let clean: str = "$e"
+                if !clean.contains("DryRunBlocked:") {
+                    let f: Failure = inject_failed_step_failure(act_failure(clone, "eval", "", e, step_log), idx, total)
+                    clone.close()
+                    marrow.net.Sys.trim()
+                    lane.complete_job(aj.job, .Err(f), hub, cfg)
+                    return .Done
+                }
+                aj.batch[0].eval_results.push("null")
+            },
+        }
+    }
+    lane.dry_tabs.insert(pid, clone)
+    aj.batch[0].idx += 1
+    if aj.batch[0].idx < total { .Next(aj) } else { .FinishAll(aj) }
+}
+
+/// Resumes a pending async step in a speculative dry-run batch (`kind == 13`).
+@inline(never)
+priv fn Lane.resume_dry_batch(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    let .Some(dt) = lane.dry_tabs.remove(pid) else {
+        lane.complete_job(aj.job, .Err(Failure { code: -32603, message: "dry-run clone vanished" }), hub, cfg)
+        return .None
+    }
+    let clone: marrow.dom.Tab = dt
+    let idx: u64 = aj.batch[0].idx
+    let total: u64 = aj.batch[0].steps.len()
+    let step: ActStep = aj.batch[0].steps[idx].clone()
+    let step_res: Result<Option<i64>, marrow.dom.TabError> = try clone.step_run(mut aj.run)
+    match step_res {
+        .Ok(.Some(_wait)) => {
+            lane.dry_tabs.insert(pid, clone)
+            return .Some(aj)
+        },
+        .Err(e) => {
+            if aj.eval_keep != 0 { clone.drop_eval_pins(aj.eval_keep); aj.eval_keep = 0 }
+            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                cancelled_failure()
+            } else {
+                inject_failed_step_failure(act_failure(clone, step.op, if step.op == "eval" { "" } else { step.target }, e, aj.batch[0].step_log), idx, total)
+            }
+            clone.close()
+            marrow.net.Sys.trim()
+            lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
+            return .None
+        },
+        .Ok(.None) => {},
+    }
+    if step.op == "eval" {
+        let ev_res: Result<str, marrow.dom.TabError> = try clone.finish_eval(aj.eval_keep, aj.eval_val, aj.run.navigated)
+        aj.eval_keep = 0
+        aj.eval_val = marrow.js.UNDEF
+        match ev_res {
+            .Ok(v) => aj.batch[0].eval_results.push(v),
+            .Err(e) => {
+                let clean: str = "$e"
+                if !clean.contains("DryRunBlocked:") {
+                    let f: Failure = inject_failed_step_failure(act_failure(clone, "eval", "", e, aj.batch[0].step_log), idx, total)
+                    clone.close()
+                    marrow.net.Sys.trim()
+                    lane.complete_job(aj.job, .Err(f), hub, cfg)
+                    return .None
+                }
+                aj.batch[0].eval_results.push("null")
+            },
+        }
+    }
+    lane.dry_tabs.insert(pid, clone)
+    aj.batch[0].idx += 1
+    if aj.batch[0].idx < total {
+        lane.drive_dry_batch(move aj, hub, cfg)
+    } else {
+        lane.finish_dry_batch_all(move aj, hub, cfg)
+        .None
+    }
+}
+
+/// Finalizes a completed dry-run batch and destroys the ephemeral readonly clone.
+@inline(never)
+priv fn Lane.finish_dry_batch_all(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    let .Some(dt) = lane.dry_tabs.remove(pid) else {
+        lane.complete_job(aj.job, .Err(Failure { code: -32603, message: "dry-run clone vanished" }), hub, cfg)
+        return
+    }
+    let clone: marrow.dom.Tab = dt
+    let preview_json: str = format_dry_run_preview(mut clone, aj, .None)
+    clone.close()
+    marrow.net.Sys.trim()
+    lane.complete_job(aj.job, .Ok(preview_json), hub, cfg)
+}
+
 /// Executes a speculative dry-run preview in an ephemeral isolated `readonly` live clone.
 /// Leaves the live tab, cookies, storage, DOM, and SQLite vault 100% untouched and guarantees
 /// 0 mutating network requests reach any server.
+@inline(never)
 priv fn Lane.start_dry_run_preview(mut lane: Lane, move job: Job, move s0: LaneSlot, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let s: LaneSlot = s0
     let pid: u64 = job.profile
     let p: view std.json.Value = job.params
+    let steps_opt: Option<Vec<ActStep>> = match parse_act_steps(p) {
+        .Ok(v) => v,
+        .Err(e) => {
+            lane.slots.insert(pid, s)
+            return lane.complete_job(job, .Err(e), hub, cfg)
+        },
+    }
     let action: str = text_param(p, "action")
     let on: str = text_param(p, "ref")
-    if action.is_empty() || on.is_empty() {
+    if steps_opt.is_none() && (action.is_empty() || on.is_empty()) {
         lane.slots.insert(pid, s)
-        return lane.complete_job(job, .Err(Failure { code: -32602, message: "preview / --dry-run requires action and ref" }), hub, cfg)
+        return lane.complete_job(job, .Err(Failure { code: -32602, message: "preview / --dry-run requires action and ref (or steps)" }), hub, cfg)
     }
     let want_snap: bool = bool_param(p, "snapshot", false)
     let want_interactive: bool = bool_param(p, "interactive", false)
@@ -4285,6 +5104,28 @@ priv fn Lane.start_dry_run_preview(mut lane: Lane, move job: Job, move s0: LaneS
     // Fork an ephemeral live readonly clone; live `s.tab` is untouched from here on!
     let clone: marrow.dom.Tab = s.tab.fork_live(SPEC_BASE, true, marrow.dom.NetPolicy.ReadOnly)
     lane.slots.insert(pid, s)
+
+    if steps_opt is .Some(steps) {
+        arm_tab_policy(hub, pid, mut clone, job.params, true)
+        let before_snap: str = clone.snapshot_opts(snap_opts_for(want_interactive, false, 0, false, want_san, false, false))
+        let before_ver: u64 = clone.vm.page.dom.version
+        let before_gen: u64 = clone.page_gen
+        let before_url: str = clone.vm.page.url.clone()
+        let before_log: u64 = clone.vm.log.len()
+        let eff_base: marrow.dom.EffectBaseline = clone.begin_effects()
+        lane.dry_tabs.insert(pid, clone)
+        let ab: ActBatch = ActBatch { steps, step_log: before_log }
+        let aj: ActiveJob = ActiveJob {
+            job, kind: 13, run: marrow.dom.AsyncRun.done(), wait_run: marrow.dom.WaitRun.empty(), tier: "",
+            want_snap, want_interactive, want_diff: false,
+            want_sanitize: want_san, want_boundaries: want_bounds, want_taint_wrap: want_taint,
+            eval_keep: 0, eval_val: marrow.js.UNDEF, before_ver, before_gen, before_url, before_log,
+            eff_base, want_effects: true, dry_before_snap: before_snap, dry_action_hits: [],
+            batch: [ab],
+        }
+        if lane.drive_dry_batch(move aj, hub, cfg) is .Some(still) { lane.active.push(still) }
+        return
+    }
 
     // Record any action-level `require_approval` policy hits (without blocking the preview!).
     let action_hits: Vec<marrow.dom.DryApprovalHit> = []
@@ -4363,8 +5204,8 @@ priv fn format_dry_run_preview(
     mut clone: marrow.dom.Tab, aj: ActiveJob, eval_val_json: Option<str>,
 ) -> str needs { marrow.net.Sys, marrow.vault.Sys } {
     let p: view std.json.Value = aj.job.params
-    let action: str = text_param(p, "action")
-    let target_ref: str = text_param(p, "ref")
+    let action: str = if !aj.batch.is_empty() { "batch" } else { text_param(p, "action") }
+    let target_ref: str = if !aj.batch.is_empty() { "${aj.batch[0].steps.len()} steps" } else { text_param(p, "ref") }
     let eff: marrow.dom.EffectDelta = clone.finish_effects(aj.eff_base)
     let dry_target: str = if !clone.guard.is_empty() { clone.guard[0].dry_run_target_url.clone() } else { "" }
     let target_url: str = if !dry_target.is_empty() {
@@ -4415,6 +5256,12 @@ priv fn format_dry_run_preview(
         }
     }
     out.push("],\"dom_delta\":$dom_delta_json,\"effects\":${eff.to_json()}")
+    if !aj.batch.is_empty() {
+        out.push(",\"steps_executed\":${aj.batch[0].steps.len()}")
+        if !aj.batch[0].eval_results.is_empty() {
+            out.push(",\"eval_results\":[${std.text.join(aj.batch[0].eval_results, ",")}]")
+        }
+    }
     if eval_val_json is .Some(ev) {
         out.push(",\"value\":$ev")
     }
@@ -4425,9 +5272,108 @@ priv fn format_dry_run_preview(
     out
 }
 
+/// Steps an in-flight deterministic quiesce job (`kind == 11`).
+@inline(never)
+priv fn Lane.step_quiesce_job(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
+    let aj: ActiveJob = aj0
+    let pid: u64 = aj.job.profile
+    let .Some(found) = lane.slots.remove(pid) else { return .None }
+    let s: LaneSlot = found
+    let q_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_quiesce(mut aj.quiesce_run)
+    match q_res {
+        .Ok(.Some(_wait)) => {
+            lane.slots.insert(pid, s)
+            return .Some(aj)
+        },
+        .Err(e) => {
+            s.tab.download_dir = ""
+            if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+            let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
+                cancelled_failure()
+            } else if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
+                policy_or_tab_failure(hub, pid, e)
+            } else if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+                pf
+            } else {
+                act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
+            }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
+            return .None
+        },
+        .Ok(.None) => {},
+    }
+    flush_tab_firewall_blocks(hub, pid, mut s.tab)
+    if take_tab_fw_staged_json(hub, pid, mut s.tab) is .Some(fw_staged_json) {
+        s.tab.download_dir = ""
+        if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+        lane.slots.insert(pid, s)
+        lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
+        return .None
+    }
+    if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
+        s.tab.download_dir = ""
+        if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+        lane.slots.insert(pid, s)
+        lane.complete_job(aj.job, .Err(pf), hub, cfg)
+        return .None
+    }
+    let eval_out: Option<str> = .None
+    if aj.settled_is_eval {
+        let ev_res: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.quiesce_run.navigated)
+        match ev_res {
+            .Ok(v) => eval_out = .Some(v),
+            .Err(e) => {
+                s.tab.download_dir = ""
+                let f: Failure = act_failure(s.tab, "eval", "", e, aj.before_log)
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(f), hub, cfg)
+                return .None
+            },
+        }
+    }
+    let pop11: Option<marrow.dom.PopupOpened> = match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
+        .Ok(.Done(po)) => po,
+        .Ok(.FwStaged(fw_staged_json)) => {
+            if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
+            return .None
+        },
+        .Err(pf) => {
+            if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
+            lane.slots.insert(pid, s)
+            lane.complete_job(aj.job, .Err(pf), hub, cfg)
+            return .None
+        },
+    }
+    let bnonce: u64 = if aj.want_boundaries { next_boundary_nonce() } else { 0 }
+    let out: str = marrow.dom.format_settled_act_diff(
+        mut s.tab, aj.quiesce_run.report, aj.settled_before_snap,
+        aj.before_gen, aj.before_url, aj.before_log, aj.settled_before_api_seq,
+        aj.quiesce_run.navigated, aj.want_interactive, aj.want_sanitize,
+        aj.want_boundaries, bnonce, eval_out,
+    )
+    let batch_sec: bool = !aj.batch.is_empty() && aj.batch[0].any_secret
+    if aj.trace_redact && (s.tab.last_typed_secret || batch_sec) && out.ends_with("}") {
+        out = "${out[0..out.len() - 1]},\"secret_input\":true}"
+    }
+    if !aj.batch.is_empty() {
+        out = inject_batch_ok_json(out, aj.batch[0].steps.len(), aj.batch[0].eval_results.clone())
+    }
+    out = finalize_open_act_reply(mut s, aj, pop11, out, !aj.settled_is_eval, aj.quiesce_run.navigated)
+    lane.slots.insert(pid, s)
+    lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
+    .None
+}
+
 /// Steps an in-flight `ActiveJob`. Returns `.Some(aj)` if still waiting on I/O or timer, or `.None` if finished.
+@inline(never)
 priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Config) -> Option<ActiveJob> needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let aj: ActiveJob = aj0
+    if aj.kind == 13 { return lane.resume_dry_batch(move aj, hub, cfg) }
+    if aj.kind == 12 { return lane.resume_act_batch(move aj, hub, cfg) }
+    if aj.kind == 11 { return lane.step_quiesce_job(move aj, hub, cfg) }
     let pid: u64 = aj.job.profile
     // Cooperative Tier-3 human-interactive auth handoff (`kind == 10`).
     if aj.kind == 10 {
@@ -4564,90 +5510,6 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             out.push(s.tab.snapshot_opts(sopts))
         }
         out.push("}")
-        lane.slots.insert(pid, s)
-        lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
-        return .None
-    }
-    if aj.kind == 11 {
-        let q_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_quiesce(mut aj.quiesce_run)
-        match q_res {
-            .Ok(.Some(_wait)) => {
-                lane.slots.insert(pid, s)
-                return .Some(aj)
-            },
-            .Err(e) => {
-                s.tab.download_dir = ""
-                if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
-                let fail_err: Failure = if e == marrow.dom.TabError.Script("Script cancelled") {
-                    cancelled_failure()
-                } else if e is .PolicyBlocked(_, _, _, _) || e is .ApprovalRequired(_, _, _) || e is .Net(.PolicyBlocked(_, _, _)) {
-                    policy_or_tab_failure(hub, pid, e)
-                } else if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
-                    pf
-                } else {
-                    act_failure(s.tab, text_param(aj.job.params, "action"), text_param(aj.job.params, "ref"), e, aj.before_log)
-                }
-                lane.slots.insert(pid, s)
-                lane.complete_job(aj.job, .Err(fail_err), hub, cfg)
-                return .None
-            },
-            .Ok(.None) => {},
-        }
-        flush_tab_firewall_blocks(hub, pid, mut s.tab)
-        if take_tab_fw_staged_json(hub, pid, mut s.tab) is .Some(fw_staged_json) {
-            s.tab.download_dir = ""
-            if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
-            lane.slots.insert(pid, s)
-            lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
-            return .None
-        }
-        if check_policy_violation(hub, pid, s.tab) is .Some(pf) {
-            s.tab.download_dir = ""
-            if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
-            lane.slots.insert(pid, s)
-            lane.complete_job(aj.job, .Err(pf), hub, cfg)
-            return .None
-        }
-        let eval_out: Option<str> = .None
-        if aj.settled_is_eval {
-            let ev_res: Result<str, marrow.dom.TabError> = try s.tab.finish_eval(aj.eval_keep, aj.eval_val, aj.quiesce_run.navigated)
-            match ev_res {
-                .Ok(v) => eval_out = .Some(v),
-                .Err(e) => {
-                    s.tab.download_dir = ""
-                    let f: Failure = act_failure(s.tab, "eval", "", e, aj.before_log)
-                    lane.slots.insert(pid, s)
-                    lane.complete_job(aj.job, .Err(f), hub, cfg)
-                    return .None
-                },
-            }
-        }
-        let pop11: Option<marrow.dom.PopupOpened> = match lane.drain_post_popups_downloads(pid, mut s, aj.job.params, hub) {
-            .Ok(.Done(po)) => po,
-            .Ok(.FwStaged(fw_staged_json)) => {
-                if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
-                lane.slots.insert(pid, s)
-                lane.complete_job(aj.job, .Ok(fw_staged_json), hub, cfg)
-                return .None
-            },
-            .Err(pf) => {
-                if aj.settled_is_eval { s.tab.drop_eval_pins(aj.eval_keep) }
-                lane.slots.insert(pid, s)
-                lane.complete_job(aj.job, .Err(pf), hub, cfg)
-                return .None
-            },
-        }
-        let bnonce: u64 = if aj.want_boundaries { next_boundary_nonce() } else { 0 }
-        let out: str = marrow.dom.format_settled_act_diff(
-            mut s.tab, aj.quiesce_run.report, aj.settled_before_snap,
-            aj.before_gen, aj.before_url, aj.before_log, aj.settled_before_api_seq,
-            aj.quiesce_run.navigated, aj.want_interactive, aj.want_sanitize,
-            aj.want_boundaries, bnonce, eval_out,
-        )
-        if aj.trace_redact && s.tab.last_typed_secret && out.ends_with("}") {
-            out = "${out[0..out.len() - 1]},\"secret_input\":true}"
-        }
-        out = finalize_open_act_reply(mut s, aj, pop11, out, !aj.settled_is_eval, aj.quiesce_run.navigated)
         lane.slots.insert(pid, s)
         lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
         return .None
