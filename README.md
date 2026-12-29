@@ -45,7 +45,7 @@ marrow open p1 https://example.com -i --sanitize
 marrow preview p1 click 'role=button[name="Checkout"]'
 marrow act p1 click 'role=button[name="Checkout"]' --settled --diff --idempotency-key step-1
 marrow open p1 https://example.com/docs --format markdown --main-only
-marrow mcp --profile core   # 5-tool MCP 2025-06-18 server (-91.4% schema) + on-demand 31-tool catalog
+marrow mcp --profile core   # 5-tool MCP 2025-06-18 server (-91.5% schema) + on-demand 31-tool catalog
 ```
 
 ```js
@@ -114,19 +114,22 @@ Measured on the `v0.5.0` engine (`f2fc720`) with `Cache-Control: no-store`, 100%
 | Apple M4 · Static Read (800/800) | 9,033.5/s · **110.8 MiB** | **9,238.8/s** · 162.8 MiB | 3,322.9/s · 125.5 MiB | 58.4/s · 4,035.6 MiB FP |
 | Apple M4 · React 100-Item SPA (400/400) | **1,615.5/s · 223.6 MiB** | **1,457.8/s** · 280.8 MiB | 591.2/s · 216.7 MiB | 51.9/s · 5,110.6 MiB FP |
 
-### Real Autonomous `claude-sonnet-4-6` 15-Task Eval
+### Real Autonomous `claude-sonnet-5-6` Evals & 1,000-Task Reliability Gauntlet
 
-End-to-end autonomous frontier-LLM benchmark ([`AGENT_EVAL_REPORT.md`](eval/agent-eval/AGENT_EVAL_REPORT.md), identical prompts, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task):
+End-to-end autonomous frontier-LLM head-to-head ([`AGENT_EVAL_REPORT.md`](eval/agent-eval/AGENT_EVAL_REPORT.md), identical prompts, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task):
 
 | Metric (15 Autonomous WebArena-Style Tasks) | Marrow Native MCP (`--profile core`) | Headless Chrome `159` (`@playwright/mcp 0.0.88`) | Marrow Advantage |
 |---|---:|---:|---:|
 | Verified Autonomous Pass Rate | **15/15 (100%)** | **15/15 (100%)** | 100% parity |
 | MCP `tools/list` Schema | **5 tools / 2,718 B** | 25 tools / 21,901 B | **8.06× smaller schema** |
-| LLM Turns / Tool Calls (Errors) | **96 / 81** (4 errs) | 115 / 100 (10 errs) | **1.20× fewer turns** |
-| Real Effective Input Tokens (`in+cw+cr`) | **410,245** | 927,827 | **2.26× fewer input tok** |
-| Uncached List USD / Cached Provider USD | **$1.4191** / **$0.7174** | $2.9484 / $0.7533 | **2.08×** / **1.05×** lower |
-| Local Browser + MCP Overhead (Total Wall) | **2.80 s** (**191.7 s**) | 14.11 s (210.3 s) | **5.03× lower overhead** |
-| Browser + MCP Memory (Med / Peak FP) | **9.76 / 11.84 MiB** (2 procs) | 321.05 / 352.56 MiB (14 procs) | **32.89× less RAM** |
+| LLM Turns / Tool Calls (Errors) | **101 / 86** (1 err) | 106 / 91 (0 errs) | **1.05× fewer turns** |
+| Real Effective Input Tokens (`in+cw+cr`) | **252,360** | 692,396 | **2.74× fewer input tok** |
+| Uncached List USD / Cached Provider USD | **$0.6306** / **$0.3893** | $1.4693 / $0.3963 | **2.33×** / **1.02×** lower |
+| Local Browser + MCP Overhead (Total Wall) | **3.65 s** (**114.0 s**) | 25.69 s (114.1 s) | **7.03× lower overhead** |
+| Browser + MCP Memory (Med / Peak FP) | **10.09 / 12.61 MiB** (2 procs) | 295.56 / 358.07 MiB (14 procs) | **29.29× less RAM** |
+
+- **1,000-Task Multi-Domain Reliability Gauntlet** ([`RELIABILITY_1000_REPORT.md`](eval/reliability-1000/RELIABILITY_1000_REPORT.md)): **1,000/1,000 (100%)** verified across all 12 hostile classes (`10` concurrent profiles × `100` tasks, **63.93 tasks/s**, `15.72 ms` p50, `fd_delta=0`, `thread_delta=0`, `0` crashes, `0` evil bytes, `63` 0-probe Toolsmith reuses).
+- **30-Task `claude-sonnet-5-6` Real-World Reliability Eval** ([`RELIABILITY_EVAL_REPORT.md`](eval/agent-eval/RELIABILITY_EVAL_REPORT.md)): **30/30 (100%)** (`20/20` hostile SPA & Adaptive Toolsmith Agent A -> B 0-probe reuse + `10/10` live public web under honest `Marrow/0.1` UA; `$0.6869` total / **`$0.0229`/task**, `0` tool errors, `10.18 MiB` med `phys_footprint`).
 
 Full benchmark index & reproduce commands: [`docs/benchmarks.md`](docs/benchmarks.md) · 15-task protocol-matched MCP-vs-MCP & CDP-vs-CDP: [`COMPARE_REPORT.md`](eval/agent-eval/COMPARE_REPORT.md) · 40-task offline-verified eval bundle: [`EVAL_REPORT.md`](eval/agent-eval/EVAL_REPORT.md) · Honest-UA open-web audit: [`docs/web_audit.md`](docs/web_audit.md).
 
@@ -137,7 +140,7 @@ Full benchmark index & reproduce commands: [`docs/benchmarks.md`](docs/benchmark
 | [CLI, MCP & RPC Reference](docs/cli.md) | Every `marrow` & `marrowd` command/flag, 31-tool progressive MCP profiles, locators, and RPC error codes |
 | [Architecture](docs/architecture.md) | Tiers 1/2/3, worker lanes, dirty-tracked WAL vault, CoW sessions, zero-JIT PIC VM + `UnitCache`, Visual SoM, CDP, Wasm |
 | [Security Model](docs/security.md) | Threat model, AES-256-GCM vault, secret redaction, Swarm Firewall & `dry-run`, `--sanitize`/`--taint-wrap`, `auth mint`, TLS/mTLS |
-| [Benchmarks](docs/benchmarks.md) & [56 Gates](docs/gates.md) | Complete Linux ARM64, Apple M4, WebArena & autonomous LLM numbers plus all 56 verified gates by subsystem |
+| [Benchmarks](docs/benchmarks.md) & [58 Gates](docs/gates.md) | Complete Linux ARM64, Apple M4, 1,000-task gauntlet & autonomous `claude-sonnet-5-6` numbers plus all 58 verified gates |
 | [Verification](docs/verification.md) · [Platforms](docs/platforms.md) · [Web Audit](docs/web_audit.md) | Enforceable `pkg/verify` + Chromium conformance gate, multi-arch Linux/macOS/OCI packaging, Wasm ([`docs/wasm.md`](docs/wasm.md)), live web audit |
 | [Changelog](CHANGELOG.md) · [Starters](examples/README.md) · [Agent Skill](skills/marrow/SKILL.md) | Release history (`v0.1.0`–`v0.5.0`), 5 verified framework starters, `SKILL.md` / [`llms.txt`](docs/llms.txt), and [`tools/README.md`](tools/README.md) |
 
@@ -164,7 +167,7 @@ marrow/
 ├── examples/ & skills/     # 5 verified AI framework starters + agent SKILL.md
 ├── docs/                   # CLI, architecture, security, benchmarks, gates, verification, platforms, wasm, web audit
 ├── bench/ & eval/          # Reproducible Linux/M4 benchmarks, 40-task trace bundle, 15-task WebArena & LLM evals
-├── tools/                  # Build/release scripts, 56 verification gates, pkg/verify conformance & mutation harnesses
+├── tools/                  # Build/release scripts, 58 verification gates, pkg/verify conformance & mutation harnesses
 └── Dockerfile              # Multi-arch distroless OCI image (linux/amd64 + linux/arm64)
 ```
 

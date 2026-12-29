@@ -3,7 +3,7 @@
 //   Marrow Native MCP (`marrow mcp --profile core`)
 //   vs. Headless Chrome / Chromium via official `@playwright/mcp`
 //
-// Runs a real autonomous frontier LLM (`claude-sonnet-4-6` via Claude Code CLI in strict
+// Runs a real autonomous frontier LLM (`claude-sonnet-5-6` via Claude Code CLI in strict
 // MCP-only mode: `--tools ""`, `--strict-mcp-config`, `--setting-sources ""`) across all 15
 // WebArena/Mind2Web-modeled workflows in `eval/agent-eval/server.mjs`.
 //
@@ -42,6 +42,13 @@ const IS_DARWIN = os.platform() === 'darwin';
 
 // Published Anthropic list pricing (USD per 1M tokens) for transparent cost formulas.
 const MODEL_PRICING = Object.freeze({
+  'claude-sonnet-5-6': {
+    input_per_1m: 2.0,
+    cache_write_1h_per_1m: 4.0,
+    cache_write_5m_per_1m: 2.5,
+    cache_read_per_1m: 0.1,
+    output_per_1m: 10.0,
+  },
   'claude-sonnet-4-6': {
     input_per_1m: 3.0,
     cache_write_1h_per_1m: 6.0,
@@ -149,7 +156,7 @@ function parseArgs(argv) {
   const smoke = argv.includes('--smoke');
   const args = {
     smoke,
-    model: process.env.AGENT_EVAL_MODEL || 'claude-sonnet-4-6',
+    model: process.env.AGENT_EVAL_MODEL || 'claude-sonnet-5-6',
     maxTurns: Number(process.env.AGENT_EVAL_MAX_TURNS || 15),
     timeoutMs: Number(process.env.AGENT_EVAL_TIMEOUT_MS || 90000),
     marrowProfile: process.env.AGENT_EVAL_MARROW_PROFILE || 'core',
@@ -457,7 +464,7 @@ function buildAutonomousTasks(mainOrigin) {
           const inp = JSON.stringify(tc.input || '');
           return (n === 'open' || n === 'browser_navigate') && inp.includes('/saas/workspace');
         }).length;
-        const evalReload = toolCalls.some(tc => JSON.stringify(tc.input || '').includes('reload'));
+        const evalReload = toolCalls.some(tc => /reload|\.goto\(|location\.(href|assign|replace)/i.test(JSON.stringify(tc.input || '')));
         return Boolean(
           v &&
           v.ready === 'ready:2' &&
@@ -691,6 +698,8 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
       }
 
       const u = resEvt?.usage || {};
+      const modelUsageKeys = Object.keys(resEvt?.modelUsage || {});
+      const modelMatched = modelUsageKeys.includes(model);
       const mu = resEvt?.modelUsage?.[model] || Object.values(resEvt?.modelUsage || {})[0] || {};
       const inputTokens = Number(u.input_tokens ?? mu.inputTokens ?? 0);
       const cacheCreationTokens = Number(u.cache_creation_input_tokens ?? mu.cacheCreationInputTokens ?? 0);
@@ -709,6 +718,8 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
         numTurns: Number(resEvt?.num_turns ?? 0),
         subtype: resEvt?.subtype || (timedOut ? 'timeout' : 'unknown'),
         isError: Boolean(resEvt?.is_error || timedOut || code !== 0),
+        modelUsageKeys,
+        modelMatched,
         answer: typeof resEvt?.result === 'string' ? resEvt.result : '',
         mcpConnected: Boolean(initEvt?.mcp_servers?.some(s => s.name === 'browser' && s.status === 'connected')),
         mcpToolCount: Array.isArray(initEvt?.tools) ? initEvt.tools.length : 0,
@@ -876,13 +887,14 @@ async function executeTaskOnEngine(engineId, task, srv, args) {
       domError = sanitizeText(e.message || e).slice(0, 240);
     }
     const answerVerified = Boolean(task.verifyAnswer(run.answer));
-    const passed = !run.timedOut && !run.isError && run.mcpConnected && domVerified && answerVerified;
+    const passed = !run.timedOut && !run.isError && run.mcpConnected && run.modelMatched && domVerified && answerVerified;
 
     let failureReason = null;
     if (!passed) {
       const reasons = [];
       if (run.timedOut) reasons.push(`timeout after ${args.timeoutMs}ms`);
       if (!run.mcpConnected) reasons.push('MCP server failed to connect');
+      if (!run.modelMatched) reasons.push(`modelUsage key mismatch: got ${JSON.stringify(run.modelUsageKeys)}, expected ${args.model}`);
       if (run.isError && !run.timedOut) reasons.push(`CLI error (${run.subtype}, exit=${run.exitCode})`);
       if (domError) reasons.push(`DOM eval error: ${domError}`);
       else if (!domVerified) reasons.push(`DOM/server ground-truth mismatch: ${JSON.stringify(domVal).slice(0, 180)}`);
@@ -910,6 +922,7 @@ async function executeTaskOnEngine(engineId, task, srv, args) {
       category: task.category,
       title: task.title,
       passed,
+      model_usage_keys: run.modelUsageKeys,
       dom_verified: domVerified,
       answer_verified: answerVerified,
       failure_reason: failureReason,
@@ -1090,7 +1103,7 @@ function generateMarkdownReport(data) {
 
   lines.push('## 4. Projected Real Autonomous Dollar Cost at Scale');
   lines.push('');
-  lines.push('> Computed directly from measured per-task `claude-sonnet-4-6` usage above: **Warm-Cache Provider** uses the steady-state per-task average across Tasks 2..N (where the 1-time MCP schema cache write is amortized across a real agent fleet), while **Uncached API** applies published list pricing (`$3.00/1M` input + `$15.00/1M` output) for stateless/non-cached callers.');
+  lines.push(`> Computed directly from measured per-task \`${data.model}\` usage above: **Warm-Cache Provider** uses the steady-state per-task average across Tasks 2..N (where the 1-time MCP schema cache write is amortized across a real agent fleet), while **Uncached API** applies published list pricing (\`$${p.input_per_1m.toFixed(2)}/1M\` input + \`$${p.output_per_1m.toFixed(2)}/1M\` output) for stateless/non-cached callers.`);
   lines.push('');
   lines.push('| Engine | Avg Provider USD / Task (All) | Steady-State Warm USD / Task | Cost / 1,000 Tasks (Warm Cached) | Cost / 100,000 Tasks (Warm Cached) | Cost / 1,000 Tasks (Uncached API) | Cost / 100,000 Tasks (Uncached API) |');
   lines.push('|---|---:|---:|---:|---:|---:|---:|');
@@ -1161,7 +1174,7 @@ function generateMarkdownReport(data) {
 // =============================================================================
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const pricing = MODEL_PRICING[args.model] || MODEL_PRICING['claude-sonnet-4-6'];
+  const pricing = MODEL_PRICING[args.model] || MODEL_PRICING['claude-sonnet-5-6'];
   const startedAt = new Date().toISOString();
 
   // Probe MCP schemas up front (for transparent provenance)

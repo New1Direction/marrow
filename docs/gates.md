@@ -1,6 +1,6 @@
 # Marrow Verification Gates (`v0.5.0`)
 
-All **56 verification gates** verified green on integrated `main`, grouped by subsystem. For the enforceable merge/release verifier combining Blood `pkg/verify` formal proofs with live pinned Chromium differential parity, see [`docs/verification.md`](verification.md).
+All **58 verification gates** verified green on integrated `main`, grouped by subsystem. For the enforceable merge/release verifier combining Blood `pkg/verify` formal proofs with live pinned Chromium differential parity, see [`docs/verification.md`](verification.md).
 
 ---
 
@@ -10,7 +10,7 @@ All **56 verification gates** verified green on integrated `main`, grouped by su
 |---:|---|---|---|
 | 1 | Build & C11 strict | `tools/build.sh` + `cc -std=c11 -Wall -Wextra -Werror` (`-pedantic` on `wasm.c`) | PASS (`0` warnings across all 4 `native/*.c`) |
 | 2 | Unit & `pkg/verify` tests | `blood test` | **307 of 307** (Linux ARM64 & native macOS Apple Silicon `darwin/arm64`) |
-| 29 | Onboarding & Progressive MCP | `tools/onboarding_gate.sh` | **27 of 27** (`marrow doctor` read-only/0 leaks/`mode_ok`, MCP `core` `-91.43%` (`2,718 B`) / `standard` `-56.06%` (`13,933 B` vs `31,712 B` `full`) + `marrow://tools/catalog`, `docs/install.sh` live tarball + fail-closed SHA-256 tamper) |
+| 29 | Onboarding & Progressive MCP | `tools/onboarding_gate.sh` | **27 of 27** (`marrow doctor` read-only/0 leaks/`mode_ok`, MCP `core` `-91.55%` (`2,718 B`) / `standard` `-55.30%` (`14,373 B` vs `32,152 B` `full`) + `marrow://tools/catalog`, `docs/install.sh` live tarball + fail-closed SHA-256 tamper) |
 | 37 | Multi-Arch Distro & OCI Container | `tools/distro_gate.sh` | **10 of 10** (`release.yml` 6 jobs & 25 pinned refs, `@marrow/sdk` & `@marrow/connectors` `npm pack`, `marrow-browser` PEP 639 sdist, live non-root `--read-only` distroless OCI container) |
 | 44 | Native macOS Apple Silicon | `tools/darwin_gate.sh` | **30 of 30** native `darwin/arm64` checks (`Mach-O arm64`, BoringSSL H2 + `/etc/ssl/cert.pem`, `kqueue` Tier-3 `SIGKILL` watchdog, `0` FD leaks) |
 
@@ -107,4 +107,6 @@ All **56 verification gates** verified green on integrated `main`, grouped by su
 | 28 | 40-Task Eval Bundle (Offline) | `tools/eval_bundle.sh --verify-offline` | **282 of 282** (40/40 live PASS in [`EVAL_REPORT.md`](../eval/agent-eval/EVAL_REPORT.md), 40/40 offline `trace inspect`, 40/40 zero-network `trace replay`, `869.7 KB`, `0` leaks) |
 | 38 | Ecosystem Starters & 3-Engine Eval | `tools/ecosystem_gate.sh` + `tools/compare_eval.sh` | **5 of 5** framework starters PASS + 15/15 WebArena benchmark ([`COMPARE_REPORT.md`](../eval/agent-eval/COMPARE_REPORT.md)) |
 | 43 | Chromium Conformance & `pkg/verify` | `tools/verify_gate.sh quick\|full` | PASS (Blood `pkg/verify` `test_only: true`, zero verifier leakage in release binaries, live Chromium parity `1,470/1,470` `dom_moves_parity`, 10/10 mutants killed, 15/15 tamper checks) |
-| 53 | Real Autonomous Frontier-LLM Eval | `tools/agent_eval.sh` | **15 of 15** PASS on `claude-sonnet-4-6` (**2.26×** fewer input tokens, **2.08×** lower uncached USD, **32.89×** less RAM vs Chrome `@playwright/mcp`; [`AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md)) |
+| 53 | Real Autonomous Frontier-LLM Eval | `tools/agent_eval.sh` | **15 of 15** PASS on `claude-sonnet-5-6` (**2.74×** fewer input tokens, **2.33×** lower uncached USD, **7.03×** lower local overhead, **29.29×** less RAM vs Chrome `@playwright/mcp`; [`AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md)) |
+| 57 | 1,000-Task Multi-Domain Reliability Gauntlet | `tools/reliability1000_gate.sh` | **1,000 of 1,000 (100%)** across all 12 hostile reliability classes (`10` profiles × `100` tasks, `63.93 tasks/s`, `15.72 ms` p50, `fd_delta=0`, `thread_delta=0`, `0` crashes, `0` evil bytes; [`RELIABILITY_1000_REPORT.md`](../eval/reliability-1000/RELIABILITY_1000_REPORT.md)) |
+| 58 | 30-Task `claude-sonnet-5-6` Reliability Eval | `tools/reliability_llm_eval.sh` | **30 of 30 (100%)** (`20/20` hostile SPA & Adaptive Toolsmith Agent A -> B 0-probe reuse + `10/10` live public web under honest `Marrow/0.1` UA; `$0.0229`/task, `0` tool errors, `10.18 MiB` med FP; [`RELIABILITY_EVAL_REPORT.md`](../eval/agent-eval/RELIABILITY_EVAL_REPORT.md)) |

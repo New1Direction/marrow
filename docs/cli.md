@@ -199,9 +199,9 @@ Set via `--profile core|standard|full` or `MARROW_MCP_PROFILE`. Supports MCP `20
 
 | Profile | Tools in `tools/list` | Schema Footprint | Notes |
 |---|---|---:|---|
-| `core` | **5 tools**: `open`, `snapshot`, `act`, `wait`, `fetch` | **2,718 B** (`-91.4%` vs `full`) | Lean schemas for high-concurrency swarms; all 31 tools remain callable on demand via `tools/call` |
-| `standard` | **11 tools**: `core` + `profile_create`, `profile_get`, `preview`, `checkpoint_create`, `checkpoint_restore`, `stats` | **13,933 B** (`-56.1%` vs `full`) | Balanced multi-profile, dry-run preview & checkpoint workflows |
-| `full` *(default)* | **All 31 canonical tools** | **31,712 B** | Complete surface with MCP safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) |
+| `core` | **5 tools**: `open`, `snapshot`, `act`, `wait`, `fetch` | **2,718 B** (`-91.5%` vs `full`) | Lean schemas for high-concurrency swarms; all 31 tools remain callable on demand via `tools/call` |
+| `standard` | **11 tools**: `core` + `profile_create`, `profile_get`, `preview`, `checkpoint_create`, `checkpoint_restore`, `stats` | **14,373 B** (`-55.3%` vs `full`) | Balanced multi-profile, dry-run preview & checkpoint workflows |
+| `full` *(default)* | **All 31 canonical tools** | **32,152 B** | Complete surface with MCP safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) |
 
 ### All 31 Canonical MCP & Recodeing Tools
 
