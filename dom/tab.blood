@@ -205,6 +205,10 @@ pub struct Tab {
     priv active_guard: Vec<SnapGuardTable> = []
     /// Whether the active snapshot render emits layout geometry `rect` on controls.
     priv snap_emit_geo: bool = false
+    /// Monotonic counter of completed `fetch`/`XHR` flights on this tab (for quiescence reports).
+    pub fetch_completions: u64 = 0
+    /// Bounded per-tab network-first JSON/API observation ring buffer (lazy 0-len Vec; 0 heap when unused).
+    pub api_obs: Vec<ApiObserver> = []
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -629,6 +633,7 @@ pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     t.close_streams()
     t.close_frames()
     t.close_workers()
+    t.clear_api_observer()
     t.vm.close_wasm()
     t.client.close()
 }
@@ -1880,6 +1885,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             if f.mod_id != marrow.js.NONE {
                 t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, if is_to { "Subresource timed out (${scrub_origin_path(f.req.url)})" } else { "Failed to fetch module ${scrub_origin_path(f.req.url)}: $e" })
             } else if f.script == NIL {
+                t.fetch_completions += 1
                 t.fail_fetch_reason(f.call.id, if is_to { "subresource timed out" } else { "network error" })
             }
             continue
@@ -1976,10 +1982,16 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         if !readable {
             t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
             t.vm.log.push("Blocked by CORS: ${scrub_origin_path(f.call.url)}")
+            t.fetch_completions += 1
             t.fail_fetch(f.call.id)
             continue
         }
+        t.fetch_completions += 1
         t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
+        let opaque: bool = f.crossed && f.call.mode == 2
+        if !opaque {
+            t.observe_api_response(f.req.method, r.url, r.status, r.headers, r.body, f.started_ms, marrow.net.Sys.det_now_ms())
+        }
         let exposed: str = marrow.net.header(r.headers, "access-control-expose-headers") ?? ""
         let flat: Vec<marrow.js.Val> = []
         for h in r.headers {
@@ -1989,7 +2001,6 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             flat.push(t.vm.h.str(h.1))
         }
         let list: marrow.js.Val = t.vm.new_array(flat)
-        let opaque: bool = f.crossed && f.call.mode == 2
         let resp_ct: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "")
         let want_raw: bool = !opaque && (resp_ct.contains("wasm") || resp_ct.contains("octet-stream") || !std.bytes.is_valid_utf8(r.body))
         let raw: marrow.js.Val = if want_raw {
@@ -2400,6 +2411,7 @@ priv fn Tab.due_timer(mut t: Tab, now: i64) -> Option<u64> {
     }
     let .Some(i) = best else { return .None }
     let x: (u64, i64) = t.vm.page.timers.remove(i) catch { _ => return .None }
+    t.vm.page.unmark_long_timer(x.0)
     .Some(x.0)
 }
 
@@ -3510,4 +3522,71 @@ pub fn Tab.wait_for(mut t: Tab, spec: WaitSpec) -> WaitRun needs { marrow.js.Hos
         t.pump_all(ms)
     }
     w
+}
+
+// ---- Quiescence Engine Bridge Helpers (used by `dom/quiesce.blood`) ----
+
+pub fn Tab.quiesce_pump_all(mut t: Tab, timeout_ms: i64) needs { marrow.net.Sys } {
+    t.pump_all(timeout_ms)
+}
+
+pub fn Tab.quiesce_step_nav(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    t.step_nav_stage(mut r)?
+}
+
+pub fn Tab.quiesce_begin_nav(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs { marrow.net.Sys } fails { TabError } {
+    t.begin_nav_into(n, from, mut r)?
+}
+
+pub fn Tab.quiesce_stream_import_flags(t: Tab) -> (bool, bool) {
+    (t.has_active_stream_work(), t.has_unstarted_imports())
+}
+
+pub fn Tab.quiesce_drain_io(mut t: Tab, mut bodies: Map<u32, str>) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    let did_work: bool = false
+    let before_fc: u64 = t.fetch_completions
+    t.land(mut bodies)
+    t.land_frame_flights()
+    t.land_worker_flights()
+    if t.fetch_completions != before_fc { did_work = true }
+    for k in bodies.keys_view().to_vec() {
+        t.run_script(k, mut bodies)
+        did_work = true
+    }
+    if !t.vm.page.calls.is_empty() {
+        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+        did_work = true
+    }
+    if !t.blocked_fetches.is_empty() {
+        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
+        did_work = true
+    }
+    if !t.vm.page.aborted.is_empty() {
+        for id in std.mem.take(mut t.vm.page.aborted) {
+            if id & FAILED != 0 {
+                t.fail_fetch(id & (FAILED - 1))
+            } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
+                let f: Flight = t.flights.remove(i) catch { _ => continue }
+                t.client.cancel(f.id)
+            }
+        }
+        did_work = true
+    }
+    if !t.vm.page.scripts.is_empty() {
+        for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
+        did_work = true
+    }
+    if !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() {
+        let prev_imp: u64 = t.vm.pending_imports.len() + t.pending_mod_scripts.len()
+        t.pump_modules()
+        if t.vm.pending_imports.len() + t.pending_mod_scripts.len() != prev_imp { did_work = true }
+    }
+    if !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() {
+        t.drain_stream_cmds()
+        did_work = true
+    }
+    t.deliver_stream_events()
+    if t.pump_frames() { did_work = true }
+    if t.pump_workers() { did_work = true }
+    did_work
 }

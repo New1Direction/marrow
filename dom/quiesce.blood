@@ -1,0 +1,601 @@
+/// Deterministic Quiescence Engine (`act --settled`) for Marrow.
+///
+/// Tracks per-tab activity signals natively inside Marrow's own runtime (zero `sleep` hacks):
+///   - In-flight `fetch`/`XHR` (and script/module/iframe/worker) requests
+///   - Pending JS microtasks (`vm.jobs`) and `requestAnimationFrame` callbacks
+///   - Short debounced timers (`<= 500 ms`; long polling/heartbeat intervals `> 500 ms` NEVER stall settle!)
+///   - Live DOM mutation generation counter (`total_dom_version()`)
+///
+/// Drives Marrow's cooperative event loop & socket multiplexer (`Sys.poll`) until all tracked
+/// activity quiesces for `quiet_ms` (default 50 ms) or hits `max_ms` (default 5000 ms), returning
+/// an accurate `SettleReport` and (for `act --settled`) a compact secret-redacted semantic diff.
+namespace marrow.dom
+
+pub const QUIESCE_SHORT_TIMER_MS: i64 = 500
+pub const QUIESCE_DEFAULT_MAX_MS: i64 = 5_000
+pub const QUIESCE_DEFAULT_QUIET_MS: i64 = 50
+pub const QUIESCE_HARD_MAX_MS: i64 = 120_000
+pub const QUIESCE_HARD_QUIET_MS: i64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub struct SettleReport {
+    pub settled: bool
+    pub elapsed_ms: i64
+    pub fetches_completed: u64
+    pub timers_fired: u64
+    pub mutations_observed: u64
+    pub pending_fetches: u64
+    pub pending_short_timers: u64
+}
+
+pub fn SettleReport.empty() -> SettleReport {
+    SettleReport {
+        settled: false,
+        elapsed_ms: 0,
+        fetches_completed: 0,
+        timers_fired: 0,
+        mutations_observed: 0,
+        pending_fetches: 0,
+        pending_short_timers: 0,
+    }
+}
+
+pub fn SettleReport.write_json(r: SettleReport, mut out: std.bytes.Bytes) {
+    out.push_str("{\"settled\":")
+    out.push_str(if r.settled { "true" } else { "false" })
+    out.push_str(",\"elapsed_ms\":")
+    out.push_i64(r.elapsed_ms)
+    out.push_str(",\"fetches_completed\":")
+    out.push_u64(r.fetches_completed)
+    out.push_str(",\"timers_fired\":")
+    out.push_u64(r.timers_fired)
+    out.push_str(",\"mutations_observed\":")
+    out.push_u64(r.mutations_observed)
+    out.push_str(",\"pending_fetches\":")
+    out.push_u64(r.pending_fetches)
+    out.push_str(",\"pending_short_timers\":")
+    out.push_u64(r.pending_short_timers)
+    out.push_byte('}')
+}
+
+pub fn SettleReport.to_json(r: SettleReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+    r.write_json(mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Non-blocking cooperative quiescence state machine driven by a daemon lane or `settle(...)`.
+pub struct QuiesceRun {
+    pub began: i64
+    pub deadline: i64
+    pub max_ms: i64
+    pub quiet_ms: i64
+    pub quiet_since: i64
+    pub quiet_armed: bool
+    pub navigated: bool
+    pub start_fetch_completions: u64
+    pub timers_fired: u64
+    pub mutations_observed: u64
+    pub last_dom_ver: u64
+    pub last_page_gen: u64
+    priv nav_run: AsyncRun
+    priv bodies: Map<u32, str>
+    pub report: SettleReport
+}
+
+pub fn QuiesceRun.empty() -> QuiesceRun {
+    QuiesceRun {
+        began: 0,
+        deadline: 0,
+        max_ms: QUIESCE_DEFAULT_MAX_MS,
+        quiet_ms: QUIESCE_DEFAULT_QUIET_MS,
+        quiet_since: 0,
+        quiet_armed: false,
+        navigated: false,
+        start_fetch_completions: 0,
+        timers_fired: 0,
+        mutations_observed: 0,
+        last_dom_ver: 0,
+        last_page_gen: 0,
+        nav_run: AsyncRun.done(),
+        bodies: Map.new(),
+        report: SettleReport.empty(),
+    }
+}
+
+/// Returns the maximum poll sleep (ms) before this `QuiesceRun` must be stepped again.
+pub fn QuiesceRun.next_poll_wait(q: QuiesceRun, now: i64) -> i64 {
+    let rem_dead: i64 = std.num.max(q.deadline - now, 0)
+    if q.quiet_armed {
+        let rem_quiet: i64 = std.num.max((q.quiet_since + q.quiet_ms) - now, 0)
+        return std.num.min(rem_dead, rem_quiet)
+    }
+    rem_dead
+}
+
+/// Counts currently active `fetch`/`XHR` requests on this tab (queued + in-flight + frame/worker fetches).
+pub fn Tab.pending_fetch_count(t: Tab) -> u64 {
+    let n: u64 = t.vm.page.calls.len()
+    for f in t.flights {
+        if f.script == NIL && f.mod_id == marrow.js.NONE { n += 1 }
+    }
+    for ff in t.frame_flights {
+        if ff.kind == FF_CROSS_FETCH || ff.kind == FF_CROSS_PREFLIGHT { n += 1 }
+    }
+    for wf in t.worker_flights {
+        if wf.kind == WF_FETCH || wf.kind == WF_PREFLIGHT { n += 1 }
+    }
+    n
+}
+
+/// Counts pending short timers (`<= 500 ms` and not marked long interval/polling) and finds the
+/// soonest remaining short-timer delay in ms (`i64.MAX` if none).
+pub fn Tab.short_timer_status(t: Tab, now: i64) -> (u64, i64) {
+    if t.halted { return (0, std.i64.MAX) }
+    let count: u64 = 0
+    let soonest: i64 = std.i64.MAX
+    for tm in t.vm.page.timers {
+        if t.vm.page.is_long_timer(tm.0) { continue }
+        let rem: i64 = tm.1 - now
+        if rem <= QUIESCE_SHORT_TIMER_MS {
+            count += 1
+            if rem < soonest { soonest = rem }
+        }
+    }
+    for fr in t.frames {
+        if fr.child_halted { continue }
+        if fr.child_vm is .Some(cvm) {
+            for tm in cvm.page.timers {
+                if cvm.page.is_long_timer(tm.0) { continue }
+                let rem: i64 = tm.1 - now
+                if rem <= QUIESCE_SHORT_TIMER_MS {
+                    count += 1
+                    if rem < soonest { soonest = rem }
+                }
+            }
+        }
+    }
+    for w in t.workers {
+        if w.terminated || w.halted { continue }
+        if w.vm is .Some(wvm) {
+            for tm in wvm.page.timers {
+                if wvm.page.is_long_timer(tm.0) { continue }
+                let rem: i64 = tm.1 - now
+                if rem <= QUIESCE_SHORT_TIMER_MS {
+                    count += 1
+                    if rem < soonest { soonest = rem }
+                }
+            }
+        }
+    }
+    (count, soonest)
+}
+
+/// Removes and returns the earliest due SHORT timer (ignoring long `> 500 ms` polling/heartbeat timers).
+priv fn Tab.due_short_timer(mut t: Tab, now: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..t.vm.page.timers.len() {
+        let tm: (u64, i64) = t.vm.page.timers[i]
+        if tm.1 > now || t.vm.page.is_long_timer(tm.0) { continue }
+        if best is .Some(b) {
+            if tm.1 >= t.vm.page.timers[b].1 { continue }
+        }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    let x: (u64, i64) = t.vm.page.timers.remove(i) catch { _ => return .None }
+    t.vm.page.unmark_long_timer(x.0)
+    .Some(x.0)
+}
+
+priv fn Tab.has_pending_microtasks(t: Tab) -> bool {
+    !t.halted && (!t.vm.jobs.is_empty() || !t.vm.unhandled.is_empty())
+}
+
+/// Initializes a cooperative `QuiesceRun` on `t` with bounded `max_ms` and `quiet_ms`.
+pub fn Tab.start_quiesce(t: Tab, max_ms0: i64, quiet_ms0: i64) -> QuiesceRun needs { marrow.net.Sys } {
+    marrow.net.Sys.det_bind(t.profile_id)
+    let max_ms: i64 = std.num.clamp(max_ms0, 0, QUIESCE_HARD_MAX_MS)
+    let quiet_ms: i64 = std.num.clamp(quiet_ms0, 0, QUIESCE_HARD_QUIET_MS)
+    let now: i64 = marrow.net.Sys.det_now_ms()
+    let nav_run: AsyncRun = AsyncRun.done()
+    nav_run.nav_hops = 10
+    QuiesceRun {
+        began: now,
+        deadline: now + max_ms,
+        max_ms,
+        quiet_ms,
+        quiet_since: now,
+        quiet_armed: false,
+        navigated: false,
+        start_fetch_completions: t.fetch_completions,
+        timers_fired: 0,
+        mutations_observed: 0,
+        last_dom_ver: t.total_dom_version(),
+        last_page_gen: t.page_gen,
+        nav_run,
+        bodies: Map.new(),
+        report: SettleReport.empty(),
+    }
+}
+
+/// Seeds the DOM baseline captured right before an action so synchronous action mutations
+/// are included in `mutations_observed`.
+pub fn QuiesceRun.seed_before_dom(mut q: QuiesceRun, before_gen: u64, before_ver: u64) {
+    q.last_page_gen = before_gen
+    q.last_dom_ver = before_ver
+}
+
+/// Cancels an in-flight `QuiesceRun` (and any nested navigation fetch) cleanly.
+pub fn Tab.cancel_quiesce(mut t: Tab, mut q: QuiesceRun) needs { marrow.net.Sys } {
+    if q.nav_run.stage == 1 && q.nav_run.doc_id != 0 {
+        t.client.cancel(q.nav_run.doc_id)
+        q.nav_run.doc_id = 0
+    }
+    q.nav_run.stage = 0
+    t.cancel_inflight()
+}
+
+priv fn QuiesceRun.observe_mutations(mut q: QuiesceRun, t: Tab) -> bool {
+    let cur_gen: u64 = t.page_gen
+    let cur_ver: u64 = t.total_dom_version()
+    if cur_gen != q.last_page_gen {
+        q.mutations_observed += 1
+        q.last_page_gen = cur_gen
+        q.last_dom_ver = cur_ver
+        return true
+    }
+    if cur_ver > q.last_dom_ver {
+        q.mutations_observed += cur_ver - q.last_dom_ver
+        q.last_dom_ver = cur_ver
+        return true
+    }
+    false
+}
+
+priv fn QuiesceRun.finalize_report(mut q: QuiesceRun, t: Tab, settled: bool, now: i64) {
+    let _ = q.observe_mutations(t)
+    let pending_fetches: u64 = t.pending_fetch_count()
+    let (pending_short_timers, _) = t.short_timer_status(now)
+    let fetches_done: u64 = if t.fetch_completions >= q.start_fetch_completions {
+        t.fetch_completions - q.start_fetch_completions
+    } else {
+        0
+    }
+    q.report = SettleReport {
+        settled,
+        elapsed_ms: std.num.max(now - q.began, 0),
+        fetches_completed: fetches_done,
+        timers_fired: q.timers_fired,
+        mutations_observed: q.mutations_observed,
+        pending_fetches,
+        pending_short_timers,
+    }
+}
+
+/// Cooperatively advances `q` without blocking or sleeping.
+/// Returns `.None` when settled (or timed out at `max_ms`, populating `q.report`),
+/// or `.Some(wait_ms)` when the caller should poll sockets/timers via `Sys.poll` and call again.
+pub fn Tab.step_quiesce(mut t: Tab, mut q: QuiesceRun) -> Option<i64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    marrow.net.Sys.det_bind(t.profile_id)
+    loop {
+        // 1) Advance any in-flight document/script navigation stage first.
+        if q.nav_run.stage == 1 || q.nav_run.stage == 2 {
+            q.quiet_armed = false
+            if t.quiesce_step_nav(mut q.nav_run)? is .Some(ms) {
+                let now: i64 = marrow.net.Sys.det_now_ms()
+                if now >= q.deadline {
+                    if q.nav_run.stage == 1 && q.nav_run.doc_id != 0 {
+                        t.client.cancel(q.nav_run.doc_id)
+                        q.nav_run.doc_id = 0
+                    }
+                    q.nav_run.stage = 0
+                    q.finalize_report(t, false, now)
+                    return .None
+                }
+                return .Some(std.num.min(ms, std.num.max(q.deadline - now, 1)))
+            }
+            if q.nav_run.stage == 3 { q.nav_run.stage = 0 }
+            let _ = q.observe_mutations(t)
+            continue
+        }
+
+        let did_work: bool = false
+
+        // 2) Drain microtasks, completed network flights, queued fetches/scripts/modules/streams/frames/workers.
+        if t.has_pending_microtasks() {
+            t.microtasks()
+            did_work = true
+        }
+        if t.quiesce_drain_io(mut q.bodies) { did_work = true }
+        if t.has_pending_microtasks() {
+            t.microtasks()
+            did_work = true
+        }
+
+        // 3) Follow any navigation requested by scripts/clicks.
+        if std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
+            q.navigated = true
+            q.quiet_armed = false
+            if q.nav_run.nav_hops > 0 {
+                q.nav_run.nav_hops -= 1
+                let from: str = t.vm.page.url.clone()
+                t.quiesce_begin_nav(n, from, mut q.nav_run)?
+                continue
+            }
+        }
+
+        // 4) Fire due short timers (<= 500 ms) — NEVER stalls on long > 500 ms heartbeat intervals!
+        let now: i64 = marrow.net.Sys.det_now_ms()
+        if !t.halted {
+            if t.due_short_timer(now) is .Some(tid) {
+                let _ = t.hook("onTimer", [marrow.js.Val.size(tid)])
+                q.timers_fired += 1
+                did_work = true
+            }
+        }
+
+        // 5) Check DOM mutation counter after all synchronous/microtask/timer/fetch activity.
+        if q.observe_mutations(t) { did_work = true }
+        if did_work {
+            q.quiet_armed = false
+        }
+
+        // 6) Compute active pending signals.
+        let now2: i64 = marrow.net.Sys.det_now_ms()
+        let (pending_short, next_short) = t.short_timer_status(now2)
+        let (stream_busy, unstarted_imports) = t.quiesce_stream_import_flags()
+        let pending_net: bool = !t.flights.is_empty()
+            || !t.frame_flights.is_empty()
+            || !t.worker_flights.is_empty()
+            || !t.vm.page.calls.is_empty()
+            || !t.vm.page.scripts.is_empty()
+            || !t.vm.pending_imports.is_empty()
+            || !t.pending_mod_scripts.is_empty()
+            || stream_busy
+            || q.nav_run.stage != 0
+            || t.vm.page.nav.is_some()
+        let has_micro: bool = t.has_pending_microtasks()
+        let busy: bool = pending_net || has_micro || pending_short > 0
+
+        if !busy {
+            // Everything is quiet! Arm or verify the quiet_ms stability window.
+            if !q.quiet_armed {
+                q.quiet_armed = true
+                q.quiet_since = now2
+            }
+            if q.quiet_ms <= 0 || now2 - q.quiet_since >= q.quiet_ms {
+                q.finalize_report(t, true, now2)
+                return .None
+            }
+            if now2 >= q.deadline {
+                // Deadline expired while waiting out the quiet window with zero pending work.
+                q.finalize_report(t, true, now2)
+                return .None
+            }
+            let rem_quiet: i64 = std.num.max((q.quiet_since + q.quiet_ms) - now2, 1)
+            let rem_dead: i64 = std.num.max(q.deadline - now2, 1)
+            let wait_ms: i64 = std.num.min(rem_quiet, rem_dead)
+            if marrow.net.Sys.det_mode() != 0 && !t.has_open_streams() {
+                marrow.net.Sys.det_advance(now2 + wait_ms)
+                continue
+            }
+            return .Some(std.num.clamp(wait_ms, 1, 250))
+        }
+
+        // Still active work pending: reset quiet window and check max_ms timeout.
+        q.quiet_armed = false
+        if now2 >= q.deadline {
+            q.finalize_report(t, false, now2)
+            return .None
+        }
+
+        // If more synchronous work was just queued (e.g. from timer/fetch), loop immediately.
+        if did_work || t.has_pending_microtasks() || !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty()
+            || unstarted_imports || t.vm.page.nav.is_some() || t.client.ready().len() > 0
+            || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty()
+            || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() {
+            continue
+        }
+
+        let rem_dead: i64 = std.num.max(q.deadline - now2, 1)
+        let next_wait: i64 = if pending_short > 0 {
+            std.num.min(rem_dead, std.num.max(next_short, 1))
+        } else {
+            rem_dead
+        }
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && !stream_busy && !t.has_open_streams() {
+            marrow.net.Sys.det_advance(now2 + next_wait)
+            continue
+        }
+        return .Some(std.num.clamp(next_wait, 1, 250))
+    }
+}
+
+/// Drives Marrow's event loop & pending fetches cleanly until all tracked activity quiesces
+/// for `quiet_ms` (default 50 ms) or reaches `max_ms` (default 5000 ms). Zero `sleep` hacks.
+pub fn settle(mut tab: Tab, max_ms: i64, quiet_ms: i64) -> SettleReport needs { marrow.js.Host, marrow.net.Sys } {
+    tab.quiesce(max_ms, quiet_ms)
+}
+
+/// Method form of `settle(tab, max_ms, quiet_ms) -> SettleReport`.
+pub fn Tab.quiesce(mut t: Tab, max_ms: i64, quiet_ms: i64) -> SettleReport needs { marrow.js.Host, marrow.net.Sys } {
+    let q: QuiesceRun = t.start_quiesce(max_ms, quiet_ms)
+    loop {
+        let step_res: Result<Option<i64>, TabError> = try t.step_quiesce(mut q)
+        match step_res {
+            .Ok(.Some(ms)) => t.quiesce_pump_all(ms),
+            .Ok(.None) => return q.report,
+            .Err(_) => {
+                let now: i64 = marrow.net.Sys.det_now_ms()
+                q.finalize_report(t, false, now)
+                return q.report
+            },
+        }
+    }
+}
+
+// ---- Compact Semantic Diff on Action (`act --settled`) ----
+
+priv fn is_error_log_line(line: str) -> bool {
+    is_script_error_line(line)
+        || line.starts_with("Blocked by CORS:")
+        || line.starts_with("CORS preflight refused")
+        || line.starts_with("Request to ")
+        || line.starts_with("Subresource timed out")
+        || line.starts_with("WebSocket error")
+        || line.starts_with("EventSource error")
+}
+
+/// Builds the compact, secret-redacted semantic diff returned by `act --settled` / MCP `"settled": true`:
+/// `{ ok, settled, settle_report, url, url_changed, added_refs, removed_refs, changed_refs,
+///    console_added, errors_added, api_captured, (value?), (secrets_redacted?) }`.
+pub fn format_settled_act_diff(
+    mut t: Tab,
+    report: SettleReport,
+    before_snap: str,
+    before_gen: u64,
+    before_url: str,
+    before_log: u64,
+    before_api_seq: u64,
+    navigated: bool,
+    interactive: bool,
+    sanitize: bool,
+    untrusted_boundaries: bool,
+    boundary_nonce: u64,
+    eval_val_json: Option<str>,
+) -> str {
+    let sopts: SnapOpts = SnapOpts {
+        interactive,
+        diff: false,
+        format: FMT_A11Y,
+        main_only: false,
+        scope_id: 0,
+        tier: 0,
+        challenge: false,
+        sanitize,
+        untrusted_boundaries,
+        boundary_nonce,
+        geometry: false,
+    }
+    let after_snap: str = t.snapshot_opts(sopts)
+    let snap_red_n: u64 = 0
+    if (try std.json.decode_value_bytes(std.bytes.of_str(after_snap), 512)).ok() is .Some(sroot) {
+        if sroot.get_view("secrets_redacted") is .Some(sv) {
+            snap_red_n = sv.as_u64() ?? 0
+        }
+    }
+    let same_doc: bool = t.page_gen == before_gen
+    let (added, removed, changed) = compute_snap_delta(before_snap, after_snap, same_doc, interactive)
+
+    let pre_redacted: u64 = snap_red_n
+    let (clean_url, url_red) = sanitize_api_url(t.vm.page.url)
+    pre_redacted += url_red
+    let url_changed: bool = navigated || !same_doc || t.vm.page.url != before_url
+
+    let console_lines: Vec<str> = []
+    let error_lines: Vec<str> = []
+    let log_from: u64 = if same_doc { before_log } else { 0 }
+    if log_from < t.vm.log.len() {
+        for i in log_from..t.vm.log.len() {
+            let raw_line: view str = t.vm.log[i]
+            let (clean_line, n_line) = redact_text_strict(raw_line)
+            pre_redacted += n_line
+            if is_error_log_line(raw_line) {
+                error_lines.push(clean_line)
+            } else {
+                console_lines.push(clean_line)
+            }
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"ok\":true,\"settled\":")
+    out.push_str(if report.settled { "true" } else { "false" })
+    out.push_str(",\"settle_report\":")
+    report.write_json(mut out)
+    out.push_str(",\"url\":")
+    push_json_str(mut out, clean_url)
+    out.push_str(",\"url_changed\":")
+    out.push_str(if url_changed { "true" } else { "false" })
+    out.push_str(",\"added_refs\":")
+    push_raw_list(mut out, added)
+    out.push_str(",\"removed_refs\":")
+    push_raw_list(mut out, removed)
+    out.push_str(",\"changed_refs\":")
+    push_raw_list(mut out, changed)
+    out.push_str(",\"console_added\":[")
+    for i in 0..console_lines.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, console_lines[i])
+    }
+    out.push_str("],\"errors_added\":[")
+    for i in 0..error_lines.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, error_lines[i])
+    }
+    out.push_str("],\"api_captured\":")
+    let api_red: u64 = t.write_api_since(before_api_seq, mut out)
+    pre_redacted += api_red
+    if eval_val_json is .Some(ev) {
+        out.push_str(",\"value\":")
+        out.push_str(ev)
+    }
+    out.push_byte('}')
+    let raw: str = std.bytes.Bytes.into_str_lossy(move out)
+    let (safe, _) = redact_snapshot_payload_extra(raw, pre_redacted)
+    safe
+}
+
+/// Direct synchronous `act --settled` helper on `Tab`: validates target (including `safe_ref`
+/// staleness checks), captures before-action snapshot/console/API cursors, executes the action,
+/// runs `QuiesceRun`, and returns the compact secret-redacted semantic diff JSON.
+pub fn Tab.act_settled(
+    mut t: Tab, action: str, name: str, value: str,
+    max_ms: i64, quiet_ms: i64, interactive: bool, sanitize: bool,
+) -> str needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    marrow.net.Sys.det_bind(t.profile_id)
+    if action != "eval" {
+        // Validate ref / safe_ref / selector BEFORE capturing baseline snapshot.
+        let _ = t.target_in(name)?
+    }
+    let before_snap: str = t.capture_before_snap(interactive, sanitize)
+    let before_gen: u64 = t.page_gen
+    let before_ver: u64 = t.total_dom_version()
+    let before_url: str = t.vm.page.url.clone()
+    let before_log: u64 = t.vm.log.len()
+    let before_api_seq: u64 = t.api_cursor()
+
+    if action == "eval" {
+        let (_run, keep, val) = t.start_eval(name)?
+        let q: QuiesceRun = t.start_quiesce(max_ms, quiet_ms)
+        q.seed_before_dom(before_gen, before_ver)
+        loop {
+            let step_res: Result<Option<i64>, TabError> = try t.step_quiesce(mut q)
+            match step_res {
+                .Ok(.Some(ms)) => t.quiesce_pump_all(ms),
+                .Ok(.None) => break,
+                .Err(e) => {
+                    t.drop_eval_pins(keep)
+                    fail e.clone()
+                },
+            }
+        }
+        let ev: str = t.finish_eval(keep, val, q.navigated)?
+        return format_settled_act_diff(
+            mut t, q.report, before_snap, before_gen, before_url, before_log, before_api_seq,
+            q.navigated, interactive, sanitize, false, 0, .Some(ev),
+        )
+    }
+
+    let _run: AsyncRun = t.start_act(action, name, value)?
+    let q: QuiesceRun = t.start_quiesce(max_ms, quiet_ms)
+    q.seed_before_dom(before_gen, before_ver)
+    while t.step_quiesce(mut q)? is .Some(ms) {
+        t.quiesce_pump_all(ms)
+    }
+    format_settled_act_diff(
+        mut t, q.report, before_snap, before_gen, before_url, before_log, before_api_seq,
+        q.navigated, interactive, sanitize, false, 0, .None,
+    )
+}
