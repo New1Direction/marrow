@@ -5,7 +5,7 @@
 // Exit codes: 0 = PASS, 1 = FAIL, 2 = INCONCLUSIVE, 3 = BLOCKED.
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 
 function sha256File(path) {
@@ -20,9 +20,13 @@ export function auditBundle(bundleDir, opts = {}) {
 
   const fail = (code, detail, kind = 'FAIL') => {
     violations.push({ code, kind, detail });
-    if (kind === 'BLOCKED' && verdict === 'PASS') verdict = 'BLOCKED';
-    else if (kind === 'INCONCLUSIVE' && verdict === 'PASS') verdict = 'INCONCLUSIVE';
-    else verdict = 'FAIL';
+    if (kind === 'BLOCKED') {
+      if (verdict === 'PASS' || verdict === 'INCONCLUSIVE') verdict = 'BLOCKED';
+    } else if (kind === 'INCONCLUSIVE') {
+      if (verdict === 'PASS') verdict = 'INCONCLUSIVE';
+    } else {
+      verdict = 'FAIL';
+    }
   };
 
   const manifestPath = resolve(absDir, 'bundle.json');
@@ -63,6 +67,26 @@ export function auditBundle(bundleDir, opts = {}) {
     fail('invalid_schema', `Unexpected schemaVersion '${bundle.schemaVersion}'`);
   }
 
+  // 1b. Artifact hash integrity check (catches truncated, missing, or tampered raw evidence!)
+  if (bundle.artifactHashes && typeof bundle.artifactHashes === 'object') {
+    for (const [relPath, expectedHash] of Object.entries(bundle.artifactHashes)) {
+      const targetPath = resolve(absDir, relPath);
+      if (!existsSync(targetPath)) {
+        fail('missing_artifact', `Referenced raw artifact missing from bundle: ${relPath}`);
+        continue;
+      }
+      const st = statSync(targetPath);
+      if (st.size === 0) {
+        fail('truncated_artifact', `Referenced raw artifact is empty (0 bytes): ${relPath}`);
+        continue;
+      }
+      const actualHash = sha256File(targetPath);
+      if (actualHash !== expectedHash) {
+        fail('tampered_artifact', `Raw artifact hash mismatch for '${relPath}': expected=${expectedHash}, actual=${actualHash}`);
+      }
+    }
+  }
+
   // 2. Stale evidence check (HEAD / tree hash mismatch or expired timestamp against expectedHead)
   if (opts.expectedHead && bundle.headSha !== opts.expectedHead) {
     fail('stale_evidence', `Bundle headSha (${bundle.headSha}) does not match expected HEAD (${opts.expectedHead})`);
@@ -75,6 +99,9 @@ export function auditBundle(bundleDir, opts = {}) {
     if (!Number.isFinite(ageSec) || ageSec > bundle.maxAgeSeconds) {
       fail('stale_evidence', `Bundle evidence age (${Math.round(ageSec)}s) exceeds maxAgeSeconds (${bundle.maxAgeSeconds}s)`);
     }
+  }
+  if (bundle.workingTreeDirty === true) {
+    fail('dirty_worktree', 'Bundle was captured from a dirty working tree (non-reproducible release evidence)');
   }
 
   // 3. Seed policy check (changed/unfrozen seed!)
@@ -143,6 +170,19 @@ export function auditBundle(bundleDir, opts = {}) {
         fail('wrong_tier', `Native Tier 2 process-tree executed Chromium binary: ${tree[0].exe}`);
       }
     }
+  }
+
+  // 4b. Optional binary audit & diff-coverage checks (present in full gate bundles)
+  if (bundle.binaryAudit) {
+    if (bundle.binaryAudit.zeroVerifierLeakage !== true) {
+      fail('verifier_leakage', 'binaryAudit detected verifier/test/trace leakage into release binaries');
+    }
+    if (bundle.binaryAudit.testOnlyDep !== true) {
+      fail('verifier_leakage', 'binaryAudit detected pkg/verify outside test_only test_deps');
+    }
+  }
+  if (bundle.diffRouting && bundle.diffRouting.blockedUncovered === true) {
+    fail('uncovered_production_change', `Uncovered production paths changed: ${(bundle.diffRouting.uncoveredProduction || []).join(', ')}`);
   }
 
   // 5. Blood pkg/verify proofs: incomplete graph & 0 accepted trials!
@@ -221,7 +261,7 @@ export function auditBundle(bundleDir, opts = {}) {
     }
   }
 
-  // 7. Test262 shard completeness (catches omitted shard or silent crash/missing output!)
+  // 7. Test262 shard completeness (catches omitted shard, trap/crash, denominator drift, or new failures!)
   const shards = bundle.test262Shards;
   if (shards) {
     const expected = shards.expectedShardIds || [];
@@ -231,10 +271,20 @@ export function auditBundle(bundleDir, opts = {}) {
     if (expected.length === 0 || missingShards.length > 0) {
       fail('omitted_shard', `Test262 omitted required shard(s): ${missingShards.join(', ') || 'none declared'}`);
     }
+    let summedRun = 0;
     for (const sh of recorded) {
-      if (!sh.outputPresent || sh.casesRun <= 0 || sh.exitCode !== 0) {
-        fail('omitted_shard', `Test262 shard '${sh.shardId}' missing output, 0 cases, or nonzero exit (${sh.exitCode})`);
+      summedRun += Number(sh.casesRun || 0);
+      if (!sh.outputPresent || sh.exitCode !== 0 || sh.hasTrap === true || sh.hasCrash === true) {
+        fail('omitted_shard', `Test262 shard '${sh.shardId}' missing output, trapped, crashed, or nonzero exit (${sh.exitCode})`);
+      } else if (sh.casesRun <= 0 && !String(sh.shardId).endsWith('/.')) {
+        fail('omitted_shard', `Test262 shard '${sh.shardId}' ran 0 cases`);
       }
+    }
+    if (typeof shards.expectedTotalRun === 'number' && summedRun !== shards.expectedTotalRun) {
+      fail('test262_denominator_mismatch', `Test262 summed run ${summedRun} != expected exact denominator ${shards.expectedTotalRun}`);
+    }
+    if (typeof shards.newFailureCount === 'number' && shards.newFailureCount > 0) {
+      fail('test262_new_failures', `Test262 introduced ${shards.newFailureCount} new failure(s) vs baseline`);
     }
   }
 
@@ -281,9 +331,69 @@ export function auditBundle(bundleDir, opts = {}) {
     }
   }
 
-  // 10. Performance check: catches fabricated speedup from skipped work AND synthetic perf regression!
+  // 9b. Existing repository gates accounting (present in full gate bundles!)
+  if (bundle.existingGates) {
+    const eg = bundle.existingGates;
+    if (Array.isArray(eg.gates)) {
+      for (const g of eg.gates) {
+        if (g.status === 'BLOCKED') {
+          fail('blocked_gate', `Required existing gate '${g.name}' was BLOCKED: ${g.detail || ''}`, 'BLOCKED');
+        } else if (g.exitCode !== 0 || g.pass !== true) {
+          fail('existing_gate_failed', `Existing gate '${g.name}' failed (exit=${g.exitCode}): ${g.detail || ''}`);
+        }
+      }
+    }
+    if (eg.scaleGate) {
+      const sg = eg.scaleGate;
+      const limit = sg.limitMb ?? 260;
+      if (sg.pass !== true || !(sg.peakRssMb < limit) || !(sg.sampledPeakRssMb < limit)) {
+        fail(
+          'scale_gate_limit',
+          `Scale gate violated <${limit} MB rule: pass=${sg.pass}, peak_rss_mb=${sg.peakRssMb}, sampled_peak_rss_mb=${sg.sampledPeakRssMb}`
+        );
+      }
+    }
+    if (eg.budgetGate && eg.budgetGate.pass !== true) {
+      fail('budget_gate_failed', 'Budget gate did not pass');
+    }
+    if (eg.html5lib) {
+      if (eg.html5lib.status === 'BLOCKED') {
+        fail('missing_html5lib', `html5lib corpus missing: ${eg.html5lib.detail || ''}`, 'BLOCKED');
+      } else if (eg.html5lib.pass !== true || eg.html5lib.passed !== eg.html5lib.total || eg.html5lib.total < 3549) {
+        fail('html5lib_failed', `html5lib failed: ${eg.html5lib.passed}/${eg.html5lib.total} (expected 3549/3549)`);
+      }
+    }
+    if (eg.compareBench) {
+      const cb = eg.compareBench;
+      if (cb.rounds < 4) fail('compare_bench_incomplete', `compare_bench ran only ${cb.rounds} rounds (required 4)`);
+      if (cb.compatPassed < 8) fail('compare_bench_compat', `compare_bench compat probes ${cb.compatPassed}/8`);
+      if (cb.errorCount > 0) fail('compare_bench_errors', `compare_bench had ${cb.errorCount} warmup/run error(s)`);
+      for (const mode of ['marrow-mcp', 'marrow-cdp']) {
+        const m = cb.modes50?.[mode];
+        if (!m) {
+          fail('compare_bench_missing_mode', `compare_bench missing 50-agent data for ${mode}`);
+          continue;
+        }
+        if (m.readVerified !== 800 || m.cartVerified !== 600 || m.stateVerified !== 600 || m.reactVerified !== 400) {
+          fail(
+            'compare_bench_verified_mismatch',
+            `compare_bench ${mode} verified counts mismatch: read=${m.readVerified}/800 cart=${m.cartVerified}/600 state=${m.stateVerified}/600 react=${m.reactVerified}/400`
+          );
+        }
+        if (!(m.reactPssMib < 250)) {
+          fail('compare_bench_pss_limit', `compare_bench ${mode} 50-agent React PSS ${m.reactPssMib} MiB >= 250 MiB limit`);
+        }
+      }
+    }
+  }
+
+  // 10. Performance check: catches fabricated speedup from skipped work, synthetic perf regression,
+  //     uncalibrated A/A, and unconfirmed primary optimization claims!
   const perf = bundle.performance;
   if (perf) {
+    if (perf.aaCalibrated === false) {
+      fail('aa_not_calibrated', 'A/A calibration failed noise ceilings before A/B', 'INCONCLUSIVE');
+    }
     const workloads = perf.workloads || [];
     for (const w of workloads) {
       if (typeof w.expectedVerifiedTasks === 'number' && w.candidateVerifiedTasks < w.expectedVerifiedTasks) {
@@ -319,6 +429,15 @@ export function auditBundle(bundleDir, opts = {}) {
             'INCONCLUSIVE'
           );
         }
+      }
+    }
+    if (perf.optimizationClaim && perf.optimizationClaim.primaryMetric && perf.optimizationClaim.primaryMetric !== 'none') {
+      const oc = perf.optimizationClaim;
+      if (typeof oc.upperCi !== 'number' || !(oc.upperCi < 0)) {
+        fail(
+          'primary_win_not_established',
+          `Declared primary optimization metric '${oc.primaryMetric}' did not establish upperCi < 0 (got ${oc.upperCi})`
+        );
       }
     }
   }
