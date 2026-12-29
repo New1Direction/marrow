@@ -19,6 +19,9 @@ priv enum ReOp {
     Match
     LineStart
     LineEnd
+    BufStart
+    BufEnd
+    BufEndZ
     WordEdge
     NotWordEdge
     BackRef
@@ -36,6 +39,10 @@ priv enum ReOp {
     /// Remembers the position in register `a`; `EmptyCheck` fails if nothing was consumed.
     Mark
     EmptyCheck
+    /// Fast greedy `*`/`+` over a single Char/Any/simple Class (`a`=payload, `b`=kind|(lo<<2)|(back<<3), `c`=min_pos reg).
+    GreedyAtom
+    /// Backtrack partner immediately following `GreedyAtom` (`a`=min_pos reg, `b`=back).
+    StepBack
 }
 
 @derive(Copy)
@@ -47,9 +54,20 @@ priv struct ReIns {
 }
 
 priv struct ReClass {
-    /// Inclusive ranges as flat pairs.
+    /// Inclusive sorted non-overlapping ranges as flat pairs (already case-folded when `icase`).
     ranges: Vec<u32>
+    /// Multi-code-point strings (len >= 2, case-folded when `icase`), sorted by `(key_cp ASC, len DESC)`.
+    strings: Vec<Vec<u32>>
+    /// Whether the empty string "" belongs to this `/v` class set.
+    has_empty: bool
     negate: bool
+}
+
+priv struct VSet {
+    ranges: Vec<u32>
+    strings: Vec<Vec<u32>>
+    has_empty: bool
+    may_contain_strings: bool
 }
 
 pub struct Regex {
@@ -69,7 +87,11 @@ pub struct Regex {
 
 pub fn Regex.duplicate(r: Regex) -> Regex {
     let classes: Vec<ReClass> = Vec.with_capacity(r.classes.len())
-    for c in r.classes { classes.push(ReClass { ranges: c.ranges.clone(), negate: c.negate }) }
+    for c in r.classes {
+        let ss: Vec<Vec<u32>> = if c.strings.is_empty() { [] } else { Vec.with_capacity(c.strings.len()) }
+        for st in c.strings { ss.push(st.clone()) }
+        classes.push(ReClass { ranges: c.ranges.clone(), strings: ss, has_empty: c.has_empty, negate: c.negate })
+    }
     let names: Vec<(str, u32)> = Vec.with_capacity(r.names.len())
     for n in r.names { names.push((n.0.clone(), n.1)) }
     let named_refs: Vec<Vec<u32>> = if r.named_refs.is_empty() { [] } else { Vec.with_capacity(r.named_refs.len()) }
@@ -141,17 +163,21 @@ pub fn Regex.compile(units: Vec<u16>, flags: str) -> Regex fails { ReError } {
 
 priv fn ReParser.count_groups(mut p: ReParser) {
     let i: u64 = 0
-    let in_class: bool = false
+    let class_depth: u32 = 0
     while i < p.s.len() {
         let c: u32 = p.s[i]
-        if c == '\\' { i += 1 } else if c == '[' { in_class = true } else if c == ']' { in_class = false }
-            else if c == '(' && !in_class {
-                if i + 1 >= p.s.len() || p.s[i + 1] != '?' { p.total_groups += 1 }
-                    else if i + 3 < p.s.len() && p.s[i + 2] == '<' && p.s[i + 3] != '=' && p.s[i + 3] != '!' {
-                        p.total_groups += 1
-                        p.has_names = true
-                    }
-            }
+        if c == '\\' { i += 1 }
+        else if c == '[' {
+            if p.re.v_mode { class_depth += 1 } else { class_depth = 1 }
+        } else if c == ']' {
+            if p.re.v_mode { if class_depth > 0 { class_depth -= 1 } } else { class_depth = 0 }
+        } else if c == '(' && class_depth == 0 {
+            if i + 1 >= p.s.len() || p.s[i + 1] != '?' { p.total_groups += 1 }
+                else if i + 3 < p.s.len() && p.s[i + 2] == '<' && p.s[i + 3] != '=' && p.s[i + 3] != '!' {
+                    p.total_groups += 1
+                    p.has_names = true
+                }
+        }
         i += 1
     }
 }
@@ -183,7 +209,7 @@ priv fn ReParser.open(mut p: ReParser, at: u32, n: u32) {
 
 priv fn ReParser.alternatives(mut p: ReParser) -> Vec<str> fails { ReError } {
     p.depth += 1
-    if p.depth > 200 { fail ReError { message: "Regular expression too large" } }
+    if p.depth > 500 { fail ReError { message: "Regular expression too large" } }
     let start: u32 = p.pc()
     let union_names: Vec<str> = p.sequence()?
     let exits: Vec<u32> = []
@@ -292,16 +318,45 @@ priv fn ReParser.quantifier(mut p: ReParser, start: u32, groups_before: u32, qua
     let g0: u32 = groups_before
     let g1: u32 = p.re.groups
     let clears: bool = g1 > g0
+    let single_nonempty: bool = !clears && p.pc() == start + 1 && {
+        let ins: ReIns = p.re.prog[start.to_u64()]
+        ins.op == ReOp.Char || ins.op == ReOp.Any
+            || (ins.op == ReOp.Class && p.re.classes[ins.a.to_u64()].strings.is_empty() && !p.re.classes[ins.a.to_u64()].has_empty)
+    }
     let simple: bool = lo <= 1 && (hi == RE_NONE || hi == 1)
     if simple && hi == 1 && lo == 0 {
-        p.open(start, 1)
-        let end: u32 = p.pc()
-        p.re.prog[start.to_u64()] = p.split(start + 1, end, greedy)
+        if single_nonempty {
+            p.open(start, 1)
+            let end: u32 = p.pc()
+            p.re.prog[start.to_u64()] = p.split(start + 1, end, greedy)
+        } else {
+            // ECMA-262 RepeatMatcher(min=0, max=1): an empty match in the optional iteration must fail & backtrack.
+            let reg: u32 = p.re.counters
+            p.re.counters += 1
+            let extra: u32 = if clears { 3 } else { 2 }
+            p.open(start, extra)
+            p.emit(.EmptyCheck, reg, 0, 0)
+            let end: u32 = p.pc()
+            p.re.prog[start.to_u64()] = p.split(start + 1, end, greedy)
+            if clears { p.re.prog[(start + 1).to_u64()] = ReIns { op: .Clear, a: g0 + 1, b: g1 + 1, c: 0 } }
+            p.re.prog[(start + extra - 1).to_u64()] = ReIns { op: .Mark, a: reg, b: 0, c: 0 }
+        }
         return
     }
     if lo == 1 && hi == 1 { return }
     if hi == 0 {
         p.re.prog.truncate(start.to_u64())
+        return
+    }
+    if greedy && simple && hi == RE_NONE && single_nonempty {
+        // Fast O(1)-stack greedy scan for single Char/Any/simple-Class `*` or `+`.
+        let ins: ReIns = p.re.prog[start.to_u64()]
+        let kind: u32 = match ins.op { .Char => 0, .Any => 1, _ => 2 }
+        let reg: u32 = p.re.counters
+        p.re.counters += 1
+        let back_bit: u32 = ins.c & 1
+        p.re.prog[start.to_u64()] = ReIns { op: .GreedyAtom, a: ins.a, b: kind | (lo << 2) | (back_bit << 3), c: reg }
+        p.emit(.StepBack, reg, back_bit, 0)
         return
     }
     if simple && lo == 0 {
@@ -372,7 +427,10 @@ priv fn ReParser.atom(mut p: ReParser) -> (bool, Vec<str>) fails { ReError } {
     (true, [])
 }
 
-priv fn ReParser.fold(p: ReParser, c: u32) -> u32 { if p.re.icase { fold_case(c) } else { c } }
+priv fn ReParser.fold(p: ReParser, c: u32) -> u32 {
+    if !p.re.icase { return c }
+    if p.re.unicode { ucd_fold_unicode(c) } else { ucd_fold_legacy(c) }
+}
 
 priv fn ReParser.group(mut p: ReParser) -> (bool, Vec<str>) fails { ReError } {
     let own_name: str = ""
@@ -418,16 +476,60 @@ priv fn ReParser.group(mut p: ReParser) -> (bool, Vec<str>) fails { ReError } {
     (true, sub)
 }
 
+/// Decodes one `\uXXXX` or `\u{XXXXX}` escape inside a `RegExpIdentifierName` (always Unicode-mode).
+priv fn ReParser.group_name_u_escape(mut p: ReParser) -> u32 fails { ReError } {
+    if !p.eat('u') { fail ReError { message: "Invalid capture group name" } }
+    if p.eat('{') {
+        let v: u32 = 0
+        let any: bool = false
+        while p.peek() != '}' {
+            let .Some(d) = p.hex(1) else { fail ReError { message: "Invalid capture group name" } }
+            v = v * 16 + d
+            any = true
+            if v > 0x10FFFF { fail ReError { message: "Invalid capture group name" } }
+        }
+        p.at += 1
+        if !any { fail ReError { message: "Invalid capture group name" } }
+        return v
+    }
+    let .Some(v) = p.hex(4) else { fail ReError { message: "Invalid capture group name" } }
+    if v >= 0xD800 && v < 0xDC00 && p.peek() == '\\' && p.ahead(1) == 'u' {
+        let saved: u64 = p.at
+        p.at += 2
+        if p.hex(4) is .Some(lo) {
+            if lo >= 0xDC00 && lo < 0xE000 {
+                return 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+            }
+        }
+        p.at = saved
+    }
+    v
+}
+
 priv fn ReParser.group_name(mut p: ReParser) -> str fails { ReError } {
     let out: Vec<u8> = []
+    let first: bool = true
     loop {
         let c: u32 = p.peek()
         if c == RE_NONE { fail ReError { message: "Invalid capture group name" } }
         p.at += 1
         if c == '>' { break }
-        if c < 0x80 && !is_id_part(c.to_u8()) { fail ReError { message: "Invalid capture group name" } }
-        if out.is_empty() && c >= '0' && c <= '9' { fail ReError { message: "Invalid capture group name" } }
-        push_wtf8(mut out, c)
+        let cp: u32 = if c == '\\' {
+            p.group_name_u_escape()?
+        } else if !p.re.unicode && c >= 0xD800 && c < 0xDC00 && p.peek() >= 0xDC00 && p.peek() < 0xE000 {
+            let lo: u32 = p.peek()
+            p.at += 1
+            0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00)
+        } else { c }
+        if cp >= 0xD800 && cp < 0xE000 { fail ReError { message: "Invalid capture group name" } }
+        let valid: bool = if first {
+            cp == '$' || cp == '_' || ucd_is_id_start(cp)
+        } else {
+            cp == '$' || cp == '_' || cp == 0x200C || cp == 0x200D || ucd_is_id_continue(cp)
+        }
+        if !valid { fail ReError { message: "Invalid capture group name" } }
+        first = false
+        push_wtf8(mut out, cp)
     }
     if out.is_empty() { fail ReError { message: "Invalid capture group name" } }
     std.text.from_utf8_lossy(out)
@@ -461,9 +563,39 @@ priv fn complement(r: Vec<u32>) -> Vec<u32> {
     out
 }
 
-priv fn ReParser.add_class(mut p: ReParser, ranges: Vec<u32>, negate: bool) -> u32 {
-    p.re.classes.push(ReClass { ranges: ranges.clone(), negate })
+priv fn ReParser.add_class(mut p: ReParser, raw: Vec<u32>, negate: bool) -> u32 {
+    let ranges: Vec<u32> = normalize_ranges(raw)
+    if p.re.icase && !p.re.v_mode {
+        ranges = normalize_ranges(if p.re.unicode { ucd_fold_ranges_unicode(ranges) } else { ucd_fold_ranges_legacy(ranges) })
+    }
+    p.re.classes.push(ReClass { ranges, strings: [], has_empty: false, negate })
     (p.re.classes.len() - 1).to_u32()
+}
+
+priv fn ReParser.add_v_class(mut p: ReParser, v: VSet) -> u32 {
+    let ss: Vec<Vec<u32>> = v_strings_clone(v.strings)
+    if !ss.is_empty() {
+        let back: bool = p.back
+        ss.sort_by { a, b =>
+            let ka: u32 = if back { a[a.len() - 1] } else { a[0] }
+            let kb: u32 = if back { b[b.len() - 1] } else { b[0] }
+            if ka != kb { ka.cmp(kb) } else { b.len().cmp(a.len()) }
+        }
+    }
+    p.re.classes.push(ReClass { ranges: normalize_ranges(v.ranges), strings: ss, has_empty: v.has_empty, negate: false })
+    (p.re.classes.len() - 1).to_u32()
+}
+
+priv fn ReParser.read_prop_name(mut p: ReParser) -> str fails { ReError } {
+    if !p.eat('{') { fail ReError { message: "Invalid property name" } }
+    let out: Vec<u8> = []
+    while p.peek() != '}' {
+        if p.peek() == RE_NONE || p.peek() > 0x7F { fail ReError { message: "Invalid property name" } }
+        out.push(p.peek().to_u8())
+        p.at += 1
+    }
+    p.at += 1
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn ReParser.escape(mut p: ReParser) -> bool fails { ReError } {
@@ -473,6 +605,12 @@ priv fn ReParser.escape(mut p: ReParser) -> bool fails { ReError } {
     if c == 'b' || c == 'B' {
         p.at += 1
         p.emit(if c == 'b' { .WordEdge } else { .NotWordEdge }, 0, 0, 0)
+        return false
+    }
+    if p.re.unicode && (c == 'A' || c == 'z' || c == 'Z') {
+        p.at += 1
+        let op: ReOp = if c == 'A' { .BufStart } else if c == 'z' { .BufEnd } else { .BufEndZ }
+        p.emit(op, 0, 0, 0)
         return false
     }
     if c >= '1' && c <= '9' {
@@ -493,7 +631,26 @@ priv fn ReParser.escape(mut p: ReParser) -> bool fails { ReError } {
         p.emit(.BackRef, 0, 0, back)
         return true
     }
-    if p.class_escape()? is .Some(ranges) {
+    if p.re.v_mode {
+        if c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S' {
+            p.at += 1
+            let upper: bool = c == 'D' || c == 'W' || c == 'S'
+            let r: Vec<u32> = class_ranges(if upper { c + 32 } else { c })
+            if p.re.icase { r = normalize_ranges(ucd_fold_ranges_unicode(r)) }
+            if upper { r = complement(r) }
+            let k: u32 = p.add_v_class(VSet { ranges: r, strings: [], has_empty: false, may_contain_strings: false })
+            p.emit(.Class, k, 0, back)
+            return true
+        }
+        if c == 'p' || c == 'P' {
+            p.at += 1
+            let name: str = p.read_prop_name()?
+            let v: VSet = p.v_property(name, c == 'P')?
+            let k: u32 = p.add_v_class(v)
+            p.emit(.Class, k, 0, back)
+            return true
+        }
+    } else if p.class_escape()? is .Some(ranges) {
         let k: u32 = p.add_class(ranges, false)
         p.emit(.Class, k, 0, back)
         return true
@@ -503,7 +660,7 @@ priv fn ReParser.escape(mut p: ReParser) -> bool fails { ReError } {
     true
 }
 
-/// `\d \D \w \W \s \S \p{..} \P{..}` as ranges, or `.None` leaving the position unchanged.
+/// `\d \D \w \W \s \S \p{..} \P{..}` as ranges (non-`/v` mode), or `.None` leaving the position unchanged.
 priv fn ReParser.class_escape(mut p: ReParser) -> Option<Vec<u32>> fails { ReError } {
     let c: u32 = p.peek()
     match c {
@@ -517,188 +674,14 @@ priv fn ReParser.class_escape(mut p: ReParser) -> Option<Vec<u32>> fails { ReErr
         },
         'p' | 'P' if p.re.unicode => {
             p.at += 1
-            if !p.eat('{') { fail ReError { message: "Invalid property name" } }
-            let name: str = ""
-            while p.peek() != '}' {
-                if p.peek() == RE_NONE || p.peek() > 0x7F { fail ReError { message: "Invalid property name" } }
-                let one: [u8; 1] = [p.peek().to_u8()]
-                name.push(std.text.from_utf8_lossy(one))
-                p.at += 1
+            let name: str = p.read_prop_name()?
+            let .Some((r, _s, _is_str)) = ucd_property(name, false) else {
+                fail ReError { message: "Unsupported Unicode property: $name" }
             }
-            p.at += 1
-            let r: Vec<u32> = property_ranges(name)?
             .Some(if c == 'P' { complement(r) } else { r })
         },
         _ => .None,
     }
-}
-
-/// The Unicode properties scripts commonly use, built from the standard library's tables and
-/// compact code-point ranges for General Categories, Binary Properties, and common Scripts.
-priv fn property_ranges(name: str) -> Vec<u32> fails { ReError } {
-    if name.starts_with("Script=") || name.starts_with("sc=") || name.starts_with("Script_Extensions=") || name.starts_with("scx=") {
-        let eq: u64 = name.find("=") ?? 0
-        let sc: str = name[eq + 1..].clone()
-        return script_ranges(sc, name)?
-    }
-    let key: str = if name.starts_with("General_Category=") { name[17..].clone() } else if name.starts_with("gc=") { name[3..].clone() } else { name.clone() }
-    let kind: u8 = if key == "L" || key == "Letter" || key == "Alphabetic" || key == "Alpha" || key == "Lo" || key == "Other_Letter" || key == "Lm" || key == "Modifier_Letter" { 1 }
-        else if key == "Lu" || key == "Uppercase_Letter" || key == "Uppercase" || key == "Lt" || key == "Titlecase_Letter" { 2 }
-        else if key == "Ll" || key == "Lowercase_Letter" || key == "Lowercase" { 3 }
-        else if key == "LC" || key == "Cased_Letter" || key == "Cased" { 20 }
-        else if key == "N" || key == "Number" || key == "Nd" || key == "Decimal_Number" || key == "digit" || key == "Nl" || key == "Letter_Number" || key == "No" || key == "Other_Number" { 4 }
-        else if key == "ASCII" { 5 }
-        else if key == "Any" || key == "Assigned" { 6 }
-        else if key == "White_Space" || key == "space" || key == "WSpace" { 7 }
-        else if key == "Emoji" || key == "Emoji_Presentation" || key == "EPres" || key == "Extended_Pictographic" || key == "ExtPict" || key == "Emoji_Component" || key == "Emoji_Modifier" || key == "Emoji_Modifier_Base" { 8 }
-        else if key == "P" || key == "Punctuation" || key == "punct" || key == "Pc" || key == "Connector_Punctuation" || key == "Pd" || key == "Dash_Punctuation" || key == "Ps" || key == "Open_Punctuation" || key == "Pe" || key == "Close_Punctuation" || key == "Pi" || key == "Initial_Punctuation" || key == "Pf" || key == "Final_Punctuation" || key == "Po" || key == "Other_Punctuation" { 9 }
-        else if key == "M" || key == "Mark" || key == "Combining_Mark" || key == "Mn" || key == "Nonspacing_Mark" || key == "Mc" || key == "Spacing_Mark" || key == "Me" || key == "Enclosing_Mark" || key == "Diacritic" || key == "Dia" { 10 }
-        else if key == "S" || key == "Symbol" || key == "Sm" || key == "Math_Symbol" || key == "Sc" || key == "Currency_Symbol" || key == "Sk" || key == "Modifier_Symbol" || key == "So" || key == "Other_Symbol" || key == "Math" { 11 }
-        else if key == "Z" || key == "Separator" || key == "Zs" || key == "Space_Separator" || key == "Zl" || key == "Line_Separator" || key == "Zp" || key == "Paragraph_Separator" { 12 }
-        else if key == "C" || key == "Other" || key == "Cc" || key == "Control" || key == "cntrl" || key == "Cf" || key == "Format" || key == "Cs" || key == "Surrogate" || key == "Co" || key == "Private_Use" || key == "Cn" || key == "Unassigned" { 13 }
-        else if key == "ASCII_Hex_Digit" || key == "AHex" || key == "Hex_Digit" || key == "Hex" { 14 }
-        else if key == "ID_Start" || key == "IDS" || key == "XID_Start" || key == "XIDS" { 15 }
-        else if key == "ID_Continue" || key == "IDC" || key == "XID_Continue" || key == "XIDC" { 16 }
-        else if key == "Default_Ignorable_Code_Point" || key == "DI" || key == "Bidi_Control" || key == "Bidi_C" || key == "Join_Control" || key == "Join_C" || key == "Variation_Selector" || key == "VS" { 17 }
-        else if key == "Dash" { 18 }
-        else if key == "Quotation_Mark" || key == "QMark" || key == "Sentence_Terminal" || key == "STerm" || key == "Terminal_Punctuation" || key == "Term" || key == "Pattern_Syntax" || key == "Pat_Syn" { 19 }
-        else if key == "Pattern_White_Space" || key == "Pat_WS" { 7 }
-        else if key == "Noncharacter_Code_Point" || key == "NChar" { 21 }
-        else if key == "Regional_Indicator" || key == "RI" { 22 }
-        else if key == "Ideographic" || key == "Ideo" || key == "Unified_Ideograph" || key == "UIdeo" || key == "Radical" { 23 }
-        else if key == "Changes_When_Lowercased" || key == "CWL" { 2 }
-        else if key == "Changes_When_Uppercased" || key == "CWU" || key == "Changes_When_Titlecased" || key == "CWT" { 3 }
-        else if key == "Changes_When_Casefolded" || key == "CWCF" || key == "Changes_When_Casemapped" || key == "CWCM" || key == "Changes_When_NFKC_Casefolded" || key == "CWKCF" { 20 }
-        else if key == "Bidi_Mirrored" || key == "Bidi_M" { 24 }
-        else if key == "Extender" || key == "Ext" { 25 }
-        else if key == "Grapheme_Base" || key == "Gr_Base" { 6 }
-        else if key == "Grapheme_Extend" || key == "Gr_Ext" || key == "Case_Ignorable" || key == "CI" { 10 }
-        else if key == "Soft_Dotted" || key == "SD" { 26 }
-        else if key == "Deprecated" || key == "Dep" || key == "IDS_Binary_Operator" || key == "IDSB" || key == "IDS_Trinary_Operator" || key == "IDST" || key == "Logical_Order_Exception" || key == "LOE" { 27 }
-        else { 0 }
-    match kind {
-        0 => fail ReError { message: "Unsupported Unicode property: $name" },
-        5 => return [0, 0x7F],
-        6 => return [0, 0x10FFFF],
-        7 => return class_ranges('s'),
-        8 => return [0x231A, 0x231B, 0x23E9, 0x23F3, 0x25FD, 0x25FE, 0x2600, 0x27BF, 0x2B50, 0x2B55, 0x1F000, 0x1FAFF],
-        9 => return [33, 35, 37, 42, 44, 47, 58, 59, 63, 64, 91, 93, 95, 95, 123, 123, 125, 125, 0xA1, 0xA1, 0xA7, 0xA7, 0xAB, 0xAB, 0xB6, 0xB7, 0xBB, 0xBB, 0xBF, 0xBF, 0x2010, 0x2027, 0x2030, 0x205E, 0x3001, 0x3003, 0x3008, 0x3011, 0xFF01, 0xFF0F, 0xFF1A, 0xFF20, 0xFF3B, 0xFF40, 0xFF5B, 0xFF65],
-        10 => return [0x0300, 0x036F, 0x0483, 0x0489, 0x0591, 0x05BD, 0x05BF, 0x05BF, 0x05C1, 0x05C2, 0x05C4, 0x05C5, 0x05C7, 0x05C7, 0x0610, 0x061A, 0x064B, 0x065F, 0x0670, 0x0670, 0x06D6, 0x06DC, 0x06DF, 0x06E4, 0x06E7, 0x06E8, 0x06EA, 0x06ED, 0x0711, 0x0711, 0x0730, 0x074A, 0x0900, 0x0903, 0x093A, 0x094F, 0x0951, 0x0957, 0x0962, 0x0963, 0x0E31, 0x0E31, 0x0E34, 0x0E3A, 0x0E47, 0x0E4E, 0x1AB0, 0x1AFF, 0x1DC0, 0x1DFF, 0x20D0, 0x20FF, 0x302A, 0x302F, 0x3099, 0x309A, 0xFE00, 0xFE0F, 0xFE20, 0xFE2F, 0xE0100, 0xE01EF],
-        11 => return [0x24, 0x24, 0x2B, 0x2B, 0x3C, 0x3E, 0x5E, 0x5E, 0x60, 0x60, 0x7C, 0x7C, 0x7E, 0x7E, 0xA2, 0xA6, 0xA8, 0xA9, 0xAC, 0xAC, 0xAE, 0xB1, 0xB4, 0xB4, 0xB8, 0xB8, 0xD7, 0xD7, 0xF7, 0xF7, 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x2BFF, 0x1F000, 0x1FAFF],
-        12 => return [0x20, 0x20, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000],
-        13 => return [0x00, 0x1F, 0x7F, 0x9F, 0xAD, 0xAD, 0x200B, 0x200F, 0x202A, 0x202E, 0x2060, 0x206F, 0xD800, 0xF8FF, 0xFEFF, 0xFEFF, 0xFFF9, 0xFFFB],
-        14 => return ['0', '9', 'A', 'F', 'a', 'f'],
-        17 => return [0xAD, 0xAD, 0x034F, 0x034F, 0x061C, 0x061C, 0x115F, 0x1160, 0x180B, 0x180E, 0x200B, 0x200F, 0x202A, 0x202E, 0x2060, 0x206F, 0xFE00, 0xFE0F, 0xFEFF, 0xFEFF, 0xE0100, 0xE01EF],
-        18 => return [0x2D, 0x2D, 0x058A, 0x058A, 0x2010, 0x2015, 0x2212, 0x2212, 0xFE58, 0xFE58, 0xFE63, 0xFE63, 0xFF0D, 0xFF0D],
-        19 => return [0x21, 0x22, 0x27, 0x27, 0x2C, 0x2E, 0x3A, 0x3B, 0x3F, 0x3F, 0xAB, 0xAB, 0xBB, 0xBB, 0x2018, 0x201F, 0x3001, 0x3002, 0x300C, 0x300F],
-        21 => return [0xFDD0, 0xFDEF, 0xFFFE, 0xFFFF],
-        22 => return [0x1F1E6, 0x1F1FF],
-        23 => return [0x2E80, 0x2EFF, 0x3006, 0x3007, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0x20000, 0x2FA1F],
-        24 => return [0x28, 0x29, 0x3C, 0x3C, 0x3E, 0x3E, 0x5B, 0x5B, 0x5D, 0x5D, 0x7B, 0x7B, 0x7D, 0x7D, 0xAB, 0xAB, 0xBB, 0xBB],
-        25 => return [0xB7, 0xB7, 0x02D0, 0x02D1, 0x0640, 0x0640, 0x0E46, 0x0E46, 0x3005, 0x3005, 0x3031, 0x3035, 0x309D, 0x309E, 0x30FC, 0x30FE],
-        26 => return ['i', 'i', 'j', 'j', 0x012F, 0x012F, 0x0249, 0x0249, 0x0268, 0x0268, 0x029D, 0x029D, 0x02B2, 0x02B2],
-        27 => return [0x0149, 0x0149, 0x0E40, 0x0E44, 0x0EC0, 0x0EC4, 0x2FF0, 0x2FFB],
-        _ => {},
-    }
-    let out: Vec<u32> = []
-    let start: u32 = RE_NONE
-    // Letters end well before the last planes; scanning them once per pattern is cheap enough.
-    for c in 0..0x32000u32 {
-        if c >= 0xD800 && c < 0xE000 { continue }
-        let ch: std.text.Char = std.text.Char(c)
-        let alpha: bool = std.text.is_alphabetic(ch)
-        let hit: bool = match kind {
-            1 | 15 => alpha,
-            2 => alpha && std.text.lower_char(ch) != ch,
-            3 => alpha && std.text.lower_char(ch) == ch && std.text.upper_char(ch) != ch,
-            20 => alpha && (std.text.lower_char(ch) != ch || std.text.upper_char(ch) != ch),
-            16 => std.text.is_alphanumeric(ch) || c == '_',
-            _ => !alpha && std.text.is_alphanumeric(ch),
-        }
-        if hit && start == RE_NONE { start = c } else if !hit && start != RE_NONE {
-            out.push(start)
-            out.push(c - 1)
-            start = RE_NONE
-        }
-    }
-    if kind == 15 || kind == 16 {
-        out.push('$')
-        out.push('$')
-        out.push('_')
-        out.push('_')
-    }
-    out
-}
-
-priv fn script_ranges(sc: str, full: str) -> Vec<u32> fails { ReError } {
-    if sc == "Latin" || sc == "Latn" { return ['A', 'Z', 'a', 'z', 0xAA, 0xAA, 0xBA, 0xBA, 0xC0, 0xD6, 0xD8, 0xF6, 0xF8, 0x02B8, 0x1E00, 0x1EFF, 0x2C60, 0x2C7F, 0xA720, 0xA7FF] }
-    if sc == "Common" || sc == "Zyyy" { return [0x00, 0x40, 0x5B, 0x60, 0x7B, 0xA9, 0xAB, 0xB9, 0xBB, 0xBF, 0xD7, 0xD7, 0xF7, 0xF7, 0x2000, 0x2BFF, 0x3000, 0x303F] }
-    if sc == "Inherited" || sc == "Zinh" || sc == "Qaai" { return [0x0300, 0x036F, 0x0485, 0x0486, 0x200C, 0x200D, 0x20D0, 0x20FF, 0xFE00, 0xFE0F, 0xFE20, 0xFE2F] }
-    if sc == "Greek" || sc == "Grek" { return [0x0370, 0x03FF, 0x1F00, 0x1FFF] }
-    if sc == "Cyrillic" || sc == "Cyrl" { return [0x0400, 0x052F, 0x2DE0, 0x2DFF, 0xA640, 0xA69F] }
-    if sc == "Armenian" || sc == "Armn" { return [0x0530, 0x058F, 0xFB13, 0xFB17] }
-    if sc == "Hebrew" || sc == "Hebr" { return [0x0590, 0x05FF, 0xFB1D, 0xFB4F] }
-    if sc == "Arabic" || sc == "Arab" { return [0x0600, 0x06FF, 0x0750, 0x077F, 0x0870, 0x08FF, 0xFB50, 0xFDFF, 0xFE70, 0xFEFF] }
-    if sc == "Syriac" || sc == "Syrc" { return [0x0700, 0x074F, 0x0860, 0x086F] }
-    if sc == "Thaana" || sc == "Thaa" { return [0x0780, 0x07BF] }
-    if sc == "Nko" || sc == "Nkoo" { return [0x07C0, 0x07FF] }
-    if sc == "Samaritan" || sc == "Samr" { return [0x0800, 0x083F] }
-    if sc == "Mandaic" || sc == "Mand" { return [0x0840, 0x085F] }
-    if sc == "Devanagari" || sc == "Deva" { return [0x0900, 0x097F, 0xA8E0, 0xA8FF] }
-    if sc == "Bengali" || sc == "Beng" { return [0x0980, 0x09FF] }
-    if sc == "Gurmukhi" || sc == "Guru" { return [0x0A00, 0x0A7F] }
-    if sc == "Gujarati" || sc == "Gujr" { return [0x0A80, 0x0AFF] }
-    if sc == "Oriya" || sc == "Orya" { return [0x0B00, 0x0B7F] }
-    if sc == "Tamil" || sc == "Taml" { return [0x0B80, 0x0BFF] }
-    if sc == "Telugu" || sc == "Telu" { return [0x0C00, 0x0C7F] }
-    if sc == "Kannada" || sc == "Knda" { return [0x0C80, 0x0CFF] }
-    if sc == "Malayalam" || sc == "Mlym" { return [0x0D00, 0x0D7F] }
-    if sc == "Sinhala" || sc == "Sinh" { return [0x0D80, 0x0DFF] }
-    if sc == "Thai" { return [0x0E00, 0x0E7F] }
-    if sc == "Lao" || sc == "Laoo" { return [0x0E80, 0x0EFF] }
-    if sc == "Tibetan" || sc == "Tibt" { return [0x0F00, 0x0FFF] }
-    if sc == "Myanmar" || sc == "Mymr" { return [0x1000, 0x109F] }
-    if sc == "Georgian" || sc == "Geor" { return [0x10A0, 0x10FF, 0x1C90, 0x1CBF, 0x2D00, 0x2D2F] }
-    if sc == "Hangul" || sc == "Hang" { return [0x1100, 0x11FF, 0x3130, 0x318F, 0xAC00, 0xD7AF] }
-    if sc == "Ethiopic" || sc == "Ethi" { return [0x1200, 0x139F, 0x2D80, 0x2DDF, 0xAB00, 0xAB2F] }
-    if sc == "Cherokee" || sc == "Cher" { return [0x13A0, 0x13FF, 0xAB70, 0xABBF] }
-    if sc == "Khmer" || sc == "Khmr" { return [0x1780, 0x17FF, 0x19E0, 0x19FF] }
-    if sc == "Mongolian" || sc == "Mong" { return [0x1800, 0x18AF] }
-    if sc == "Braille" || sc == "Brai" { return [0x2800, 0x28FF] }
-    if sc == "Han" || sc == "Hani" { return [0x2E80, 0x2EFF, 0x3005, 0x3007, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0x20000, 0x2FA1F] }
-    if sc == "Hiragana" || sc == "Hira" { return [0x3040, 0x309F] }
-    if sc == "Katakana" || sc == "Kana" { return [0x30A0, 0x30FF, 0x31F0, 0x31FF, 0xFF66, 0xFF9F] }
-    if sc == "Bopomofo" || sc == "Bopo" { return [0x3100, 0x312F, 0x31A0, 0x31BF] }
-    if sc == "Adlam" || sc == "Adlm" { return [0x1E900, 0x1E95F] }
-    if sc == "Hanifi_Rohingya" || sc == "Rohg" { return [0x10D00, 0x10D3F] }
-    if sc == "Imperial_Aramaic" || sc == "Armi" { return [0x10840, 0x1085F] }
-    if sc == "Phoenician" || sc == "Phnx" { return [0x10900, 0x1091F] }
-    if sc == "Lydian" || sc == "Lydi" { return [0x10920, 0x1093F] }
-    if sc == "Cypriot" || sc == "Cprt" { return [0x10800, 0x1083F] }
-    if sc == "Kharoshthi" || sc == "Khar" { return [0x10A00, 0x10A5F] }
-    if sc == "Old_South_Arabian" || sc == "Sarb" { return [0x10A60, 0x10A7F] }
-    if sc == "Old_North_Arabian" || sc == "Narb" { return [0x10A80, 0x10A9F] }
-    if sc == "Avestan" || sc == "Avst" { return [0x10B00, 0x10B3F] }
-    if sc == "Inscriptional_Parthian" || sc == "Prti" { return [0x10B40, 0x10B5F] }
-    if sc == "Inscriptional_Pahlavi" || sc == "Phli" { return [0x10B60, 0x10B7F] }
-    if sc == "Psalter_Pahlavi" || sc == "Phlp" { return [0x10B80, 0x10BAF] }
-    if sc == "Old_Turkic" || sc == "Orkh" { return [0x10C00, 0x10C4F] }
-    if sc == "Old_Hungarian" || sc == "Hung" { return [0x10C80, 0x10CFF] }
-    if sc == "Mende_Kikakui" || sc == "Mend" { return [0x1E800, 0x1E8DF] }
-    if sc == "Manichaean" || sc == "Mani" { return [0x10AC0, 0x10AFF] }
-    if sc == "Nabataean" || sc == "Nbat" { return [0x10880, 0x108AF] }
-    if sc == "Palmyrene" || sc == "Palm" { return [0x10860, 0x1087F] }
-    if sc == "Hatran" || sc == "Hatr" { return [0x108E0, 0x108FF] }
-    if sc == "Meroitic_Cursive" || sc == "Merc" { return [0x109A0, 0x109FF] }
-    if sc == "Meroitic_Hieroglyphs" || sc == "Mero" { return [0x10980, 0x1099F] }
-    if sc == "Old_Sogdian" || sc == "Sogo" { return [0x10F00, 0x10F2F] }
-    if sc == "Sogdian" || sc == "Sogd" { return [0x10F30, 0x10F6F] }
-    if sc == "Elymaic" || sc == "Elym" { return [0x10FE0, 0x10FFF] }
-    if sc == "Chorasmian" || sc == "Chrs" { return [0x10FB0, 0x10FDF] }
-    if sc == "Yezidi" || sc == "Yezi" { return [0x10E80, 0x10EBF] }
-    if sc == "Old_Uyghur" || sc == "Ougr" { return [0x10F70, 0x10FAF] }
-    if sc == "Garay" || sc == "Gara" { return [0x10D40, 0x10D8F] }
-    fail ReError { message: "Unsupported Unicode property: $full" }
 }
 
 priv fn ReParser.hex(mut p: ReParser, n: u64) -> Option<u32> {
@@ -780,7 +763,10 @@ priv fn ReParser.char_escape(mut p: ReParser, in_class: bool) -> u32 fails { ReE
         return v
     }
     if c == RE_NONE { fail ReError { message: "\\ at end of pattern" } }
-    let syntax: bool = c < 0x80 && "^$$\\.*+?()[]{}|/".contains(std.text.from_utf8_lossy([c.to_u8()]))
+    let syntax: bool = c < 0x80 && (
+        "^$\\.*+?()[]{}|/".contains(std.text.from_utf8_lossy([c.to_u8()]))
+        || (in_class && p.re.v_mode && is_v_reserved_punct(c))
+    )
     if p.re.unicode && !syntax { fail ReError { message: "Invalid escape" } }
     if c == 'k' && p.has_names { fail ReError { message: "Invalid named reference" } }
     c
@@ -831,35 +817,211 @@ priv fn subtract_ranges(a_raw: Vec<u32>, b_raw: Vec<u32>) -> Vec<u32> {
     intersect_ranges(a_raw, complement(b_raw))
 }
 
-/// Parses one `/v` character class operand (nested `[...]`, escape, range, or literal).
-priv fn ReParser.v_operand(mut p: ReParser) -> Vec<u32> fails { ReError } {
+priv fn is_v_syntax_char(c: u32) -> bool {
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '-' || c == '\\' || c == '|'
+}
+
+priv fn is_v_double_punct(c: u32) -> bool {
+    c == '&' || c == '!' || c == '#' || c == '$' || c == '%' || c == '*' || c == '+' || c == ',' || c == '.'
+        || c == ':' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' || c == '@' || c == '^'
+        || c == '`' || c == '~'
+}
+
+priv fn is_v_reserved_punct(c: u32) -> bool {
+    c == '&' || c == '-' || c == '!' || c == '#' || c == '%' || c == ',' || c == ':' || c == ';'
+        || c == '<' || c == '=' || c == '>' || c == '@' || c == '`' || c == '~'
+}
+
+priv fn cmp_cps(a: Vec<u32>, b: Vec<u32>) -> std.Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn v_strings_clone(src: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(src.len())
+    for x in src { out.push(x.clone()) }
+    out
+}
+
+priv fn v_strings_norm(raw: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let s: Vec<Vec<u32>> = v_strings_clone(raw)
+    if s.len() <= 1 { return s }
+    s.sort_by { a, b => cmp_cps(a, b) }
+    let out: Vec<Vec<u32>> = [s[0].clone()]
+    for i in 1..s.len() {
+        if cmp_cps(s[i], out[out.len() - 1]) != std.Ordering.Equal { out.push(s[i].clone()) }
+    }
+    out
+}
+
+priv fn v_strings_union(a: Vec<Vec<u32>>, b: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    if a.is_empty() { return v_strings_clone(b) }
+    if b.is_empty() { return v_strings_clone(a) }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(a.len() + b.len())
+    for x in a { out.push(x.clone()) }
+    for x in b { out.push(x.clone()) }
+    v_strings_norm(out)
+}
+
+priv fn v_strings_intersect(a: Vec<Vec<u32>>, b: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    if a.is_empty() || b.is_empty() { return [] }
+    let out: Vec<Vec<u32>> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ord: std.Ordering = cmp_cps(a[i], b[j])
+        if ord == std.Ordering.Equal {
+            out.push(a[i].clone())
+            i += 1
+            j += 1
+        } else if ord == std.Ordering.Less { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+priv fn v_strings_subtract(a: Vec<Vec<u32>>, b: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    if a.is_empty() || b.is_empty() { return v_strings_clone(a) }
+    let out: Vec<Vec<u32>> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ord: std.Ordering = cmp_cps(a[i], b[j])
+        if ord == std.Ordering.Equal {
+            i += 1
+            j += 1
+        } else if ord == std.Ordering.Less {
+            out.push(a[i].clone())
+            i += 1
+        } else { j += 1 }
+    }
+    while i < a.len() {
+        out.push(a[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn ReParser.v_property(p: ReParser, name: str, negated: bool) -> VSet fails { ReError } {
+    let .Some((ranges, strs, is_str_prop)) = ucd_property(name, true) else {
+        fail ReError { message: "Unsupported Unicode property: $name" }
+    }
+    if is_str_prop {
+        if negated { fail ReError { message: "Cannot negate Unicode property of strings: $name" } }
+        let r: Vec<u32> = if p.re.icase { normalize_ranges(ucd_fold_ranges_unicode(ranges)) } else { ranges }
+        let ss: Vec<Vec<u32>> = if p.re.icase {
+            let folded: Vec<Vec<u32>> = Vec.with_capacity(strs.len())
+            for st in strs {
+                let fs: Vec<u32> = Vec.with_capacity(st.len())
+                for cp in st { fs.push(ucd_fold_unicode(cp)) }
+                folded.push(fs)
+            }
+            v_strings_norm(folded)
+        } else { v_strings_norm(strs) }
+        return VSet { ranges: r, strings: ss, has_empty: false, may_contain_strings: true }
+    }
+    let r: Vec<u32> = if p.re.icase { normalize_ranges(ucd_fold_ranges_unicode(ranges)) } else { ranges }
+    if negated { r = complement(r) }
+    VSet { ranges: r, strings: [], has_empty: false, may_contain_strings: false }
+}
+
+/// Parses one `ClassSetCharacter` in `/v` mode (inside `[...]` or `\q{...}`).
+priv fn ReParser.v_class_char(mut p: ReParser) -> u32 fails { ReError } {
+    let c: u32 = p.peek()
+    if c == RE_NONE { fail ReError { message: "Unterminated character class" } }
+    if c == '\\' {
+        p.at += 1
+        let nx: u32 = p.peek()
+        if nx == 'd' || nx == 'D' || nx == 'w' || nx == 'W' || nx == 's' || nx == 'S' || nx == 'p' || nx == 'P' || nx == 'q' {
+            fail ReError { message: "Invalid escape in character class range or string" }
+        }
+        return p.char_escape(true)?
+    }
+    if is_v_syntax_char(c) { fail ReError { message: "Invalid unescaped syntax character in /v character class" } }
+    if is_v_double_punct(c) && p.ahead(1) == c { fail ReError { message: "Invalid reserved double punctuator in /v character class" } }
+    p.at += 1
+    c
+}
+
+/// Parses `\q{s1|s2|...}` (after `\q` has been consumed).
+priv fn ReParser.v_string_disjunction(mut p: ReParser) -> VSet fails { ReError } {
+    if !p.eat('{') { fail ReError { message: "Invalid \\q string literal in /v class" } }
+    let ranges: Vec<u32> = []
+    let strings: Vec<Vec<u32>> = []
+    let has_empty: bool = false
+    let may_strings: bool = false
+    loop {
+        let cur: Vec<u32> = []
+        while p.peek() != '|' && p.peek() != '}' {
+            if p.peek() == RE_NONE { fail ReError { message: "Unterminated \\q string literal" } }
+            let ch: u32 = p.v_class_char()?
+            cur.push(if p.re.icase { ucd_fold_unicode(ch) } else { ch })
+        }
+        if cur.is_empty() {
+            has_empty = true
+            may_strings = true
+        } else if cur.len() == 1 {
+            ranges.push(cur[0])
+            ranges.push(cur[0])
+        } else {
+            strings.push(cur)
+            may_strings = true
+        }
+        if p.eat('}') { break }
+        if !p.eat('|') { fail ReError { message: "Unterminated \\q string literal" } }
+    }
+    VSet { ranges: normalize_ranges(ranges), strings: v_strings_norm(strings), has_empty, may_contain_strings: may_strings }
+}
+
+/// Parses one `/v` character class operand. Second bool is true if a `ClassSetRange` (`a-z`) was parsed.
+priv fn ReParser.v_operand(mut p: ReParser, allow_range: bool) -> (VSet, bool) fails { ReError } {
     let c: u32 = p.peek()
     if c == '[' {
         p.at += 1
-        return p.v_class_ranges()?
+        return (p.v_class()?, false)
     }
-    let r: Vec<u32> = []
-    let lo: u32 = p.class_atom(mut r)?
-    if lo != RE_NONE {
-        if p.peek() == '-' && p.ahead(1) != '-' && p.ahead(1) != ']' && p.ahead(1) != RE_NONE {
-            p.at += 1
-            let hi: u32 = p.class_atom(mut r)?
-            if hi == RE_NONE || hi < lo { fail ReError { message: "Invalid character class range" } }
-            r.push(lo)
-            r.push(hi)
-        } else {
-            r.push(lo)
-            r.push(lo)
+    if c == '\\' {
+        let nx: u32 = p.ahead(1)
+        if nx == 'q' {
+            p.at += 2
+            return (p.v_string_disjunction()?, false)
+        }
+        if nx == 'd' || nx == 'D' || nx == 'w' || nx == 'W' || nx == 's' || nx == 'S' {
+            p.at += 2
+            let upper: bool = nx == 'D' || nx == 'W' || nx == 'S'
+            let r: Vec<u32> = class_ranges(if upper { nx + 32 } else { nx })
+            if p.re.icase { r = normalize_ranges(ucd_fold_ranges_unicode(r)) }
+            if upper { r = complement(r) }
+            return (VSet { ranges: r, strings: [], has_empty: false, may_contain_strings: false }, false)
+        }
+        if nx == 'p' || nx == 'P' {
+            p.at += 2
+            let name: str = p.read_prop_name()?
+            return (p.v_property(name, nx == 'P')?, false)
         }
     }
-    r
+    let lo: u32 = p.v_class_char()?
+    if p.peek() == '-' && p.ahead(1) != '-' {
+        if !allow_range { fail ReError { message: "Range not allowed as set operator operand in /v class" } }
+        p.at += 1
+        let hi: u32 = p.v_class_char()?
+        if hi < lo { fail ReError { message: "Range out of order in character class" } }
+        let r: Vec<u32> = [lo, hi]
+        if p.re.icase { r = normalize_ranges(ucd_fold_ranges_unicode(r)) }
+        return (VSet { ranges: r, strings: [], has_empty: false, may_contain_strings: false }, true)
+    }
+    let fc: u32 = if p.re.icase { ucd_fold_unicode(lo) } else { lo }
+    (VSet { ranges: [fc, fc], strings: [], has_empty: false, may_contain_strings: false }, false)
 }
 
-priv fn ReParser.v_class_ranges(mut p: ReParser) -> Vec<u32> fails { ReError } {
+priv fn ReParser.v_class(mut p: ReParser) -> VSet fails { ReError } {
     p.depth += 1
-    if p.depth > 200 { fail ReError { message: "Regular expression too large" } }
+    if p.depth > 500 { fail ReError { message: "Regular expression too large" } }
     let negate: bool = p.eat('^')
-    let cur: Vec<u32> = []
+    let cur: VSet = VSet { ranges: [], strings: [], has_empty: false, may_contain_strings: false }
     let mode: u8 = 0 // 0=unset, 1=union, 2=intersect (&&), 3=subtract (--)
     let first: bool = true
     while !p.eat(']') {
@@ -869,33 +1031,54 @@ priv fn ReParser.v_class_ranges(mut p: ReParser) -> Vec<u32> fails { ReError } {
                 if mode == 1 || mode == 3 { fail ReError { message: "Invalid mixed set operators in /v class" } }
                 mode = 2
                 p.at += 2
-                let rhs: Vec<u32> = p.v_operand()?
-                cur = intersect_ranges(cur, rhs)
+                if p.peek() == ']' { fail ReError { message: "Missing operand after && in /v class" } }
+                let (rhs, _) = p.v_operand(false)?
+                cur = VSet {
+                    ranges: intersect_ranges(cur.ranges, rhs.ranges),
+                    strings: v_strings_intersect(cur.strings, rhs.strings),
+                    has_empty: cur.has_empty && rhs.has_empty,
+                    may_contain_strings: cur.may_contain_strings && rhs.may_contain_strings,
+                }
                 continue
             }
             if p.peek() == '-' && p.ahead(1) == '-' {
                 if mode == 1 || mode == 2 { fail ReError { message: "Invalid mixed set operators in /v class" } }
                 mode = 3
                 p.at += 2
-                let rhs: Vec<u32> = p.v_operand()?
-                cur = subtract_ranges(cur, rhs)
+                if p.peek() == ']' { fail ReError { message: "Missing operand after -- in /v class" } }
+                let (rhs, _) = p.v_operand(false)?
+                cur = VSet {
+                    ranges: subtract_ranges(cur.ranges, rhs.ranges),
+                    strings: v_strings_subtract(cur.strings, rhs.strings),
+                    has_empty: cur.has_empty && !rhs.has_empty,
+                    may_contain_strings: cur.may_contain_strings,
+                }
                 continue
             }
             if mode == 2 || mode == 3 { fail ReError { message: "Invalid mixed set operators in /v class" } }
             mode = 1
         }
-        let op: Vec<u32> = p.v_operand()?
-        cur.append_copy(op)
+        let (op, was_range) = p.v_operand(true)?
+        if first && was_range { mode = 1 }
+        cur.ranges.append_copy(op.ranges)
+        cur.ranges = normalize_ranges(cur.ranges)
+        cur.strings = v_strings_union(cur.strings, op.strings)
+        cur.has_empty = cur.has_empty || op.has_empty
+        cur.may_contain_strings = cur.may_contain_strings || op.may_contain_strings
         first = false
     }
     p.depth -= 1
-    if negate { complement(cur) } else { normalize_ranges(cur) }
+    if negate {
+        if cur.may_contain_strings { fail ReError { message: "Cannot negate /v character class that may contain strings" } }
+        return VSet { ranges: complement(cur.ranges), strings: [], has_empty: false, may_contain_strings: false }
+    }
+    cur
 }
 
 priv fn ReParser.class(mut p: ReParser) -> u32 fails { ReError } {
     if p.re.v_mode {
-        let r: Vec<u32> = p.v_class_ranges()?
-        return p.add_class(r, false)
+        let v: VSet = p.v_class()?
+        return p.add_v_class(v)
     }
     let negate: bool = p.eat('^')
     let r: Vec<u32> = []
@@ -944,13 +1127,8 @@ priv fn ReParser.class_atom(mut p: ReParser, mut r: Vec<u32>) -> u32 fails { ReE
     p.char_escape(true)?
 }
 
-/// Simple case folding, by round trip through upper case as ECMAScript's Canonicalize does.
-pub fn fold_case(c: u32) -> u32 {
-    if c < 0x80 { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
-    if c >= 0xD800 && c < 0xE000 { return c }
-    let u: u32 = std.text.upper_char(std.text.Char(c))
-    if u < 0x80 { c } else { u }
-}
+/// Simple case folding helper (kept for compatibility).
+pub fn fold_case(c: u32) -> u32 { ucd_fold_legacy(c) }
 
 priv struct Backtrack {
     pc: u32
@@ -1018,22 +1196,22 @@ priv fn Regex.read(re: Regex, s: Vec<u16>, pos: u32, back: bool) -> (u32, u32) {
     (u, pos + 1)
 }
 
+@inline(always)
 priv fn Regex.in_class(re: Regex, k: u32, c: u32) -> bool {
     let x: view ReClass = re.classes[k.to_u64()]
-    let hit: bool = hits(x.ranges, c)
-    if !hit && re.icase {
-        let f: u32 = fold_case(c)
-        hit = hits(x.ranges, f)
-        if !hit && !(f >= 0xD800 && f < 0xE000) { hit = hits(x.ranges, std.text.lower_char(std.text.Char(f))) }
-    }
-    hit != x.negate
+    let f: u32 = if re.icase { if re.unicode { ucd_fold_unicode(c) } else { ucd_fold_legacy(c) } } else { c }
+    hits(x.ranges, f) != x.negate
 }
 
+/// Binary search over sorted non-overlapping inclusive range pairs.
+@inline(always)
 priv fn hits(r: Vec<u32>, c: u32) -> bool {
-    let i: u64 = 0
-    while i < r.len() {
-        if c >= r[i] && c <= r[i + 1] { return true }
-        i += 2
+    let lo: u64 = 0
+    let hi: u64 = r.len() >> 1
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let a: u32 = r[mid * 2]
+        if c < a { hi = mid } else if c > r[mid * 2 + 1] { lo = mid + 1 } else { return true }
     }
     false
 }
@@ -1051,15 +1229,119 @@ priv fn Regex.run(re: Regex, mut st: ReState, s: Vec<u16>, start_pc: u32, start:
         let ok: bool = true
         pc += 1
         match x.op {
-            .Char | .Any | .Class => {
+            .Char | .Any => {
                 let (c, next) = re.read(s, pos, x.c == 1)
                 if c == RE_NONE { ok = false } else {
-                    ok = match x.op {
-                        .Char => c == x.a || (re.icase && fold_case(c) == x.a),
-                        .Any => re.dotall || !is_line_end(c),
+                    ok = if x.op == ReOp.Char {
+                        let f: u32 = if re.icase { if re.unicode { ucd_fold_unicode(c) } else { ucd_fold_legacy(c) } } else { c }
+                        f == x.a
+                    } else { re.dotall || !is_line_end(c) }
+                    pos = next
+                }
+            },
+            .Class => {
+                let back: bool = x.c == 1
+                let has_strs: bool = !re.classes[x.a.to_u64()].strings.is_empty() || re.classes[x.a.to_u64()].has_empty
+                if !has_strs {
+                    let (c, next) = re.read(s, pos, back)
+                    if c == RE_NONE { ok = false } else {
+                        ok = re.in_class(x.a, c)
+                        pos = next
+                    }
+                } else {
+                    let ends: Vec<u32> = []
+                    let (c0, next0) = re.read(s, pos, back)
+                    if c0 != RE_NONE {
+                        let f0: u32 = if re.icase { ucd_fold_unicode(c0) } else { c0 }
+                        let cls_v: view ReClass = re.classes[x.a.to_u64()]
+                        if !cls_v.strings.is_empty() {
+                            // Binary search for first string whose key code point >= f0.
+                            let lo: u64 = 0
+                            let hi: u64 = cls_v.strings.len()
+                            while lo < hi {
+                                let mid: u64 = lo + ((hi - lo) >> 1)
+                                let st_m: view Vec<u32> = cls_v.strings[mid]
+                                let km: u32 = if back { st_m[st_m.len() - 1] } else { st_m[0] }
+                                if km < f0 { lo = mid + 1 } else { hi = mid }
+                            }
+                            let idx: u64 = lo
+                            while idx < cls_v.strings.len() {
+                                let st_i: view Vec<u32> = cls_v.strings[idx]
+                                let slen: u64 = st_i.len()
+                                let ki: u32 = if back { st_i[slen - 1] } else { st_i[0] }
+                                if ki != f0 { break }
+                                let pcur: u32 = next0
+                                let matched: bool = true
+                                for j in 1..slen {
+                                    let want: u32 = if back { st_i[slen - 1 - j] } else { st_i[j] }
+                                    let (ch, nx) = re.read(s, pcur, back)
+                                    if ch == RE_NONE { matched = false; break }
+                                    let fc: u32 = if re.icase { ucd_fold_unicode(ch) } else { ch }
+                                    if fc != want { matched = false; break }
+                                    pcur = nx
+                                }
+                                if matched { ends.push(pcur) }
+                                idx += 1
+                            }
+                        }
+                        if hits(cls_v.ranges, f0) { ends.push(next0) }
+                    }
+                    if re.classes[x.a.to_u64()].has_empty { ends.push(pos) }
+                    if ends.is_empty() {
+                        ok = false
+                    } else {
+                        let j: u64 = ends.len()
+                        while j > 1 {
+                            j -= 1
+                            st.stack.push(Backtrack { pc, pos: ends[j], undo: st.log.len().to_u32() })
+                        }
+                        pos = ends[0]
+                    }
+                }
+            },
+            .GreedyAtom => {
+                let kind: u32 = x.b & 3
+                let need_one: bool = ((x.b >> 2) & 1) == 1
+                let back: bool = ((x.b >> 3) & 1) == 1
+                let min_pos: u32 = pos
+                let matched_any: bool = false
+                loop {
+                    let (c, next) = re.read(s, pos, back)
+                    if c == RE_NONE { break }
+                    let hit: bool = match kind {
+                        0 => {
+                            let f: u32 = if re.icase { if re.unicode { ucd_fold_unicode(c) } else { ucd_fold_legacy(c) } } else { c }
+                            f == x.a
+                        },
+                        1 => re.dotall || !is_line_end(c),
                         _ => re.in_class(x.a, c),
                     }
+                    if !hit { break }
+                    if fuel == 0 { fail ReBudget {} }
+                    fuel -= 1
                     pos = next
+                    if !matched_any {
+                        matched_any = true
+                        if need_one { min_pos = pos }
+                    }
+                }
+                if need_one && !matched_any {
+                    ok = false
+                } else {
+                    if pos != min_pos {
+                        st.set_reg(x.c, min_pos)
+                        st.stack.push(Backtrack { pc, pos, undo: st.log.len().to_u32() })
+                    }
+                    pc += 1
+                }
+            },
+            .StepBack => {
+                let back: bool = x.b == 1
+                let min_pos: u32 = st.regs[x.a.to_u64()]
+                let (_c, prev) = re.read(s, pos, !back)
+                pos = prev
+                if pos != min_pos {
+                    st.stack.push(Backtrack { pc: pc - 1, pos, undo: st.log.len().to_u32() })
                 }
             },
             .Split => {
@@ -1074,6 +1356,11 @@ priv fn Regex.run(re: Regex, mut st: ReState, s: Vec<u16>, start_pc: u32, start:
             },
             .LineStart => ok = pos == 0 || (re.multiline && is_line_end(s[(pos - 1).to_u64()].to_u32())),
             .LineEnd => ok = pos == n || (re.multiline && is_line_end(s[pos.to_u64()].to_u32())),
+            .BufStart => ok = pos == 0,
+            .BufEnd => ok = pos == n,
+            .BufEndZ => ok = pos == n
+                || (pos + 1 == n && is_line_end(s[pos.to_u64()].to_u32()))
+                || (pos + 2 == n && s[pos.to_u64()] == 13 && s[(pos + 1).to_u64()] == 10),
             .WordEdge | .NotWordEdge => {
                 let a: bool = pos > 0 && is_word(s[(pos - 1).to_u64()].to_u32())
                 let b: bool = pos < n && is_word(s[pos.to_u64()].to_u32())
@@ -1101,10 +1388,25 @@ priv fn Regex.run(re: Regex, mut st: ReState, s: Vec<u16>, start_pc: u32, start:
                         if ok { pos -= len }
                     } else { ok = pos + len <= n }
                     if ok {
-                        for i in 0..len {
-                            let a: u32 = s[(from + i).to_u64()].to_u32()
-                            let b: u32 = s[(pos + i).to_u64()].to_u32()
-                            if a != b && !(re.icase && fold_case(a) == fold_case(b)) { ok = false }
+                        if re.unicode && re.icase {
+                            let ia: u32 = from
+                            let ib: u32 = pos
+                            while ia < to {
+                                let (ca, na) = re.read(s, ia, false)
+                                let (cb, nb) = re.read(s, ib, false)
+                                if na - ia != nb - ib || ucd_fold_unicode(ca) != ucd_fold_unicode(cb) {
+                                    ok = false
+                                    break
+                                }
+                                ia = na
+                                ib = nb
+                            }
+                        } else {
+                            for i in 0..len {
+                                let a: u32 = s[(from + i).to_u64()].to_u32()
+                                let b: u32 = s[(pos + i).to_u64()].to_u32()
+                                if a != b && !(re.icase && ucd_fold_legacy(a) == ucd_fold_legacy(b)) { ok = false; break }
+                            }
                         }
                         if x.c != 1 { pos += len }
                     }
