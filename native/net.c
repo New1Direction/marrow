@@ -1,10 +1,13 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _GNU_SOURCE
+#endif
 #include "shim.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <malloc.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -15,23 +18,114 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef __APPLE__
+#include <malloc.h>
+#include <sys/eventfd.h>
+#endif
+
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+
+#ifdef __APPLE__
+/* Normalize BSD/Darwin errnos whose numeric values differ from Linux so Blood callers checking
+ * canonical negative errno constants (-11 EAGAIN, -40 ELOOP, -98 EADDRINUSE, etc.) stay portable. */
+static int32_t mw_portable_errno(int e) {
+    switch (e) {
+    case EAGAIN:       return 11;
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:  return 11;
+#endif
+    case ELOOP:        return 40;
+    case EADDRINUSE:   return 98;
+    case ENETUNREACH:  return 101;
+    case ECONNRESET:   return 104;
+    case ETIMEDOUT:    return 110;
+    case ECONNREFUSED: return 111;
+    case EHOSTUNREACH: return 113;
+    case EINPROGRESS:  return 115;
+    default:           return (int32_t)e;
+    }
+}
+
+static int mw_socket_create(int domain, int type, int nonblock) {
+    int fd = socket(domain, type, 0);
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    if (nonblock) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -1;
+        }
+    }
+    int nosig = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+    return fd;
+}
+
+/* Lock-free, async-signal-safe table mapping self-pipe read fd -> (write fd + 1).
+ * Zero-initialized BSS means 0 = ordinary fd, (wr + 1) = self-pipe write end. */
+#define MW_PIPE_MAP_CAP 65536
+static _Atomic int32_t g_pipe_wr[MW_PIPE_MAP_CAP];
+
+static int32_t mw_pipe_new(int nonblock) {
+    int p[2];
+    if (pipe(p) != 0) return -mw_portable_errno(errno);
+    if (p[0] < 0 || p[0] >= MW_PIPE_MAP_CAP) {
+        close(p[0]);
+        close(p[1]);
+        return -EMFILE;
+    }
+    if (fcntl(p[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0) {
+        int e = errno;
+        close(p[0]);
+        close(p[1]);
+        return -mw_portable_errno(e);
+    }
+    if (nonblock) {
+        int fl0 = fcntl(p[0], F_GETFL, 0);
+        int fl1 = fcntl(p[1], F_GETFL, 0);
+        if (fl0 < 0 || fl1 < 0 ||
+            fcntl(p[0], F_SETFL, fl0 | O_NONBLOCK) != 0 ||
+            fcntl(p[1], F_SETFL, fl1 | O_NONBLOCK) != 0) {
+            int e = errno;
+            close(p[0]);
+            close(p[1]);
+            return -mw_portable_errno(e);
+        }
+    }
+    atomic_store_explicit(&g_pipe_wr[p[0]], p[1] + 1, memory_order_release);
+    return p[0];
+}
+#else
+static int32_t mw_portable_errno(int e) { return (int32_t)e; }
+
+static int mw_socket_create(int domain, int type, int nonblock) {
+    return socket(domain, type | (nonblock ? SOCK_NONBLOCK : 0) | SOCK_CLOEXEC, 0);
+}
+#endif
 
 /* 0 = off (zero overhead), 1 = deterministic record, 2 = offline replay (fail-closed egress). */
 static _Atomic int32_t g_det_mode = 0;
 
 void mw_net_init(void) {
     signal(SIGPIPE, SIG_IGN);
+#ifndef __APPLE__
     /* Size malloc arenas to ncpu + 2 (worker lanes + reactor + WAL writer, capped at 10) so no two
      * worker lanes contend on a shared arena lock, and raise mmap threshold above transient AST
      * allocations (~1.4 MiB) to eliminate kernel mmap_lock munmap storms while keeping RSS bounded. */
@@ -40,9 +134,14 @@ void mw_net_init(void) {
     mallopt(M_ARENA_MAX, arenas);
     mallopt(M_TRIM_THRESHOLD, 256 * 1024);
     mallopt(M_MMAP_THRESHOLD, 2 * 1024 * 1024);
+#endif
 }
 
-void mw_trim(void) { malloc_trim(0); }
+void mw_trim(void) {
+#ifndef __APPLE__
+    malloc_trim(0);
+#endif
+}
 
 uint64_t mw_ncpu(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -57,7 +156,7 @@ static int cstr(const uint8_t *p, size_t n, char *out, size_t cap) {
 }
 
 int32_t mw_dial(const uint8_t *ip, size_t n, uint32_t port) {
-    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 2) return -ENETUNREACH;
+    if (atomic_load_explicit(&g_det_mode, memory_order_relaxed) == 2) return -mw_portable_errno(ENETUNREACH);
     char s[64];
     struct sockaddr_storage ss = {0};
     socklen_t len;
@@ -75,14 +174,14 @@ int32_t mw_dial(const uint8_t *ip, size_t n, uint32_t port) {
     } else {
         return -EINVAL;
     }
-    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
+    int fd = mw_socket_create(ss.ss_family, SOCK_STREAM, 1);
+    if (fd < 0) return -mw_portable_errno(errno);
     int on = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     if (connect(fd, (struct sockaddr *)&ss, len) != 0 && errno != EINPROGRESS) {
         int e = errno;
         close(fd);
-        return -e;
+        return -mw_portable_errno(e);
     }
     return fd;
 }
@@ -96,12 +195,12 @@ static int unix_addr(const uint8_t *path, size_t n, struct sockaddr_un *a) {
 int32_t mw_dial_unix(const uint8_t *path, size_t n) {
     struct sockaddr_un a;
     if (!unix_addr(path, n, &a)) return -EINVAL;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
-    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+    int fd = mw_socket_create(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -mw_portable_errno(errno);
+    if (connect(fd, (struct sockaddr *)&a, (socklen_t)sizeof a) != 0) {
         int e = errno;
         close(fd);
-        return -e;
+        return -mw_portable_errno(e);
     }
     return fd;
 }
@@ -113,22 +212,28 @@ int32_t mw_listen_unix(const uint8_t *path, size_t n) {
     int probe = mw_dial_unix(path, n);
     if (probe >= 0) {
         close(probe);
-        return -EADDRINUSE;
+        return -mw_portable_errno(EADDRINUSE);
     }
     struct stat sb;
     if (lstat(a.sun_path, &sb) == 0) {
         if (!S_ISSOCK(sb.st_mode) || sb.st_uid != geteuid()) return -EEXIST;
         unlink(a.sun_path);
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
+    int fd = mw_socket_create(AF_UNIX, SOCK_STREAM, 1);
+    if (fd < 0) return -mw_portable_errno(errno);
     mode_t old = umask(0177); /* the socket is 0600 from the moment it exists */
-    int rc = bind(fd, (struct sockaddr *)&a, sizeof a);
+    int rc = bind(fd, (struct sockaddr *)&a, (socklen_t)sizeof a);
+    int bind_err = errno;
     umask(old);
-    if (rc != 0 || listen(fd, 1024) != 0) {
+    if (rc != 0) {
+        close(fd);
+        return -mw_portable_errno(bind_err);
+    }
+    if (chmod(a.sun_path, 0600) != 0 || listen(fd, 1024) != 0) {
         int e = errno;
         close(fd);
-        return -e;
+        unlink(a.sun_path);
+        return -mw_portable_errno(e);
     }
     return fd;
 }
@@ -136,14 +241,14 @@ int32_t mw_listen_unix(const uint8_t *path, size_t n) {
 int32_t mw_listen_tcp(uint32_t port) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
+    int fd = mw_socket_create(AF_INET, SOCK_STREAM, 1);
+    if (fd < 0) return -mw_portable_errno(errno);
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 1024) != 0) {
         int e = errno;
         close(fd);
-        return -e;
+        return -mw_portable_errno(e);
     }
     return fd;
 }
@@ -190,27 +295,48 @@ int32_t mw_listen_tcp_addr(const uint8_t *host, size_t host_len, uint32_t port) 
         len = pick->ai_addrlen;
         freeaddrinfo(res);
     }
-    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
+    int fd = mw_socket_create(ss.ss_family, SOCK_STREAM, 1);
+    if (fd < 0) return -mw_portable_errno(errno);
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
     if (bind(fd, (struct sockaddr *)&ss, len) != 0 || listen(fd, 1024) != 0) {
         int e = errno;
         close(fd);
-        return -e;
+        return -mw_portable_errno(e);
     }
     return fd;
 }
 
 int32_t mw_port(int32_t fd) {
-    struct sockaddr_in a;
-    socklen_t n = sizeof a;
-    return getsockname(fd, (struct sockaddr *)&a, &n) == 0 ? ntohs(a.sin_port) : -errno;
+    struct sockaddr_storage ss;
+    socklen_t n = sizeof ss;
+    if (getsockname(fd, (struct sockaddr *)&ss, &n) != 0) return -mw_portable_errno(errno);
+    if (ss.ss_family == AF_INET) return ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    if (ss.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    return -EINVAL;
 }
 
 int32_t mw_accept(int32_t fd) {
+#ifdef __APPLE__
+    int c = accept(fd, NULL, NULL);
+    if (c < 0) return -mw_portable_errno(errno);
+    if (fcntl(c, F_SETFD, FD_CLOEXEC) != 0) {
+        int e = errno;
+        close(c);
+        return -mw_portable_errno(e);
+    }
+    int fl = fcntl(c, F_GETFL, 0);
+    if (fl < 0 || fcntl(c, F_SETFL, fl | O_NONBLOCK) != 0) {
+        int e = errno;
+        close(c);
+        return -mw_portable_errno(e);
+    }
+    int nosig = 1;
+    (void)setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof nosig);
+#else
     int c = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (c < 0) return -errno;
+#endif
     int on = 1;
     (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     return c;
@@ -219,37 +345,48 @@ int32_t mw_accept(int32_t fd) {
 int32_t mw_sock_error(int32_t fd) {
     int e = 0;
     socklen_t n = sizeof e;
-    return getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n) == 0 ? -e : -errno;
+    return getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n) == 0 ? -mw_portable_errno(e) : -mw_portable_errno(errno);
 }
 
 int64_t mw_send(int32_t fd, const uint8_t *p, size_t n) {
+#ifdef __APPLE__
+    ssize_t r = send(fd, p, n, 0);
+#else
     ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
-    return r < 0 ? -(int64_t)errno : r;
+#endif
+    return r < 0 ? -(int64_t)mw_portable_errno(errno) : r;
 }
 
 int64_t mw_recv(int32_t fd, uint8_t *p, size_t n) {
     ssize_t r = recv(fd, p, n, 0);
-    return r < 0 ? -(int64_t)errno : r;
+    return r < 0 ? -(int64_t)mw_portable_errno(errno) : r;
 }
 
 int32_t mw_set_nonblock(int32_t fd) {
     int f = fcntl(fd, F_GETFL, 0);
-    if (f < 0) return -errno;
-    return fcntl(fd, F_SETFL, f | O_NONBLOCK) == 0 ? 0 : -errno;
+    if (f < 0) return -mw_portable_errno(errno);
+    return fcntl(fd, F_SETFL, f | O_NONBLOCK) == 0 ? 0 : -mw_portable_errno(errno);
 }
 
 int64_t mw_fd_read(int32_t fd, uint8_t *p, size_t n) {
     ssize_t r = read(fd, p, n);
-    return r < 0 ? -(int64_t)errno : r;
+    return r < 0 ? -(int64_t)mw_portable_errno(errno) : r;
 }
 
 int64_t mw_fd_write(int32_t fd, const uint8_t *p, size_t n) {
     ssize_t r = write(fd, p, n);
-    return r < 0 ? -(int64_t)errno : r;
+    return r < 0 ? -(int64_t)mw_portable_errno(errno) : r;
 }
 
 void mw_close(int32_t fd) {
-    if (fd >= 0) close(fd);
+    if (fd < 0) return;
+#ifdef __APPLE__
+    if (fd < MW_PIPE_MAP_CAP) {
+        int32_t wr = atomic_exchange_explicit(&g_pipe_wr[fd], 0, memory_order_acq_rel);
+        if (wr > 0) close(wr - 1);
+    }
+#endif
+    close(fd);
 }
 
 int32_t mw_poll(const int32_t *fds, size_t n, uint8_t *ev, size_t en, int32_t timeout_ms) {
@@ -270,7 +407,7 @@ int32_t mw_poll(const int32_t *fds, size_t n, uint8_t *ev, size_t en, int32_t ti
                           ((r & (POLLOUT | POLLHUP | POLLERR)) ? 2 : 0));
     }
     if (p != small) free(p);
-    return rc < 0 ? (e == EINTR ? 0 : -e) : rc;
+    return rc < 0 ? (e == EINTR ? 0 : -mw_portable_errno(e)) : rc;
 }
 
 int64_t mw_resolve(const uint8_t *host, size_t n, uint8_t *out, size_t cap) {
@@ -289,16 +426,43 @@ int64_t mw_resolve(const uint8_t *host, size_t n, uint8_t *out, size_t cap) {
     return rc == 0 ? (int64_t)strnlen((char *)out, cap) : -1;
 }
 
-int32_t mw_event_new(void) { return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
+int32_t mw_event_new(void) {
+#ifdef __APPLE__
+    return mw_pipe_new(1);
+#else
+    return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#endif
+}
+
 void mw_event_set(int32_t fd) {
+#ifdef __APPLE__
+    if (fd < 0 || fd >= MW_PIPE_MAP_CAP) return;
+    int32_t wr = atomic_load_explicit(&g_pipe_wr[fd], memory_order_acquire);
+    if (wr <= 0) return;
+    uint8_t one = 1;
+    ssize_t r = write(wr - 1, &one, 1);
+    (void)r;
+#else
     uint64_t one = 1;
     ssize_t r = write(fd, &one, sizeof one);
     (void)r;
+#endif
 }
+
 void mw_event_clear(int32_t fd) {
+#ifdef __APPLE__
+    uint8_t buf[256];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r > 0) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+#else
     uint64_t v;
     ssize_t r = read(fd, &v, sizeof v);
     (void)r;
+#endif
 }
 
 static int64_t clock_ms(clockid_t c) {
@@ -312,6 +476,26 @@ int64_t mw_unix_ms(void) { return clock_ms(CLOCK_REALTIME); }
 static SSL_CTX *g_ctx;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
+static void load_system_ca(SSL_CTX *c) {
+    /* Honors SSL_CERT_FILE; BoringSSL's compiled-in default is not where OS distributions put it. */
+    const char *env = getenv("SSL_CERT_FILE");
+    if (env != NULL && env[0] != '\0' && SSL_CTX_load_verify_locations(c, env, NULL) == 1) {
+        return;
+    }
+    ERR_clear_error();
+#ifdef __APPLE__
+    if (SSL_CTX_load_verify_locations(c, "/etc/ssl/cert.pem", NULL) == 1) return;
+    ERR_clear_error();
+    (void)SSL_CTX_set_default_verify_paths(c);
+#else
+    if (SSL_CTX_load_verify_locations(c, "/etc/ssl/certs/ca-certificates.crt", NULL) == 1) return;
+    ERR_clear_error();
+    if (SSL_CTX_load_verify_locations(c, "/etc/pki/tls/certs/ca-bundle.crt", NULL) == 1) return;
+    ERR_clear_error();
+    (void)SSL_CTX_set_default_verify_paths(c);
+#endif
+}
+
 static void make_ctx(void) {
     SSL_CTX *c = SSL_CTX_new(TLS_client_method());
     if (c == NULL) return;
@@ -319,10 +503,7 @@ static void make_ctx(void) {
     SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                             SSL_MODE_RELEASE_BUFFERS);
-    /* Honors SSL_CERT_FILE; BoringSSL's compiled-in default is not where distributions put it. */
-    const char *env = getenv("SSL_CERT_FILE");
-    if (env == NULL || SSL_CTX_load_verify_locations(c, env, NULL) != 1)
-        SSL_CTX_load_verify_locations(c, "/etc/ssl/certs/ca-certificates.crt", NULL);
+    load_system_ca(c);
     ERR_clear_error();
     g_ctx = c;
 }
@@ -547,10 +728,8 @@ uint64_t mw_tls_rpc_client_new(int32_t fd, const uint8_t *host, size_t host_n,
             return 0;
         }
     } else {
-        const char *env = getenv("SSL_CERT_FILE");
-        if (env == NULL || SSL_CTX_load_verify_locations(ctx, env, NULL) != 1) {
-            (void)SSL_CTX_load_verify_locations(ctx, "/etc/ssl/certs/ca-certificates.crt", NULL);
-        }
+        load_system_ca(ctx);
+        ERR_clear_error();
     }
     if (cert_n > 0) {
         if (SSL_CTX_use_certificate_chain_file(ctx, cert_p) != 1) {
@@ -604,39 +783,66 @@ uint64_t mw_tls_rpc_client_new(int32_t fd, const uint8_t *host, size_t host_n,
 }
 
 /* A counting semaphore: each post lets one waiter through. */
-int32_t mw_sem_new(void) { return eventfd(0, EFD_SEMAPHORE | EFD_CLOEXEC); }
-void mw_sem_post(int32_t fd) { mw_event_set(fd); }
-void mw_sem_wait(int32_t fd) {
-    uint64_t v;
-    while (read(fd, &v, sizeof v) < 0 && errno == EINTR) { }
+int32_t mw_sem_new(void) {
+#ifdef __APPLE__
+    return mw_pipe_new(0);
+#else
+    return eventfd(0, EFD_SEMAPHORE | EFD_CLOEXEC);
+#endif
 }
 
-static int32_t g_stop_fd = -1;
+void mw_sem_post(int32_t fd) {
+#ifdef __APPLE__
+    if (fd < 0 || fd >= MW_PIPE_MAP_CAP) return;
+    int32_t wr = atomic_load_explicit(&g_pipe_wr[fd], memory_order_acquire);
+    if (wr <= 0) return;
+    uint8_t one = 1;
+    while (write(wr - 1, &one, 1) < 0 && errno == EINTR) { }
+#else
+    mw_event_set(fd);
+#endif
+}
+
+void mw_sem_wait(int32_t fd) {
+#ifdef __APPLE__
+    uint8_t b = 0;
+    while (read(fd, &b, 1) < 0 && errno == EINTR) { }
+#else
+    uint64_t v;
+    while (read(fd, &v, sizeof v) < 0 && errno == EINTR) { }
+#endif
+}
+
+static _Atomic int32_t g_stop_fd = -1;
 static void on_stop(int sig) {
     (void)sig;
     int e = errno;
-    if (g_stop_fd >= 0) mw_event_set(g_stop_fd);
+    int32_t fd = atomic_load_explicit(&g_stop_fd, memory_order_acquire);
+    if (fd >= 0) mw_event_set(fd);
     errno = e;
 }
 /* SIGTERM and SIGINT signal `fd` instead of killing the process, so state is flushed first. */
 void mw_stop_on_signal(int32_t fd) {
     struct sigaction a = {.sa_handler = on_stop};
-    g_stop_fd = fd;
+    atomic_store_explicit(&g_stop_fd, fd, memory_order_release);
     sigaction(SIGTERM, &a, NULL);
     sigaction(SIGINT, &a, NULL);
 }
 
+#ifndef __APPLE__
 static char **g_argv;
 __attribute__((constructor)) static void keep_args(int argc, char **argv) {
     (void)argc;
     g_argv = argv;
 }
-/* Restarts this program once, in place, with bounded per-thread tcache.
+#endif
+/* Restarts this program once, in place, with bounded per-thread tcache (Linux glibc only).
  *
  * Profiles are pinned to N = ncpu sharded worker lanes, so allocations stay thread-local and
  * Blood's per-thread slab cache does not fragment across threads. A tcache count of 7 (glibc
  * default) avoids arena-lock futex storms under parallel JS bursts while keeping idle RSS low. */
 void mw_low_memory(void) {
+#ifndef __APPLE__
     if (getenv("MARROW_TUNED") != NULL || g_argv == NULL) return;
     const char *old = getenv("GLIBC_TUNABLES");
     char tun[512];
@@ -645,6 +851,7 @@ void mw_low_memory(void) {
     setenv("MARROW_TUNED", "1", 1);
     setenv("GLIBC_TUNABLES", tun, 1);
     execv("/proc/self/exe", g_argv); /* On failure, carry on untuned. */
+#endif
 }
 
 /* Logs redirected to a file become private to this user, whatever the shell's umask made them, and
@@ -664,14 +871,14 @@ int32_t mw_open_read(const uint8_t *path, size_t n) {
     char pbuf[4096];
     if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
     int fd = open(pbuf, O_RDONLY | O_CLOEXEC);
-    return fd < 0 ? -errno : fd;
+    return fd < 0 ? -mw_portable_errno(errno) : fd;
 }
 
 int32_t mw_open_read_nofollow(const uint8_t *path, size_t n) {
     char pbuf[4096];
     if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
     int fd = open(pbuf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -errno;
+    if (fd < 0) return -mw_portable_errno(errno);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
@@ -685,13 +892,13 @@ int32_t mw_open_write_private(const uint8_t *path, size_t n, int32_t append) {
     if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
     int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (append ? O_APPEND : O_TRUNC);
     int fd = open(pbuf, flags, 0600);
-    if (fd < 0) return -errno;
+    if (fd < 0) return -mw_portable_errno(errno);
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
         if (fchmod(fd, 0600) != 0) {
             int e = errno;
             close(fd);
-            return -e;
+            return -mw_portable_errno(e);
         }
     }
     return fd;
@@ -699,12 +906,12 @@ int32_t mw_open_write_private(const uint8_t *path, size_t n, int32_t append) {
 
 int32_t mw_fd_getfl(int32_t fd) {
     int f = fcntl(fd, F_GETFL, 0);
-    return f < 0 ? -errno : f;
+    return f < 0 ? -mw_portable_errno(errno) : f;
 }
 
 int32_t mw_fd_setfl(int32_t fd, int32_t flags) {
     if (flags < 0) return -EINVAL;
-    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -errno;
+    return fcntl(fd, F_SETFL, flags) == 0 ? 0 : -mw_portable_errno(errno);
 }
 
 int32_t mw_fd_is_stream(int32_t fd) {

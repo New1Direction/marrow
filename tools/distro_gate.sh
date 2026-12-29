@@ -40,11 +40,13 @@ trap cleanup EXIT
 
 echo "=== 1. Shell syntax & shellcheck ==="
 bash -n "$ROOT/tools/release.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh"
+sh -n "$ROOT/tools/vendor_boringssl.sh" "$ROOT/tools/build.sh"
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck "$ROOT/tools/release.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh"
-  pass "bash -n and shellcheck clean (release.sh, distro_gate.sh, install.sh)"
+  shellcheck "$ROOT/tools/release.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh" \
+    "$ROOT/tools/vendor_boringssl.sh" "$ROOT/tools/build.sh"
+  pass "bash/sh -n and shellcheck clean (release.sh, distro_gate.sh, install.sh, vendor_boringssl.sh, build.sh)"
 else
-  pass "bash -n clean (shellcheck not in PATH on this VM; run on host/CI)"
+  pass "bash/sh -n clean (shellcheck not in PATH on this VM; run on host/CI)"
 fi
 
 echo "=== 2. .github/workflows/release.yml YAML & action pin validation ==="
@@ -66,10 +68,10 @@ perms = doc.get("permissions", {})
 assert perms == {"contents": "read"}, f"expected top-level contents:read, got {perms}"
 
 jobs = doc.get("jobs", {})
-for req in ("prepare", "build-binaries", "release", "docker", "publish-npm", "publish-pypi"):
+for req in ("prepare", "build-binaries", "build-macos", "release", "docker", "publish-npm", "publish-pypi"):
     assert req in jobs, f"missing job: {req}"
 
-# Native multi-arch matrix check
+# Native multi-arch Linux matrix check
 matrix_inc = jobs["build-binaries"]["strategy"]["matrix"]["include"]
 by_arch = {row["arch"]: row for row in matrix_inc}
 assert set(by_arch.keys()) == {"x86_64", "arm64"}, f"unexpected matrix arches: {by_arch.keys()}"
@@ -78,6 +80,17 @@ assert by_arch["arm64"]["os"] == "ubuntu-24.04-arm"
 for arch, row in by_arch.items():
     sha = row.get("blood_sha256", "")
     assert re.fullmatch(r"[0-9a-f]{64}", sha), f"unpinned/invalid blood_sha256 for {arch}: {sha}"
+
+# Native macOS Apple Silicon (macos-15) release job check
+macos_job = jobs["build-macos"]
+assert macos_job.get("runs-on") == "macos-15", f"expected macos-15 runner, got {macos_job.get('runs-on')}"
+macos_txt = yaml.safe_dump(macos_job)
+assert "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566" in macos_txt, "missing macOS Blood 0.0.25 SHA-256 pin"
+assert "darwin-arm64" in macos_txt, "missing darwin-arm64 artifact check in build-macos"
+rel_needs = jobs["release"].get("needs", [])
+assert "build-macos" in rel_needs, f"release job must depend on build-macos: {rel_needs}"
+rel_txt = yaml.safe_dump(jobs["release"])
+assert "darwin-arm64" in rel_txt, "release job must merge darwin-arm64 tarball into SHA256SUMS"
 
 # Docker GHCR permissions & platforms
 docker_job = jobs["docker"]

@@ -1,6 +1,11 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _GNU_SOURCE
+#endif
 #include "shim.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -10,16 +15,34 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
+
 #include <openssl/aead.h>
 #include <openssl/digest.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
 #include <openssl/mem.h>
-#include <malloc.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <sqlite3.h>
+
+#ifdef __APPLE__
+static int32_t shim_portable_errno(int e) {
+    switch (e) {
+    case EAGAIN: return 11;
+    case ELOOP:  return 40;
+    default:     return (int32_t)e;
+    }
+}
+#else
+static int32_t shim_portable_errno(int e) { return (int32_t)e; }
+#endif
 
 #define NONCE_LEN 12
 #define TAG_LEN 16
@@ -240,7 +263,7 @@ int32_t mw_umask_private(void) { return (int32_t)umask(0077); }
 int32_t mw_chmod_private(const uint8_t *path, size_t n) {
     char *s = dup_path(path, n);
     if (s == NULL) return -EINVAL;
-    int rc = chmod(s, 0600) == 0 ? 0 : -errno;
+    int rc = chmod(s, 0600) == 0 ? 0 : -shim_portable_errno(errno);
     free(s);
     return rc;
 }
@@ -249,7 +272,7 @@ int32_t mw_file_mode(const uint8_t *path, size_t n) {
     struct stat sb;
     char *s = dup_path(path, n);
     if (s == NULL) return -EINVAL;
-    int rc = stat(s, &sb) == 0 ? (int32_t)(sb.st_mode & 07777) : -errno;
+    int rc = stat(s, &sb) == 0 ? (int32_t)(sb.st_mode & 07777) : -shim_portable_errno(errno);
     free(s);
     return rc;
 }
@@ -258,7 +281,7 @@ int64_t mw_file_size(const uint8_t *path, size_t n) {
     struct stat sb;
     char *s = dup_path(path, n);
     if (s == NULL) return -EINVAL;
-    int64_t rc = stat(s, &sb) == 0 ? (int64_t)sb.st_size : -(int64_t)errno;
+    int64_t rc = stat(s, &sb) == 0 ? (int64_t)sb.st_size : -(int64_t)shim_portable_errno(errno);
     free(s);
     return rc;
 }
@@ -272,6 +295,19 @@ int32_t mw_file_executable(const uint8_t *path, size_t n) {
     return ok;
 }
 
+size_t mw_uname_os(uint8_t *out, size_t cap) {
+    if (out == NULL || cap == 0) return 0;
+    struct utsname u;
+    const char *src = "unknown";
+    if (uname(&u) == 0 && u.sysname[0] != '\0') src = u.sysname;
+    size_t n = strlen(src);
+    if (n > cap) n = cap;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (uint8_t)tolower((unsigned char)src[i]);
+    }
+    return n;
+}
+
 size_t mw_uname_arch(uint8_t *out, size_t cap) {
     if (out == NULL || cap == 0) return 0;
     struct utsname u;
@@ -283,15 +319,35 @@ size_t mw_uname_arch(uint8_t *out, size_t cap) {
 }
 
 int64_t mw_rss_bytes(void) {
-    FILE *f = fopen("/proc/self/statm", "re");
+#ifdef __APPLE__
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                                 (task_info_t)&info, &count);
+    return kr == KERN_SUCCESS ? (int64_t)info.resident_size : -1;
+#else
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "r");
+    if (f == NULL) {
+        close(fd);
+        return -1;
+    }
     long total = 0, rss = 0;
-    if (f == NULL) return -1;
     int got = fscanf(f, "%ld %ld", &total, &rss);
     fclose(f);
     return got == 2 ? (int64_t)rss * sysconf(_SC_PAGESIZE) : -1;
+#endif
 }
 
 int64_t mw_heap_bytes(void) {
+#ifdef __APPLE__
+    malloc_statistics_t stats;
+    memset(&stats, 0, sizeof stats);
+    malloc_zone_statistics(NULL, &stats);
+    return (int64_t)stats.size_in_use;
+#else
     struct mallinfo2 m = mallinfo2();
     return (int64_t)(m.uordblks + m.hblkhd);
+#endif
 }

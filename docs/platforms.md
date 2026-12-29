@@ -1,15 +1,15 @@
 # Marrow Platforms, Multi-Arch Builds & Distribution
 
-This document records the empirically verified platform matrix, build requirements, container packaging, and release automation for Marrow (`v0.2.0`, Blood `0.0.25` + BoringSSL + C11).
+This document records the empirically verified platform matrix, build requirements, container packaging, and release automation for Marrow (Blood `0.0.25` + BoringSSL + C11).
 
 ## Platform Support Matrix
 
 | Target | Status | Distribution | Notes |
 | --- | --- | --- | --- |
-| `linux/arm64` (`aarch64-unknown-linux-gnu`) | **Supported (native)** | GitHub Releases (`marrow-v<ver>-linux-arm64.tar.gz`), `ghcr.io/new1direction/marrow`, source build | Primary dev & CI target (`ubuntu-24.04-arm`); glibc >= 2.38 for prebuilt Ubuntu 24.04 artifacts |
-| `linux/x86_64` (`x86_64-unknown-linux-gnu`) | **Supported (native CI + cross-build)** | GitHub Releases (`marrow-v<ver>-linux-x86_64.tar.gz`), `ghcr.io/new1direction/marrow`, source build | Native CI on `ubuntu-24.04`; locally cross-built from ARM64 via Debian Trixie multiarch + `clang`/`lld` and verified under `qemu-x86_64` |
-| `darwin/arm64` (macOS Apple Silicon) | **Not yet native (Linux VM / OCI container)** | Run via Colima / OrbStack / Lima / Docker (`linux/arm64`) | Blood `0.0.25` supports `aarch64-apple-darwin` natively; Marrow's C11 platform shims (`shim.c`, `net.c`, `heavy.c`) and `package.blood` FFI block currently target Linux only (details below) |
-| JS/TS SDK (`@marrow/sdk`, `@marrow/connectors`) | **Cross-platform (Node.js >= 20)** | npm / release `.tgz` tarballs | Zero runtime dependencies (`@marrow/sdk`); talks to local Unix socket or remote daemon |
+| `linux/arm64` (`aarch64-unknown-linux-gnu`) | **Supported (native)** | GitHub Releases (`marrow-v<ver>-linux-arm64.tar.gz`), `docs/install.sh`, `ghcr.io/new1direction/marrow`, source build | Primary dev & CI target (`ubuntu-24.04-arm`); glibc >= 2.38 for prebuilt Ubuntu 24.04 artifacts |
+| `linux/x86_64` (`x86_64-unknown-linux-gnu`) | **Supported (native CI + cross-build)** | GitHub Releases (`marrow-v<ver>-linux-x86_64.tar.gz`), `docs/install.sh`, `ghcr.io/new1direction/marrow`, source build | Native CI on `ubuntu-24.04`; locally cross-built from ARM64 via Debian Trixie multiarch + `clang`/`lld` and verified under `qemu-x86_64` |
+| `darwin/arm64` (`arm64-apple-darwin`, macOS Apple Silicon) | **Supported (native)** | GitHub Releases (`marrow-v<ver>-darwin-arm64.tar.gz`), `docs/install.sh`, `macos-15` CI, source build | Native Mach-O `arm64` binaries (`macos-15`+ deployment target), BoringSSL Mach-O static libs, system `libsqlite3` & `/etc/ssl/cert.pem`, verified via `tools/darwin_gate.sh` |
+| JS/TS SDK (`@marrow/sdk`, `@marrow/connectors`) | **Cross-platform (Node.js >= 20)** | npm / release `.tgz` tarballs | Zero runtime dependencies (`@marrow/sdk`); talks to local Unix socket or remote TLS daemon |
 | Python SDK (`marrow-browser`) | **Cross-platform (Python >= 3.10)** | PyPI / release `.tar.gz` sdist + pure-Python wheel | Zero runtime dependencies; sync + async clients |
 
 ---
@@ -59,45 +59,45 @@ When building `linux/x86_64` locally on an ARM64 Linux host (e.g., Colima Ubuntu
 
 ---
 
-## 2. Empirical Native `darwin/arm64` (macOS Apple Silicon) Probe
+## 2. Native `darwin/arm64` (macOS Apple Silicon) Support
 
-Probed on macOS Apple Silicon (`arm64-apple-darwin`, Apple clang `21.0.0`) using upstream `blood-0.0.25-macos-arm64.tar.gz` (SHA-256 `d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`, `Mach-O 64-bit executable arm64`).
+Marrow builds and runs **100% natively on macOS 15+ Apple Silicon (`arm64-apple-darwin`)** using SHA-256-pinned `blood-0.0.25-macos-arm64.tar.gz` (`d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`), Apple clang (`-std=c11 -Wall -Wextra -Werror`, 0 warnings), Mach-O `arm64` BoringSSL (`libssl.a`/`libcrypto.a`, `-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0`), and system `libsqlite3` + `libc++`.
 
-### What Works Natively Today
-- **Blood `0.0.25` toolchain**: Runs natively on macOS 15+ Apple Silicon (`blood --version` -> `blood 0.0.25`, `blood pkg fetch` succeeds).
-- **All Marrow `.blood` modules**: Type-check and compile to Mach-O `arm64` object files with zero Blood compiler errors.
-- **Pure C11 Wasm runtime (`native/wasm.c`)**: Compiles cleanly under Apple clang `21.0.0` (`cc -std=c11 -Wall -Wextra -c native/wasm.c`) with 0 errors and 0 warnings.
+### Native macOS Architecture & Portability Shims
+- **`package.blood`**: Declares `macos: Link` alongside `linux: Link`, compiling all 4 C11 shims (`native/shim.c`, `native/net.c`, `native/heavy.c`, `native/wasm.c`) and linking `ssl`, `crypto`, `sqlite3`, `c++`, `pthread`, and `m`.
+- **`native/shim.c`**:
+  - `mw_rss_bytes()` via Mach `task_info(mach_task_self(), MACH_TASK_BASIC_INFO, ...)`.
+  - `mw_heap_bytes()` via `<malloc/malloc.h>` `malloc_zone_statistics(NULL, &stats)`.
+  - `mw_uname_os()` / `mw_uname_arch()` emit `"darwin"` / `"arm64"` (`"platform": "darwin/arm64"` in `marrow doctor --json`).
+- **`native/net.c`**:
+  - Lock-free, async-signal-safe `O_CLOEXEC` self-pipes (`pipe()` + `fcntl(F_SETFL, O_NONBLOCK)` + `fcntl(F_SETFD, FD_CLOEXEC)`) backing `mw_event_*` and `mw_sem_*`, closing both read and write descriptors atomically in `mw_close()` (0 FD leaks).
+  - Portable `socket()`/`accept()` + `FD_CLOEXEC`/`O_NONBLOCK`/`SO_NOSIGPIPE`, strict `0600` Unix domain socket binding (respecting macOS's 104-byte `sun_path`), canonical errno normalization across the FFI boundary, and macOS system CA root bundle loading (`/etc/ssl/cert.pem`, honoring `SSL_CERT_FILE` override and `SSL_CTX_set_default_verify_paths` fallback).
+  - `RLIMIT_CORE = 0` coredump suppression in `mw_private_output()`, clean no-op `mw_low_memory()` / `mw_trim()` (preserving Linux `GLIBC_TUNABLES`, `mallopt`, and `malloc_trim`).
+- **`native/heavy.c`**:
+  - Async-signal-safe `kqueue` + parent-death pipe watchdog replacing Linux `PR_SET_PDEATHSIG`: monitors parent EOF (including abrupt `SIGKILL` of `marrowd`), `EVFILT_PROC` (`NOTE_EXIT`), and `SIGTERM`, terminating and reaping the browser's entire process group (`SIGTERM` -> `SIGKILL`) so zero Tier-3 orphans survive.
+- **CLI & Packaging**:
+  - `cli/doctor.blood` detects `darwin/arm64` and probes macOS Chrome/Chromium paths read-only (`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, etc.).
+  - `tools/vendor_boringssl.sh` supports Ninja or `Unix Makefiles` fallback, `sysctl -n hw.ncpu`, `-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0`, and `strip -S` + `ranlib`.
+  - `tools/release.sh` packages deterministic `0/0` `marrow-v<ver>-darwin-arm64.tar.gz` with `strip -x` + ad-hoc `codesign --force --sign -` and `shasum -a 256` verification.
+  - `docs/install.sh` supports native `Darwin` (`arm64`/`aarch64` -> `darwin-arm64`) with strict pre-extraction SHA-256 verification.
 
-### Exact Requirements for a Future Native `darwin/arm64` Port
-1. **`package.blood` FFI block**: Currently declares only `linux: Link { ... }`. Blood `0.0.25` supports `Ffi.{common,macos,linux,windows}` (`darwin:` is rejected with `Ffi has no field 'darwin'`; `macos: Link { ... }` is the supported field). Without `macos:`, Blood skips compiling `native/*.c` on macOS, failing at link time on undefined `_mw_*` symbols.
-2. **Mach-O BoringSSL build**: Build pinned BoringSSL for `arm64-apple-darwin` and link `c++` (libc++) + system `sqlite3` instead of `stdc++`.
-3. **Replace Linux-only C11 APIs in 3 of 4 native shims**:
-   - `native/shim.c`:
-     - `#include <malloc.h>` / `mallinfo2()` (`mw_heap_bytes`) -> `<malloc/malloc.h>` / `malloc_zone_statistics`.
-     - `/proc/self/statm` and glibc `fopen(..., "re")` (`mw_rss_bytes`) -> `task_info(mach_task_self(), MACH_TASK_BASIC_INFO, ...)`.
-   - `native/net.c`:
-     - `#include <malloc.h>`, `mallopt()`, `malloc_trim()` -> no-op / Darwin allocator equivalent.
-     - `#include <sys/eventfd.h>`, `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` (`mw_event_new`) and `eventfd(0, EFD_SEMAPHORE | EFD_CLOEXEC)` (`mw_sem_new`) -> self-pipe (`pipe()` + `O_NONBLOCK`/`FD_CLOEXEC`) or `kqueue` `EVFILT_USER`.
-     - `SOCK_NONBLOCK | SOCK_CLOEXEC` flags on `socket()` and `accept4()` -> `socket()`/`accept()` + `fcntl(F_SETFL, O_NONBLOCK)` + `fcntl(F_SETFD, FD_CLOEXEC)`.
-     - `/proc/self/exe` + `GLIBC_TUNABLES` in `mw_low_memory()` -> no-op on macOS.
-   - `native/heavy.c`:
-     - `#include <sys/prctl.h>` and `prctl(PR_SET_PDEATHSIG, SIGTERM)` -> parent-death pipe or `kqueue` `EVFILT_PROC` (`NOTE_EXIT`).
-     - `SOCK_NONBLOCK | SOCK_CLOEXEC` flags on `socket()` (lines 536, 799) -> `fcntl()` flags. (`SYS_close_range` is already `#ifdef`-guarded.)
-4. **CLI platform label**: `cli/doctor.blood` hardcodes `"linux/$arch"` in `detect_platform()`; a macOS port should check `std.os.macos()` and emit `"darwin/$arch"`.
+### Measured Native `darwin/arm64` Artifacts & Verification
+- **Stripped Mach-O `arm64` binaries**: `marrow` **2.54 MiB** (`2,661,760` B), `marrowd` **7.89 MiB** (`8,268,512` B); release tarball `marrow-v<ver>-darwin-arm64.tar.gz` **5.16 MiB** (`5,410,179` B).
+- **Verification gate**: Run [`tools/darwin_gate.sh`](../tools/darwin_gate.sh) natively on macOS Apple Silicon (zero Docker, zero Colima) to verify `shellcheck`, Apple clang `-std=c11 -Wall -Wextra -Werror`, `Mach-O 64-bit executable arm64` binaries, native `blood test` (100% pass), `tools/release.sh --check`, and 30 end-to-end runtime & negative-control checks (`0600`/`0644` perms, HTML/JS/React/Wasm/Brotli, BoringSSL local H2 TLS + untrusted/wrong-host fail-closed + `/etc/ssl/cert.pem` outbound HTTPS, `checkpoint` `-32015`, `lease` `-32018`, `batch --record`/`--replay`, TLS `--listen` `-32019`, Tier-3 `SIGKILL` watchdog 0-orphan proof, `docs/install.sh` + tamper rejection, `fd_delta = 0`, and clean `SIGTERM` shutdown).
 
-### Recommended macOS Usage Today
-Run Marrow inside a lightweight `linux/arm64` VM or OCI container (native ARM64 via Apple Virtualization, zero x86 emulation overhead):
+### Installing or Building Natively on macOS Apple Silicon
 ```bash
-# Option 1: Multi-arch OCI container (pulls linux/arm64 automatically on Apple Silicon)
-docker run -d --name marrowd \
-  -e MARROW_MASTER_KEY="replace-with-32-char-random-secret" \
-  -v marrow-vault:/var/lib/marrow \
-  ghcr.io/new1direction/marrow:latest
+# Option 1: 3-second native installer (downloads & SHA-256-verifies darwin-arm64 tarball)
+curl -fsSL https://new1direction.github.io/marrow/install.sh | bash
 
-# Option 2: Colima / Lima Linux VM + 3-second installer
-colima start --arch aarch64 --vm-type vz
-colima ssh -- bash -c 'curl -fsSL https://new1direction.github.io/marrow/install.sh | bash'
+# Option 2: Build from source on macOS Apple Silicon (needs Xcode CLT, cmake, go, Blood 0.0.25)
+sh tools/vendor_boringssl.sh native/vendor
+blood pkg fetch
+sh tools/build.sh
+bash tools/darwin_gate.sh
 ```
+
+> **Intel macOS (`darwin/x86_64`)**: Prebuilt macOS binaries target Apple Silicon (`darwin/arm64`). On Intel Macs, run the multi-arch OCI container (`ghcr.io/new1direction/marrow:latest`) or build from source.
 
 ---
 
@@ -163,11 +163,13 @@ docker stop marrowd
 1. **Native Multi-Arch Linux Binaries (`build-binaries`)**:
    - Matrix on `ubuntu-24.04` (`linux/x86_64`) and `ubuntu-24.04-arm` (`linux/arm64`).
    - Installs SHA-256-verified Blood `0.0.25`, builds cached pinned BoringSSL, compiles with `BLOOD_CPU=generic`, and runs [`tools/release.sh`](../tools/release.sh) `--check`.
-2. **Unified GitHub Releases (`release`)**:
-   - Merges `marrow-<TAG>-linux-x86_64.tar.gz`, `marrow-<TAG>-linux-arm64.tar.gz`, `marrow-sdk-<VER>.tgz`, `marrow-connectors-<VER>.tgz`, `marrow-browser-<VER>.tar.gz`, and a verified unified `SHA256SUMS` file compatible with [`docs/install.sh`](./install.sh).
-3. **Multi-Arch GHCR Container (`docker`)**:
+2. **Native macOS Apple Silicon Binaries (`build-macos`)**:
+   - Runs natively on `macos-15` (`darwin/arm64`) with SHA-256-verified `blood-0.0.25-macos-arm64.tar.gz`, cached Mach-O BoringSSL, `tools/release.sh --check`, and Mach-O `file`/`--version`/`doctor --json` verification.
+3. **Unified GitHub Releases (`release`)**:
+   - Merges `marrow-<TAG>-linux-x86_64.tar.gz`, `marrow-<TAG>-linux-arm64.tar.gz`, `marrow-<TAG>-darwin-arm64.tar.gz`, `marrow-sdk-<VER>.tgz`, `marrow-connectors-<VER>.tgz`, `marrow-browser-<VER>.tar.gz`, and a verified unified `SHA256SUMS` file compatible with [`docs/install.sh`](./install.sh) on both Linux and macOS.
+4. **Multi-Arch GHCR Container (`docker`)**:
    - Smoke-tests the built `linux/amd64` non-root container (`marrow --version`, `marrow doctor --strict`, clean `docker stop`), then publishes `ghcr.io/new1direction/marrow:<TAG>`, `:<VER>`, and `:latest` (`linux/amd64,linux/arm64`) using native `GITHUB_TOKEN` (`packages: write`).
-4. **Optional Guarded Registry Publishes (`publish-npm`, `publish-pypi`)**:
+5. **Optional Guarded Registry Publishes (`publish-npm`, `publish-pypi`)**:
    - **npm**: Publishes `@marrow/sdk` and `@marrow/connectors` (`--access public --provenance`) when `secrets.NPM_TOKEN` is configured; skips cleanly with a notice when absent.
    - **PyPI**: Always builds and validates `marrow-browser` sdist + wheel via `python3 -m build` and `twine check`, then publishes via PyPI Trusted Publishing OIDC when `vars.PYPI_TRUSTED_PUBLISHER == 'true'` (or `secrets.PYPI_API_TOKEN` fallback), skipping cleanly when neither is configured.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Marrow 3-second installer: detects Linux OS/arch, downloads release tarball + SHA256SUMS,
-# strictly verifies SHA-256 before extracting (fail-closed), installs marrow & marrowd (0755),
-# and runs `marrow doctor`.
+# Marrow 3-second installer: detects Linux (x86_64/arm64) or macOS Apple Silicon (darwin/arm64),
+# downloads release tarball + SHA256SUMS, strictly verifies SHA-256 before extracting (fail-closed),
+# installs marrow & marrowd (0755), and runs `marrow doctor`.
 #
 # Usage:
 #   curl -fsSL https://new1direction.github.io/marrow/install.sh | bash
@@ -89,22 +89,10 @@ detect_os() {
       printf 'linux\n'
       ;;
     Darwin)
-      cat >&2 <<'EOF'
-marrow install: macOS is not directly supported as a native host binary.
-Marrow runs natively on Linux (x86_64 and aarch64/arm64).
-
-To run Marrow on macOS:
-  1. Start a Linux VM or container (e.g. Colima, OrbStack, Lima, or Docker):
-       colima start --arch aarch64 --vm-type vz
-       colima ssh
-  2. Run this installer inside the Linux environment:
-       curl -fsSL https://new1direction.github.io/marrow/install.sh | bash
-  Or build from source on Linux: https://github.com/New1Direction/marrow#build
-EOF
-      exit 1
+      printf 'darwin\n'
       ;;
     *)
-      die "unsupported operating system '${raw_os}' (Marrow supports Linux x86_64 and aarch64/arm64)"
+      die "unsupported operating system '${raw_os}' (Marrow supports Linux x86_64/arm64 and macOS Apple Silicon darwin/arm64)"
       ;;
   esac
 }
@@ -150,7 +138,19 @@ sha256_of_file() {
 
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
-if [ "${ARCH}" = "aarch64" ]; then
+if [ "${OS}" = "darwin" ]; then
+  if [ "${ARCH}" != "aarch64" ] && [ "${ARCH}" != "arm64" ]; then
+    cat >&2 <<'EOF'
+marrow install: prebuilt native macOS binaries target Apple Silicon (darwin/arm64).
+On Intel macOS (x86_64), run Marrow in a Linux container/VM or build from source:
+  https://github.com/New1Direction/marrow/blob/main/docs/platforms.md
+EOF
+    exit 1
+  fi
+  ARCH="arm64"
+  REL_ARCH="arm64"
+  ALT_ARCH="aarch64"
+elif [ "${ARCH}" = "aarch64" ]; then
   REL_ARCH="arm64"
   ALT_ARCH="arm64"
 else
