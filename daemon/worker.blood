@@ -808,8 +808,64 @@ pub fn work_lane(move w: LaneArg) needs { marrow.net.Sys, marrow.vault.Sys, marr
     w.release()
 }
 
+/// Persists an AES-256-GCM sealed `SessionSeed` to `path` with `O_NOFOLLOW` and strict `mode 0600`.
+pub fn write_sealed_seed_private(path: str, key: Vec<u8>, seed: marrow.vault.SessionSeed) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    let sealed: Vec<u8> = marrow.vault.seal_session_seed(key, seed) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+    let fd: i32 = marrow.net.Sys.open_write_private(std.bytes.of_str(path), 0)
+    if fd < 0 { fail Failure { code: -32001, message: "cannot open session seed file for private write: $path (errno ${-fd})" } }
+    defer marrow.net.Sys.close(fd)
+    let at: u64 = 0
+    while at < sealed.len() {
+        let n: i64 = marrow.net.Sys.fd_write(fd, sealed.view_of()[at..])
+        if n == -4 { continue }
+        if n <= 0 { fail Failure { code: -32001, message: "error writing session seed file: $path" } }
+        at += n.to_u64()
+    }
+    let _ = marrow.vault.Sys.chmod_private(std.bytes.of_str(path))
+    sealed.len()
+}
+
+pub fn format_session_freeze_reply(seed: marrow.vault.SessionSeed, persist_path: str, persist_bytes: u64, frozen_us: u64) -> str {
+    let origs: str = "["
+    for i in 0..seed.origins.len() {
+        if i > 0 { origs.push(",") }
+        origs.push(quoted(seed.origins[i]))
+    }
+    origs.push("]")
+    let out: str = "{\"ok\":true,\"seed_id\":${quoted(seed.seed_id)},\"profile\":\"p${seed.source_profile_id}\",\"label\":${quoted(seed.label)},\"origin\":${quoted(seed.origin)},\"origins\":$origs,\"cookies\":${seed.jar.cookies.len()},\"local_storage\":${seed.local_storage.len()},\"session_storage\":${seed.session_storage.len()},\"sha256\":${quoted(seed.sha256)},\"frozen_us\":$frozen_us"
+    if !persist_path.is_empty() {
+        out.push(",\"persisted_path\":${quoted(persist_path)},\"persisted_bytes\":$persist_bytes")
+    }
+    out.push("}")
+    out
+}
+
+/// Freezes `prof` into `hub.sessions` and optionally writes an AES-256-GCM 0600 seed file.
+pub fn execute_session_freeze(hub: Hub, cfg: Config, prof: marrow.vault.Profile, params: std.json.Value, t0: u64) -> Result<str, Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
+    let label: str = text_param(params, "label")
+    let persist_path: str = text_param(params, "persist_path")
+    let now_ms: i64 = marrow.net.Sys.unix_ms()
+    let freeze_res: Result<marrow.vault.SessionSeed, str> = hub.swarm.state.with_mutex { mut sw => sw.sessions.freeze(label, now_ms, prof) }
+    let seed: marrow.vault.SessionSeed = match freeze_res {
+        .Ok(s) => s,
+        .Err(m) => return .Err(Failure { code: -32014, message: m }),
+    }
+    let pbytes: u64 = 0
+    if !persist_path.is_empty() {
+        match try write_sealed_seed_private(persist_path, cfg.vault_key, seed) {
+            .Ok(nb) => pbytes = nb,
+            .Err(f) => {
+                let _ = hub.swarm.state.with_mutex { mut sw => sw.sessions.release_seed(seed.seed_id) }
+                return .Err(f)
+            },
+        }
+    }
+    let us: u64 = (std.perf.now_ns() - t0) / 1000
+    .Ok(format_session_freeze_reply(seed, persist_path, pbytes, us))
+}
+
 priv fn host_lane(id: u64, hub: Hub, cfg: Config, boot: marrow.dom.BootSnap) needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } {
-    provide { marrow.dom.PageHost(boot) } { serve_lane(id, hub, cfg) }
+    provide { marrow.dom.SwarmPageHost(boot, hub.swarm.state, hub.swarm.flags) } { serve_lane(id, hub, cfg) }
 }
 
 priv fn Lane.sync_epoch(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys, HeavySys } {
@@ -1105,7 +1161,7 @@ priv fn Lane.close_heavy(mut lane: Lane, id: u64) needs { HeavySys } {
 
 priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, conn: u64, move reply: str, last_seq: u64, cdp: bool) -> u64 needs { marrow.net.Sys, marrow.vault.Sys } {
     // Persistence firewall: speculative branches NEVER write to SQLite!
-    if t.speculative || is_spec_id(id) {
+    if t.speculative || is_ephemeral_id(id) {
         if conn != 0 && !reply.is_empty() {
             if cdp { hub.cdp_send(cfg, conn, 0, move reply) } else { hub.reply(cfg, conn, move reply) }
         }
@@ -1327,7 +1383,7 @@ priv fn Lane.evict_lru_local(mut lane: Lane, hub: Hub, cfg: Config) -> bool need
     let oldest: Option<(u64, u64)> = .None
     for k in lane.slots.keys_view() {
         let .Some(x) = lane.slots.get_view(k) else { continue }
-        if x.busy || x.tab.speculative || is_spec_id(k) { continue }
+        if x.busy || x.tab.speculative || is_ephemeral_id(k) { continue }
         if oldest is .Some(o) { if o.1 <= x.used { continue } }
         oldest = .Some((k, x.used))
     }
@@ -1347,6 +1403,11 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
         t.blocked_requests += 1
         t.vm.log.push("SpeculativeBlocked: $pol policy blocked $method $url")
         return .Err(speculative_blocked_failure(pol, method, url))
+    }
+    if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, url) {
+        t.blocked_requests += 1
+        t.vm.log.push("SpeculativeBlocked: origin_scope blocked $method $url")
+        return .Err(speculative_blocked_failure("origin_scope", method, url))
     }
     let headers: Vec<(str, str)> = []
     if p.get_view("headers") is .Some(h) {
@@ -1371,6 +1432,11 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
             t.blocked_requests += 1
             t.vm.log.push("SpeculativeBlocked: $pol policy blocked ${req.method} ${req.url}")
             return .Err(speculative_blocked_failure(pol, req.method, req.url))
+        }
+        if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, req.url) {
+            t.blocked_requests += 1
+            t.vm.log.push("SpeculativeBlocked: origin_scope blocked ${req.method} ${req.url}")
+            return .Err(speculative_blocked_failure("origin_scope", req.method, req.url))
         }
         let block_priv: bool = false
         let allow_priv: Vec<str> = []
@@ -1398,18 +1464,64 @@ priv fn spec_fetch_sync(hub: Hub, pid: u64, mut t: marrow.dom.Tab, p: std.json.V
         req_count += 1
         let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
         marrow.net.dress(mut req, t.who, t.vm.page.jar, now_s)
+        if block_priv {
+            c.check_ssrf(req, t.who.proxy, true, allow_priv) catch { e => {
+                if e is .PolicyBlocked(rule, pm, pu) {
+                    return .Err(policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy"))
+                }
+                return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" })
+            } }
+        }
         let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
-        let rid: u64 = c.send_checked(req.clone(), t.who.proxy, left, block_priv, allow_priv) catch { e => {
-            if e is .PolicyBlocked(rule, pm, pu) {
-                return .Err(policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy"))
+        let rid: u64 = 0
+        let cache_hit: Option<marrow.net.Response> = if marrow.net.Sys.det_mode() == 0 {
+            let now_ms_c: i64 = marrow.net.Sys.now_ms()
+            hub.swarm.state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms_c) }
+        } else { .None }
+        if cache_hit is .Some(cached) {
+            rid = c.push_cached_response(move cached)
+        } else {
+            let wait_ms: i64 = if marrow.dom.swarm_rl_active(hub.swarm.flags.with({ a => a.load(.Acquire) })) {
+                let now_ms_r: i64 = marrow.net.Sys.now_ms()
+                hub.swarm.state.with_mutex { mut sw => sw.origin_sched.check_or_acquire(req.url, now_ms_r) }
+            } else { 0 }
+            if wait_ms > 0 {
+                rid = c.send_delayed(wait_ms, req.clone(), t.who.proxy, left, block_priv, allow_priv)
+            } else {
+                rid = c.send_checked(req.clone(), t.who.proxy, left, block_priv, allow_priv) catch { e => {
+                    if e is .PolicyBlocked(rule, pm, pu) {
+                        return .Err(policy_blocked_failure(rule, pm, pu, "private/internal IP address blocked by SSRF policy"))
+                    }
+                    return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" })
+                } }
             }
-            return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" })
-        } }
+        }
         while !c.ready().contains(rid) { c.pump(500, -1) }
-        let r: marrow.net.Response = c.take(rid) catch { e => {
+        let (r, from_cache) = c.take_ex(rid) catch { e => {
             t.vm.page.effects.record_net(req.method, req.url, 0, true)
             return .Err(Failure { code: -32010, message: "network: ${net_text(e)}" })
         } }
+        if !from_cache {
+            let rl_on_s: bool = marrow.dom.swarm_rl_active(hub.swarm.flags.with({ a => a.load(.Acquire) }))
+            if r.status == 429 || rl_on_s {
+                let now_ms_o: i64 = marrow.net.Sys.now_ms()
+                let now_unix_o: i64 = marrow.net.Sys.unix_ms()
+                let ent_b: Vec<u8> = Vec.filled(8, 0)
+                let _ = marrow.vault.Sys.random(mut ent_b)
+                let ent: u64 = 0
+                for b in ent_b { ent = (ent << 8) | b.to_u64() }
+                let ra: Option<str> = marrow.net.header(r.headers, "retry-after")
+                let next_fl: u64 = hub.swarm.state.with_mutex { mut sw => {
+                    let _ = sw.origin_sched.on_response(req.url, r.status, ra, now_ms_o, now_unix_o, ent)
+                    marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+                } }
+                hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+            }
+            if marrow.net.Sys.det_mode() == 0 && r.status == 200 {
+                let now_ms_s: i64 = marrow.net.Sys.now_ms()
+                hub.swarm.state.with_mutex { mut sw => { let _ = sw.asset_cache.store(req, r, now_ms_s) } }
+            }
+        }
         t.vm.page.effects.record_net(req.method, req.url, r.status, false)
         // In-memory jar update ONLY (never written to SQLite!).
         let ck_set: Vec<(str, str)> = []
@@ -1640,7 +1752,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("", "", 0)
         let res_json: str = format_result_with_effects("{\"evicted\":false}", eff, false, false, 0, true)
         let replay_nf: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
-        if !job.idem_key.is_empty() && !is_spec_id(pid) && !replay_nf {
+        if !job.idem_key.is_empty() && !is_ephemeral_id(pid) && !replay_nf {
             let (im, ih) = hub.idem.with_mutex { mut st => st.peek_inflight(pid, job.idem_key) } ?? (job.method.clone(), "")
             let kh: str = idem_key_hash(pid, job.idem_key)
             let err_wire: str = reply_error(job, Failure { code: -32001, message: "vault persistence failed" })
@@ -1678,6 +1790,26 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         hub.live_count.with { a => a.store(live_n, .Release) }
         hub.tier2.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         finish_discard_item(hub, cfg, discard_id)
+        return
+    }
+    if job.method == "session.freeze" {
+        let t0: u64 = std.perf.now_ns()
+        let res: Result<str, Failure> = match try lane.reader.load(pid) {
+            .Err(e) => .Err(Failure { code: -32001, message: vault_text(e) }),
+            .Ok(prof) => execute_session_freeze(hub, cfg, prof, job.params, t0),
+        }
+        hub.observe_duration(cfg, job.started_ms)
+        match res {
+            .Ok(body) => {
+                let msg: str = reply_ok(job, body)
+                hub.reply(cfg, job.conn, move msg)
+            },
+            .Err(f) => {
+                hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                let msg: str = reply_error(job, f)
+                hub.reply(cfg, job.conn, move msg)
+            },
+        }
         return
     }
     if job.method == "profile.export" {
@@ -1751,18 +1883,38 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         hub.reply(cfg, job.conn, move msg)
         return
     }
-    // Cold mount: read profile from thread-local WAL reader (zero contention!).
+    // Cold mount: materialize isolated CoW worker from `hub.sessions` (zero SQLite read/write!)
+    // or load vaulted profile from thread-local WAL reader (zero contention!).
     let t0: u64 = std.perf.now_ns()
-    let profile: marrow.vault.Profile = lane.reader.load(pid) catch { e => {
-        rollback_failed_fork(job, hub, cfg)
-        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-        let err: Failure = Failure { code: -32001, message: vault_text(e) }
-        hub.idem_finish_err(cfg, pid, job.idem_key, err)
-        let msg: str = reply_error(job, err)
-        if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
-        return
-    } }
-    if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
+    let is_cow: bool = is_cow_id(pid)
+    let cow_verb: marrow.vault.VerbScope = .WriteAllowed
+    let cow_origins: Vec<str> = []
+    let profile: marrow.vault.Profile = if is_cow {
+        let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+        let mat: Option<(marrow.vault.Profile, marrow.vault.VerbScope, Vec<str>, str)> = hub.swarm.state.with_mutex { mut sw => sw.sessions.materialize_worker(pid, now_s) }
+        let .Some((wp, vs, os, _nm)) = mat else {
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            let err: Failure = Failure { code: -32001, message: "no such CoW worker profile" }
+            hub.idem_finish_err(cfg, pid, job.idem_key, err)
+            let msg: str = reply_error(job, err)
+            hub.reply(cfg, job.conn, move msg)
+            return
+        }
+        cow_verb = vs
+        cow_origins = os
+        wp
+    } else {
+        lane.reader.load(pid) catch { e => {
+            rollback_failed_fork(job, hub, cfg)
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            let err: Failure = Failure { code: -32001, message: vault_text(e) }
+            hub.idem_finish_err(cfg, pid, job.idem_key, err)
+            let msg: str = reply_error(job, err)
+            if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
+            return
+        } }
+    }
+    if !is_cow && hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
         // Vault-isolated replay: start from pristine ephemeral cookie/storage/URL state so
         // post-record writes in vault.db never pollute deterministic offline replays.
         profile.jar = marrow.vault.Jar.new()
@@ -1792,6 +1944,11 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
         return
     } }
+    if is_cow {
+        tab.speculative = true
+        tab.net_policy = if cow_verb == marrow.vault.VerbScope.ReadOnly { marrow.dom.NetPolicy.ReadOnly } else { marrow.dom.NetPolicy.Live }
+        tab.cow_origin_scope = cow_origins
+    }
     // Enforce global max_workers cap cleanly.
     let local_cap: u64 = (cfg.max_workers + cfg.threads - 1) / cfg.threads
     let need_global_evict: bool = false
@@ -1803,13 +1960,13 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         if m.live.len() >= cfg.max_workers {
             // Prefer evicting locally if this lane is at/above its share; else pick global LRU (never speculative).
             let local_cnt: u64 = 0
-            for k in m.live.keys_view() { if !is_spec_id(k) { if m.live.get_view(k) is .Some(x) { if x.lane == my_lane { local_cnt += 1 } } } }
+            for k in m.live.keys_view() { if !is_ephemeral_id(k) { if m.live.get_view(k) is .Some(x) { if x.lane == my_lane { local_cnt += 1 } } } }
             if local_cnt >= local_cap || cfg.threads == 1 {
                 need_global_evict = true
             } else {
                 let oldest: Option<(u64, u64, u64)> = .None
                 for k in m.live.keys_view() {
-                    if is_spec_id(k) { continue }
+                    if is_ephemeral_id(k) { continue }
                     let .Some(x) = m.live.get_view(k) else { continue }
                     if oldest is .Some(o) { if o.1 <= x.used { continue } }
                     oldest = .Some((k, x.used, x.lane))
@@ -1849,6 +2006,16 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
     let s: LaneSlot = found
     s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
     let p: view std.json.Value = job.params
+
+    // Freeze a currently mounted profile's freshest in-memory auth state into an immutable SessionSeed.
+    if job.method == "session.freeze" {
+        let t0: u64 = std.perf.now_ns()
+        let prof: marrow.vault.Profile = s.tab.to_profile()
+        let res: Result<str, Failure> = execute_session_freeze(hub, cfg, prof, job.params, t0)
+        lane.slots.insert(pid, s)
+        lane.complete_job(job, res, hub, cfg)
+        return
+    }
 
     // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
     // and flushes dirty tab state durably via `complete_job` before replying.
@@ -1930,8 +2097,8 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
             let eff_base: marrow.dom.EffectBaseline = s.tab.begin_effects()
             let eff: marrow.dom.EffectDelta = s.tab.finish_effects(eff_base)
             let replay_noflush: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
-            let dirty_before: bool = !replay_noflush && !s.tab.speculative && !is_spec_id(pid) && s.tab.is_dirty()
-            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_spec_id(pid) && !replay_noflush
+            let dirty_before: bool = !replay_noflush && !s.tab.speculative && !is_ephemeral_id(pid) && s.tab.is_dirty()
+            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_ephemeral_id(pid) && !replay_noflush
             let ikh: str = if want_dur_idem { idem_key_hash(pid, job.idem_key) } else { "" }
             let (im_ev, ih_ev) = if want_dur_idem { hub.idem.with_mutex { mut st => st.peek_inflight(pid, job.idem_key) } ?? (job.method.clone(), "") } else { ("", "") }
             let inow: i64 = if want_dur_idem { marrow.net.Sys.unix_ms() } else { 0 }
@@ -2438,7 +2605,7 @@ priv fn check_tier3_policy(hub: Hub, pid: u64, url: str, p: std.json.Value, chec
 /// Flushes any dirty Tier-2 cookies/storage/URL into the AES-256-GCM WAL without sending a reply.
 /// Respects speculative persistence firewall and offline replay mode. Returns `(new_last_seq, did_flush)`.
 priv fn Lane.flush_dirty_to_vault(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config, last_seq: u64) -> (u64, bool) needs { marrow.net.Sys, marrow.vault.Sys } {
-    if t.speculative || is_spec_id(id) { return (last_seq, false) }
+    if t.speculative || is_ephemeral_id(id) { return (last_seq, false) }
     if hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 {
         let nc: u64 = t.vm.page.jar.cookies.len()
         let nl: u64 = t.vm.page.local.len()
@@ -2531,6 +2698,16 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
     let s: LaneSlot = found
     s.tab.set_heap_cap(lane.effective_heap_cap(hub, cfg))
     let p: view std.json.Value = job.params
+
+    // Freeze a currently mounted profile's freshest in-memory auth state into an immutable SessionSeed.
+    if job.method == "session.freeze" {
+        let t0: u64 = std.perf.now_ns()
+        let prof: marrow.vault.Profile = s.tab.to_profile()
+        let res: Result<str, Failure> = execute_session_freeze(hub, cfg, prof, job.params, t0)
+        lane.slots.insert(pid, s)
+        lane.complete_job(job, res, hub, cfg)
+        return
+    }
 
     // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
     // and flushes dirty tab state durably via `complete_job` before replying.
@@ -2949,7 +3126,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let label: str = text_param(p, "label")
             let durable: bool = bool_param(p, "durable", false)
             if durable {
-                if s.tab.speculative || is_spec_id(pid) {
+                if s.tab.speculative || is_ephemeral_id(pid) {
                     let pol_s: str = s.tab.net_policy.as_str()
                     lane.slots.insert(pid, s)
                     return lane.complete_job(job, .Err(speculative_blocked_failure(pol_s, "VAULT_WRITE", "vault://checkpoints")), hub, cfg)
@@ -3637,13 +3814,13 @@ priv fn Lane.complete_job_ex(
         marrow.net.Sys.trim()
     }
     let replay_noflush: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
-    if replay_noflush && !s.tab.speculative && !is_spec_id(pid) {
+    if replay_noflush && !s.tab.speculative && !is_ephemeral_id(pid) {
         let nc: u64 = s.tab.vm.page.jar.cookies.len()
         let nl: u64 = s.tab.vm.page.local.len()
         let lu: str = if s.tab.vm.page.url != "about:blank" { s.tab.vm.page.url.clone() } else { s.tab.saved_url.clone() }
         hub.replay_profiles.with_mutex { mut m => m.insert(pid, (nc, nl, lu)) }
     }
-    let dirty_before: bool = !replay_noflush && !s.tab.speculative && !is_spec_id(pid) && s.tab.is_dirty()
+    let dirty_before: bool = !replay_noflush && !s.tab.speculative && !is_ephemeral_id(pid) && s.tab.is_dirty()
     let cur_url: str = if cfg.cdp_port != 0 && (dirty_before || job.cdp) { s.tab.vm.page.url.clone() } else { "" }
     let cur_title: str = if cfg.cdp_port != 0 && (dirty_before || job.cdp) { s.tab.page_title() } else { "" }
 
@@ -3660,7 +3837,7 @@ priv fn Lane.complete_job_ex(
                 if eff_base is .Some(b) { .Some(s.tab.finish_effects(b)) } else { .None }
             } else { .None }
 
-            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_spec_id(pid) && !replay_noflush && !job.cdp
+            let want_dur_idem: bool = !job.idem_key.is_empty() && !is_ephemeral_id(pid) && !replay_noflush && !job.cdp
             let ikh: str = if want_dur_idem { idem_key_hash(pid, job.idem_key) } else { "" }
             let (im_cj, ih_cj) = if want_dur_idem { hub.idem.with_mutex { mut st => st.peek_inflight(pid, job.idem_key) } ?? (job.method.clone(), "") } else { ("", "") }
             let inow: i64 = if want_dur_idem { marrow.net.Sys.unix_ms() } else { 0 }
@@ -3742,7 +3919,7 @@ priv fn Lane.complete_job_ex(
             } }
         }
     }
-    if (s.evict_when_idle || (lane.evict_deficit > 0 && !s.tab.speculative && !is_spec_id(pid))) && s.waiting.is_empty() && s.pending_installs.is_empty() {
+    if (s.evict_when_idle || (lane.evict_deficit > 0 && !s.tab.speculative && !is_ephemeral_id(pid))) && s.waiting.is_empty() && s.pending_installs.is_empty() {
         if !s.evict_when_idle && lane.evict_deficit > 0 { lane.evict_deficit -= 1 }
         let t0: u64 = std.perf.now_ns()
         lane.close_heavy(pid)

@@ -1,0 +1,328 @@
+/// Unit tests for `SharedAssetCache` (bounded LRU, strict private/auth/cookie isolation)
+/// and `OriginScheduler` (adaptive token-bucket, `429 Retry-After`, exponential backoff + jitter).
+namespace marrow.net
+
+priv fn mk_req(method: str, url: str, headers: Vec<(str, str)>) -> Request {
+    Request { method: method.clone(), url: url.clone(), headers: headers.clone(), body: [] }
+}
+
+priv fn mk_resp(status: u32, url: str, headers: Vec<(str, str)>, body: str) -> Response {
+    Response { status, headers: headers.clone(), body: std.bytes.of_str(body), url: url.clone(), http2: false }
+}
+
+test "SharedAssetCache caches public JS/CSS/Wasm assets and enforces strict LRU byte cap" {
+    provide { Sys } {
+        let cache: SharedAssetCache = SharedAssetCache.new(1024, 16)
+        let req_js: Request = mk_req("GET", "https://cdn.example.com:443/app.js#frag", [])
+        let resp_js: Response = mk_resp(200, "https://cdn.example.com/app.js", [
+            ("content-type", "application/javascript; charset=utf-8"),
+            ("cache-control", "public, max-age=3600, immutable"),
+            ("etag", "\"v1-js\""),
+        ], "console.log('react-bundle');")
+
+        assert cache.store(req_js, resp_js, 10_000)
+        assert cache.stores == 1
+
+        // Canonical lookup strips default port and fragment.
+        let hit: Option<Response> = cache.lookup(mk_req("GET", "https://CDN.EXAMPLE.COM/app.js", []), 10_500)
+        assert hit.is_some()
+        let .Some(hresp) = hit else { assert false; return }
+        assert std.text.from_utf8_lossy(hresp.body) == "console.log('react-bundle');"
+        assert cache.hits == 1
+
+        // CSS and Wasm are also cacheable.
+        assert cache.store(
+            mk_req("GET", "https://cdn.example.com/style.css", []),
+            mk_resp(200, "https://cdn.example.com/style.css", [
+                ("content-type", "text/css"),
+                ("cache-control", "public, max-age=600"),
+            ], "body{margin:0}"),
+            10_000,
+        )
+        assert cache.store(
+            mk_req("GET", "https://cdn.example.com/mod.wasm", []),
+            mk_resp(200, "https://cdn.example.com/mod.wasm", [
+                ("content-type", "application/wasm"),
+                ("cache-control", "immutable"),
+            ], "\x00asm\x01\x00\x00\x00"),
+            10_000,
+        )
+        assert cache.total_bytes <= 1024
+        assert cache.lookup(mk_req("GET", "https://cdn.example.com/style.css", []), 10_500).is_some()
+        assert cache.lookup(mk_req("GET", "https://cdn.example.com/mod.wasm", []), 10_500).is_some()
+
+        // Non-asset MIME types (HTML, JSON) and non-GET verbs are NEVER cached.
+        assert !cache.store(
+            mk_req("GET", "https://cdn.example.com/index.html", []),
+            mk_resp(200, "https://cdn.example.com/index.html", [
+                ("content-type", "text/html"),
+                ("cache-control", "public, max-age=3600"),
+            ], "<html>ok</html>"),
+            10_000,
+        )
+        assert !cache.store(
+            mk_req("POST", "https://cdn.example.com/post.js", []),
+            mk_resp(200, "https://cdn.example.com/post.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "public, max-age=3600"),
+            ], "var x=1;"),
+            10_000,
+        )
+
+        // LRU eviction keeps total_bytes strictly <= max_bytes.
+        let big: Vec<u8> = Vec.filled(400, 'a')
+        let big_s: str = std.text.from_utf8_lossy(big)
+        for i in 0..8u64 {
+            let u: str = "https://cdn.example.com/chunk_$i.js"
+            let _ = cache.store(
+                mk_req("GET", u, []),
+                mk_resp(200, u, [("content-type", "text/javascript"), ("cache-control", "public, max-age=60")], big_s),
+                11_000 + i.to_i64(),
+            )
+            assert cache.total_bytes <= 1024
+        }
+        assert cache.evictions > 0
+    }
+}
+
+test "SharedAssetCache strictly refuses private, no-store, Set-Cookie, Vary auth, and unpublic auth requests" {
+    provide { Sys } {
+        let cache: SharedAssetCache = SharedAssetCache.default_new()
+
+        // 1. Authenticated request WITHOUT Cache-Control: public -> NEVER cached!
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/user.js", [("Cookie", "sid=secretA")]),
+            mk_resp(200, "https://app.example.com/user.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "max-age=3600"),
+            ], "window.USER='A';"),
+            1000,
+        )
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/auth.js", [("Authorization", "Bearer tokA")]),
+            mk_resp(200, "https://app.example.com/auth.js", [
+                ("content-type", "text/javascript"),
+                ("etag", "\"auth1\""),
+            ], "window.TOK='A';"),
+            1000,
+        )
+
+        // 2. Cache-Control: private or no-store -> NEVER cached!
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/priv.js", []),
+            mk_resp(200, "https://app.example.com/priv.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "private, max-age=3600"),
+            ], "secret=1;"),
+            1000,
+        )
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/nostore.js", []),
+            mk_resp(200, "https://app.example.com/nostore.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "public, no-store"),
+            ], "secret=2;"),
+            1000,
+        )
+
+        // 3. Set-Cookie on response -> NEVER cached (even with Cache-Control: public)!
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/sc.js", []),
+            mk_resp(200, "https://app.example.com/sc.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "public, max-age=3600"),
+                ("set-cookie", "leak=bad; Path=/"),
+            ], "leak=3;"),
+            1000,
+        )
+
+        // 4. Vary: Cookie or Vary: Authorization or Vary: * -> NEVER cached!
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/vc.js", [("Cookie", "sid=A")]),
+            mk_resp(200, "https://app.example.com/vc.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "public, max-age=3600"),
+                ("vary", "Accept-Encoding, Cookie"),
+            ], "var a=1;"),
+            1000,
+        )
+        assert !cache.store(
+            mk_req("GET", "https://app.example.com/va.js", [("Authorization", "Bearer A")]),
+            mk_resp(200, "https://app.example.com/va.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "public, max-age=3600"),
+                ("vary", "Authorization"),
+            ], "var b=2;"),
+            1000,
+        )
+        assert cache.entries.is_empty()
+        assert cache.bypassed_private >= 7
+
+        // 5. Unauthenticated request cached with max-age (NOT explicitly public) MUST NOT be served to Cookie/Auth request!
+        assert cache.store(
+            mk_req("GET", "https://app.example.com/semi.js", []),
+            mk_resp(200, "https://app.example.com/semi.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "max-age=600"),
+            ], "var semi=1;"),
+            1000,
+        )
+        assert cache.lookup(mk_req("GET", "https://app.example.com/semi.js", []), 1100).is_some()
+        assert cache.lookup(mk_req("GET", "https://app.example.com/semi.js", [("Cookie", "sid=A")]), 1100).is_none()
+
+        // 6. Explicit Cache-Control: public without Vary: Cookie/Authorization IS shareable across authenticated workers!
+        assert cache.store(
+            mk_req("GET", "https://app.example.com/pub.js", [("Cookie", "sid=A")]),
+            mk_resp(200, "https://app.example.com/pub.js", [
+                ("content-type", "text/javascript"),
+                ("cache-control", "public, max-age=3600, immutable"),
+                ("vary", "Accept-Encoding"),
+            ], "window.SHARED=true;"),
+            1000,
+        )
+        let hit_b: Option<Response> = cache.lookup(
+            mk_req("GET", "https://app.example.com/pub.js", [("Cookie", "sid=B")]),
+            1500,
+        )
+        assert hit_b.is_some()
+    }
+}
+
+test "OriginScheduler has zero overhead when disabled and honors 429 Retry-After with backoff and jitter" {
+    // Default disabled mode: zero tracking and zero delay on loopback until 429 occurs.
+    let sched: OriginScheduler = OriginScheduler.default_new()
+    assert !sched.is_active()
+    assert sched.check_or_acquire("http://127.0.0.1:8080/a", 10_000) == 0
+    assert sched.buckets.is_empty()
+
+    // Reactive 429 Retry-After: 2 activates per-origin backoff + jitter immediately!
+    let delay1: i64 = sched.on_response("http://127.0.0.1:8080/api", 429, .Some("2"), 10_000, 1700_000_000_000, 17)
+    assert delay1 >= 2000 && delay1 <= 2050
+    assert sched.is_active()
+
+    // Concurrent swarm requests to the same origin must wait out the backoff window.
+    let wait_same: i64 = sched.check_or_acquire("http://127.0.0.1:8080/other", 10_500)
+    assert wait_same >= 1500
+    // Different origin is completely unaffected!
+    assert sched.check_or_acquire("http://127.0.0.1:9090/other", 10_500) == 0
+
+    // Consecutive 429 without Retry-After uses exponential backoff.
+    let d_exp1: i64 = sched.on_response("https://api.example.com/v1", 429, .None, 20_000, 1700_000_010_000, 0)
+    let d_exp2: i64 = sched.on_response("https://api.example.com/v1", 429, .None, 20_300, 1700_000_010_300, 0)
+    assert d_exp1 == 250
+    assert d_exp2 == 500
+
+    // Proactive token-bucket smoothing limits concurrent bursts.
+    let paced: OriginScheduler = OriginScheduler.new(RateLimitConfig {
+        enabled: true, rate_per_sec: 10, burst: 3, base_backoff_ms: 200, max_backoff_ms: 5000, max_jitter_ms: 20,
+    })
+    assert paced.check_or_acquire("https://burst.example.com/1", 1000) == 0
+    assert paced.check_or_acquire("https://burst.example.com/2", 1000) == 0
+    assert paced.check_or_acquire("https://burst.example.com/3", 1000) == 0
+    let w4: i64 = paced.check_or_acquire("https://burst.example.com/4", 1000)
+    assert w4 >= 90 && w4 <= 110
+    // After 100ms refill, 1 token is available again.
+    assert paced.check_or_acquire("https://burst.example.com/4", 1100) == 0
+
+    // HTTP-date Retry-After parsing.
+    let parsed_date: Option<i64> = parse_retry_after_ms("Wed, 21 Oct 2015 07:28:05 GMT", 1445412480_000, 30_000)
+    assert parsed_date == .Some(5000)
+}
+
+test "SharedAssetCache rejects RFC 9111 parameterized Cache-Control and Client.check_ssrf blocks private IPs before cache lookup" {
+    provide { marrow.vault.Sys, Sys } {
+        let cache: SharedAssetCache = SharedAssetCache.default_new()
+
+        // RFC 9111 parameterized private="...", no-cache="...", and quoted zero max-age="0" / s-maxage="0"
+        assert !cache.store(
+            mk_req("GET", "https://cdn.example.com/p1.js", []),
+            mk_resp(200, "https://cdn.example.com/p1.js", [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, private=\"Set-Cookie\", max-age=3600"),
+            ], "secret=1;"),
+            1000,
+        )
+        assert !cache.store(
+            mk_req("GET", "https://cdn.example.com/p2.js", []),
+            mk_resp(200, "https://cdn.example.com/p2.js", [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, no-cache=\"Authorization\", max-age=3600"),
+            ], "secret=2;"),
+            1000,
+        )
+        assert !cache.store(
+            mk_req("GET", "https://cdn.example.com/p3.js", []),
+            mk_resp(200, "https://cdn.example.com/p3.js", [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, max-age=\"0\""),
+            ], "secret=3;"),
+            1000,
+        )
+        assert !cache.store(
+            mk_req("GET", "https://cdn.example.com/p4.js", []),
+            mk_resp(200, "https://cdn.example.com/p4.js", [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, s-maxage=\"0\""),
+            ], "secret=4;"),
+            1000,
+        )
+        assert cache.entries.is_empty()
+        assert cache.bypassed_private == 4
+
+        // Quoted positive max-age="60" IS valid and cached with 60s TTL.
+        assert cache.store(
+            mk_req("GET", "https://cdn.example.com/ok.js", []),
+            mk_resp(200, "https://cdn.example.com/ok.js", [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, max-age=\"60\""),
+            ], "window.OK=1;"),
+            1000,
+        )
+        assert cache.lookup(mk_req("GET", "https://cdn.example.com/ok.js", []), 30_000).is_some()
+        assert cache.lookup(mk_req("GET", "https://cdn.example.com/ok.js", []), 65_000).is_none()
+
+        // SSRF check_ssrf MUST block private literal/DNS hosts BEFORE SharedAssetCache lookup can serve a cached entry!
+        let priv_url: str = "http://localhost:8080/internal.js"
+        assert cache.store(
+            mk_req("GET", priv_url, []),
+            mk_resp(200, priv_url, [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, max-age=3600"),
+            ], "window.INTERNAL=true;"),
+            1000,
+        )
+        let client: Client = Client.new()
+        let req_priv: Request = mk_req("GET", priv_url, [])
+        // With block_private_ips=true and empty allowlist, check_ssrf rejects BEFORE cache lookup.
+        let blocked: Result<(), NetError> = try client.check_ssrf(req_priv, .None, true, [])
+        let was_blocked: bool = match blocked {
+            .Err(.PolicyBlocked(rule, _m, _u)) => rule == "block_private_ips",
+            _ => false,
+        }
+        assert was_blocked
+        // Also test a non-literal hostname whose DNS resolves to a private RFC 1918 IP (10.0.0.5):
+        // even if another unrestricted profile already cached it as public, check_ssrf rejects it!
+        let dns_url: str = "http://internal-corp.test/app.js"
+        assert cache.store(
+            mk_req("GET", dns_url, []),
+            mk_resp(200, dns_url, [
+                ("content-type", "application/javascript"),
+                ("cache-control", "public, max-age=3600"),
+            ], "window.CORP_SECRET=42;"),
+            1000,
+        )
+        client.dns.insert("internal-corp.test", "10.0.0.5")
+        let req_dns: Request = mk_req("GET", dns_url, [])
+        let dns_blocked: Result<(), NetError> = try client.check_ssrf(req_dns, .None, true, [])
+        assert dns_blocked is .Err(.PolicyBlocked(_, _, _))
+        // Explicit allowlist entry permits check_ssrf and then hits the shared cache.
+        let dns_allowed: Result<(), NetError> = try client.check_ssrf(req_dns, .None, true, ["internal-corp.test"])
+        assert dns_allowed is .Ok(_)
+        assert cache.lookup(req_dns, 1500).is_some()
+        // When explicitly allowed (or block_private_ips=false), check_ssrf passes and cache lookup hits.
+        let allowed_ok: Result<(), NetError> = try client.check_ssrf(req_priv, .None, true, ["localhost:8080"])
+        assert allowed_ok is .Ok(_)
+        assert cache.lookup(req_priv, 1500).is_some()
+        client.close()
+    }
+}

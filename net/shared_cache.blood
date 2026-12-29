@@ -1,0 +1,696 @@
+/// Daemon-shared content-addressed immutable static asset cache (<= 16 MiB bounded LRU)
+/// and per-origin adaptive token-bucket rate-limiter (`OriginScheduler`) with `429 Retry-After`
+/// exponential backoff + jitter.
+///
+/// Security invariants for `SharedAssetCache`:
+///   - Caches ONLY `GET` `200 OK` static assets (`JS` / `CSS` / `Wasm`).
+///   - Keyed by `(canonical_url, etag_or_sha256)`.
+///   - NEVER caches responses with `Set-Cookie`, `Cache-Control: private`, `no-store`, `no-cache`,
+///     `max-age=0`, `Pragma: no-cache`, or `Vary: Cookie` / `Authorization` / `*`.
+///   - NEVER caches responses to requests carrying `Cookie`, `Authorization`, or `Proxy-Authorization`
+///     unless the response EXPLICITLY carries `Cache-Control: public` (and no forbidding headers).
+///   - NEVER serves a cached entry to an auth/cookie-bearing request unless that entry was explicitly
+///     marked `Cache-Control: public` by the origin.
+namespace marrow.net
+
+pub const DEFAULT_ASSET_CACHE_MAX_BYTES: u64 = 16_777_216
+pub const DEFAULT_ASSET_CACHE_MAX_ENTRIES: u64 = 512
+pub const DEFAULT_ASSET_CACHE_MAX_ENTRY_BYTES: u64 = 4_194_304
+pub const MAX_ORIGIN_BUCKETS: u64 = 1024
+
+/// Normalizes a URL for cache keying: lowercases scheme/host, strips default ports and `#fragment`.
+pub fn canonical_asset_url(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return "" }
+    let cut: u64 = s.find("#") ?? s.len()
+    let base: str = s[0..cut].clone()
+    let .Some(u) = (try std.url.parse(base)).ok() else { return base }
+    let scheme: str = marrow.vault.ascii_lower(u.scheme)
+    if (scheme != "http" && scheme != "https") || u.host.is_empty() { return base }
+    let host: str = marrow.vault.ascii_lower(u.host)
+    let port_part: str = match u.port {
+        .Some(p) => {
+            let is_def: bool = (scheme == "http" && p == 80) || (scheme == "https" && p == 443)
+            if is_def { "" } else { ":$p" }
+        },
+        .None => "",
+    }
+    let path: str = if u.path.is_empty() { "/" } else { u.path.clone() }
+    match u.query {
+        .Some(q) => "$scheme://$host$port_part$path?$q",
+        .None => "$scheme://$host$port_part$path",
+    }
+}
+
+/// Extracts canonical origin `scheme://host[:port]` for per-origin rate-limiting.
+pub fn canonical_origin(raw: str) -> str {
+    marrow.vault.normalize_origin(raw)
+}
+
+/// True strictly for static JS, CSS, or Wasm MIME types.
+pub fn is_static_asset_mime(content_type: str) -> bool {
+    let cut: u64 = content_type.find(";") ?? content_type.len()
+    let mime: str = marrow.vault.ascii_lower(content_type[0..cut].trim())
+    match mime {
+        "text/javascript"
+        | "application/javascript"
+        | "application/x-javascript"
+        | "text/ecmascript"
+        | "application/ecmascript"
+        | "text/css"
+        | "application/wasm" => true,
+        _ => false,
+    }
+}
+
+priv fn req_has_credentials(headers: Vec<(str, str)>) -> bool {
+    for h in headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if (low == "cookie" || low == "authorization" || low == "proxy-authorization") && !h.1.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_cc_quotes(raw: str) -> str {
+    let t: str = raw.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].trim().clone()
+    }
+    t
+}
+
+priv fn req_forbids_cache(headers: Vec<(str, str)>) -> bool {
+    for h in headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "cache-control" {
+            let v: str = marrow.vault.ascii_lower(h.1)
+            for tok in v.split(",") {
+                let d: str = tok.trim().clone()
+                if d == "no-store" || d == "no-cache" || d.starts_with("no-cache=") { return true }
+            }
+        } else if low == "pragma" {
+            if marrow.vault.ascii_lower(h.1).contains("no-cache") { return true }
+        }
+    }
+    false
+}
+
+priv struct CachePolicyInfo {
+    pub is_public: bool
+    pub is_immutable: bool
+    pub ttl_ms: i64
+    pub etag: str
+    pub content_type: str
+}
+
+/// Evaluates whether `(req, resp)` is strictly eligible for daemon-wide public asset caching.
+/// Returns `(Option<CachePolicyInfo>, bypassed_private_or_sensitive)`.
+priv fn evaluate_asset_cacheability(req: Request, resp: Response, max_entry_bytes: u64) -> (Option<CachePolicyInfo>, bool) {
+    if !std.text.eq_ignore_ascii_case(req.method, "GET") { return (.None, false) }
+    if resp.status != 200 { return (.None, false) }
+    if resp.body.len() > max_entry_bytes { return (.None, false) }
+    if req_forbids_cache(req.headers) { return (.None, false) }
+
+    let ct: str = header(resp.headers, "content-type") ?? ""
+    if !is_static_asset_mime(ct) { return (.None, false) }
+
+    let has_auth: bool = req_has_credentials(req.headers)
+    let has_public: bool = false
+    let has_immutable: bool = false
+    let has_private_or_nostore: bool = false
+    let has_zero_max_age: bool = false
+    let max_age_s: i64 = -1
+    let etag: str = ""
+
+    for h in resp.headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "set-cookie" {
+            return (.None, true)
+        }
+        if low == "etag" && etag.is_empty() {
+            etag = h.1.trim().clone()
+        }
+        if low == "pragma" && marrow.vault.ascii_lower(h.1).contains("no-cache") {
+            return (.None, true)
+        }
+        if low == "vary" {
+            for tok in h.1.split(",") {
+                let vt: str = marrow.vault.ascii_lower(tok.trim())
+                if vt == "*" || vt == "cookie" || vt == "authorization" || vt == "proxy-authorization" {
+                    return (.None, true)
+                }
+            }
+        }
+        if low == "cache-control" {
+            for tok in h.1.split(",") {
+                let d: str = marrow.vault.ascii_lower(tok.trim())
+                if d.is_empty() { continue }
+                if d == "private" || d.starts_with("private=") || d == "no-store" || d == "no-cache" || d.starts_with("no-cache=") {
+                    has_private_or_nostore = true
+                } else if d == "public" {
+                    has_public = true
+                } else if d == "immutable" {
+                    has_immutable = true
+                } else if d.starts_with("max-age=") {
+                    if (try std.num.parse_i64(strip_cc_quotes(d[8..]))).ok() is .Some(n) {
+                        if n <= 0 { has_zero_max_age = true } else if max_age_s < 0 || n < max_age_s { max_age_s = n }
+                    }
+                } else if d.starts_with("s-maxage=") {
+                    if (try std.num.parse_i64(strip_cc_quotes(d[9..]))).ok() is .Some(n) {
+                        if n <= 0 { has_zero_max_age = true } else if max_age_s < 0 || n < max_age_s { max_age_s = n }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_private_or_nostore || has_zero_max_age {
+        return (.None, true)
+    }
+    // STRICT ISOLATION: authenticated/cookie-bearing requests NEVER populate the shared cache
+    // unless the origin explicitly opted in with `Cache-Control: public`.
+    if has_auth && !has_public {
+        return (.None, true)
+    }
+    // Require an explicit cacheability signal (public / immutable / max-age > 0 / ETag).
+    if !has_public && !has_immutable && max_age_s <= 0 && etag.is_empty() {
+        return (.None, false)
+    }
+
+    let ttl_ms: i64 = if max_age_s > 0 {
+        std.num.min(max_age_s, 86_400i64) * 1000
+    } else if has_immutable {
+        3_600_000
+    } else if has_public {
+        300_000
+    } else {
+        60_000
+    }
+
+    (.Some(CachePolicyInfo { is_public: has_public, is_immutable: has_immutable, ttl_ms, etag, content_type: ct }), false)
+}
+
+priv fn sanitize_cached_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for h in headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "set-cookie" || low == "cookie" || low == "authorization" || low == "proxy-authorization" { continue }
+        out.push((h.0.clone(), h.1.clone()))
+    }
+    out
+}
+
+pub struct AssetEntry {
+    pub cache_key: str
+    pub canonical_url: str
+    pub etag_or_sha256: str
+    pub content_sha256: str
+    pub status: u32
+    pub content_type: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub final_url: str
+    pub http2: bool
+    pub is_public_explicit: bool
+    pub expires_ms: i64
+    pub last_used: u64
+    pub approx_bytes: u64
+}
+
+pub struct AssetCacheStats {
+    pub entries: u64
+    pub bytes: u64
+    pub max_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub stores: u64
+    pub evictions: u64
+    pub bypassed_private: u64
+}
+
+/// Bounded LRU content-addressed immutable static asset cache (`<= 16 MiB`).
+pub struct SharedAssetCache {
+    pub entries: Map<str, AssetEntry>
+    pub by_url: Map<str, str>
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub max_entry_bytes: u64
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub stores: u64
+    pub evictions: u64
+    pub bypassed_private: u64
+}
+
+pub fn SharedAssetCache.new(max_bytes: u64, max_entries: u64) -> SharedAssetCache {
+    let cap_b: u64 = if max_bytes == 0 { DEFAULT_ASSET_CACHE_MAX_BYTES } else { max_bytes }
+    let cap_e: u64 = if max_entries == 0 { DEFAULT_ASSET_CACHE_MAX_ENTRIES } else { max_entries }
+    SharedAssetCache {
+        entries: Map.new(),
+        by_url: Map.new(),
+        total_bytes: 0,
+        max_bytes: cap_b,
+        max_entries: cap_e,
+        max_entry_bytes: std.num.min(DEFAULT_ASSET_CACHE_MAX_ENTRY_BYTES, cap_b),
+        tick: 0,
+        hits: 0,
+        misses: 0,
+        stores: 0,
+        evictions: 0,
+        bypassed_private: 0,
+    }
+}
+
+pub fn SharedAssetCache.default_new() -> SharedAssetCache {
+    SharedAssetCache.new(DEFAULT_ASSET_CACHE_MAX_BYTES, DEFAULT_ASSET_CACHE_MAX_ENTRIES)
+}
+
+priv fn SharedAssetCache.evict_key(mut c: SharedAssetCache, cache_key: str) {
+    if c.entries.remove(cache_key) is .Some(ev) {
+        if c.total_bytes >= ev.approx_bytes { c.total_bytes -= ev.approx_bytes } else { c.total_bytes = 0 }
+        if c.by_url.lookup(ev.canonical_url) == .Some(ev.cache_key) {
+            let _ = c.by_url.remove(ev.canonical_url)
+        }
+        c.evictions += 1
+    }
+}
+
+priv fn SharedAssetCache.evict_lru_until(mut c: SharedAssetCache, needed: u64) {
+    while !c.entries.is_empty() && (c.entries.len() >= c.max_entries || c.total_bytes + needed > c.max_bytes) {
+        let oldest_key: str = ""
+        let oldest_tick: u64 = std.u64.MAX
+        for k in c.entries.keys_view() {
+            let .Some(e) = c.entries.get_view(k) else { continue }
+            if e.last_used < oldest_tick {
+                oldest_tick = e.last_used
+                oldest_key = k.clone()
+            }
+        }
+        if oldest_key.is_empty() { break }
+        c.evict_key(oldest_key)
+    }
+}
+
+/// Looks up a strictly eligible cached public static asset for `req`.
+/// Returns `.Some(Response)` on hit, `.None` on miss/expiry/isolation bypass.
+pub fn SharedAssetCache.lookup(mut c: SharedAssetCache, req: Request, now_ms: i64) -> Option<Response> {
+    if !std.text.eq_ignore_ascii_case(req.method, "GET") { return .None }
+    if req_forbids_cache(req.headers) {
+        c.misses += 1
+        return .None
+    }
+    let canon: str = canonical_asset_url(req.url)
+    let .Some(cache_key) = c.by_url.lookup(canon) else {
+        c.misses += 1
+        return .None
+    }
+    let .Some(entry0) = c.entries.remove(cache_key) else {
+        let _ = c.by_url.remove(canon)
+        c.misses += 1
+        return .None
+    }
+    let entry: AssetEntry = entry0
+    if entry.expires_ms > 0 && now_ms >= entry.expires_ms {
+        if c.total_bytes >= entry.approx_bytes { c.total_bytes -= entry.approx_bytes } else { c.total_bytes = 0 }
+        let _ = c.by_url.remove(canon)
+        c.evictions += 1
+        c.misses += 1
+        return .None
+    }
+    // STRICT ISOLATION ON READ: never serve a non-explicitly-public asset to an auth/cookie request.
+    let has_auth: bool = req_has_credentials(req.headers)
+    if has_auth && !entry.is_public_explicit {
+        c.entries.insert(entry.cache_key.clone(), entry)
+        c.bypassed_private += 1
+        c.misses += 1
+        return .None
+    }
+    c.tick += 1
+    entry.last_used = c.tick
+    c.hits += 1
+    let resp: Response = Response {
+        status: entry.status,
+        headers: entry.headers.clone(),
+        body: entry.body.clone(),
+        url: entry.final_url.clone(),
+        http2: entry.http2,
+    }
+    c.entries.insert(entry.cache_key.clone(), entry)
+    .Some(resp)
+}
+
+/// Attempts to store `(req, resp)` in the shared asset cache if it satisfies ALL strict isolation rules.
+/// Returns `true` if stored, `false` if rejected/uncacheable.
+pub fn SharedAssetCache.store(mut c: SharedAssetCache, req: Request, resp: Response, now_ms: i64) -> bool needs { Sys } {
+    let (pol_opt, was_private) = evaluate_asset_cacheability(req, resp, c.max_entry_bytes)
+    if was_private {
+        c.bypassed_private += 1
+        return false
+    }
+    let .Some(pol) = pol_opt else { return false }
+    let canon: str = canonical_asset_url(req.url)
+    if canon.is_empty() { return false }
+    let body_sha: str = sha256_hex(resp.body)
+    let etag_or_sha: str = if !pol.etag.is_empty() { pol.etag.clone() } else { body_sha.clone() }
+    let cache_key: str = "$canon|$etag_or_sha"
+
+    let clean_hdrs: Vec<(str, str)> = sanitize_cached_headers(resp.headers)
+    let hdr_bytes: u64 = 0
+    for h in clean_hdrs { hdr_bytes += h.0.len() + h.1.len() + 48 }
+    let approx: u64 = resp.body.len() + hdr_bytes + cache_key.len() + canon.len() + 192
+    if approx > c.max_bytes { return false }
+
+    // Replace any previous version for this URL first.
+    if c.by_url.lookup(canon) is .Some(prev_key) {
+        c.evict_key(prev_key)
+    }
+    if c.entries.contains(cache_key) {
+        c.evict_key(cache_key)
+    }
+    c.evict_lru_until(approx)
+
+    c.tick += 1
+    let entry: AssetEntry = AssetEntry {
+        cache_key: cache_key.clone(),
+        canonical_url: canon.clone(),
+        etag_or_sha256: etag_or_sha,
+        content_sha256: body_sha,
+        status: resp.status,
+        content_type: pol.content_type,
+        headers: clean_hdrs,
+        body: resp.body.clone(),
+        final_url: resp.url.clone(),
+        http2: resp.http2,
+        is_public_explicit: pol.is_public,
+        expires_ms: if pol.ttl_ms > 0 { now_ms + pol.ttl_ms } else { 0 },
+        last_used: c.tick,
+        approx_bytes: approx,
+    }
+    c.total_bytes += approx
+    c.by_url.insert(canon, cache_key.clone())
+    c.entries.insert(cache_key, entry)
+    c.stores += 1
+    true
+}
+
+pub fn SharedAssetCache.stats(c: SharedAssetCache) -> AssetCacheStats {
+    AssetCacheStats {
+        entries: c.entries.len(),
+        bytes: c.total_bytes,
+        max_bytes: c.max_bytes,
+        hits: c.hits,
+        misses: c.misses,
+        stores: c.stores,
+        evictions: c.evictions,
+        bypassed_private: c.bypassed_private,
+    }
+}
+
+pub fn SharedAssetCache.clear(mut c: SharedAssetCache) {
+    c.entries.clear()
+    c.by_url.clear()
+    c.total_bytes = 0
+}
+
+// ---- Per-Origin Adaptive Token-Bucket Rate-Limiter (`OriginScheduler`) ----
+
+@derive(Copy)
+pub struct RateLimitConfig {
+    /// When false (default), zero throttling overhead unless triggered reactively by an HTTP 429.
+    pub enabled: bool = false
+    /// Steady-state token refill rate per origin (requests/second).
+    pub rate_per_sec: u64 = 20
+    /// Burst token capacity per origin.
+    pub burst: u64 = 40
+    /// Base exponential backoff (ms) on 429 when `Retry-After` is absent.
+    pub base_backoff_ms: i64 = 250
+    /// Maximum backoff cap (ms).
+    pub max_backoff_ms: i64 = 30_000
+    /// Maximum pseudo-random jitter (ms) added to backoff windows to break thundering herds.
+    pub max_jitter_ms: i64 = 50
+}
+
+pub struct OriginBucket {
+    pub milli_tokens: i64
+    pub rate_per_sec: u64
+    pub burst: u64
+    pub last_refill_ms: i64
+    pub blocked_until_ms: i64
+    pub consecutive_429: u32
+    pub consecutive_ok: u32
+    pub last_seen_ms: i64
+    pub adaptive_active: bool
+}
+
+pub struct OriginSchedulerStats {
+    pub enabled: bool
+    pub tracked_origins: u64
+    pub allowed: u64
+    pub throttled_bucket: u64
+    pub throttled_429: u64
+    pub observed_429: u64
+    pub total_backoff_ms: u64
+}
+
+/// Per-origin adaptive token-bucket scheduler with `429 Retry-After` exponential backoff + jitter.
+pub struct OriginScheduler {
+    pub cfg: RateLimitConfig
+    pub buckets: Map<str, OriginBucket>
+    pub allowed: u64
+    pub throttled_bucket: u64
+    pub throttled_429: u64
+    pub observed_429: u64
+    pub total_backoff_ms: u64
+}
+
+pub fn OriginScheduler.new(cfg: RateLimitConfig) -> OriginScheduler {
+    OriginScheduler {
+        cfg,
+        buckets: Map.new(),
+        allowed: 0,
+        throttled_bucket: 0,
+        throttled_429: 0,
+        observed_429: 0,
+        total_backoff_ms: 0,
+    }
+}
+
+pub fn OriginScheduler.default_new() -> OriginScheduler {
+    OriginScheduler.new(RateLimitConfig {})
+}
+
+pub fn OriginScheduler.is_active(s: OriginScheduler) -> bool {
+    s.cfg.enabled || !s.buckets.is_empty()
+}
+
+pub fn OriginScheduler.configure(mut s: OriginScheduler, cfg: RateLimitConfig) {
+    s.cfg = cfg
+    if !cfg.enabled {
+        // Keep any active 429-backed-off origins; drop purely passive buckets.
+        for k in s.buckets.keys_view().to_vec() {
+            let keep: bool = if s.buckets.get_view(k) is .Some(b) { b.consecutive_429 > 0 || b.blocked_until_ms > 0 } else { false }
+            if !keep { let _ = s.buckets.remove(k) }
+        }
+    }
+}
+
+/// Parses RFC 7231 `Retry-After` (delta-seconds integer OR HTTP-date) into delay milliseconds.
+pub fn parse_retry_after_ms(raw: str, now_unix_ms: i64, max_backoff_ms: i64) -> Option<i64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    if (try std.num.parse_i64(s)).ok() is .Some(secs) {
+        let clamped: i64 = std.num.clamp(secs, 0i64, std.num.max(max_backoff_ms / 1000 + 1, 1i64))
+        return .Some(std.num.min(clamped * 1000, max_backoff_ms))
+    }
+    if marrow.vault.parse_cookie_date(s) is .Some(target_s) {
+        let diff_ms: i64 = target_s * 1000 - now_unix_ms
+        return .Some(std.num.clamp(diff_ms, 0i64, max_backoff_ms))
+    }
+    .None
+}
+
+priv fn OriginScheduler.evict_if_full(mut s: OriginScheduler) {
+    if s.buckets.len() < MAX_ORIGIN_BUCKETS { return }
+    let oldest_k: str = ""
+    let oldest_t: i64 = std.i64.MAX
+    for k in s.buckets.keys_view() {
+        let .Some(b) = s.buckets.get_view(k) else { continue }
+        if b.last_seen_ms < oldest_t {
+            oldest_t = b.last_seen_ms
+            oldest_k = k.clone()
+        }
+    }
+    if !oldest_k.is_empty() { let _ = s.buckets.remove(oldest_k) }
+}
+
+priv fn refill_bucket(mut b: OriginBucket, now_ms: i64) {
+    if now_ms > b.last_refill_ms {
+        let dt_ms: i64 = now_ms - b.last_refill_ms
+        let cap: i64 = (b.burst * 1000).to_i64()
+        let add: i64 = dt_ms * b.rate_per_sec.to_i64()
+        let next: i64 = if b.milli_tokens + add > cap { cap } else { b.milli_tokens + add }
+        b.milli_tokens = next
+        b.last_refill_ms = now_ms
+    }
+    b.last_seen_ms = now_ms
+}
+
+/// Checks if a request to `url_or_origin` may proceed at `now_ms`.
+/// Returns `0` if permitted immediately (consuming 1 token when active), or `wait_ms > 0`
+/// indicating how long the caller should wait before dispatching.
+pub fn OriginScheduler.check_or_acquire(mut s: OriginScheduler, url_or_origin: str, now_ms: i64) -> i64 {
+    if !s.cfg.enabled && s.buckets.is_empty() { return 0 }
+    let orig: str = canonical_origin(url_or_origin)
+    if orig.is_empty() { return 0 }
+
+    let has_bucket: bool = s.buckets.contains(orig)
+    if !has_bucket {
+        if !s.cfg.enabled { return 0 }
+        s.evict_if_full()
+        let rate: u64 = std.num.max(s.cfg.rate_per_sec, 1u64)
+        let burst: u64 = std.num.max(s.cfg.burst, 1u64)
+        let b: OriginBucket = OriginBucket {
+            milli_tokens: (burst * 1000).to_i64(),
+            rate_per_sec: rate,
+            burst,
+            last_refill_ms: now_ms,
+            blocked_until_ms: 0,
+            consecutive_429: 0,
+            consecutive_ok: 0,
+            last_seen_ms: now_ms,
+            adaptive_active: true,
+        }
+        s.buckets.insert(orig.clone(), b)
+    }
+
+    let .Some(b0) = s.buckets.remove(orig) else { return 0 }
+    let b: OriginBucket = b0
+    refill_bucket(mut b, now_ms)
+
+    if b.blocked_until_ms > now_ms {
+        let wait: i64 = b.blocked_until_ms - now_ms
+        s.buckets.insert(orig, b)
+        s.throttled_429 += 1
+        return wait
+    }
+
+    if b.adaptive_active || s.cfg.enabled {
+        if b.milli_tokens >= 1000 {
+            b.milli_tokens -= 1000
+            s.buckets.insert(orig, b)
+            s.allowed += 1
+            return 0
+        }
+        let deficit: i64 = 1000 - b.milli_tokens
+        let rate: i64 = std.num.max(b.rate_per_sec.to_i64(), 1i64)
+        let wait: i64 = (deficit + rate - 1) / rate
+        let eff_wait: i64 = std.num.max(wait, 1i64)
+        s.buckets.insert(orig, b)
+        s.throttled_bucket += 1
+        return eff_wait
+    }
+
+    s.buckets.insert(orig, b)
+    0
+}
+
+/// Records an HTTP response status & optional `Retry-After` header for adaptive AIMD & 429 backoff.
+/// Returns the backoff delay (ms) scheduled when `status == 429`, or `0` otherwise.
+pub fn OriginScheduler.on_response(
+    mut s: OriginScheduler, url_or_origin: str, status: u32,
+    retry_after: Option<str>, now_ms: i64, now_unix_ms: i64, jitter_entropy: u64,
+) -> i64 {
+    if status != 429 && !s.cfg.enabled && s.buckets.is_empty() { return 0 }
+    let orig: str = canonical_origin(url_or_origin)
+    if orig.is_empty() { return 0 }
+
+    if status == 429 {
+        let b: OriginBucket = if s.buckets.remove(orig) is .Some(old) {
+            old
+        } else {
+            s.evict_if_full()
+            let rate: u64 = std.num.max(s.cfg.rate_per_sec, 1u64)
+            let burst: u64 = std.num.max(s.cfg.burst, 1u64)
+            OriginBucket {
+                milli_tokens: 0,
+                rate_per_sec: rate,
+                burst,
+                last_refill_ms: now_ms,
+                blocked_until_ms: 0,
+                consecutive_429: 0,
+                consecutive_ok: 0,
+                last_seen_ms: now_ms,
+                adaptive_active: true,
+            }
+        }
+        b.adaptive_active = true
+        b.consecutive_429 += 1
+        b.consecutive_ok = 0
+        b.milli_tokens = 0
+        b.last_refill_ms = now_ms
+        b.last_seen_ms = now_ms
+        // Multiplicative decrease (halve rate down to floor 1 req/s).
+        b.rate_per_sec = std.num.max(b.rate_per_sec / 2, 1u64)
+
+        let shift: u32 = std.num.min(b.consecutive_429 - 1, 10u32)
+        let exp_ms: i64 = std.num.min(s.cfg.base_backoff_ms << shift.to_i64(), s.cfg.max_backoff_ms)
+        let base_delay: i64 = match retry_after {
+            .Some(ra) => match parse_retry_after_ms(ra, now_unix_ms, s.cfg.max_backoff_ms) {
+                .Some(ms) => std.num.max(ms, 1i64),
+                .None => exp_ms,
+            },
+            .None => exp_ms,
+        }
+        let jitter: i64 = if s.cfg.max_jitter_ms > 0 {
+            let cap_j: u64 = std.num.max(s.cfg.max_jitter_ms.to_u64(), 1u64)
+            (jitter_entropy % (cap_j + 1)).to_i64()
+        } else {
+            0
+        }
+        let delay: i64 = std.num.min(base_delay + jitter, s.cfg.max_backoff_ms)
+        let until: i64 = now_ms + delay
+        if until > b.blocked_until_ms { b.blocked_until_ms = until }
+        s.buckets.insert(orig, b)
+        s.observed_429 += 1
+        s.total_backoff_ms += delay.to_u64()
+        return delay
+    }
+
+    if status >= 200 && status < 400 {
+        if s.buckets.remove(orig) is .Some(b0) {
+            let b: OriginBucket = b0
+            b.consecutive_429 = 0
+            b.consecutive_ok += 1
+            b.last_seen_ms = now_ms
+            // Additive AIMD recovery every 8 successful responses.
+            if b.consecutive_ok >= 8 {
+                b.consecutive_ok = 0
+                let target_rate: u64 = std.num.max(s.cfg.rate_per_sec, 1u64)
+                if b.rate_per_sec < target_rate {
+                    b.rate_per_sec += 1
+                } else if !s.cfg.enabled && b.blocked_until_ms <= now_ms {
+                    // Origin recovered fully under reactive-only mode; drop idle bucket!
+                    return 0
+                }
+            }
+            s.buckets.insert(orig, b)
+        }
+    }
+    0
+}
+
+pub fn OriginScheduler.stats(s: OriginScheduler) -> OriginSchedulerStats {
+    OriginSchedulerStats {
+        enabled: s.cfg.enabled,
+        tracked_origins: s.buckets.len(),
+        allowed: s.allowed,
+        throttled_bucket: s.throttled_bucket,
+        throttled_429: s.throttled_429,
+        observed_429: s.observed_429,
+        total_backoff_ms: s.total_backoff_ms,
+    }
+}

@@ -1,0 +1,119 @@
+/// Formal isolation, determinism, strict/module key separation, and bounded LRU tests
+/// for the Content-Addressed Compiled-JS `Unit` Cache (`UnitCache`).
+namespace marrow.js
+
+priv fn eval_unit_in_vm(mut vm: Vm, move unit: Unit, url: str) -> str needs { Host } fails { Throw } {
+    let code: u32 = vm.load_owned(move unit, url, "")
+    let f: Val = vm.closure(code, NONE)
+    let global: Val = Val.obj_id(vm.r.global)
+    let v: Val = vm.call(f, global, [])?
+    vm.drain()?
+    vm.show(v)
+}
+
+test "UnitCache formal isolation and determinism: two profiles sharing cached bytecode stay 100% isolated and match uncached compile" {
+    provide { Host.Null, marrow.vault.Sys } {
+        let cache: UnitCache = UnitCache.default_new()
+
+        // Non-trivial bundle exercising globals, nested closures, mutable upvalues, prototype mutations,
+        // classes, arrow functions, array/object literals, and template strings.
+        let bundle: str = """
+            var secretState = (typeof globalThis.__profileTag === 'string') ? globalThis.__profileTag : 'unset';
+            function makeCounter(seed) {
+                let n = seed;
+                return {
+                    inc(by) { n += by; return secretState + ':' + n; },
+                    get() { return n; }
+                };
+            }
+            if (!globalThis.__counter) {
+                globalThis.__counter = makeCounter(10);
+            }
+            class Box {
+                constructor(v) { this.v = v; }
+                describe() { return `$${secretState}#$${this.v}:$${globalThis.__counter.inc(5)}`; }
+            }
+            new Box(42).describe();
+        """
+
+        // Profile A: compiles on cache miss and stores pure immutable Unit.
+        let vm_a: Vm = Vm.new(16_777_216, 10_000_000)
+        let _ = vm_a.eval("globalThis.__profileTag = 'PROFILE_A'; Object.prototype.leakedFromA = 'POISON_A';", "setup-a.js")?
+        let u_a: Unit = compile_unit_with_cache(mut cache, bundle, false, false)?
+        assert cache.misses == 1 && cache.hits == 0 && cache.stores == 1
+        let out_a1: str = eval_unit_in_vm(mut vm_a, move u_a, "bundle.js")?
+        assert out_a1 == "PROFILE_A#42:PROFILE_A:15"
+
+        // Mutate Profile A's closure state & globals heavily.
+        let out_a2: str = vm_a.show(vm_a.eval("globalThis.__counter.inc(100);", "step-a.js")?)
+        assert out_a2 == "PROFILE_A:115"
+
+        // Profile B: loads the EXACT SAME cached Unit (cache HIT — zero lex/parse/compile!).
+        let vm_b: Vm = Vm.new(16_777_216, 10_000_000)
+        let _ = vm_b.eval("globalThis.__profileTag = 'PROFILE_B';", "setup-b.js")?
+        let u_b: Unit = compile_unit_with_cache(mut cache, bundle, false, false)?
+        assert cache.hits == 1 && cache.misses == 1
+        let out_b1: str = eval_unit_in_vm(mut vm_b, move u_b, "bundle.js")?
+        assert out_b1 == "PROFILE_B#42:PROFILE_B:15"
+
+        // Verify ZERO cross-profile state bleed (no prototype pollution, no shared closure cells, no shared globals).
+        assert vm_b.show(vm_b.eval("String(typeof ({}).leakedFromA)", "check-b.js")?) == "undefined"
+        assert vm_b.show(vm_b.eval("String(globalThis.__counter.get())", "check-b2.js")?) == "15"
+        assert vm_a.show(vm_a.eval("String(globalThis.__counter.get())", "check-a.js")?) == "115"
+
+        // Determinism check: Profile C compiled UNCACHED must match cached Profile B bit-for-bit!
+        let vm_c: Vm = Vm.new(16_777_216, 10_000_000)
+        let _ = vm_c.eval("globalThis.__profileTag = 'PROFILE_B';", "setup-c.js")?
+        let u_uncached: Unit = compile_source_with_mode(bundle, false, false)?
+        let out_c1: str = eval_unit_in_vm(mut vm_c, move u_uncached, "bundle.js")?
+        assert out_c1 == out_b1
+    }
+}
+
+test "UnitCache separates strict_mode and is_module keys and enforces bounded LRU caps" {
+    provide { Host.Null, marrow.vault.Sys } {
+        let cache: UnitCache = UnitCache.default_new()
+
+        // Same source bytes behave differently in sloppy vs strict mode (`this` inside function).
+        let src: str = "(function(){ return typeof this; })()"
+        let k_sloppy: str = unit_cache_key(src, false, false)
+        let k_strict: str = unit_cache_key(src, true, false)
+        let k_mod: str = unit_cache_key(src, true, true)
+        assert k_sloppy != k_strict
+        assert k_strict != k_mod
+        assert k_sloppy != k_mod
+
+        let vm1: Vm = Vm.new(8_388_608, 5_000_000)
+        let u_sloppy: Unit = compile_unit_with_cache(mut cache, src, false, false)?
+        assert eval_unit_in_vm(mut vm1, move u_sloppy, "s.js")? == "object"
+
+        let vm2: Vm = Vm.new(8_388_608, 5_000_000)
+        let u_strict: Unit = compile_unit_with_cache(mut cache, src, true, false)?
+        assert eval_unit_in_vm(mut vm2, move u_strict, "strict.js")? == "undefined"
+        assert cache.stores == 2 && cache.misses == 2 && cache.hits == 0
+
+        // Second lookup of strict hits cleanly.
+        let vm3: Vm = Vm.new(8_388_608, 5_000_000)
+        let u_strict2: Unit = compile_unit_with_cache(mut cache, src, true, false)?
+        assert eval_unit_in_vm(mut vm3, move u_strict2, "strict2.js")? == "undefined"
+        assert cache.hits == 1
+
+        // Module compilation caches separately and keeps ModuleMeta intact on clone.
+        let mod_src: str = "export const answer = 40 + 2; export function double(x) { return x * 2; }"
+        let um1: Unit = compile_unit_with_cache(mut cache, mod_src, true, true)?
+        assert um1.module.is_some()
+        let um2: Unit = compile_unit_with_cache(mut cache, mod_src, true, true)?
+        assert um2.module.is_some()
+        assert cache.hits == 2
+
+        // Bounded LRU byte & entry cap enforcement.
+        let small: UnitCache = UnitCache.new(4096, 3)
+        for i in 0..8u64 {
+            let s: str = "var v_$i = $i * 3 + 1; v_$i;"
+            let _ = compile_unit_with_cache(mut small, s, false, false)?
+            assert small.entries.len() <= 3
+            assert small.total_bytes <= 4096
+        }
+        assert small.evictions >= 5
+    }
+}

@@ -747,7 +747,7 @@ priv fn parse_vault_profile_str(t: str) -> Option<u64> {
     if t.is_empty() { return .None }
     let from: u64 = if t.starts_with("p") { 1 } else { 0 }
     let n: u64 = (try std.num.parse_u64(t[from..])).ok() ?? { return .None }
-    if n == 0 || is_spec_id(n) { .None } else { .Some(n) }
+    if n == 0 || is_ephemeral_id(n) { .None } else { .Some(n) }
 }
 
 priv fn valid_spec_name(name: str) -> bool {
@@ -765,10 +765,15 @@ priv fn valid_spec_name(name: str) -> bool {
 
 priv fn resolve_profile_field(hub: Hub, p: std.json.Value, field: str) -> Option<(u64, str)> {
     if number_param(p, field) is .Some(n) {
-        return if n > 0 && !is_spec_id(n) { .Some((n, "p$n")) } else { .None }
+        return if n > 0 && !is_ephemeral_id(n) { .Some((n, "p$n")) } else { .None }
     }
     let t: str = text_param(p, field)
     if t.is_empty() { return .None }
+    let cc: u64 = marrow.dom.swarm_cow_count(hub.swarm.flags.with({ a => a.load(.Relaxed) }))
+    if cc > 0 {
+        let hit_c: Option<u64> = hub.swarm.state.with_mutex { mut sw => sw.sessions.lookup_worker_id(t) }
+        if hit_c is .Some(cid) { return .Some((cid, t)) }
+    }
     let sc: u64 = hub.spec_count.with { a => a.load(.Relaxed) }
     if sc > 0 {
         let hit: Option<u64> = hub.checkpoints.with_mutex { mut st => st.spec_by_name.lookup(t) }
@@ -800,7 +805,7 @@ priv fn check_or_reserve_idem_durable(
 ) -> IdemCheck needs { marrow.net.Sys, marrow.vault.Sys } {
     let chk: IdemCheck = hub.idem.with_mutex { mut st => st.check_or_reserve(profile, idem_key, method, hash, conn, id) }
     if !(chk is .Proceed) { return chk }
-    if is_spec_id(profile) || hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 { return .Proceed }
+    if is_ephemeral_id(profile) || hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0 { return .Proceed }
     let kh: str = idem_key_hash(profile, idem_key)
     let dur_opt: Option<marrow.vault.DurableIdemEntry> = (try reader.load_idem(profile, kh)).ok() ?? .None
     let .Some(dur) = dur_opt else { return .Proceed }
@@ -881,6 +886,168 @@ priv fn resolve_bundle_passphrase(params: std.json.Value, is_remote: bool) -> st
         fail Failure { code: -32602, message: "bundle passphrase must be at least 16 characters (set MARROW_BUNDLE_KEY or --passphrase-env)" }
     }
     pass
+}
+
+priv fn route_session_freeze(
+    reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_remote: bool, id: str,
+    params: std.json.Value, req_start: i64, mut routes: Map<str, i64>,
+) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    let t0: u64 = std.perf.now_ns()
+    let (pid, _pname) = need_profile_ex(hub, params)?
+    if is_ephemeral_id(pid) {
+        fail Failure { code: -32602, message: "session.freeze requires a vaulted source profile (e.g. p1)" }
+    }
+    hub.check_lease(pid, params)?
+    let persist_path: str = text_param(params, "persist_path").trim().clone()
+    if persist_path.is_empty() { persist_path = text_param(params, "out").trim().clone() }
+    if is_remote && !persist_path.is_empty() {
+        fail Failure { code: -32602, message: "server-side persist_path/out is forbidden on remote TLS connections" }
+    }
+    let label: str = text_param(params, "label")
+    let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(pid) }
+    if is_live {
+        let p_str: str = "{\"label\":${quoted(label)},\"persist_path\":${quoted(persist_path)}}"
+        let p_val: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(p_str), 32) catch { _ => std.json.Value.Null }
+        let lane_id: u64 = lane_for(pid, cfg.threads)
+        routes.insert(id.clone(), lane_id.to_i64())
+        hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
+            conn, id: id.clone(), method: "session.freeze", profile: pid, params: p_val, cdp: false, started_ms: req_start,
+        }) }
+        marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+        return .None
+    }
+    let prof: marrow.vault.Profile = reader.load(pid) catch { e => fail Failure { code: -32001, message: vault_text(e) } }
+    let body: str = match execute_session_freeze(hub, cfg, prof, params, t0) {
+        .Ok(b) => b,
+        .Err(f) => fail f,
+    }
+    .Some(body)
+}
+
+priv fn route_session_fork(hub: Hub, params: std.json.Value) -> Option<str> needs { marrow.net.Sys } fails { Failure } {
+    let t0: u64 = std.perf.now_ns()
+    let seed_id: str = text_param(params, "seed_id").trim().clone()
+    if seed_id.is_empty() { seed_id = text_param(params, "seed").trim().clone() }
+    if seed_id.is_empty() { fail Failure { code: -32602, message: "seed_id is required for session.fork" } }
+    let count: u64 = number_param(params, "count") ?? 1
+    if count == 0 || count > 256 { fail Failure { code: -32602, message: "count must be between 1 and 256" } }
+    let custom_name: str = text_param(params, "name").trim().clone()
+    if !custom_name.is_empty() {
+        if count > 1 { fail Failure { code: -32602, message: "cannot combine name with count > 1" } }
+        if !valid_spec_name(custom_name) { fail Failure { code: -32602, message: "invalid CoW worker name: $custom_name" } }
+    }
+    let vs_raw: str = text_param(params, "verb_scope")
+    if vs_raw.is_empty() { vs_raw = text_param(params, "scope") }
+    if vs_raw.is_empty() { vs_raw = text_param(params, "policy") }
+    let verb_scope: marrow.vault.VerbScope = if vs_raw.is_empty() {
+        .ReadOnly
+    } else {
+        marrow.vault.VerbScope.parse(vs_raw) ?? { fail Failure { code: -32602, message: "verb_scope must be readonly or write_allowed" } }
+    }
+    let origin_scope: Vec<str> = []
+    if params.get_view("origin_scope") is .Some(ov) {
+        if ov.as_str() is .Some(single_o) {
+            for part in single_o.split(",") {
+                let pt: str = part.trim().clone()
+                if !pt.is_empty() { origin_scope.push(pt) }
+            }
+        } else {
+            let oi: u64 = 0
+            while ov.at_view(oi) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    let st_o: str = s.trim().clone()
+                    if !st_o.is_empty() { origin_scope.push(st_o) }
+                }
+                oi += 1
+            }
+        }
+    }
+    let now_ms: i64 = marrow.net.Sys.unix_ms()
+    let fork_res: Result<(Vec<(u64, str)>, u64), str> = hub.swarm.state.with_mutex { mut sw => {
+        match sw.sessions.fork_many(seed_id, count, custom_name, verb_scope, origin_scope.clone(), now_ms) {
+            .Ok(list) => .Ok((list, marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active()))),
+            .Err(m) => .Err(m),
+        }
+    } }
+    let (workers, next_fl) = match fork_res {
+        .Ok(pair) => pair,
+        .Err(m) => fail Failure { code: -32014, message: m },
+    }
+    hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+    let fork_us: u64 = (std.perf.now_ns() - t0) / 1000
+    let wlist: str = "["
+    for i in 0..workers.len() {
+        if i > 0 { wlist.push(",") }
+        wlist.push(quoted(workers[i].1))
+    }
+    wlist.push("]")
+    let olist: str = "["
+    for i in 0..origin_scope.len() {
+        if i > 0 { olist.push(",") }
+        olist.push(quoted(origin_scope[i]))
+    }
+    olist.push("]")
+    let first_p: str = if !workers.is_empty() { ",\"profile\":${quoted(workers[0].1)}" } else { "" }
+    .Some("{\"ok\":true,\"seed_id\":${quoted(seed_id)},\"verb_scope\":${quoted(verb_scope.as_str())},\"origin_scope\":$olist,\"count\":${workers.len()},\"fork_us\":$fork_us,\"workers\":$wlist$first_p}")
+}
+
+priv fn route_session_release(hub: Hub, cfg: Config, params: std.json.Value) -> Option<str> needs { marrow.net.Sys } fails { Failure } {
+    let seed_id: str = text_param(params, "seed_id").trim().clone()
+    if seed_id.is_empty() { seed_id = text_param(params, "seed").trim().clone() }
+    if !seed_id.is_empty() {
+        let rel: Option<(Vec<(u64, str)>, u64)> = hub.swarm.state.with_mutex { mut sw => {
+            match sw.sessions.release_seed(seed_id) {
+                .Some(dropped) => .Some((dropped, marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active()))),
+                .None => .None,
+            }
+        } }
+        let .Some((dropped, next_fl)) = rel else { fail Failure { code: -32001, message: "no such session seed: $seed_id" } }
+        hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+        let wlist: str = "["
+        for i in 0..dropped.len() {
+            let wid: u64 = dropped[i].0
+            let lane_id: u64 = lane_for(wid, cfg.threads)
+            hub.lanes[lane_id].with_mutex { mut box => box.evict_profiles.push(wid) }
+            marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+            if i > 0 { wlist.push(",") }
+            wlist.push(quoted(dropped[i].1))
+        }
+        wlist.push("]")
+        return .Some("{\"ok\":true,\"released\":true,\"seed_id\":${quoted(seed_id)},\"workers_released\":${dropped.len()},\"workers\":$wlist}")
+    }
+    let wname: str = text_param(params, "worker").trim().clone()
+    if wname.is_empty() { wname = text_param(params, "profile").trim().clone() }
+    if wname.is_empty() { fail Failure { code: -32602, message: "session.release requires profile/worker or seed_id" } }
+    let rel_w: Option<(u64, str, u64)> = hub.swarm.state.with_mutex { mut sw => {
+        let .Some(wid) = sw.sessions.lookup_worker_id(wname) else { return .None }
+        let .Some((rid, rnm)) = sw.sessions.release_worker(wid) else { return .None }
+        .Some((rid, rnm, marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())))
+    } }
+    let .Some((wid, rnm, next_fl)) = rel_w else { fail Failure { code: -32001, message: "no such CoW worker: $wname" } }
+    hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+    let lane_id: u64 = lane_for(wid, cfg.threads)
+    hub.lanes[lane_id].with_mutex { mut box => box.evict_profiles.push(wid) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+    .Some("{\"ok\":true,\"released\":true,\"profile\":${quoted(rnm)},\"workers_released\":1,\"workers\":[${quoted(rnm)}]}")
+}
+
+priv fn route_ratelimit_config(hub: Hub, params: std.json.Value) -> Option<str> {
+    let enabled: bool = if params.get_view("enabled") is .Some(v) { v.as_bool() ?? false } else { false }
+    let rate: u64 = std.num.clamp(number_param(params, "rate_per_sec") ?? 20, 1, 100_000)
+    let burst: u64 = std.num.clamp(number_param(params, "burst") ?? 40, 1, 100_000)
+    let base_ms: i64 = std.num.clamp((number_param(params, "base_backoff_ms") ?? 250).to_i64(), 10, 60_000)
+    let max_ms: i64 = std.num.clamp((number_param(params, "max_backoff_ms") ?? 30_000).to_i64(), base_ms, 300_000)
+    let jitter_ms: i64 = std.num.clamp((number_param(params, "max_jitter_ms") ?? 50).to_i64(), 0, 5_000)
+    let cfg_rl: marrow.net.RateLimitConfig = marrow.net.RateLimitConfig {
+        enabled, rate_per_sec: rate, burst, base_backoff_ms: base_ms, max_backoff_ms: max_ms, max_jitter_ms: jitter_ms,
+    }
+    let next_fl: u64 = hub.swarm.state.with_mutex { mut sw => {
+        sw.origin_sched.configure(cfg_rl)
+        marrow.dom.swarm_pack_flags(sw.sessions.workers_by_id.len(), sw.origin_sched.is_active())
+    } }
+    hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+    .Some("{\"ok\":true,\"enabled\":$enabled,\"rate_per_sec\":$rate,\"burst\":$burst,\"base_backoff_ms\":$base_ms,\"max_backoff_ms\":$max_ms,\"max_jitter_ms\":$jitter_ms}")
 }
 
 priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_remote: bool, id: str, method: str, params: std.json.Value, req_start: i64, mut routes: Map<str, i64>) -> Option<str> needs { std.sys.Env, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } fails { Failure } {
@@ -1025,6 +1192,17 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
         },
         "profile.get" => {
             let (want, _pname) = need_profile_ex(hub, params)?
+            if is_cow_id(want) {
+                let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+                let info_c: Option<(marrow.vault.Profile, marrow.vault.VerbScope, Vec<str>, str, str)> = hub.swarm.state.with_mutex { mut sw => {
+                    let .Some(ov) = sw.sessions.workers_by_id.get_view(want) else { return .None }
+                    let .Some(seed) = sw.sessions.seeds.get_view(ov.seed_id) else { return .None }
+                    .Some((ov.materialize_profile(seed, now_s), ov.verb_scope, ov.origin_scope.clone(), ov.worker_name.clone(), ov.seed_id.clone()))
+                } }
+                let .Some((wp, vs, _os, wname, sid)) = info_c else { fail Failure { code: -32001, message: "no such CoW worker profile" } }
+                let is_live_c: bool = hub.meta.with_mutex { mut m => m.live.contains(want) }
+                return .Some("{\"profile\":${quoted(wname)},\"cow\":true,\"seed_id\":${quoted(sid)},\"verb_scope\":${quoted(vs.as_str())},\"cookies\":${wp.jar.cookies.len()},\"local_storage\":${wp.local_storage.len()},\"session_storage\":${wp.session_storage.len()},\"live\":$is_live_c}")
+            }
             if is_spec_id(want) {
                 let info: Option<(str, str, str, u64)> = hub.checkpoints.with_mutex { mut st => {
                     if st.spec_by_id.get_view(want) is .Some(se) {
@@ -1063,7 +1241,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
         },
         "profile.export" => {
             let (pid, _pname) = need_profile_ex(hub, params)?
-            if is_spec_id(pid) {
+            if is_ephemeral_id(pid) {
                 fail speculative_blocked_failure("speculative", "PROFILE_EXPORT", "vault://profile")
             }
             if is_remote && (has_remote_path_arg(params, "out") || has_remote_path_arg(params, "path")) {
@@ -1266,11 +1444,21 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
             hub.lease_active.with { a => a.store(cnt, .Release) }
             .Some(format_lease_list(rows))
         },
+        "session.freeze" => route_session_freeze(reader, hub, cfg, conn, is_remote, id, params, req_start, mut routes)?,
+        "session.fork" => route_session_fork(hub, params)?,
+        "session.release" => route_session_release(hub, cfg, params)?,
+        "ratelimit.config" => route_ratelimit_config(hub, params),
         "fetch" => {
             let (profile, _pname) = need_profile_ex(hub, params)?
             hub.check_lease(profile, params)?
             let url: str = text_param(params, "url")
             if url.is_empty() { fail Failure { code: -32602, message: "url is required" } }
+            if is_cow_id(profile) {
+                let req_m: str = text_param(params, "method")
+                let eff_m: str = if req_m.is_empty() { "GET" } else { std.text.ascii_upper_str(req_m) }
+                let chk: Result<(), str> = hub.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(profile, eff_m, url) }
+                if chk is .Err(reason) { fail speculative_blocked_failure("cow_scope", eff_m, "$url ($reason)") }
+            }
             if is_spec_id(profile) {
                 let req_m: str = text_param(params, "method")
                 let eff_m: str = if req_m.is_empty() { "GET" } else { std.text.ascii_upper_str(req_m) }
@@ -1302,7 +1490,8 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
                 }
             }
             let want_effects: bool = if params.get_view("effects") is .Some(v) { v.as_bool() ?? false } else { false }
-            if is_spec_id(profile) {
+            let cow_mounted: bool = if is_cow_id(profile) { hub.meta.with_mutex { mut m => m.live.contains(profile) } } else { false }
+            if is_spec_id(profile) || cow_mounted {
                 let lane_id: u64 = lane_for(profile, cfg.threads)
                 hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                 hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
@@ -1321,10 +1510,10 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
             let (profile, pname) = need_profile_ex(hub, params)?
             hub.check_lease(profile, params)?
             let durable: bool = if params.get_view("durable") is .Some(v) { v.as_bool() ?? false } else { false }
-            if durable && is_spec_id(profile) {
+            if durable && is_ephemeral_id(profile) {
                 fail speculative_blocked_failure("speculative", "VAULT_WRITE", "vault://checkpoints")
             }
-            if !is_spec_id(profile) {
+            if !is_ephemeral_id(profile) {
                 let live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
                 if !live { let _ = reader.load(profile) catch { e => fail Failure { code: -32001, message: vault_text(e) } } }
             }
@@ -1774,6 +1963,11 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
             if (method == "open" || method == "auth.mint") && text_param(params, "url").is_empty() {
                 fail Failure { code: -32602, message: "url is required" }
             }
+            if method == "open" && text_param(params, "tier") == "1" && is_cow_id(profile) {
+                let url: str = text_param(params, "url")
+                let chk: Result<(), str> = hub.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(profile, "GET", url) }
+                if chk is .Err(reason) { fail speculative_blocked_failure("cow_scope", "GET", "$url ($reason)") }
+            }
             if method == "open" && text_param(params, "tier") == "1" && is_spec_id(profile) {
                 let url: str = text_param(params, "url")
                 let pol: Option<marrow.dom.NetPolicy> = hub.checkpoints.with_mutex { mut st => {
@@ -1806,7 +2000,8 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
             }
             let want_effects: bool = if params.get_view("effects") is .Some(v) { v.as_bool() ?? false } else { false }
             if method == "open" && text_param(params, "tier") == "1" {
-                if is_spec_id(profile) {
+                let cow_mounted_o: bool = if is_cow_id(profile) { hub.meta.with_mutex { mut m => m.live.contains(profile) } } else { false }
+                if is_spec_id(profile) || cow_mounted_o {
                     let lane_id: u64 = lane_for(profile, cfg.threads)
                     hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
                     hub.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(Job {
@@ -1821,7 +2016,7 @@ priv fn route(reader: marrow.vault.Vault, hub: Hub, cfg: Config, conn: u64, is_r
                 routes.insert(id.clone(), -1)
                 return .None
             }
-            if method == "evict" && !is_spec_id(profile) {
+            if method == "evict" && !is_ephemeral_id(profile) {
                 let is_live: bool = hub.meta.with_mutex { mut m => m.live.contains(profile) }
                 if !is_live {
                     let eff: marrow.dom.EffectDelta = marrow.dom.EffectDelta.empty("", "", 0)

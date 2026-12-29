@@ -191,6 +191,8 @@ pub struct Tab {
     /// Live cooperative Web Workers and in-flight worker requests (empty when unused -> zero idle overhead).
     pub workers: Vec<WorkerSlot>
     priv worker_flights: Vec<WorkerFlight>
+    /// Optional per-worker CoW origin scope (empty = unrestricted; zero heap when unused).
+    pub cow_origin_scope: Vec<str> = []
     /// Optional declarative session policy & dry-run interception (boxed in 0-len Vec; 0 heap when unused).
     pub guard: Vec<TabGuard> = []
     /// True when the most recent `act type` targeted a `<input type="password">` element (for trace scrubbing).
@@ -358,13 +360,31 @@ priv fn Tab.record_dry_intercept(mut t: Tab, method: str, url: str, reason: str,
     }
 }
 
-pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms: i64) -> u64 needs { marrow.net.Sys } fails { marrow.net.NetError } {
+pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms: i64) -> u64 needs { marrow.js.Host, marrow.net.Sys } fails { marrow.net.NetError } {
+    let block_priv: bool = false
+    let allow_priv: Vec<str> = []
     if !t.guard.is_empty() {
         if t.guard[0].policy is .Some(pol) {
             if pol.block_private_ips {
-                return t.client.send_checked(move req, t.who.proxy, timeout_ms, true, pol.allow_domains.clone())?
+                block_priv = true
+                allow_priv = pol.allow_domains.clone()
             }
         }
+    }
+    if block_priv {
+        t.client.check_ssrf(req, t.who.proxy, true, allow_priv)?
+    }
+    if marrow.net.Sys.det_mode() == 0 {
+        if marrow.js.Host.net_cache_lookup(req) is .Some(cached) {
+            return t.client.push_cached_response(move cached)
+        }
+    }
+    let wait_ms: i64 = marrow.js.Host.net_rate_check(req.url)
+    if wait_ms > 0 {
+        return t.client.send_delayed(wait_ms, move req, t.who.proxy, timeout_ms, block_priv, allow_priv)
+    }
+    if block_priv {
+        return t.client.send_checked(move req, t.who.proxy, timeout_ms, true, allow_priv)?
     }
     t.client.send(move req, t.who.proxy, timeout_ms)?
 }
@@ -375,6 +395,13 @@ pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms:
 pub fn Tab.check_guard_subreq(mut t: Tab, method: str, url: str, is_ws: bool) -> Option<str> {
     let m: str = std.text.ascii_upper_str(method)
     let scrubbed: str = scrub_origin_path(url)
+    if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, url) {
+        let msg: str = "SpeculativeBlocked: origin_scope blocked $m $scrubbed"
+        t.blocked_requests += 1
+        t.vm.log.push(msg.clone())
+        t.vm.page.effects.record_net(m, url, 0, true)
+        return .Some(msg)
+    }
     let net_ok: bool = if is_ws { t.net_policy == NetPolicy.Live } else { t.net_policy.allows(m) }
     if t.guard.is_empty() {
         if !net_ok {
@@ -465,6 +492,11 @@ pub fn Tab.record_subreq_policy_block(mut t: Tab, rule: str, method: str, url: s
 priv fn Tab.check_net_nav(mut t: Tab, method: str, url: str) -> bool fails { TabError } {
     let m: str = std.text.ascii_upper_str(method)
     let scrubbed: str = scrub_origin_path(url)
+    if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, url) {
+        t.blocked_requests += 1
+        t.vm.log.push("SpeculativeBlocked: origin_scope blocked $m $scrubbed")
+        fail .SpeculativeBlocked("origin_scope", m, url.clone())
+    }
     if t.guard.is_empty() {
         if !t.net_policy.allows(m) {
             let policy: str = t.net_policy.as_str()
@@ -908,7 +940,7 @@ pub fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
 /// compilation and running relief GC when heap utilization passes 60%.
 priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
     let source: str = source0
-    let unit: marrow.js.Unit = marrow.js.compile_source(source) catch {
+    let unit: marrow.js.Unit = marrow.js.compile_source_cached(source, false, false) catch {
         se => {
             let (line, col) = marrow.js.line_col(source, se.pos)
             fail t.vm.error(marrow.js.E_SYNTAX, "${se.message} ($url:$line:$col)")
@@ -952,7 +984,7 @@ priv fn site_between(from: str, to: str) -> bool {
 priv fn origin_of(url: str) -> str { if (try std.url.parse(url)).ok() is .Some(u) { marrow.js.url_origin(u) } else { "null" } }
 
 /// Fetches a document, following redirects. `from` is the page that caused it, or empty.
-priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> marrow.net.Response needs { marrow.net.Sys } fails { TabError } {
+priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> marrow.net.Response needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     marrow.net.Sys.det_bind(t.profile_id)
     let req: marrow.net.Request = first
     let until: i64 = marrow.net.Sys.now_ms() + t.limits.load_ms
@@ -978,10 +1010,16 @@ priv fn Tab.document(mut t: Tab, move first: marrow.net.Request, from: str) -> m
             fail .Net(e)
         } }
         while !t.client.ready().contains(id) { t.client.pump(1000, -1) }
-        let r: marrow.net.Response = t.client.take(id) catch { e => {
+        let (r, from_cache) = t.client.take_ex(id) catch { e => {
             t.vm.page.effects.record_net(req.method, req.url, 0, true)
             fail .Net(e)
         } }
+        if !from_cache {
+            marrow.js.Host.net_rate_observe(req.url, r.status, marrow.net.header(r.headers, "retry-after"))
+            if marrow.net.Sys.det_mode() == 0 && r.status == 200 {
+                marrow.js.Host.net_cache_store(req, r)
+            }
+        }
         t.vm.page.effects.record_net(req.method, req.url, r.status, false)
         t.absorb_cookies(r, now)
         if marrow.net.redirect(r, req) is .Some(next) {
@@ -1196,64 +1234,68 @@ pub fn Tab.wake(mut t: Tab) needs { marrow.js.Host } {
 /// The prelude, compiled. Its test proves it compiles, so an empty unit is never seen in practice.
 pub fn prelude_unit() -> marrow.js.Unit { marrow.js.compile_source(PRELUDE) catch { _ => marrow.js.Unit { protos: [], strs: [] } } }
 
-/// Compiles and boots the built-in prelude once into a clean GC-compacted VM snapshot.
-pub fn prelude_boot() -> BootSnap needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+/// Compiles and boots the built-in prelude under the caller's provided `marrow.js.Host`.
+pub fn prelude_boot_with_host() -> BootSnap needs { marrow.js.Host } {
     let unit: marrow.js.Unit = prelude_unit()
     if unit.protos.is_empty() { return BootSnap { unit, vm: .None, hooks: marrow.js.UNDEF } }
-    let empty_boot: BootSnap = BootSnap { unit: marrow.js.Unit { protos: [], strs: [] }, vm: .None, hooks: marrow.js.UNDEF }
-    provide { PageHost(empty_boot) } {
-        let vm: marrow.js.Vm = marrow.js.Vm.new(33_554_432, 400_000_000)
-        let dollar: marrow.js.Val = bridge(mut vm)
-        vm.roots.push(dollar)
-        let code: u32 = vm.load(unit, "marrow:prelude", "")
-        let start: marrow.js.Val = vm.closure(code, marrow.js.NONE)
-        let make: marrow.js.Val = vm.call(start, marrow.js.UNDEF, []) catch { _ => return BootSnap { unit, vm: .None, hooks: marrow.js.UNDEF } }
-        let global: marrow.js.Val = marrow.js.Val.obj_id(vm.r.global)
-        let hooks: marrow.js.Val = vm.call(make, marrow.js.UNDEF, [dollar, global]) catch { _ => return BootSnap { unit, vm: .None, hooks: marrow.js.UNDEF } }
-        vm.pinned.push(hooks)
-        vm.roots.clear()
-        vm.collect()
-        // Drop one-shot startup bytecode unreachable from any live closure in BootSnap,
-        // so `Vm.copy_from` does not duplicate startup-only ops/consts into every live tab.
-        let n_codes: u64 = vm.codes.len()
-        let live_code: Vec<bool> = Vec.filled(n_codes, false)
-        let q: Vec<u64> = []
-        for oi in 0..vm.h.objs.len() {
-            if vm.h.objs[oi].cls == marrow.js.Cls.Function {
-                let cd: u64 = vm.h.closures.items[vm.h.objs[oi].data.to_u64()].code.to_u64()
-                if cd < n_codes && !live_code[cd] {
-                    live_code[cd] = true
-                    q.push(cd)
-                }
+    let empty_unit: marrow.js.Unit = marrow.js.Unit { protos: [], strs: [] }
+    let vm: marrow.js.Vm = marrow.js.Vm.new(33_554_432, 400_000_000)
+    let dollar: marrow.js.Val = bridge(mut vm)
+    vm.roots.push(dollar)
+    let code: u32 = vm.load(unit, "marrow:prelude", "")
+    let start: marrow.js.Val = vm.closure(code, marrow.js.NONE)
+    let make: marrow.js.Val = vm.call(start, marrow.js.UNDEF, []) catch { _ => return BootSnap { unit, vm: .None, hooks: marrow.js.UNDEF } }
+    let global: marrow.js.Val = marrow.js.Val.obj_id(vm.r.global)
+    let hooks: marrow.js.Val = vm.call(make, marrow.js.UNDEF, [dollar, global]) catch { _ => return BootSnap { unit, vm: .None, hooks: marrow.js.UNDEF } }
+    vm.pinned.push(hooks)
+    vm.roots.clear()
+    vm.collect()
+    // Drop one-shot startup bytecode unreachable from any live closure in BootSnap,
+    // so `Vm.copy_from` does not duplicate startup-only ops/consts into every live tab.
+    let n_codes: u64 = vm.codes.len()
+    let live_code: Vec<bool> = Vec.filled(n_codes, false)
+    let q: Vec<u64> = []
+    for oi in 0..vm.h.objs.len() {
+        if vm.h.objs[oi].cls == marrow.js.Cls.Function {
+            let cd: u64 = vm.h.closures.items[vm.h.objs[oi].data.to_u64()].code.to_u64()
+            if cd < n_codes && !live_code[cd] {
+                live_code[cd] = true
+                q.push(cd)
             }
         }
-        let qi: u64 = 0
-        while qi < q.len() {
-            let ci: u64 = q[qi]
-            qi += 1
-            if ci < unit.protos.len() {
-                for pos in unit.protos[ci].closures {
-                    let p: u64 = pos.to_u64()
-                    if p < vm.codes[ci].ops.len() {
-                        let child: u64 = (vm.codes[ci].ops[p] >> 8).to_u64()
-                        if child < n_codes && !live_code[child] {
-                            live_code[child] = true
-                            q.push(child)
-                        }
+    }
+    let qi: u64 = 0
+    while qi < q.len() {
+        let ci: u64 = q[qi]
+        qi += 1
+        if ci < unit.protos.len() {
+            for pos in unit.protos[ci].closures {
+                let p: u64 = pos.to_u64()
+                if p < vm.codes[ci].ops.len() {
+                    let child: u64 = (vm.codes[ci].ops[p] >> 8).to_u64()
+                    if child < n_codes && !live_code[child] {
+                        live_code[child] = true
+                        q.push(child)
                     }
                 }
             }
         }
-        for ci in 0..n_codes {
-            if !live_code[ci] {
-                vm.codes[ci].ops = []
-                vm.codes[ci].consts = []
-                vm.codes[ci].ups = []
-                vm.codes[ci].lines = []
-            }
-        }
-        return BootSnap { unit: empty_boot.unit, vm: .Some(vm), hooks }
     }
+    for ci in 0..n_codes {
+        if !live_code[ci] {
+            vm.codes[ci].ops = []
+            vm.codes[ci].consts = []
+            vm.codes[ci].ups = []
+            vm.codes[ci].lines = []
+        }
+    }
+    BootSnap { unit: empty_unit, vm: .Some(vm), hooks }
+}
+
+/// Compiles and boots the built-in prelude once into a clean GC-compacted VM snapshot.
+pub fn prelude_boot() -> BootSnap needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+    let empty_boot: BootSnap = BootSnap { unit: marrow.js.Unit { protos: [], strs: [] }, vm: .None, hooks: marrow.js.UNDEF }
+    provide { PageHost(empty_boot) } { prelude_boot_with_host() }
 }
 
 /// Runs the prelude (or clones the pristine startup snapshot). False when even that failed.
@@ -1328,7 +1370,7 @@ priv fn Tab.run_scripts(mut t: Tab, list: Vec<u32>) needs { marrow.js.Host, marr
     let _ = t.hook("ready", [s])
 }
 
-priv fn Tab.prepare_scripts(mut t: Tab, list: Vec<u32>, mut now: Vec<u32>, mut later: Vec<u32>, mut mod_scripts: Map<u32, u32>) needs { marrow.net.Sys } {
+priv fn Tab.prepare_scripts(mut t: Tab, list: Vec<u32>, mut now: Vec<u32>, mut later: Vec<u32>, mut mod_scripts: Map<u32, u32>) needs { marrow.js.Host, marrow.net.Sys } {
     // Pass 1: parse inline import maps before resolving any module scripts.
     for id in list {
         let kind: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "type") ?? "").trim().clone()
@@ -1354,7 +1396,7 @@ priv fn Tab.prepare_scripts(mut t: Tab, list: Vec<u32>, mut now: Vec<u32>, mut l
     }
 }
 
-priv fn Tab.start_module_element(mut t: Tab, id: u32) -> u32 needs { marrow.net.Sys } {
+priv fn Tab.start_module_element(mut t: Tab, id: u32) -> u32 needs { marrow.js.Host, marrow.net.Sys } {
     let co: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(id, "crossorigin") ?? "").trim().clone()
     let use_creds: bool = co == "use-credentials"
     let src: str = t.vm.page.dom.attr(id, "src") ?? ""
@@ -1374,7 +1416,7 @@ priv fn Tab.start_module_element(mut t: Tab, id: u32) -> u32 needs { marrow.net.
 }
 
 /// Fetches a module URL (or hits the document's module map cache) using CORS mode.
-priv fn Tab.fetch_module_url(mut t: Tab, url: str, use_creds: bool) -> u32 needs { marrow.net.Sys } {
+priv fn Tab.fetch_module_url(mut t: Tab, url: str, use_creds: bool) -> u32 needs { marrow.js.Host, marrow.net.Sys } {
     if t.vm.mod_by_url.lookup(url) is .Some(existing) { return existing }
     let over: bool = t.vm.modules.len() >= marrow.js.MAX_MODULES
     let mod_id: u32 = t.vm.alloc_fetching_module(url.clone())
@@ -1384,7 +1426,7 @@ priv fn Tab.fetch_module_url(mut t: Tab, url: str, use_creds: bool) -> u32 needs
     }
     if url.starts_with("data:") {
         if marrow.js.decode_data_module(url) is .Some(src) {
-            t.vm.finish_module_source(mod_id, url, src)
+            t.vm.finish_module_source_cached(mod_id, url, src)
             t.fetch_module_deps(mod_id, use_creds)
         } else {
             t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to load data: module URL")
@@ -1398,7 +1440,7 @@ priv fn Tab.fetch_module_url(mut t: Tab, url: str, use_creds: bool) -> u32 needs
 }
 
 /// Fans out all static dependencies of a newly parsed module concurrently over `t.client`.
-priv fn Tab.fetch_module_deps(mut t: Tab, mod_id: u32, use_creds: bool) needs { marrow.net.Sys } {
+priv fn Tab.fetch_module_deps(mut t: Tab, mod_id: u32, use_creds: bool) needs { marrow.js.Host, marrow.net.Sys } {
     if t.vm.modules[mod_id.to_u64()].state != marrow.js.MOD_PARSED { return }
     let base: str = t.vm.modules[mod_id.to_u64()].url.clone()
     let reqs: Vec<str> = t.vm.modules[mod_id.to_u64()].requests.clone()
@@ -1571,7 +1613,7 @@ priv fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { m
     if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.TRUE]) }
 }
 
-priv fn Tab.request_script(mut t: Tab, id: u32, src: str) needs { marrow.net.Sys } {
+priv fn Tab.request_script(mut t: Tab, id: u32, src: str) needs { marrow.js.Host, marrow.net.Sys } {
     let base: str = t.base_url()
     let .Some(u) = (try std.url.resolve(base, src)).ok() else { return }
     let same: bool = origin_of(u.text) == t.vm.page.origin()
@@ -1607,13 +1649,24 @@ priv fn Tab.refresh_tag(mut t: Tab) {
 // ---- Network on behalf of the page ----
 
 /// Sends a page's request, or its preflight, under the same-origin policy.
-priv fn Tab.launch(mut t: Tab, call: Call, script: u32) needs { marrow.net.Sys } {
+priv fn Tab.launch(mut t: Tab, call: Call, script: u32) needs { marrow.js.Host, marrow.net.Sys } {
     t.launch_ex(call, script, marrow.js.NONE, false)
 }
 
 priv fn Tab.check_inpage_net(mut t: Tab, method: str, url: str, call_id: u64, script: u32, mod_id: u32) -> bool {
     let m: str = std.text.ascii_upper_str(method)
     let scrubbed: str = scrub_origin_path(url)
+    if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, url) {
+        let msg: str = "SpeculativeBlocked: origin_scope blocked $m $scrubbed"
+        t.blocked_requests += 1
+        t.vm.log.push(msg.clone())
+        if mod_id != marrow.js.NONE {
+            t.vm.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+        } else if script == NIL {
+            t.blocked_fetches.push((call_id, msg))
+        }
+        return false
+    }
     if t.guard.is_empty() {
         if !t.net_policy.allows(m) {
             let policy: str = t.net_policy.as_str()
@@ -1721,7 +1774,7 @@ priv fn Tab.check_inpage_net(mut t: Tab, method: str, url: str, call_id: u64, sc
     true
 }
 
-priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_creds: bool) needs { marrow.net.Sys } {
+priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_creds: bool) needs { marrow.js.Host, marrow.net.Sys } {
     if !t.check_inpage_net(call.method, call.url, call.id, script, mod_id) {
         return
     }
@@ -1739,7 +1792,7 @@ priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_cred
     t.dispatch_ex(call, req, stage, 0, script, mod_id, mod_creds, cross)
 }
 
-priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, mod_id: u32, mod_creds: bool, crossed: bool) needs { marrow.net.Sys } {
+priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, mod_id: u32, mod_creds: bool, crossed: bool) needs { marrow.js.Host, marrow.net.Sys } {
     let own: str = t.vm.page.origin()
     let kept: Vec<(str, str)> = []
     for h in req.headers { if h.0 != "Origin" && h.0 != "Referer" { kept.push((h.0.clone(), h.1.clone())) } }
@@ -1815,7 +1868,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         }
         let f: Flight = t.flights.remove(i) catch { _ => continue }
         let net_kind: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else { "Fetch" }
-        let r: marrow.net.Response = t.client.take(id) catch { e => {
+        let (r, from_cache) = t.client.take_ex(id) catch { e => {
             t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
             let is_to: bool = e == marrow.net.NetError.Timeout
             if is_to {
@@ -1831,6 +1884,12 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             }
             continue
         } }
+        if !from_cache {
+            marrow.js.Host.net_rate_observe(f.req.url, r.status, marrow.net.header(r.headers, "retry-after"))
+            if f.stage == 0 && marrow.net.Sys.det_mode() == 0 && r.status == 200 {
+                marrow.js.Host.net_cache_store(f.req, r)
+            }
+        }
         let own: str = t.vm.page.origin()
         if f.stage == 1 {
             let methods: str = marrow.net.header(r.headers, "access-control-allow-methods") ?? ""
@@ -1904,7 +1963,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
                 continue
             }
             let mod_text: str = decode_text(r.body, marrow.vault.ascii_lower(ct))
-            t.vm.finish_module_source(f.mod_id, r.url.clone(), mod_text)
+            t.vm.finish_module_source_cached(f.mod_id, r.url.clone(), mod_text)
             t.fetch_module_deps(f.mod_id, f.mod_creds)
             continue
         }
@@ -2587,7 +2646,7 @@ priv fn drop_pins(mut vm: marrow.js.Vm, keep: u64) { if vm.pinned.len() > keep {
 
 // ---- Non-blocking async progression for sharded daemon lanes ----
 
-priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64) -> Option<u64> needs { marrow.net.Sys } fails { TabError } {
+priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64) -> Option<u64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     if !t.check_net_nav(req.method, req.url)? {
         return .None
     }
@@ -2616,7 +2675,7 @@ priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, un
     .Some(id)
 }
 
-priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs { marrow.net.Sys } fails { TabError } {
+priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     let req: marrow.net.Request = marrow.net.Request { method: n.method.clone(), url: n.url.clone(), headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")], body: std.bytes.of_str(n.body) }
     if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
     if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
@@ -2743,7 +2802,7 @@ pub fn Tab.start_set_content(mut t: Tab, html: str) -> AsyncRun needs { marrow.j
 }
 
 /// Starts a non-blocking `open(url)`.
-pub fn Tab.start_open(mut t: Tab, url: str) -> AsyncRun needs { marrow.net.Sys } fails { TabError } {
+pub fn Tab.start_open(mut t: Tab, url: str) -> AsyncRun needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     marrow.net.Sys.det_bind(t.profile_id)
     let full: str = if url.contains("://") { url.clone() } else { "https://$url" }
     let r: AsyncRun = AsyncRun.done()
@@ -2954,11 +3013,17 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             let left: i64 = r.doc_until - marrow.net.Sys.now_ms()
             return .Some(std.num.clamp(left, 1, 250))
         }
-        let resp: marrow.net.Response = t.client.take(r.doc_id) catch { e => {
+        let (resp, from_cache) = t.client.take_ex(r.doc_id) catch { e => {
             t.vm.page.effects.record_net(r.doc_req.method, r.doc_req.url, 0, true)
             if !r.doc_cdp_req_id.is_empty() { t.emit_net_fail(r.doc_cdp_req_id, "Document", "$e") }
             fail .Net(e)
         } }
+        if !from_cache {
+            marrow.js.Host.net_rate_observe(r.doc_req.url, resp.status, marrow.net.header(resp.headers, "retry-after"))
+            if marrow.net.Sys.det_mode() == 0 && resp.status == 200 {
+                marrow.js.Host.net_cache_store(r.doc_req, resp)
+            }
+        }
         t.vm.page.effects.record_net(r.doc_req.method, r.doc_req.url, resp.status, false)
         let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
         t.absorb_cookies(resp, now_s)
