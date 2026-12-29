@@ -75,6 +75,8 @@ Source: [`eval/agent-eval/COMPARE_REPORT.md`](../eval/agent-eval/COMPARE_REPORT.
 
 Source: [`eval/agent-eval/AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md) (Apple M4 `darwin/arm64`, identical system & task prompts, `--tools ""`, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task, verified `modelUsage` key `claude-sonnet-5-6`).
 
+**Cost & footprint summary:** Marrow uses **2.74× fewer effective input tokens** (`252k` vs `692k`) and **29.3× less RAM** (`10.1` vs `295.6 MiB`), saving **2.33× uncached (`$0.63` vs `$1.47`)** and **1.8% (`$0.389` vs `$0.396`) with 1h prompt caching** (under 1h caching, `$0.10/1M` cache reads heavily discount repeated input context relative to `$4.00/1M` cache writes and `$10.00/1M` output tokens).
+
 | Metric (15 Autonomous Tasks) | Marrow Native MCP (`--profile core`) | Headless Chrome `159` (`@playwright/mcp 0.0.88`) | Marrow Advantage |
 |---|---:|---:|---:|
 | Verified Autonomous Pass Rate | **15/15 (100%)** | **15/15 (100%)** | 100% parity |
@@ -82,8 +84,8 @@ Source: [`eval/agent-eval/AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_R
 | LLM Turns / Tool Calls (Errors) | **101 / 86** (1 err) | 106 / 91 (0 errs) | **1.05× fewer turns** |
 | Real Provider Effective Input Tokens (`in+cw+cr`) | **252,360** | 692,396 | **2.74× fewer** |
 | Real Provider Output Tokens (Total) | **12,584** (**264,944**) | 8,447 (700,843) | **2.65× fewer total** |
-| Exact Provider-Billed USD (15 Tasks, 1h Cached) | **$0.3893** ($25.76 / 1k warm) | $0.3963 ($26.56 / 1k warm) | **1.02× cheaper** |
-| Uncached List-Price USD (`$2/$10`, 15 Tasks) | **$0.6306** ($42.04 / 1k) | $1.4693 ($97.95 / 1k) | **2.33× cheaper** |
+| Uncached List-Price USD (`$2/$10`, 15 Tasks) | **$0.6306** ($42.04 / 1k) | $1.4693 ($97.95 / 1k) | **2.33× lower uncached** |
+| Exact Provider-Billed USD (15 Tasks, 1h Prompt Caching) | **$0.3893** ($25.76 / 1k warm) | $0.3963 ($26.56 / 1k warm) | **1.8% lower cached** |
 | Wall-Clock Time (Local Browser + MCP Overhead) | **114.0 s** (**3.65 s** local) | 114.1 s (25.69 s local) | **1.00×** (**7.03×** local) |
 | Browser + MCP Memory (Med / Peak `phys_footprint`) | **10.09 / 12.61 MiB** (2 procs) | 295.56 / 358.07 MiB (14 procs) | **29.29× less RAM** (**57.96×** RSS) |
 

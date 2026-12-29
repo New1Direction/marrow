@@ -189,5 +189,5 @@ Measured on Linux ARM64 (Colima VM):
 | `tools/control_gate.sh` | **75/75 passed** |
 | `tools/cdp_gate.sh` | **80/80 passed** |
 | `tools/scale_gate.sh` (10,000 profiles, 64 live tabs, 500 Tier-1) | **`pass: true`**, `peak_rss_mb: 256.0` (`< 260 MB`), `idle_rss_mb: 18.3`, `leaked_kb: -5362`, `error_count: 0`, `swap_us p50: 167` |
-| `tools/t262_core.sh` (ECMAScript Test262 core) | **32,867 / 34,250 = 95.96%** (zero regressions vs 95.96% baseline) |
+| `tools/t262_core.sh` (ECMAScript Test262 tested core subset; `3,665` unsupported skipped) | **32,867 / 34,250 = 95.96%** (zero regressions vs 95.96% baseline) |
 | 50-agent React benchmark (`duel.mjs`, `CLIENTS=50 ROUNDS=4`) | **2,200/2,200 verified**, React PSS **222.7–225.5 MiB** (`< 250 MiB`), `module` PASS, `box` PASS |
