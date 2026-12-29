@@ -29,6 +29,7 @@ const logPath = path.join(dir, 'marrowd.log');
 const env = { ...process.env, MARROW_MASTER_KEY: 'cowcache-gate-master-key-01234567' };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const monoMs = () => Number(process.hrtime.bigint() / 1_000_000n);
 const failures = [];
 const check = (cond, msg) => { if (!cond) failures.push(msg); };
 
@@ -210,7 +211,7 @@ const THEME_CSS = '/* shared public theme */\nbody { margin: 0; font-family: san
     }
 
     if (u.pathname === '/ratelimit') {
-      const now = Date.now();
+      const now = monoMs();
       hits.ratelimit += 1;
       rlTimes.push(now);
       if (hits.ratelimit === 1) {
@@ -223,7 +224,7 @@ const THEME_CSS = '/* shared public theme */\nbody { margin: 0; font-family: san
         return;
       }
       const gap = now - rlFirstAt;
-      if (gap < 900) {
+      if (gap < 950) {
         rlViolations += 1;
         res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '1' });
         res.end(JSON.stringify({ error: 'backoff_violated', gap_ms: gap }));
@@ -449,21 +450,21 @@ const THEME_CSS = '/* shared public theme */\nbody { margin: 0; font-family: san
     check(!rl1.error && rl1.result?.status === 429, `expected first /ratelimit to return 429, got ${JSON.stringify(rl1)}`);
 
     // Immediately dispatch follow-up requests from sibling workers; OriginScheduler must hold them >= 1000ms!
-    const tRlWait0 = Date.now();
     const [rl2, rl3] = await Promise.all([
       rpc.call('fetch', { profile: workers[4], method: 'GET', url: `${base}/ratelimit` }),
       rpc.call('fetch', { profile: workers[5], method: 'GET', url: `${base}/ratelimit` }),
     ]);
-    const rlWaitMs = Date.now() - tRlWait0;
+    const rlWaitMs = rlTimes.length >= 2 ? (rlTimes[1] - rlFirstAt) : 0;
     check(!rl2.error && rl2.result?.status === 200, `expected second /ratelimit to succeed after backoff, got ${JSON.stringify(rl2)}`);
     check(!rl3.error && rl3.result?.status === 200, `expected third /ratelimit to succeed after backoff, got ${JSON.stringify(rl3)}`);
     check(rlViolations === 0, `rate-limiter violated 429 Retry-After window ${rlViolations} time(s)`);
-    check(rlWaitMs >= 950, `expected >= 950ms backoff wait after Retry-After: 1, observed ${rlWaitMs}ms`);
+    check(rlWaitMs >= 980, `expected >= 980ms origin-observed backoff after Retry-After: 1, observed ${rlWaitMs}ms`);
 
     const stAfterRl = (await rpc.call('stats')).result;
     const rlStats = stAfterRl.rate_limiter || {};
     check((rlStats.observed_429 || 0) >= 1, `expected observed_429 >= 1, got ${rlStats.observed_429}`);
     check((rlStats.throttled_429 || 0) >= 1, `expected throttled_429 >= 1, got ${rlStats.throttled_429}`);
+    check((rlStats.total_backoff_ms || 0) >= 1000, `expected total_backoff_ms >= 1000, got ${rlStats.total_backoff_ms}`);
 
     // 8. Phase 4: Release entire seed + all 20 CoW workers cleanly via CLI!
     const relCli = cli(['session', 'release', '--seed', seedId]);
