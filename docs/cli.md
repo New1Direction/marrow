@@ -93,7 +93,7 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 
 | Command | Description |
 |---|---|
-| `marrow open P URL [--tier auto\|auto-escalate\|1\|2\|3] [--auto-escalate] [--require-visual] [--no-snapshot] [-i\|--interactive] [--diff] [--format a11y\|markdown\|tables] [--main-only] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK]` | Navigate profile `P` to `URL` and return compact snapshot or outcome |
+| `marrow open P URL [--tier auto\|auto-escalate\|1\|2\|3] [--auto-escalate] [--auto-adapt] [--no-shared-tools] [--require-visual] [--download-dir DIR] [--no-snapshot] [-i\|--interactive] [--diff] [--format a11y\|markdown\|tables] [--main-only] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK]` | Navigate profile `P` to `URL` and return compact snapshot or outcome (`--auto-adapt` invokes Adaptive Toolsmith on blocked/empty shells; `--download-dir` captures `<a download>` / attachment responses locally) |
 | `marrow snapshot P [-i\|--interactive] [--diff] [--format a11y\|markdown\|tables] [--main-only] [--scope TARGET] [--geometry] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--lease-token TOK]` | Return full a11y tree, interactive controls (`-i`), delta (`--diff`), zero-JS CommonMark (`markdown`), structured JSON tables (`tables`), subtree (`--scope`), or bounding boxes (`--geometry`) |
 | `marrow visual P [--format svg\|png] [--width W] [--height H] [--no-som] [-o\|--out FILE] [--lease-token TOK]` | Render `<4 ms` zero-Chromium Tier-2 Set-of-Marks wireframe SVG (`~2.0 ms`) or RFC 2083 PNG (`~3.4–3.8 ms`) from live CSS layout + Canvas framebuffer (all text redacted) |
 | `marrow screenshot P [--out FILE] [--full-page] [--auto-escalate] [--require-visual] [--effects] [--lease-token TOK]` | Capture a mode-`0600` pixel PNG screenshot (or base64) via opt-in Tier 3 |
@@ -103,12 +103,26 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 
 | Command | Description |
 |---|---|
-| `marrow act P click\|submit REF [--check-occlusion] [--settled] [--max-ms MS] [--quiet-ms MS] [--no-snapshot] [-i] [--diff] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK] [--dry-run]` | Click or submit via `@eN`, `snap-ref:...`, semantic locator, or CSS selector; `--check-occlusion` rejects occluded clicks with exact `occluded_by`; `--settled` waits deterministically for network/timer/microtask/DOM quiescence |
-| `marrow act P type\|select REF VALUE [same flags]` | Type text or select an option; returns candidate previews on ambiguous/unmatched locators, stale refs, hidden/disabled targets, or script errors |
+| `marrow act P click\|submit\|clear REF [--check-occlusion] [--force] [--download-dir DIR] [--settled] [--max-ms MS] [--quiet-ms MS] [--no-snapshot] [-i] [--diff] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK] [--dry-run]` | Auto-scroll and click, submit, or clear (`input`, `textarea`, `contenteditable`) via `@eN`, `snap-ref:...`, semantic locator, or CSS selector; `--check-occlusion` rejects occluded clicks with exact `occluded_by` (`--force` bypasses); surfaces redacted `popup_opened`, `dialogs`, `downloads`, HTML5 validation errors, and anti-stuck `diagnostics` on blocked/no-op actions |
+| `marrow act P type\|select REF VALUE [same flags]` | Type into inputs/`textarea`/`contenteditable` or select native `<select>` / ARIA `combobox`/`listbox`/`menu` options; returns candidate previews or redacted anti-stuck diagnostics on ambiguous, stale, hidden, disabled, or invalid targets |
 | `marrow act P eval EXPR [--settled] [--max-ms MS] [--quiet-ms MS] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK] [--dry-run]` | Evaluate JavaScript, await promises, and return `{"value": ...}` |
+| `marrow tab list\|switch\|close P [TAB_ID] [--lease-token TOK]` | Inspect, switch between, or close popup tabs opened by `<a target="_blank">` or `window.open(...)` |
+| `marrow dialog policy P accept\|dismiss [--prompt TEXT] [--lease-token TOK]` | Configure native JS `alert`/`confirm`/`prompt` handling policy and optional prompt response (all recorded dialog text is secret-redacted) |
 | `marrow preview P click\|submit\|type\|select\|eval ... [--snapshot] [-i] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--lease-token TOK]` | Speculative dry-run on an ephemeral in-memory fork: reports predicted DOM, storage, cookie, network, and approval effects with zero live or external mutations |
 | `marrow wait P [--selector S] [--text T] [--url U] [--idle] [--timeout-ms MS] [--snapshot\|-i\|--diff] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK]` | Cooperative non-blocking wait (AND semantics across conditions; defaults to `--idle`) |
 | `marrow observe api [subscribe\|drain\|clear] P [--url GLOB] [--method M] [--status CODE] [--limit N] [--peek] [--subscribe] [--clear] [--reset-filter] [--include-non-json] [--max-entries N] [--max-bytes N] [--since-seq N] [--lease-token TOK]` | Network-first structured JSON API observation from bounded per-tab ring buffer (URLs, headers, and bodies secret-redacted) |
+
+### Adaptive Toolsmith & Shared Registry (`marrow tool`)
+
+| Command | Description |
+|---|---|
+| `marrow tool list [--origin ORIGIN]` | List verified, secret-free declarative domain tools from the shared AES-256-GCM registry |
+| `marrow tool show ID` / `delete ID` | Inspect or delete a saved tool recipe (seq-ordered WAL durable deletion) |
+| `marrow tool discover P URL [--max-probes N] [--lease-token TOK]` | Probe bounded (`<= 6`) same-origin sanctioned public paths (JSON-LD, `Accept: application/json`, RSS/Atom, `/llms.txt`, sitemaps) under honest `Marrow/0.1` UA |
+| `marrow tool build P (--file F \| --json J \| URL) [--lease-token TOK]` | Validate and live self-test a declarative `GET`/`HEAD` tool recipe before saving to the encrypted shared registry |
+| `marrow tool test P (ID \| --file F \| --json J) [--url URL] [--lease-token TOK]` | Live self-test a saved or candidate recipe without mutating speculative profiles |
+| `marrow tool run P ID [URL] [--lease-token TOK]` | Execute a verified domain tool under full firewall, SSRF, and origin-pinning checks |
+| `marrow tool adapt P URL [--no-shared-tools] [--lease-token TOK]` | End-to-end saved-tool reuse, bounded discovery, self-test, auto-repair, or honest `blocked_human_required` stop |
 
 ### Swarm Leases, CoW Auth Forking & Checkpoints
 
@@ -204,6 +218,7 @@ Set via `--profile core|standard|full` or `MARROW_MCP_PROFILE`. Supports MCP `20
 
 - `marrow://stats` — live daemon stats JSON
 - `marrow://tools/catalog` — active profile, profile rosters, and full 31-tool descriptions/annotations
+- `marrow://tools/registry` — read-only list of verified, secret-free declarative domain tools shared across agents
 - `marrow://profile/{id}/snapshot` — current snapshot (passwords masked as `"•••"`)
 - `marrow://profile/{id}/console` — secret-redacted console & JS error log
 
@@ -211,8 +226,10 @@ Set via `--profile core|standard|full` or `MARROW_MCP_PROFILE`. Supports MCP `20
 
 ## 6. Daemon JSON-RPC Surface & Error Codes
 
-In addition to the 31 tool RPCs above, `marrowd` exposes:
+In addition to the 31 tool RPCs above (plus on-demand `tools/call` support for `tool_*`, `tab_*`, and `dialog_policy`), `marrowd` exposes:
 - `auth.bearer`, `cancel`, `console`, `evict`, `eval`, `html`, `cdp`, `cdp_init_nav`
+- `tab.list`, `tab.switch`, `tab.close`, `dialog.policy`
+- `tool.list`, `tool.show`, `tool.discover`, `tool.create`, `tool.test`, `tool.run`, `tool.adapt`, `tool.delete`
 - `session.freeze`, `session.fork`, `session.release`, `ratelimit.config`
 - `firewall.policy`, `firewall.pending`, `firewall.approve`, `firewall.reject`, `firewall.ledger`
 - `checkpoint.discard_all`

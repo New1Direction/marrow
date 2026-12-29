@@ -1,6 +1,6 @@
 # Marrow Verification Gates (`v0.5.0`)
 
-All **53 verification gates** verified green on integrated `main` (`v0.5.0`), grouped by subsystem. For the enforceable merge/release verifier combining Blood `pkg/verify` formal proofs with live pinned Chromium differential parity, see [`docs/verification.md`](verification.md).
+All **56 verification gates** verified green on integrated `main`, grouped by subsystem. For the enforceable merge/release verifier combining Blood `pkg/verify` formal proofs with live pinned Chromium differential parity, see [`docs/verification.md`](verification.md).
 
 ---
 
@@ -9,7 +9,7 @@ All **53 verification gates** verified green on integrated `main` (`v0.5.0`), gr
 | # | Gate | Command | Verified Result (`v0.5.0`) |
 |---:|---|---|---|
 | 1 | Build & C11 strict | `tools/build.sh` + `cc -std=c11 -Wall -Wextra -Werror` (`-pedantic` on `wasm.c`) | PASS (`0` warnings across all 4 `native/*.c`) |
-| 2 | Unit & `pkg/verify` tests | `blood test` | **289 of 289** (Linux ARM64 & native macOS Apple Silicon `darwin/arm64`) |
+| 2 | Unit & `pkg/verify` tests | `blood test` | **307 of 307** (Linux ARM64 & native macOS Apple Silicon `darwin/arm64`) |
 | 29 | Onboarding & Progressive MCP | `tools/onboarding_gate.sh` | **27 of 27** (`marrow doctor` read-only/0 leaks/`mode_ok`, MCP `core` `-91.43%` (`2,718 B`) / `standard` `-56.06%` (`13,933 B` vs `31,712 B` `full`) + `marrow://tools/catalog`, `docs/install.sh` live tarball + fail-closed SHA-256 tamper) |
 | 37 | Multi-Arch Distro & OCI Container | `tools/distro_gate.sh` | **10 of 10** (`release.yml` 6 jobs & 25 pinned refs, `@marrow/sdk` & `@marrow/connectors` `npm pack`, `marrow-browser` PEP 639 sdist, live non-root `--read-only` distroless OCI container) |
 | 44 | Native macOS Apple Silicon | `tools/darwin_gate.sh` | **30 of 30** native `darwin/arm64` checks (`Mach-O arm64`, BoringSSL H2 + `/etc/ssl/cert.pem`, `kqueue` Tier-3 `SIGKILL` watchdog, `0` FD leaks) |
@@ -46,6 +46,7 @@ All **53 verification gates** verified green on integrated `main` (`v0.5.0`), gr
 | 45 | Open-Web H2/Canvas/WebAPI Burn-Down | `tools/sitezero_gate.sh` | PASS (RFC 7541 `SETTINGS_HEADER_TABLE_SIZE=0`, idempotent GET/HEAD retry, headless Canvas 2D metrics, O(1) `HTMLStyleElement.sheet`, WebAPI globals) |
 | 50 | Stage-3 Platform (Iframes, IDB, Workers) | `tools/platform_gate.sh` | **73 of 73** (nested/cross-origin iframes, encrypted IDB + `BroadcastChannel`, firewall-enforced Web Workers, `evilConns=0`) |
 | 51 | Tier-2 Visual SoM & Occlusion | `tools/visual_gate.sh` | **15 of 15** (CSS Flex/Grid occlusion, Canvas framebuffer, SVG `~2.0 ms` / PNG `~3.4–3.8 ms`, `visual` MCP tool, `0` Tier-3 escalations) |
+| 54 | 250-Site Honest-UA WebFit | `tools/webfit250_gate.sh` | **23 of 23** offline + live 250-site audit (**246/250** opened, **0** crashes, **161/219** clean 2xx; Annex B HTML comments, BoringSSL `SubtleCrypto.digest`, CSSOM geometry, Blob Workers; [`docs/web_audit.md`](web_audit.md)) |
 
 ---
 
@@ -80,6 +81,8 @@ All **53 verification gates** verified green on integrated `main` (`v0.5.0`), gr
 | 31 | Native SDKs (JS & Python) | `tools/sdk_gate.sh` | **115 of 115** (`@marrow/sdk` 54/54 + `marrow-browser` sync+async 61/61, `0` skipped, `0` runtime deps, 16-way 1-socket mux, live `doctor`/leases/fan-out/durable restart, OpenAI/Anthropic/Vercel tools) |
 | 48 | Quiescence & Network-First API Observer | `tools/quiesce_gate.sh` | **32 of 32** (`act --settled`, `api_subscribe`/`api_drain`/`api_clear`, secret redaction) |
 | 52 | Multi-Agent Causal Swarm Trace Hub | `tools/tracehub_gate.sh` | **39 of 39** (5-worker causal DAG merge, SHA-256 verifier, 36 secrets redacted, offline HTML inspector) |
+| 55 | Actionability & Anti-Stuck Engine | `tools/actionable_gate.sh` | **45 of 45** (auto-scroll, occlusion/`--force`, popups/`marrow tab`, dialogs/`marrow dialog`, `--download-dir` + 16 MiB `data:` cap, `contenteditable`, ARIA comboboxes, HTML5 validation diagnostics, speculative/remote-TLS guards) |
+| 56 | Adaptive Toolsmith & Shared Registry | `tools/toolsmith_gate.sh` | **26 of 26** (`open --auto-adapt`, `marrow tool`, honest `Marrow/0.1` `total_uas_checked=58`, `ssrf_bytes=0`, AES-256-GCM shared registry, `marrow://tools/registry`, speculative isolation & redaction) |
 
 ---
 

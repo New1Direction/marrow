@@ -85,7 +85,8 @@ with Marrow() as m:
 ### 2. Token & Action Reliability
 - **Low-token reading:** `-i --diff` snapshots, zero-JS `--format markdown --main-only`, and `--format tables` cut prompt tokens dramatically.
 - **Deterministic settling & APIs:** `act --settled` waits natively for network/timer/microtask/DOM quiescence without `sleep` polling; `observe api` streams secret-redacted JSON API traffic directly to agents.
-- **Guarded actions & visual grounding:** live DOM-verified `snap-ref:` staleness guards, semantic locators piercing Shadow DOM & iframes, CSS Flex/Grid occlusion checks (`--check-occlusion`), and `<4 ms` zero-Chromium Tier-2 Visual Set-of-Marks SVG/PNG capture (`marrow visual`).
+- **Guarded actions, anti-stuck & visual grounding:** live DOM-verified `snap-ref:` staleness guards, semantic locators piercing Shadow DOM & iframes, CSS Flex/Grid occlusion checks (`--check-occlusion` / `--force`), auto-scroll, native popups/dialogs/downloads (`marrow tab`, `marrow dialog`, `--download-dir`), `contenteditable`, ARIA comboboxes, HTML5 validation diagnostics, and `<4 ms` zero-Chromium Tier-2 Visual Set-of-Marks SVG/PNG capture (`marrow visual`).
+- **Adaptive Toolsmith (`open --auto-adapt`, `marrow tool`):** when an honest-UA page returns an empty/blocked shell, probes bounded same-origin public feeds/APIs (JSON-LD, `Accept: application/json`, RSS/Atom, `/llms.txt`, sitemaps), self-tests declarative `GET`/`HEAD` recipes, and shares verified secret-free tools via an AES-256-GCM registry (`marrow://tools/registry`).
 - **Offline multi-agent debugging:** `.marrowtrace` causal DAG merger, SHA-256 tamper verifier, byte-identical offline replay (`0` sockets), and self-contained HTML/SVG inspector.
 
 ### 3. Defense-in-Depth Security
@@ -96,7 +97,7 @@ with Marrow() as m:
 ### 4. Spec-Grade Engine & Native Speed
 - **100.00% Test262 Core (`34,250/34,250`) & 100.00% Expanded ES2025 (`35,844/35,844`)** on a zero-JIT 2-tier PIC bytecode VM with Unicode 17.0.0 `.rodata` tables, circular ESM, `WeakRef`/`FinalizationRegistry`, and `BigInt`.
 - **100.00% `html5lib` (`3,549/3,549`) & modern platform APIs:** exact React 18/19 SSR hydration, nested & cross-origin iframes, Custom Elements v1 + Constructable CSSOM, encrypted `IndexedDB` + `BroadcastChannel`, cooperative Web Workers, and Wasm + Fixed-Width SIMD128.
-- **Pure-Blood transport & continuous verification:** pure-Blood RFC 7932 Brotli (`br`), pooled HTTP/2, authenticated HTTPS/SOCKS5 proxies, adaptive per-tab JS heap, and live pinned-Chromium conformance via Blood `pkg/verify` (`tools/verify_gate.sh`).
+- **Pure-Blood transport, 250-site honest-UA audit & continuous verification:** pure-Blood RFC 7932 Brotli (`br`), pooled HTTP/2, authenticated HTTPS/SOCKS5 proxies, adaptive per-tab JS heap, `246/250` public sites opened (`0` crashes, `161/219` clean 2xx; [`docs/web_audit.md`](docs/web_audit.md)), and live pinned-Chromium conformance via Blood `pkg/verify` (`tools/verify_gate.sh`).
 
 ## Headline Benchmarks
 
@@ -136,7 +137,7 @@ Full benchmark index & reproduce commands: [`docs/benchmarks.md`](docs/benchmark
 | [CLI, MCP & RPC Reference](docs/cli.md) | Every `marrow` & `marrowd` command/flag, 31-tool progressive MCP profiles, locators, and RPC error codes |
 | [Architecture](docs/architecture.md) | Tiers 1/2/3, worker lanes, dirty-tracked WAL vault, CoW sessions, zero-JIT PIC VM + `UnitCache`, Visual SoM, CDP, Wasm |
 | [Security Model](docs/security.md) | Threat model, AES-256-GCM vault, secret redaction, Swarm Firewall & `dry-run`, `--sanitize`/`--taint-wrap`, `auth mint`, TLS/mTLS |
-| [Benchmarks](docs/benchmarks.md) & [53 Gates](docs/gates.md) | Complete Linux ARM64, Apple M4, WebArena & autonomous LLM numbers plus all 53 verified gates by subsystem |
+| [Benchmarks](docs/benchmarks.md) & [56 Gates](docs/gates.md) | Complete Linux ARM64, Apple M4, WebArena & autonomous LLM numbers plus all 56 verified gates by subsystem |
 | [Verification](docs/verification.md) · [Platforms](docs/platforms.md) · [Web Audit](docs/web_audit.md) | Enforceable `pkg/verify` + Chromium conformance gate, multi-arch Linux/macOS/OCI packaging, Wasm ([`docs/wasm.md`](docs/wasm.md)), live web audit |
 | [Changelog](CHANGELOG.md) · [Starters](examples/README.md) · [Agent Skill](skills/marrow/SKILL.md) | Release history (`v0.1.0`–`v0.5.0`), 5 verified framework starters, `SKILL.md` / [`llms.txt`](docs/llms.txt), and [`tools/README.md`](tools/README.md) |
 
@@ -163,7 +164,7 @@ marrow/
 ├── examples/ & skills/     # 5 verified AI framework starters + agent SKILL.md
 ├── docs/                   # CLI, architecture, security, benchmarks, gates, verification, platforms, wasm, web audit
 ├── bench/ & eval/          # Reproducible Linux/M4 benchmarks, 40-task trace bundle, 15-task WebArena & LLM evals
-├── tools/                  # Build/release scripts, 53 verification gates, pkg/verify conformance & mutation harnesses
+├── tools/                  # Build/release scripts, 56 verification gates, pkg/verify conformance & mutation harnesses
 └── Dockerfile              # Multi-arch distroless OCI image (linux/amd64 + linux/arm64)
 ```
 
@@ -174,7 +175,7 @@ Requires Linux (`x86_64`/`arm64`) or macOS 15+ Apple Silicon (`darwin/arm64`), B
 ```sh
 tools/vendor_boringssl.sh   # once: builds pinned BoringSSL (needs cmake, ninja, go)
 tools/build.sh              # writes build/marrow and build/marrowd
-blood test                  # 289/289 unit & pkg/verify tests
+blood test                  # 307/307 unit & pkg/verify tests
 tools/release.sh --check    # optional: stripped release tarballs & SHA256SUMS
 ```
 

@@ -8,14 +8,14 @@ Marrow treats untrusted web pages, third-party scripts, and hostile redirects as
 
 Marrow is an **honest headless agent browser**, never an anti-bot evasion tool:
 - **Identity:** Sends `Mozilla/5.0 (compatible; Marrow/0.1; headless agent browser)`, exposes `navigator.webdriver === true`, uses its own BoringSSL TLS and HTTP/2 settings, and rejects `--preset` with a usage error.
-- **Bot gates:** When a site answers with a bot check or interstitial, Marrow sets `"challenge": true` and never solves CAPTCHAs, spoofs fingerprints, or harvests bot-check clearance cookies.
+- **Bot gates & Adaptive Toolsmith:** When a site answers with a bot check or interstitial, Marrow sets `"challenge": true` and never solves CAPTCHAs, spoofs fingerprints, or harvests bot-check clearance cookies. Opt-in Adaptive Toolsmith (`open --auto-adapt`, `marrow tool`) sends strictly honest `Marrow/0.1` headers with zero cookies/`Authorization`, probes at most 6 same-origin sanctioned public feeds/endpoints (JSON-LD, `Accept: application/json`, RSS/Atom, `/llms.txt`, sitemaps), runs declarative `GET`/`HEAD` recipes only (zero `eval`/shell/JS), and stops honestly with `blocked_human_required` (`0` saved tools) when no sanctioned path exists.
 - **Adversarial web assumptions:** Any page text, DOM attribute, hidden CSS element, redirect target, iframe, Web Worker, or WebAssembly module may attempt prompt injection, SSRF, credential exfiltration, or resource exhaustion.
 
 ---
 
 ## 2. Encryption at Rest & Least-Privilege File Modes
 
-- **AES-256-GCM SQLite WAL Vault (`vault/store.blood`):** All cookies, `localStorage`, `sessionStorage`, `IndexedDB` databases (up to 50 MB/origin), proxy credentials, last URLs, `--durable` checkpoints (16/profile LRU, GCM AAD bound), and durable `--idempotency-key` receipts (64/profile, SHA-256 key hashes, GCM AAD bound) are encrypted at rest with `MARROW_MASTER_KEY` (`>= 16` chars). Zero plaintext secrets appear in `vault.db`, `vault.db-wal`, or `vault.db-shm`. There is no key recovery.
+- **AES-256-GCM SQLite WAL Vault (`vault/store.blood`):** All cookies, `localStorage`, `sessionStorage`, `IndexedDB` databases (up to 50 MB/origin), proxy credentials, last URLs, `--durable` checkpoints (16/profile LRU, GCM AAD bound), durable `--idempotency-key` receipts (64/profile, SHA-256 key hashes, GCM AAD bound), and the shared Adaptive Toolsmith `tool_registry` (256-entry LRU, keyed-hash PK + AAD, mandatory live self-test before save, seq-ordered WAL writes/deletes) are encrypted at rest with `MARROW_MASTER_KEY` (`>= 16` chars). Zero plaintext secrets appear in `vault.db`, `vault.db-wal`, or `vault.db-shm`. There is no key recovery.
 - **Mode `0600` & `O_NOFOLLOW`:** Vault databases, Unix sockets, `<socket>.cdp` discovery files, PNG/SVG outputs, `.marrowprofile` bundles, `.marrowtrace` artifacts, replay tapes, JSONL batch outputs, and redirected logs are created mode `0600` (`O_NOFOLLOW` where reading caller-supplied sensitive files). Core dumps are disabled (`RLIMIT_CORE = 0`).
 - **Read-only diagnostics (`marrow doctor`):** Inspects `mode_ok` on socket, vault, and `.cdp` files without creating files, opening SQLite, or echoing keys/tokens.
 
@@ -24,7 +24,7 @@ Marrow is an **honest headless agent browser**, never an anti-bot evasion tool:
 ## 3. High-Confidence Secret Redaction (`dom/redact.blood`)
 
 All agent-facing outputs pass through Marrow's pure-Blood high-confidence secret redactor (`[REDACTED_SECRET]`):
-- **Covered surfaces:** Snapshots (`a11y`, `-i`, `--diff`), `--format markdown`, `--format tables`, Tier-2 `marrow visual` SVG/PNG text labels, `observe api` ring buffer (URLs, headers, JSON bodies), `console`, `--effects` ledgers, error diagnostics, replay tapes, `.marrowtrace` / swarm trace hubs, `/metrics`, connector logs, and Tier-3 process `argv`.
+- **Covered surfaces:** Snapshots (`a11y`, `-i`, `--diff`), `--format markdown`, `--format tables`, Tier-2 `marrow visual` SVG/PNG text labels, `observe api` ring buffer (URLs, headers, JSON bodies), native dialogs/downloads/popups & anti-stuck actionability diagnostics, Adaptive Toolsmith extracted JSON/RSS/`llms.txt`/sitemap/JSON-LD outputs, `console`, `--effects` ledgers, error diagnostics, replay tapes, `.marrowtrace` / swarm trace hubs, `/metrics`, connector logs, and Tier-3 process `argv`.
 - **Masked credentials:** Password inputs render as `"•••"`. Cookie values, `Authorization` headers, `Set-Cookie` tokens (irreversibly hashed to `rpl_<16hex>` in traces), bare JWTs, API keys, `MARROW_MASTER_KEY`, `MARROW_AUTH_TOKEN`, bundle passphrases, lease fencing tokens, CDP tokens, and proxy userinfo are never emitted.
 - **CDP cookie redaction:** `Network.getCookies` and `Storage.getCookies` return full cookie metadata with `value: ""` and `redacted: true` so plaintext cookie secrets stay sealed in the vault.
 
@@ -54,8 +54,9 @@ All agent-facing outputs pass through Marrow's pure-Blood high-confidence secret
 - Enforces `allow_domains` / `deny_domains` wildcards, `domain_methods`, literal + DNS SSRF `block_private_ips` (applies to direct connections; `socks5h://` resolves hostnames on the proxy by design), `max_requests_per_action`, and single-use `require_approval` tokens (`-32016 PolicyBlocked`, `-32017 ApprovalRequired`) uniformly across Tier 1, Tier 2 (incl. `WebSocket`, `EventSource`, iframes, and Web Workers), Tier-3 handoffs, and CDP.
 
 ### Speculative Dry-Run Preview & Isolated Forks
-- `marrow preview` / `act --dry-run` executes on an ephemeral in-memory fork under an egress mutation firewall, returning exact predicted DOM, storage, cookie, network, and approval effects with zero live DOM, vault, or external server mutations.
-- `checkpoint fork --speculative` / `--count N` enforces `readonly` (blocks `POST`/`PUT`/`PATCH`/`DELETE`, `WebSocket`, durable writes, export, and Tier-3 escalation with `-32015 SpeculativeBlocked`) or `offline` (blocks all network incl. `EventSource`) and never writes to SQLite until promoted.
+- `marrow preview` / `act --dry-run` executes on an ephemeral in-memory fork under an egress mutation firewall, returning exact predicted DOM, storage, cookie, network, and approval effects with zero live DOM, vault, disk download, or external server mutations.
+- `checkpoint fork --speculative` / `--count N` enforces `readonly` (blocks `POST`/`PUT`/`PATCH`/`DELETE`, `WebSocket`, durable writes, `--download-dir`, `tool.create` shared-registry mutations, export, and Tier-3 escalation with `-32015 SpeculativeBlocked`) or `offline` (blocks all network incl. `EventSource`) and never writes to SQLite until promoted.
+- **Metadata SSRF, download & remote-path guards:** Always-on literal + DNS cloud-metadata SSRF blocking (`Client.check_metadata_ssrf`) and strict canonical-origin pinning run before every Toolsmith probe, self-test, run, and redirect hop (`ssrf_bytes=0`). Local `--download-dir` is cleared on every exit/error/cancel/staged path, `data:` download decodes are bounded to `16 MiB`, and remote TLS connections reject server-side `out`/`path`/`download_dir`/`download_out` arguments with `-32602` across all profile methods.
 
 ### Cache, CoW & Lease Isolation
 - **`SharedAssetCache` (`net/shared_cache.blood`):** Enforces SSRF/policy checks *before* lookup; caches only public `GET 200 OK` static JS/CSS/Wasm; never caches `Set-Cookie`, `private`/`no-store`/`no-cache`/`max-age=0`, `Vary: Cookie|Authorization|*`, or authenticated requests without explicit `Cache-Control: public`.

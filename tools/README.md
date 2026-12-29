@@ -27,11 +27,11 @@ See [`docs/verification.md`](../docs/verification.md) for exit codes and release
 
 ## 3. End-to-End Verification Gates (`tools/*_gate.sh` & `tools/judge/`)
 
-All 53 gates and their verified `v0.5.0` results are indexed by subsystem in [`docs/gates.md`](../docs/gates.md).
+All 56 gates and their verified results are indexed by subsystem in [`docs/gates.md`](../docs/gates.md).
 
-- **JS / Spec / Open-Web:** `t262.sh`, `t262_core.sh`, `t262max_gate.sh`, `vmopt_gate.sh`, `jsengine_gate.sh`, `esm_gate.sh`, `wasm_gate.sh`, `dom_gate.sh`, `webapi_gate.sh`, `gauntlet_gate.sh`, `webcompat_gate.sh`, `openweb_gate.sh`, `hydration_gate.sh`, `customelem_gate.sh`, `sitezero_gate.sh`, `platform_gate.sh`, `visual_gate.sh`.
+- **JS / Spec / Open-Web:** `t262.sh`, `t262_core.sh`, `t262max_gate.sh`, `vmopt_gate.sh`, `jsengine_gate.sh`, `esm_gate.sh`, `wasm_gate.sh`, `dom_gate.sh`, `webapi_gate.sh`, `gauntlet_gate.sh`, `webcompat_gate.sh`, `openweb_gate.sh`, `hydration_gate.sh`, `customelem_gate.sh`, `sitezero_gate.sh`, `webfit250_gate.sh`, `platform_gate.sh`, `visual_gate.sh`.
 - **Network / Vault / Swarm Scale:** `net_gate.sh`, `heapnet_gate.sh`, `cowcache_gate.sh`, `swarmops_gate.sh`, `cluster_gate.sh`, `scale_gate.sh`, `marathon_gate.sh`, `swarm_capacity_gate.sh`, `budget_gate.sh`.
-- **Control Plane / Connectors / SDKs:** `control_gate.sh`, `effects_gate.sh`, `jsonl_gate.sh`, `checkpoint_gate.sh`, `agentops_gate.sh`, `quiesce_gate.sh`, `tracehub_gate.sh`, `cdp_gate.sh`, `connectors_gate.sh`, `sdk_gate.sh`, `onboarding_gate.sh`.
+- **Control Plane / Actionability / Toolsmith / Connectors / SDKs:** `control_gate.sh`, `actionable_gate.sh`, `toolsmith_gate.sh`, `effects_gate.sh`, `jsonl_gate.sh`, `checkpoint_gate.sh`, `agentops_gate.sh`, `quiesce_gate.sh`, `tracehub_gate.sh`, `cdp_gate.sh`, `connectors_gate.sh`, `sdk_gate.sh`, `onboarding_gate.sh`.
 - **Security / Tier 3 / Platforms:** `guardian_gate.sh`, `firewall_gate.sh`, `tier3_gate.sh`, `escalate_gate.sh`, `t3parity_gate.sh`, `authmint_gate.sh`, `darwin_gate.sh`, `distro_gate.sh`, `ecosystem_gate.sh`.
 - **`tools/judge/`:** Local loopback HTTP/WS/SSE/CDP fixture servers and assertion drivers invoked by the `*_gate.sh` scripts.
 
