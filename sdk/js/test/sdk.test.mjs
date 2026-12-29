@@ -588,7 +588,7 @@ async function run() {
       typeof doc.ok === 'boolean',
       doc.version,
       doc.socket?.daemon_reachable,
-    ], [true, '0.4.0', true]);
+    ], [true, '0.5.0', true]);
 
     // acquireLease / fencing -32018 / renew / listLeases / release
     const leased = await marrow.acquireLease({ pool: 'sdk-pool', profile: 'p6', owner: 'js-agent-1', ttlMs: 15000 });

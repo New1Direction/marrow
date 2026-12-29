@@ -32,7 +32,7 @@ Options:
   -h, --help           Show this help text and exit
 
 Environment overrides:
-  MARROW_VERSION       Version tag (e.g. v0.4.0) or "latest"
+  MARROW_VERSION       Version tag (e.g. v0.5.0) or "latest"
   MARROW_INSTALL_DIR   Install directory (default: $HOME/.local/bin)
   MARROW_BASE_URL      Custom base URL hosting marrow-[vX.Y.Z-]<os>-<arch>.tar.gz and SHA256SUMS
 EOF

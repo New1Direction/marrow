@@ -129,7 +129,7 @@ Results are JSON on stdout. Errors are JSON on stderr, with exit status 1.
 
 ## Capabilities
 
-### What's New in `v0.4.0+` (`f2fc720`): 100.00% Test262 ES2025, >1,133 React/s (<173 MiB PSS) & >1,615 React/s Apple M4, Stage-2 Swarm Firewall/CoW/Quiesce & Stage-3 Platform/Visual/Swarm Trace
+### What's New in `v0.5.0`: 100.00% Test262 ES2025, >1,133 React/s (<173 MiB PSS) & >1,615 React/s Apple M4, Stage-2 Swarm Firewall/CoW/Quiesce & Stage-3 Platform/Visual/Swarm Trace
 
 - **100.00% Test262 Core & Expanded ES2025 (`tools/t262max_gate.sh`).**
   Achieves **100.00% Core Test262** (`34,250/34,250`, `0` fail) and **100.00% Expanded ES2025**
