@@ -1,0 +1,550 @@
+/// Extended control-flow, structured extraction, wait, and local-state rollback primitives
+/// for `act { steps: [...] }` (100% backward-compatible with linear step batches).
+///
+/// Safety guarantees:
+/// - Every leaf action inside `if`/`while`/`repeat`/`for_each` passes through the exact same
+///   per-step action/HTTP `require_approval` (-32017), single-use approval token consumption,
+///   transactional firewall, SSRF/domain policy, and batch `idempotency_key` checks.
+/// - `on_fail: "rollback"` and `rollback_on_error: true` restore **local tab state only**
+///   (DOM, JS heap, timers, storage, cookies). Rollback **cannot** undo server-side HTTP
+///   mutations already transmitted before the failing step or assertion.
+namespace marrow.daemon
+
+pub const MAX_BATCH_STATIC_STEPS: u64 = 64
+pub const MAX_BATCH_DEPTH: u64 = 4
+pub const MAX_BATCH_LOOP_ITERS: u64 = 64
+pub const MAX_BATCH_EXEC_STEPS: u64 = 256
+pub const MAX_BATCH_EXTRACT_ROWS: u64 = 1000
+
+/// Pure-DOM condition evaluated inside `if`, `while`, and `assert` steps (zero JS injection).
+/// When multiple fields are set, all must match (logical AND).
+pub struct ActCond {
+    pub exists: str = ""
+    pub not_exists: str = ""
+    pub visible: str = ""
+    pub not_visible: str = ""
+    pub enabled: str = ""
+    pub selector: str = ""
+    pub text_contains: str = ""
+    pub url_contains: str = ""
+    pub has_count_gt: bool = false
+    pub count_gt: u64 = 0
+}
+
+pub fn ActCond.is_empty(c: view ActCond) -> bool {
+    c.exists.is_empty() && c.not_exists.is_empty() && c.visible.is_empty()
+        && c.not_visible.is_empty() && c.enabled.is_empty() && c.text_contains.is_empty()
+        && c.url_contains.is_empty() && !c.has_count_gt
+}
+
+/// One step in an `act` / `preview` batch.
+pub struct ActStep {
+    pub op: str
+    pub target: str = ""
+    pub value: str = ""
+    pub check_occlusion: bool = false
+    pub force: bool = false
+    pub cond: Option<ActCond> = .None
+    pub until: Option<ActCond> = .None
+    pub then_steps: Vec<ActStep> = []
+    pub else_steps: Vec<ActStep> = []
+    pub extract_key: str = "items"
+    pub extract_fields: Vec<(str, str)> = []
+    pub limit: u64 = 200
+    pub max_iters: u64 = 16
+    pub max_ms: i64 = 5_000
+    pub quiet_ms: i64 = 50
+    pub settled: bool = false
+    pub wait_text: str = ""
+    pub wait_url: str = ""
+    pub on_fail: str = "stop"
+    pub message: str = ""
+    pub from_extracted: str = ""
+}
+
+pub struct BatchFrame {
+    pub kind: u8 = 0 // 0 = linear block, 1 = while/repeat loop
+    pub steps: Vec<ActStep> = []
+    pub idx: u64 = 0
+    pub iter: u64 = 0
+    pub max_iters: u64 = 1
+    pub cond: Option<ActCond> = .None
+    pub until: Option<ActCond> = .None
+    pub vars: Vec<(str, str)> = []
+}
+
+/// Returns true for any valid step opcode in `act { steps: [...] }`.
+pub fn is_valid_step_op(op: str) -> bool {
+    match op {
+        "click" | "type" | "clear" | "select" | "submit" | "eval"
+        | "open" | "wait" | "extract" | "if" | "while" | "repeat" | "for_each" | "assert" => true,
+        _ => false,
+    }
+}
+
+@inline(never)
+priv fn step_arg_err(msg: str) -> Failure { Failure { code: -32602, message: msg.clone() } }
+
+@inline(never)
+priv fn parse_act_cond(v: view std.json.Value, label: str) -> Result<ActCond, Failure> {
+    if !(v is .Object { .. }) {
+        return .Err(step_arg_err("$label must be a JSON object"))
+    }
+    let has_cgt: bool = false
+    let cgt: u64 = 0
+    if v.get_view("count_gt") is .Some(cv) {
+        if !(cv is .Null) {
+            let .Some(n) = cv.as_u64() else {
+                return .Err(step_arg_err("$label.count_gt must be a non-negative integer"))
+            }
+            has_cgt = true
+            cgt = n
+        }
+    }
+    let cond: ActCond = ActCond {
+        exists: text_param(v, "exists"),
+        not_exists: text_param(v, "not_exists"),
+        visible: text_param(v, "visible"),
+        not_visible: text_param(v, "not_visible"),
+        enabled: text_param(v, "enabled"),
+        selector: text_param(v, "selector"),
+        text_contains: text_param(v, "text_contains"),
+        url_contains: text_param(v, "url_contains"),
+        has_count_gt: has_cgt,
+        count_gt: cgt,
+    }
+    if cond.is_empty() {
+        return .Err(step_arg_err("$label must specify at least one condition (exists, not_exists, visible, not_visible, enabled, text_contains, url_contains, or count_gt)"))
+    }
+    if cond.has_count_gt && cond.selector.is_empty() {
+        return .Err(step_arg_err("$label.count_gt requires selector"))
+    }
+    .Ok(cond)
+}
+
+@inline(never)
+priv fn parse_step_array(
+    sv: view std.json.Value,
+    def_occ: bool,
+    def_force: bool,
+    depth: u64,
+    mut needs_rollback: bool,
+) -> Result<Vec<ActStep>, Failure> {
+    if depth > MAX_BATCH_DEPTH {
+        return .Err(step_arg_err("steps nesting depth exceeds limit ($MAX_BATCH_DEPTH)"))
+    }
+    if !sv.encode().starts_with("[") {
+        return .Err(step_arg_err("steps must be an array of step objects"))
+    }
+    let out: Vec<ActStep> = []
+    let idx: u64 = 0
+    while sv.at_view(idx) is .Some(item) {
+        if idx >= MAX_BATCH_STATIC_STEPS {
+            return .Err(step_arg_err("steps supports at most $MAX_BATCH_STATIC_STEPS actions per block"))
+        }
+        if !(item is .Object { .. }) {
+            return .Err(step_arg_err("steps[$idx] must be a JSON object"))
+        }
+        let op: str = text_param(item, "op")
+        if op.is_empty() { op = text_param(item, "action") }
+        if !is_valid_step_op(op) {
+            return .Err(step_arg_err("steps[$idx].op '$op' is invalid"))
+        }
+        let target: str = text_param(item, "target")
+        if target.is_empty() { target = text_param(item, "ref") }
+        if target.is_empty() && (op == "open" || op == "wait" || op == "extract" || op == "for_each") {
+            let u: str = text_param(item, "url")
+            let sel: str = text_param(item, "selector")
+            target = if op == "open" && !u.is_empty() { u } else { sel }
+        }
+        let val: str = ""
+        if item.get_view("value") is .Some(vv) {
+            if !(vv is .Null) {
+                let .Some(vs) = vv.as_str() else {
+                    return .Err(step_arg_err("steps[$idx].value must be a string"))
+                }
+                val = vs.clone()
+            }
+        }
+        let step: ActStep = ActStep {
+            op: op.clone(),
+            target: target.clone(),
+            value: val,
+            check_occlusion: bool_param(item, "check_occlusion", def_occ),
+            force: bool_param(item, "force", def_force),
+        }
+        if op == "click" || op == "type" || op == "clear" || op == "select" || op == "submit" || op == "eval" || op == "open" {
+            if step.target.is_empty() {
+                return .Err(step_arg_err("steps[$idx].target (or ref) is required for '$op'"))
+            }
+        } else if op == "wait" {
+            step.settled = bool_param(item, "settled", false)
+            step.wait_text = text_param(item, "text")
+            step.wait_url = text_param(item, "url")
+            if item.get_view("max_ms") is .Some(mv) {
+                step.max_ms = std.num.clamp((mv.as_u64() ?? 5_000).to_i64(), 0, 120_000)
+            } else if item.get_view("timeout_ms") is .Some(tv) {
+                step.max_ms = std.num.clamp((tv.as_u64() ?? 5_000).to_i64(), 0, 120_000)
+            }
+            if item.get_view("quiet_ms") is .Some(qv) {
+                step.quiet_ms = std.num.clamp((qv.as_u64() ?? 50).to_i64(), 0, 10_000)
+            }
+            if !step.settled && step.target.is_empty() && step.wait_text.is_empty() && step.wait_url.is_empty() {
+                step.settled = true
+            }
+        } else if op == "extract" {
+            if step.target.is_empty() {
+                return .Err(step_arg_err("steps[$idx].selector (or target) is required for extract"))
+            }
+            let k: str = text_param(item, "key")
+            step.extract_key = if k.is_empty() { "items" } else { k }
+            if item.get_view("limit") is .Some(lv) {
+                step.limit = std.num.clamp(lv.as_u64() ?? 200, 1, 500)
+            }
+            if item.get_view("fields") is .Some(fv) {
+                if !(fv is .Null) {
+                    if fv is .Object { keys, .. } {
+                        for ki in 0u64..keys.len() {
+                            let fk: str = keys[ki].clone()
+                            if fv.get_view(fk) is .Some(fval) {
+                                let .Some(spec) = fval.as_str() else {
+                                    return .Err(step_arg_err("steps[$idx].fields.$fk must be a string"))
+                                }
+                                step.extract_fields.push((fk, spec.clone()))
+                            }
+                        }
+                    } else {
+                        return .Err(step_arg_err("steps[$idx].fields must be a JSON object"))
+                    }
+                }
+            }
+        } else if op == "if" {
+            let .Some(wv) = item.get_view("when") else {
+                return .Err(step_arg_err("steps[$idx].when is required for if"))
+            }
+            step.cond = .Some(parse_act_cond(wv, "steps[$idx].when")?)
+            let body_v: Option<view std.json.Value> = match item.get_view("then") {
+                .Some(tv) => .Some(tv),
+                .None => item.get_view("steps"),
+            }
+            let .Some(bv) = body_v else {
+                return .Err(step_arg_err("steps[$idx].then (or steps) is required for if"))
+            }
+            step.then_steps = parse_step_array(bv, def_occ, def_force, depth + 1, mut needs_rollback)?
+            if item.get_view("else") is .Some(ev) {
+                if !(ev is .Null) {
+                    step.else_steps = parse_step_array(ev, def_occ, def_force, depth + 1, mut needs_rollback)?
+                }
+            }
+        } else if op == "while" || op == "repeat" {
+            if item.get_view("when") is .Some(wv) {
+                if !(wv is .Null) { step.cond = .Some(parse_act_cond(wv, "steps[$idx].when")?) }
+            }
+            if item.get_view("until") is .Some(uv) {
+                if !(uv is .Null) { step.until = .Some(parse_act_cond(uv, "steps[$idx].until")?) }
+            }
+            let raw_iters: u64 = if item.get_view("max_iters") is .Some(mv) {
+                mv.as_u64() ?? 16
+            } else if item.get_view("count") is .Some(cv) {
+                cv.as_u64() ?? 16
+            } else {
+                16
+            }
+            if raw_iters == 0 || raw_iters > MAX_BATCH_LOOP_ITERS {
+                return .Err(step_arg_err("steps[$idx] loop max_iters/count must be 1..$MAX_BATCH_LOOP_ITERS"))
+            }
+            step.max_iters = raw_iters
+            let body_v: Option<view std.json.Value> = match item.get_view("steps") {
+                .Some(tv) => .Some(tv),
+                .None => item.get_view("then"),
+            }
+            let .Some(bv) = body_v else {
+                return .Err(step_arg_err("steps[$idx].steps is required for $op"))
+            }
+            step.then_steps = parse_step_array(bv, def_occ, def_force, depth + 1, mut needs_rollback)?
+            if step.then_steps.is_empty() {
+                return .Err(step_arg_err("steps[$idx].steps must be non-empty for $op"))
+            }
+        } else if op == "for_each" {
+            step.from_extracted = text_param(item, "from_extracted")
+            if step.target.is_empty() && step.from_extracted.is_empty() {
+                return .Err(step_arg_err("steps[$idx] for_each requires selector or from_extracted"))
+            }
+            let raw_iters: u64 = if item.get_view("max_iters") is .Some(mv) { mv.as_u64() ?? 32 } else { 32 }
+            if raw_iters == 0 || raw_iters > MAX_BATCH_LOOP_ITERS {
+                return .Err(step_arg_err("steps[$idx].max_iters must be 1..$MAX_BATCH_LOOP_ITERS"))
+            }
+            step.max_iters = raw_iters
+            let body_v: Option<view std.json.Value> = match item.get_view("steps") {
+                .Some(tv) => .Some(tv),
+                .None => item.get_view("then"),
+            }
+            let .Some(bv) = body_v else {
+                return .Err(step_arg_err("steps[$idx].steps is required for for_each"))
+            }
+            step.then_steps = parse_step_array(bv, def_occ, def_force, depth + 1, mut needs_rollback)?
+            if step.then_steps.is_empty() {
+                return .Err(step_arg_err("steps[$idx].steps must be non-empty for for_each"))
+            }
+        } else if op == "assert" {
+            let .Some(wv) = item.get_view("when") else {
+                return .Err(step_arg_err("steps[$idx].when is required for assert"))
+            }
+            step.cond = .Some(parse_act_cond(wv, "steps[$idx].when")?)
+            let of: str = text_param(item, "on_fail")
+            step.on_fail = if of.is_empty() { "stop" } else { of }
+            if step.on_fail != "stop" && step.on_fail != "rollback" {
+                return .Err(step_arg_err("steps[$idx].on_fail must be 'stop' or 'rollback'"))
+            }
+            if step.on_fail == "rollback" { needs_rollback = true }
+            step.message = text_param(item, "message")
+        }
+        out.push(step)
+        idx += 1
+    }
+    .Ok(out)
+}
+
+/// Parses an optional `steps: [...]` array on `act` / `preview`.
+/// Returns `(steps, needs_rollback_checkpoint)`.
+@inline(never)
+pub fn parse_act_steps_v2(p: view std.json.Value) -> Result<Option<(Vec<ActStep>, bool)>, Failure> {
+    let .Some(sv) = p.get_view("steps") else { return .Ok(.None) }
+    if sv is .Null { return .Ok(.None) }
+    let def_occ: bool = bool_param(p, "check_occlusion", false)
+    let def_force: bool = bool_param(p, "force", false)
+    let needs_rb: bool = bool_param(p, "rollback_on_error", false)
+    let steps: Vec<ActStep> = parse_step_array(sv, def_occ, def_force, 0, mut needs_rb)?
+    if steps.is_empty() {
+        return .Err(Failure { code: -32602, message: "steps must contain at least 1 action" })
+    }
+    .Ok(.Some((steps, needs_rb)))
+}
+
+/// Substitutes `{{key}}` placeholders from frame bindings (zero-alloc fast path when absent).
+@inline(never)
+pub fn subst_step_vars(raw: str, vars: view Vec<(str, str)>) -> str {
+    if vars.is_empty() || !raw.contains("{{") { return raw.clone() }
+    let out: str = raw.clone()
+    for pair in vars {
+        let needle: str = "{{${pair.0}}}"
+        if out.contains(needle) {
+            out = out.replace(needle, pair.1)
+        }
+    }
+    out
+}
+
+priv fn select_nodes(d: marrow.dom.Dom, raw_sel: str, limit: u64) -> Vec<u32> {
+    let .Some(sel) = (try marrow.dom.Selector.parse(raw_sel)).ok() else { return [] }
+    sel.select(d, 0, limit)
+}
+
+/// Evaluates a pure-DOM `ActCond` against `tab` (zero JS execution).
+@inline(never)
+pub fn eval_act_cond(mut tab: marrow.dom.Tab, cond: view ActCond, vars: view Vec<(str, str)>) -> bool {
+    if !cond.url_contains.is_empty() {
+        let sub: str = subst_step_vars(cond.url_contains, vars)
+        if !tab.vm.page.url.contains(sub) { return false }
+    }
+    if !cond.exists.is_empty() {
+        let s: str = subst_step_vars(cond.exists, vars)
+        if select_nodes(tab.vm.page.dom, s, 1).is_empty() { return false }
+    }
+    if !cond.not_exists.is_empty() {
+        let s: str = subst_step_vars(cond.not_exists, vars)
+        if !select_nodes(tab.vm.page.dom, s, 1).is_empty() { return false }
+    }
+    if !cond.visible.is_empty() {
+        let s: str = subst_step_vars(cond.visible, vars)
+        let ids: Vec<u32> = select_nodes(tab.vm.page.dom, s, 64)
+        let any_v: bool = false
+        for id in ids {
+            if tab.vm.page.check_visibility(id, true, true) { any_v = true; break }
+        }
+        if !any_v { return false }
+    }
+    if !cond.not_visible.is_empty() {
+        let s: str = subst_step_vars(cond.not_visible, vars)
+        let ids: Vec<u32> = select_nodes(tab.vm.page.dom, s, 64)
+        for id in ids {
+            if tab.vm.page.check_visibility(id, true, true) { return false }
+        }
+    }
+    if !cond.enabled.is_empty() {
+        let s: str = subst_step_vars(cond.enabled, vars)
+        let ids: Vec<u32> = select_nodes(tab.vm.page.dom, s, 64)
+        let any_en: bool = false
+        for id in ids {
+            if !tab.vm.page.dom.has_attr(id, "disabled") && tab.vm.page.check_visibility(id, true, true) {
+                any_en = true
+                break
+            }
+        }
+        if !any_en { return false }
+    }
+    if cond.has_count_gt {
+        let s: str = subst_step_vars(cond.selector, vars)
+        let ids: Vec<u32> = select_nodes(tab.vm.page.dom, s, cond.count_gt + 1)
+        if ids.len() <= cond.count_gt { return false }
+    }
+    if !cond.text_contains.is_empty() {
+        let want: str = subst_step_vars(cond.text_contains, vars)
+        let matched: bool = false
+        if !cond.selector.is_empty() {
+            let s: str = subst_step_vars(cond.selector, vars)
+            let ids: Vec<u32> = select_nodes(tab.vm.page.dom, s, 64)
+            for id in ids {
+                if tab.vm.page.dom.text_of(id).contains(want) { matched = true; break }
+            }
+        } else {
+            let body: u32 = tab.vm.page.dom.find_body()
+            let root: u32 = if body != marrow.dom.NIL { body } else { 0 }
+            if tab.vm.page.dom.text_of(root).contains(want) { matched = true }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn extract_field_val(d: marrow.dom.Dom, el: u32, spec: str) -> str {
+    let raw: str = ""
+    if spec.is_empty() || spec == "." {
+        raw = d.text_of(el).trim().clone()
+    } else if spec.starts_with("@") {
+        let aname: str = spec[1..].clone()
+        raw = d.attr(el, aname) ?? ""
+    } else if (try spec.find("@")).ok() is .Some(at_pos) {
+        let subsel: str = spec[0..at_pos].trim().clone()
+        let aname: str = spec[at_pos + 1..].trim().clone()
+        if (try marrow.dom.Selector.parse(subsel)).ok() is .Some(sel) {
+            let hits: Vec<u32> = sel.select(d, el, 1)
+            if !hits.is_empty() { raw = d.attr(hits[0], aname) ?? "" }
+        }
+    } else {
+        if (try marrow.dom.Selector.parse(spec)).ok() is .Some(sel) {
+            let hits: Vec<u32> = sel.select(d, el, 1)
+            if !hits.is_empty() { raw = d.text_of(hits[0]).trim().clone() }
+        }
+    }
+    let (clean, _n) = marrow.dom.redact_sensitive_text(raw)
+    clean
+}
+
+/// Runs one `extract` step against `tab`'s DOM, redacting all values and appending to `buckets`.
+@inline(never)
+pub fn run_extract_step(
+    mut tab: marrow.dom.Tab,
+    step: view ActStep,
+    vars: view Vec<(str, str)>,
+    mut buckets: Vec<(str, Vec<Vec<(str, str)>>)>,
+) {
+    let sel_str: str = subst_step_vars(step.target, vars)
+    let key: str = subst_step_vars(step.extract_key, vars)
+    let ids: Vec<u32> = select_nodes(tab.vm.page.dom, sel_str, step.limit)
+    let b_idx: Option<u64> = .None
+    for i in 0u64..buckets.len() {
+        if buckets[i].0 == key { b_idx = .Some(i); break }
+    }
+    let idx: u64 = match b_idx {
+        .Some(i) => i,
+        .None => {
+            buckets.push((key, []))
+            buckets.len() - 1
+        },
+    }
+    for el in ids {
+        if buckets[idx].1.len() >= MAX_BATCH_EXTRACT_ROWS { break }
+        let row: Vec<(str, str)> = []
+        if step.extract_fields.is_empty() {
+            let (tclean, _n) = marrow.dom.redact_sensitive_text(tab.vm.page.dom.text_of(el).trim().clone())
+            row.push(("text", tclean))
+            if tab.vm.page.dom.attr(el, "href") is .Some(h) {
+                let (hclean, _hn) = marrow.dom.redact_sensitive_text(h)
+                row.push(("href", hclean))
+            }
+        } else {
+            for f in step.extract_fields {
+                row.push((f.0.clone(), extract_field_val(tab.vm.page.dom, el, f.1)))
+            }
+        }
+        buckets[idx].1.push(row)
+    }
+}
+
+priv fn clone_vars(src: view Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in src { out.push((p.0.clone(), p.1.clone())) }
+    out
+}
+
+/// Collects per-item variable bindings for `for_each` (either from DOM selector or `from_extracted`).
+@inline(never)
+pub fn collect_for_each_bindings(
+    tab: marrow.dom.Tab,
+    step: view ActStep,
+    parent_vars: view Vec<(str, str)>,
+    buckets: view Vec<(str, Vec<Vec<(str, str)>>)>,
+) -> Vec<Vec<(str, str)>> {
+    let out: Vec<Vec<(str, str)>> = []
+    if !step.from_extracted.is_empty() {
+        let key: str = subst_step_vars(step.from_extracted, parent_vars)
+        for b in buckets {
+            if b.0 != key { continue }
+            let n: u64 = std.num.min(b.1.len(), step.max_iters)
+            for i in 0u64..n {
+                let bv: Vec<(str, str)> = clone_vars(parent_vars)
+                bv.push(("$$i", "$i"))
+                bv.push(("$$i1", "${i + 1}"))
+                for pair in b.1[i] { bv.push((pair.0.clone(), pair.1.clone())) }
+                out.push(bv)
+            }
+            break
+        }
+        return out
+    }
+    let sel_str: str = subst_step_vars(step.target, parent_vars)
+    let ids: Vec<u32> = select_nodes(tab.vm.page.dom, sel_str, step.max_iters)
+    for i in 0u64..ids.len() {
+        let el: u32 = ids[i]
+        let bv: Vec<(str, str)> = clone_vars(parent_vars)
+        bv.push(("$$i", "$i"))
+        bv.push(("$$i1", "${i + 1}"))
+        bv.push(("text", tab.vm.page.dom.text_of(el).trim().clone()))
+        let node: view marrow.dom.Node = tab.vm.page.dom.at(el)
+        for a in node.attrs {
+            bv.push(("@${a.name}", a.value.clone()))
+        }
+        out.push(bv)
+    }
+    out
+}
+
+/// Encodes accumulated `extracted` rows as a compact JSON object `{"key":[{...},...]}`.
+@inline(never)
+pub fn format_extracted_json(buckets: view Vec<(str, Vec<Vec<(str, str)>>)>) -> str {
+    let b_parts: Vec<str> = []
+    for b in buckets {
+        let r_parts: Vec<str> = []
+        for row in b.1 {
+            let f_parts: Vec<str> = []
+            for pair in row {
+                f_parts.push("${quoted(pair.0)}:${quoted(pair.1)}")
+            }
+            r_parts.push("{${std.text.join(f_parts, ",")}}")
+        }
+        b_parts.push("${quoted(b.0)}:[${std.text.join(r_parts, ",")}]")
+    }
+    "{${std.text.join(b_parts, ",")}}"
+}
+
+/// Resolves a potentially relative URL against the tab's current URL for `op: "open"`.
+pub fn resolve_step_open_url(current_url: str, raw_target: str) -> str {
+    if raw_target.starts_with("http://") || raw_target.starts_with("https://") || raw_target.starts_with("about:") || raw_target.starts_with("data:") {
+        return raw_target.clone()
+    }
+    if (try std.url.resolve(current_url, raw_target)).ok() is .Some(u) {
+        return u.text.clone()
+    }
+    raw_target.clone()
+}

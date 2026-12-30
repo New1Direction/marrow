@@ -28,7 +28,24 @@ if [ ! -x "$PLAYWRIGHT_MCP" ] && command -v playwright-mcp >/dev/null 2>&1; then
   PLAYWRIGHT_MCP="$(command -v playwright-mcp)"
 fi
 
-for bin in "$MARROW" "$MARROWD" "$CLAUDE_BIN" "$CHROMIUM" "$PLAYWRIGHT_MCP"; do
+NEED_CHROME=1
+for ((i=1; i<=$#; i++)); do
+  arg="${!i}"
+  if [ "$arg" = "--engines" ]; then
+    next_i=$((i + 1))
+    eng_val="${!next_i:-}"
+    case ",$eng_val," in
+      *,chromium-pw-mcp,*) NEED_CHROME=1 ;;
+      *) NEED_CHROME=0 ;;
+    esac
+  fi
+done
+
+REQ_BINS=("$MARROW" "$MARROWD" "$CLAUDE_BIN")
+if [ "$NEED_CHROME" -eq 1 ]; then
+  REQ_BINS+=("$CHROMIUM" "$PLAYWRIGHT_MCP")
+fi
+for bin in "${REQ_BINS[@]}"; do
   if [ ! -x "$bin" ]; then
     echo "ERROR: required executable not found: $bin" >&2
     exit 1

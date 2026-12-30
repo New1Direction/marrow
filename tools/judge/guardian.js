@@ -365,6 +365,10 @@ const server = http.createServer((req, res) => {
         <input id="item" name="item" value="widget" aria-label="Item">
         <button id="buy-btn" type="submit">Purchase Order</button>
       </form>
+      <form id="charge-form" method="POST" action="/api/charge">
+        <input name="amount" value="99">
+        <button id="send-charge-btn" type="submit">Send</button>
+      </form>
       <script>
         if (!localStorage.getItem('cart')) localStorage.setItem('cart', 'items=1');
         window.__delCount = 0;
@@ -745,6 +749,114 @@ const stopDaemon = async proc => {
     multiReplay.errJson && multiReplay.errJson.error && multiReplay.errJson.error.code,
     hits.apiCharge - multiBefore,
   ], [-32017, true, -32017, 1, -32017, 1]);
+
+  // 2G. Loop safety in `act --steps` (`repeat` / `while` cannot bypass action or HTTP approvals,
+  //     single-use approval tokens cannot be replayed across iterations or after local rollback,
+  //     and `idempotency_key` deduplicates loop retries & rejects modified loops with -32009).
+  const loopActSteps = JSON.stringify([
+    { op: 'repeat', count: 3, steps: [{ op: 'click', target: '#del-btn' }] },
+  ]);
+  const delCntBefore = Number((await cli(['act', 'p3', 'eval', 'window.__delCount'])).json.value);
+  const loopActBlk = await cli(['act', 'p3', '--steps', loopActSteps]);
+  const loopActTok = loopActBlk.errJson && loopActBlk.errJson.error && loopActBlk.errJson.error.data && loopActBlk.errJson.error.data.approval_token;
+  const loopActOne = await cli(['act', 'p3', '--steps', loopActSteps, '--approval-token', loopActTok]);
+  const delCntAfter = Number((await cli(['act', 'p3', 'eval', 'window.__delCount'])).json.value);
+  check('loop repeat cannot bypass action require_approval or reuse 1 token across iterations', [
+    loopActBlk.errJson && loopActBlk.errJson.error && loopActBlk.errJson.error.code,
+    Boolean(loopActTok && loopActTok.startsWith('appr_')),
+    loopActOne.errJson && loopActOne.errJson.error && loopActOne.errJson.error.code,
+    delCntAfter - delCntBefore,
+  ], [-32017, true, -32017, 1]);
+
+  // HTTP approval on repeated `submit` of POST form (/api/charge) inside a `repeat: 3` loop.
+  // Each iteration opens /actions then submits #charge-form so iteration 2 still has #charge-form on page.
+  const loopSubSteps = JSON.stringify([
+    { op: 'repeat', count: 3, steps: [
+      { op: 'open', target: site + '/actions' },
+      { op: 'submit', target: '#charge-form' },
+    ] },
+  ]);
+  const subChargeBefore = hits.apiCharge;
+  const loopSubBlk = await cli(['act', 'p3', '--steps', loopSubSteps]);
+  const loopSubTok = loopSubBlk.errJson && loopSubBlk.errJson.error && loopSubBlk.errJson.error.data && loopSubBlk.errJson.error.data.approval_token;
+  const loopSubOne = await cli(['act', 'p3', '--steps', loopSubSteps, '--approval-token', loopSubTok]);
+  check('loop repeat submit enforces HTTP require_approval & single-use token (0 -> 1 POST, never 3)', [
+    loopSubBlk.errJson && loopSubBlk.errJson.error && loopSubBlk.errJson.error.code,
+    Boolean(loopSubTok && loopSubTok.startsWith('appr_')),
+    loopSubOne.errJson && loopSubOne.errJson.error && loopSubOne.errJson.error.code,
+    hits.apiCharge - subChargeBefore,
+  ], [-32017, true, -32017, 1]);
+
+  // HTTP approval on repeated in-page JS fetch POST inside a `repeat: 3` loop, PLUS rollback-replay guard!
+  await cli(['open', 'p3', site + '/actions']);
+  const loopFetchSteps = JSON.stringify([
+    { op: 'repeat', count: 3, steps: [{ op: 'click', target: '#charge-btn' }] },
+  ]);
+  const lfBefore = hits.apiCharge;
+  const lfBlk = await cli(['act', 'p3', '--steps', loopFetchSteps]);
+  const lfTok = lfBlk.errJson && lfBlk.errJson.error && lfBlk.errJson.error.data && lfBlk.errJson.error.data.approval_token;
+  const lfOne = await cli(['act', 'p3', '--steps', loopFetchSteps, '--approval-token', lfTok]);
+  check('loop repeat in-page JS fetch POST enforces single-use HTTP token (1 POST, halts on iter 2)', [
+    lfBlk.errJson && lfBlk.errJson.error && lfBlk.errJson.error.code,
+    Boolean(lfTok && lfTok.startsWith('appr_')),
+    lfOne.errJson && lfOne.errJson.error && lfOne.errJson.error.code,
+    hits.apiCharge - lfBefore,
+  ], [-32017, true, -32017, 1]);
+
+  // Rollback-replay attack: step 0 sends 1 approved POST, step 1 triggers local rollback.
+  // Local DOM rolls back, server POST is NOT undone, AND the single-use approval token MUST remain consumed!
+  await cli(['open', 'p3', site + '/actions']);
+  const rbBefore = hits.apiCharge;
+  const rbBlk = await cli(['act', 'p3', '--steps', JSON.stringify([
+    { op: 'click', target: '#charge-btn' },
+    { op: 'assert', when: { exists: '#never-present' }, on_fail: 'rollback', message: 'force rollback' },
+  ])]);
+  const rbTok = rbBlk.errJson && rbBlk.errJson.error && rbBlk.errJson.error.data && rbBlk.errJson.error.data.approval_token;
+  // Reload fresh /actions so pre-batch #receipt is 'none' (rbBlk mutated #receipt before its fetch was blocked).
+  await cli(['open', 'p3', site + '/actions']);
+  const rbRun = await cli(['act', 'p3', '--steps', JSON.stringify([
+    { op: 'click', target: '#charge-btn' },
+    { op: 'assert', when: { exists: '#never-present' }, on_fail: 'rollback', message: 'force rollback' },
+  ]), '--approval-token', rbTok]);
+  const rbDomAfter = (await cli(['act', 'p3', 'eval', "document.getElementById('receipt').textContent"])).json.value;
+  const rbReplay = await cli(['act', 'p3', 'click', '#charge-btn', '--approval-token', rbTok]);
+  check('local rollback after approved POST restores DOM only AND keeps single-use approval token consumed', [
+    Boolean(rbTok && rbTok.startsWith('appr_')),
+    rbRun.code,
+    Boolean(rbRun.json && rbRun.json.assertion_failed === true && rbRun.json.rolled_back === true),
+    rbDomAfter,
+    hits.apiCharge - rbBefore,
+    rbReplay.errJson && rbReplay.errJson.error && rbReplay.errJson.error.code,
+    hits.apiCharge - rbBefore,
+  ], [true, 0, true, 'none', 1, -32017, 1]);
+
+  // Loop idempotency_key on submits: clears policy first so repeat:2 executes 2 POSTs cleanly,
+  // identical retry deduplicates with 0 extra POSTs, modified loop returns -32009 conflict with 0 extra POSTs!
+  await cli(['policy', 'set', '--profile', 'p3', '--json', JSON.stringify({ allow_domains: ['127.0.0.1'], block_private_ips: true })]);
+  await cli(['open', 'p3', site + '/actions']);
+  const idemBefore = hits.apiCharge;
+  const idemLoop2 = JSON.stringify([
+    { op: 'repeat', count: 2, steps: [{ op: 'click', target: '#charge-btn' }] },
+  ]);
+  const idemLoop3 = JSON.stringify([
+    { op: 'repeat', count: 3, steps: [{ op: 'click', target: '#charge-btn' }] },
+  ]);
+  const idem1 = await cli(['act', 'p3', '--steps', idemLoop2, '--idempotency-key', 'loop-submit-idem-1']);
+  const idemAfter1 = hits.apiCharge - idemBefore;
+  const idem2 = await cli(['act', 'p3', '--steps', idemLoop2, '--idempotency-key', 'loop-submit-idem-1']);
+  const idemAfter2 = hits.apiCharge - idemBefore;
+  const idemConflict = await cli(['act', 'p3', '--steps', idemLoop3, '--idempotency-key', 'loop-submit-idem-1']);
+  const idemAfter3 = hits.apiCharge - idemBefore;
+  check('loop idempotency_key deduplicates identical retries (0 extra POSTs) and rejects modified loops (-32009)', [
+    idem1.code,
+    idemAfter1,
+    idem2.code,
+    Boolean(idem2.json && idem2.json.deduplicated === true),
+    idemAfter2,
+    idemConflict.errJson && idemConflict.errJson.error && idemConflict.errJson.error.code,
+    idemAfter3,
+  ], [0, 2, 0, true, 2, -32009, 2]);
+  await cli(['policy', 'clear', '--profile', 'p3']);
 
   // =========================================================================
   // PART 3: Speculative Dry-Run Preview (`act --dry-run` & `marrow preview`)
