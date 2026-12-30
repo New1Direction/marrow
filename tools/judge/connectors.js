@@ -149,6 +149,7 @@ class StdioClient {
 }
 
 // Local fixture HTTP server for MCP, Recodeing, Playwright & Puppeteer tests.
+let batchSubmitHits = 0;
 const server = http.createServer((req, res) => {
   if (req.url === '/app') {
     res.writeHead(200, {
@@ -198,6 +199,51 @@ const server = http.createServer((req, res) => {
   if (req.url === '/page2') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html><html><head><title>Second Page</title></head><body><p id="c2">${req.headers.cookie || ''}</p></body></html>`);
+    return;
+  }
+  if (req.url === '/batch-submit' && req.method === 'POST') {
+    batchSubmitHits++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, hit: batchSubmitHits }));
+    return;
+  }
+  if (req.url === '/batch-app') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>Batch App</title><style>
+      body { margin: 0; }
+      #b-name { position: fixed; left: 20px; top: 20px; width: 160px; height: 30px; }
+      #b-plan { position: fixed; left: 20px; top: 60px; width: 160px; height: 30px; }
+      #b-go { position: fixed; left: 20px; top: 100px; width: 120px; height: 30px; }
+      #b-post { position: fixed; left: 20px; top: 140px; width: 120px; height: 30px; }
+      #b-after { position: fixed; left: 20px; top: 180px; width: 120px; height: 30px; }
+      #b-covered { position: fixed; left: 220px; top: 20px; width: 120px; height: 30px; z-index: 1; }
+      #b-shield { position: fixed; left: 210px; top: 10px; width: 150px; height: 50px; z-index: 99; background: rgba(0,0,0,0.5); }
+    </style></head><body>
+      <input id="b-name" type="text" aria-label="Customer Name" value="">
+      <select id="b-plan" aria-label="Plan"><option value="free">Free</option><option value="pro">Pro</option></select>
+      <button id="b-go">Apply Batch</button>
+      <button id="b-post">Send Order</button>
+      <button id="b-after">Mark After</button>
+      <button id="b-covered">Covered Button</button>
+      <div id="b-shield" role="dialog" aria-label="Blocking Shield">Shield</div>
+      <div id="b-status">idle</div>
+      <div id="b-after-status">unmarked</div>
+      <script>
+        document.getElementById('b-go').addEventListener('click', () => {
+          const n = document.getElementById('b-name').value;
+          const pl = document.getElementById('b-plan').value;
+          document.getElementById('b-status').textContent = 'saved:' + n + ':' + pl;
+        });
+        document.getElementById('b-post').addEventListener('click', async () => {
+          const r = await fetch('/batch-submit', { method: 'POST', body: 'go' });
+          const j = await r.json();
+          document.getElementById('b-status').textContent = 'posted:' + j.hit;
+        });
+        document.getElementById('b-after').addEventListener('click', () => {
+          document.getElementById('b-after-status').textContent = 'marked';
+        });
+      </script>
+    </body></html>`);
     return;
   }
   res.writeHead(404);
@@ -463,6 +509,199 @@ const stopDaemon = async () => {
   const nShut = await rc.waitMsg(m => m.id === 'n-shut');
   const rcExit = await rc.done;
   check('recodeing clean shutdown op', [nShut && nShut.shutdown, rcExit.code], [true, 0]);
+
+  // ---- 3b. Zero-boilerplate MCP defaults + atomic multi-action `act` `steps: [...]` batching ----
+  const mcpErg = new StdioClient(path.join(root, 'build/marrow'), ['--socket', sock, 'mcp', '--profile', 'core']);
+  mcpErg.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  await mcpErg.waitMsg(m => m.id === 1);
+  // Open with omitted `profile` (defaults to p1) and omitted `interactive` (defaults to true in MCP).
+  mcpErg.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'open', arguments: { url: site + '/batch-app' } } });
+  const bOpen = await mcpErg.waitMsg(m => m.id === 2);
+  const bOpenJson = JSON.parse(bOpen.result.content[0].text);
+  const findRef = (snap, nm) => (snap.nodes || []).find(n => n.name === nm)?.ref;
+  const findSafe = (snap, nm) => (snap.nodes || []).find(n => n.name === nm)?.safe_ref;
+  const rName = findRef(bOpenJson, 'Customer Name');
+  const rPlan = findSafe(bOpenJson, 'Plan');
+  const rGo = findRef(bOpenJson, 'Apply Batch');
+  const rPost = findRef(bOpenJson, 'Send Order');
+  const rAfter = findRef(bOpenJson, 'Mark After');
+  const rCov = findRef(bOpenJson, 'Covered Button');
+  check('mcp open defaults to interactive:true and default profile p1', [
+    !bOpen.result.isError,
+    bOpenJson.interactive,
+    Boolean(rName && rPlan && rGo && rPost && rAfter && rCov),
+  ], [true, true, true]);
+
+  // Multi-step batch using both @eN and safe_ref, omitted profile + default diff:true!
+  mcpErg.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: {
+    name: 'act',
+    arguments: {
+      steps: [
+        { op: 'type', target: rName, value: 'Ada' },
+        { op: 'select', target: rPlan, value: 'pro' },
+        { op: 'click', target: rGo },
+      ],
+    },
+  } });
+  const bRun = await mcpErg.waitMsg(m => m.id === 3);
+  const bRunJson = JSON.parse(bRun.result.content[0].text);
+  check('mcp act steps executes 3 actions atomically with default diff showing new status', [
+    !bRun.result.isError,
+    bRunJson.diff,
+    bRunJson.changed,
+    bRunJson.steps_executed,
+    JSON.stringify(bRunJson.delta.added).includes('saved:Ada:pro'),
+  ], [true, true, true, 3, true]);
+
+  // Multi-step batch with settled:true runs quiesce and returns steps_executed + settled diff!
+  mcpErg.send({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: {
+    name: 'act',
+    arguments: {
+      settled: true,
+      steps: [
+        { op: 'type', target: rName, value: 'SettledAda' },
+        { op: 'click', target: rGo },
+      ],
+    },
+  } });
+  const bSettled = await mcpErg.waitMsg(m => m.id === 30);
+  const bSettledJson = JSON.parse(bSettled.result.content[0].text);
+  check('mcp act steps with settled:true completes quiesce with steps_executed and diff', [
+    !bSettled.result.isError,
+    bSettledJson.settled,
+    bSettledJson.steps_executed,
+    JSON.stringify(bSettledJson.delta || bSettledJson).includes('saved:SettledAda:pro'),
+  ], [true, true, 2, true]);
+
+  // Mid-batch stale_ref stops cleanly at failed_step_index=1 and does NOT execute step 2!
+  mcpErg.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: {
+    name: 'act',
+    arguments: {
+      steps: [
+        { op: 'type', target: rName, value: 'Grace' },
+        { op: 'click', target: '@e999' },
+        { op: 'click', target: rAfter },
+      ],
+    },
+  } });
+  const bStale = await mcpErg.waitMsg(m => m.id === 4);
+  const bStaleJson = JSON.parse(bStale.result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'act', arguments: { action: 'eval', ref: "document.getElementById('b-after-status').textContent" } } });
+  const bAfterChk1 = JSON.parse((await mcpErg.waitMsg(m => m.id === 5)).result.content[0].text);
+  check('act steps stops on mid-batch stale_ref with exact failed_step_index and skips remaining steps', [
+    bStale.result.isError,
+    bStaleJson.stale_ref,
+    bStaleJson.failed_step_index,
+    bStaleJson.completed_steps,
+    bStaleJson.total_steps,
+    bAfterChk1.value,
+  ], [true, true, 1, 1, 3, 'unmarked']);
+
+  // Mid-batch occlusion block stops cleanly at failed_step_index=1 and does NOT execute step 2!
+  mcpErg.send({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: {
+    name: 'act',
+    arguments: {
+      steps: [
+        { op: 'type', target: rName, value: 'Linus' },
+        { op: 'click', target: rCov },
+        { op: 'click', target: rAfter },
+      ],
+    },
+  } });
+  const bOcc = JSON.parse((await mcpErg.waitMsg(m => m.id === 6)).result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'act', arguments: { action: 'eval', ref: "document.getElementById('b-after-status').textContent" } } });
+  const bAfterChk2 = JSON.parse((await mcpErg.waitMsg(m => m.id === 7)).result.content[0].text);
+  check('act steps stops on mid-batch occlusion with failed_step_index=1 and skips remaining steps', [
+    bOcc.ok,
+    bOcc.occluded,
+    bOcc.failed_step_index,
+    bOcc.completed_steps,
+    bAfterChk2.value,
+  ], [false, true, 1, 1, 'unmarked']);
+
+  // Dry-run batch executes speculatively with 0 POST hits and 0 live DOM mutations!
+  const hitsBeforeDry = batchSubmitHits;
+  mcpErg.send({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: {
+    name: 'act',
+    arguments: {
+      dry_run: true,
+      steps: [
+        { op: 'click', target: rAfter },
+        { op: 'click', target: rPost },
+      ],
+    },
+  } });
+  const bDry = JSON.parse((await mcpErg.waitMsg(m => m.id === 8)).result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'act', arguments: { action: 'eval', ref: "document.getElementById('b-after-status').textContent" } } });
+  const bAfterChk3 = JSON.parse((await mcpErg.waitMsg(m => m.id === 9)).result.content[0].text);
+  check('act steps dry_run intercepts mutating POST with 0 live DOM/server mutations', [
+    bDry.dry_run,
+    bDry.ok,
+    bDry.steps_executed,
+    bDry.intercepted_requests.length >= 1,
+    batchSubmitHits - hitsBeforeDry,
+    bAfterChk3.value,
+  ], [true, true, 2, true, 0, 'unmarked']);
+
+  // Idempotency key deduplicates the entire multi-step batch to exact 1 server POST!
+  const hitsBeforeIdem = batchSubmitHits;
+  const idemBatch = {
+    idempotency_key: 'mcp-batch-idem-1',
+    steps: [
+      { op: 'type', target: rName, value: 'IdemUser' },
+      { op: 'click', target: rPost },
+    ],
+  };
+  mcpErg.send({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'act', arguments: idemBatch } });
+  const bIdem1 = JSON.parse((await mcpErg.waitMsg(m => m.id === 10)).result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'act', arguments: idemBatch } });
+  const bIdem2 = JSON.parse((await mcpErg.waitMsg(m => m.id === 11)).result.content[0].text);
+  check('act steps preserves idempotency_key deduplication (exact 1 server POST)', [
+    bIdem1.steps_executed,
+    batchSubmitHits - hitsBeforeIdem,
+    bIdem2.deduplicated,
+  ], [2, 1, true]);
+
+  // Swarm Firewall approval hold stops mid-batch without executing step 2 and sends 0 POSTs!
+  const hitsBeforeFw = batchSubmitHits;
+  mcpErg.send({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: {
+    name: 'firewall_policy',
+    arguments: { profile: 'p1', policy: { allowed_origins: [site], dry_run: true, require_approval_methods: ['POST'] } },
+  } });
+  await mcpErg.waitMsg(m => m.id === 12);
+  mcpErg.send({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: {
+    name: 'act',
+    arguments: {
+      steps: [
+        { op: 'type', target: rName, value: 'FwUser' },
+        { op: 'click', target: rPost },
+        { op: 'click', target: rAfter },
+      ],
+    },
+  } });
+  const bFw = JSON.parse((await mcpErg.waitMsg(m => m.id === 13)).result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 14, method: 'tools/call', params: { name: 'act', arguments: { action: 'eval', ref: "document.getElementById('b-after-status').textContent" } } });
+  const bAfterChk4 = JSON.parse((await mcpErg.waitMsg(m => m.id === 14)).result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'firewall_policy', arguments: { profile: 'p1', clear: true } } });
+  await mcpErg.waitMsg(m => m.id === 15);
+  check('act steps respects Swarm Firewall approval hold mid-batch (0 POSTs, skips step 2)', [
+    bFw.blocked_for_approval,
+    bFw.failed_step_index,
+    bFw.completed_steps,
+    batchSubmitHits - hitsBeforeFw,
+    bAfterChk4.value,
+  ], [true, 1, 1, 0, 'unmarked']);
+
+  // Explicit profile:"p2" updates active_profile for subsequent omitted-profile MCP calls!
+  mcpErg.send({ jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'snapshot', arguments: { profile: 'p2' } } });
+  const p2Explicit = JSON.parse((await mcpErg.waitMsg(m => m.id === 16)).result.content[0].text);
+  mcpErg.send({ jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'snapshot', arguments: {} } });
+  const p2Sticky = JSON.parse((await mcpErg.waitMsg(m => m.id === 17)).result.content[0].text);
+  check('mcp explicit profile updates active_profile for omitted-profile follow-ups', [
+    p2Explicit.title,
+    p2Sticky.title,
+  ], ['Second Page', 'Second Page']);
+  check('mcp ergonomics session closes cleanly', (await mcpErg.close()).code, 0);
 
   // ---- 4. REAL Playwright via `connectors/playwright/index.mjs` ----
   const pwMod = await import(pathToFileURL(path.join(root, 'connectors/playwright/index.mjs')).href);
