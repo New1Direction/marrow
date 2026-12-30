@@ -1,0 +1,1924 @@
+/// External CSS stylesheet loading (`<link rel="stylesheet">`), `@import` resolution,
+/// CSS Media Queries Level 3/4 evaluation, strict security enforcement (firewall, SSRF,
+/// redirect re-checking, `require_approval`, size/depth/cycle caps), and cross-tab shared
+/// CSS caching with strict anonymous-only profile isolation.
+namespace marrow.dom
+
+pub const MAX_CSS_SHEET_BYTES: u64 = 2_097_152
+pub const MAX_CSS_PAGE_BYTES: u64 = 8_388_608
+pub const MAX_CSS_SHEETS_PER_PAGE: u64 = 32
+pub const MAX_CSS_IMPORT_DEPTH: u32 = 8
+pub const MAX_CSS_REDIRECT_HOPS: u32 = 10
+
+/// One loaded external stylesheet attached to its owning `<link>` or `<style>` element.
+/// Entries for the same `owner_node` are ordered in exact CSS Cascade order (imported sheets
+/// before the importing sheet's own rules).
+pub struct ExtStylesheet {
+    pub owner_node: u32
+    pub url: str
+    pub media_chain: Vec<str>
+    pub css_text: str
+}
+
+/// One parsed top-of-sheet `@import` directive.
+pub struct CssImportRule {
+    pub raw_url: str
+    pub media: str
+}
+
+/// One node in the per-document external stylesheet & `@import` dependency tree.
+pub struct CssTreeNode {
+    pub owner_node: u32
+    pub is_style_root: bool
+    pub url: str
+    pub final_url: str
+    pub media: str
+    pub css_text: str
+    /// 0 = pending, 1 = loaded, 2 = failed/blocked.
+    pub state: u8
+    pub children: Vec<u32>
+}
+
+/// One in-flight external CSS network request managed cooperatively by `Tab`.
+pub struct CssFlight {
+    pub net_id: u64
+    pub slot_id: u32
+    pub req: marrow.net.Request
+    pub depth: u32
+    pub hops: u32
+    pub ancestors: Vec<str>
+    pub charset_hint: str
+    pub allow_shared_cache: bool
+    pub send_creds: bool
+    pub cdp_req_id: str
+    pub started_ms: i64
+}
+
+/// Lazy per-document CSS loader arena (allocated only when a page has external CSS or `@import`).
+pub struct CssLoaderState {
+    pub nodes: Vec<CssTreeNode>
+    pub roots: Vec<u32>
+    pub owner_sig: Map<u32, (u32, str)>
+    pub page_fetched: Map<str, (str, str)>
+    pub sheet_count: u64
+    pub total_bytes: u64
+}
+
+pub fn CssLoaderState.new() -> CssLoaderState {
+    CssLoaderState {
+        nodes: [],
+        roots: [],
+        owner_sig: Map.new(),
+        page_fetched: Map.new(),
+        sheet_count: 0,
+        total_bytes: 0,
+    }
+}
+
+pub fn clone_ext_sheets(src: Vec<ExtStylesheet>) -> Vec<ExtStylesheet> {
+    if src.is_empty() { return [] }
+    let out: Vec<ExtStylesheet> = Vec.with_capacity(src.len())
+    for s in src {
+        let mc: Vec<str> = if s.media_chain.is_empty() { [] } else { s.media_chain.clone() }
+        out.push(ExtStylesheet {
+            owner_node: s.owner_node,
+            url: s.url.clone(),
+            media_chain: mc,
+            css_text: s.css_text.clone(),
+        })
+    }
+    out
+}
+
+// ---- Low-level CSS scanning & string helpers ----
+
+priv fn css_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+priv fn css_fnv64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        h = (h ^ b[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+/// Strips CSS `/* ... */` comments outside quoted strings, preserving line/token boundaries.
+priv fn css_strip_comments_clean(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let has_c: bool = false
+    let k: u64 = 0
+    while k + 1 < n {
+        if b[k] == '/' && b[k + 1] == '*' { has_c = true; break }
+        k += 1
+    }
+    if !has_c { return s.clone() }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if quote != 0 {
+            out.push(c)
+            if c == '\\' && i + 1 < n {
+                i += 1
+                out.push(b[i])
+            } else if c == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            out.push(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            out.push(' ')
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Splits `s` on top-level byte `sep` outside `(...)`, `[...]`, and quotes.
+priv fn css_split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let from: u64 = 0
+    let paren: u32 = 0
+    let brack: u32 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < n { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '(' { paren += 1 }
+            else if c == ')' && paren > 0 { paren -= 1 }
+            else if c == '[' { brack += 1 }
+            else if c == ']' && brack > 0 { brack -= 1 }
+            else if paren == 0 && brack == 0 && c == sep {
+                out.push(s[from..i].clone())
+                from = i + 1
+            }
+        }
+        i += 1
+    }
+    if from <= n { out.push(s[from..].clone()) }
+    out
+}
+
+priv fn css_find_matching_paren(b: [u8], open_at: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = open_at + 1
+    let depth: u32 = 1
+    let quote: u8 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < n { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '(' { depth += 1 }
+            else if c == ')' {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn css_find_matching_brace(b: [u8], open_at: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = open_at + 1
+    let depth: u32 = 1
+    let quote: u8 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < n { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '{' { depth += 1 }
+            else if c == '}' {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn css_unescape_string(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '\\' && i + 1 < n {
+            if b[i + 1] == '\r' && i + 2 < n && b[i + 2] == '\n' {
+                i += 3
+                continue
+            }
+            if b[i + 1] == '\n' || b[i + 1] == '\r' || b[i + 1] == 12 {
+                i += 2
+                continue
+            }
+            out.push(b[i + 1])
+            i += 2
+            continue
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- `<link rel="stylesheet">` & `<base href>` helpers ----
+
+/// Returns true when DOM node `id` is an HTML `<link>` element declaring a non-alternate CSS stylesheet
+/// with a non-empty `href`.
+pub fn is_stylesheet_link(d: Dom, id: u32) -> bool {
+    if !d.is(id, "link") { return false }
+    let href: str = (d.attr(id, "href") ?? "").trim().clone()
+    if href.is_empty() { return false }
+    let rel: str = d.attr(id, "rel") ?? ""
+    if rel.is_empty() { return false }
+    let has_stylesheet: bool = false
+    let has_alternate: bool = false
+    let b: [u8] = rel
+    let start: u64 = 0
+    for i in 0u64..(b.len() + 1) {
+        if i < b.len() && !css_is_space(b[i]) { continue }
+        if i > start {
+            let tok: str = marrow.vault.ascii_lower(rel[start..i])
+            if tok == "stylesheet" { has_stylesheet = true }
+            else if tok == "alternate" { has_alternate = true }
+        }
+        start = i + 1
+    }
+    if !has_stylesheet || has_alternate { return false }
+    if d.attr(id, "type") is .Some(raw_type) {
+        let t0: str = raw_type.trim().clone()
+        if !t0.is_empty() {
+            let cut: u64 = t0.find(";") ?? t0.len()
+            let mime: str = marrow.vault.ascii_lower(t0[0..cut].trim())
+            if !mime.is_empty() && mime != "text/css" { return false }
+        }
+    }
+    true
+}
+
+/// Resolves document base URL from the first `<base href="...">` element, falling back to `p.url`.
+pub fn css_doc_base_url(p: Page) -> str {
+    let n: u32 = p.dom.following(0, 0)
+    while n != NIL {
+        if p.dom.is(n, "base") {
+            if p.dom.attr(n, "href") is .Some(h) {
+                let ht: str = h.trim().clone()
+                if !ht.is_empty() {
+                    if (try std.url.resolve(p.url, ht)).ok() is .Some(u) {
+                        return u.text.clone()
+                    }
+                }
+            }
+        }
+        n = p.dom.following(n, 0)
+    }
+    p.url.clone()
+}
+
+// ---- CSS Media Queries Level 3 & Level 4 Evaluator ----
+// Tri-state values: 0 = false, 1 = true, 2 = unknown (falsy in top-level boolean context).
+
+priv const MQ_FALSE: u8 = 0
+priv const MQ_TRUE: u8 = 1
+priv const MQ_UNKNOWN: u8 = 2
+
+priv fn mq_not(v: u8) -> u8 {
+    if v == MQ_TRUE { MQ_FALSE } else if v == MQ_FALSE { MQ_TRUE } else { MQ_UNKNOWN }
+}
+
+priv fn mq_and(a: u8, b: u8) -> u8 {
+    if a == MQ_FALSE || b == MQ_FALSE { return MQ_FALSE }
+    if a == MQ_TRUE && b == MQ_TRUE { return MQ_TRUE }
+    MQ_UNKNOWN
+}
+
+priv fn mq_or(a: u8, b: u8) -> u8 {
+    if a == MQ_TRUE || b == MQ_TRUE { return MQ_TRUE }
+    if a == MQ_FALSE && b == MQ_FALSE { return MQ_FALSE }
+    MQ_UNKNOWN
+}
+
+priv fn mq_parse_number(raw: str) -> Option<f64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    if b[0] == '+' || b[0] == '-' { i = 1 }
+    if i >= n { return .None }
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c >= '0' && c <= '9' { saw_digit = true }
+        else if c == '.' && !saw_dot { saw_dot = true }
+        else { return .None }
+        i += 1
+    }
+    if !saw_digit { return .None }
+    let norm: str = if b[0] == '+' { s[1..].clone() } else { s }
+    (try std.num.parse_f64(norm)).ok()
+}
+
+/// Parses a CSS Media Query length value to CSS pixels (`em`/`rem` always resolve against 16px).
+priv fn mq_parse_length_px(raw: str, vw: f64, vh: f64) -> Option<f64> {
+    let s: str = marrow.vault.ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s == "0" || s == "+0" || s == "-0" { return .Some(0.0) }
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    if i < n && (b[i] == '+' || b[i] == '-') { i += 1 }
+    let saw_digit: bool = false
+    let saw_dot: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c >= '0' && c <= '9' { saw_digit = true; i += 1 }
+        else if c == '.' && !saw_dot { saw_dot = true; i += 1 }
+        else { break }
+    }
+    if !saw_digit { return .None }
+    let num_s: str = s[0..i].clone()
+    let unit: str = s[i..].trim().clone()
+    let .Some(val) = mq_parse_number(num_s) else { return .None }
+    if unit.is_empty() {
+        return if val == 0.0 { .Some(0.0) } else { .None }
+    }
+    match unit {
+        "px" => .Some(val),
+        "em" | "rem" => .Some(val * 16.0),
+        "vw" => .Some(val * vw / 100.0),
+        "vh" => .Some(val * vh / 100.0),
+        "vmin" => .Some(val * std.num.min(vw, vh) / 100.0),
+        "vmax" => .Some(val * std.num.max(vw, vh) / 100.0),
+        "in" => .Some(val * 96.0),
+        "cm" => .Some(val * 96.0 / 2.54),
+        "mm" => .Some(val * 96.0 / 25.4),
+        "pt" => .Some(val * 96.0 / 72.0),
+        "pc" => .Some(val * 16.0),
+        "q" => .Some(val * 96.0 / 101.6),
+        _ => .None,
+    }
+}
+
+priv fn mq_parse_ratio(raw: str) -> Option<f64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    if (try s.find("/")).ok() is .Some(sl) {
+        let .Some(a) = mq_parse_number(s[0..sl]) else { return .None }
+        let .Some(b) = mq_parse_number(s[sl + 1..]) else { return .None }
+        if a <= 0.0 || b <= 0.0 { return .None }
+        return .Some(a / b)
+    }
+    let .Some(v) = mq_parse_number(s) else { return .None }
+    if v <= 0.0 { return .None }
+    .Some(v)
+}
+
+priv fn mq_parse_resolution_dppx(raw: str) -> Option<f64> {
+    let s: str = marrow.vault.ascii_lower(raw.trim())
+    if s.ends_with("dppx") {
+        return mq_parse_number(s[0..s.len() - 4])
+    }
+    if s.ends_with("dpi") {
+        let .Some(v) = mq_parse_number(s[0..s.len() - 3]) else { return .None }
+        return .Some(v / 96.0)
+    }
+    if s.ends_with("dpcm") {
+        let .Some(v) = mq_parse_number(s[0..s.len() - 4]) else { return .None }
+        return .Some(v * 2.54 / 96.0)
+    }
+    if s.ends_with("x") && s.len() > 1 {
+        return mq_parse_number(s[0..s.len() - 1])
+    }
+    .None
+}
+
+priv fn mq_cmp(lhs: f64, op: str, rhs: f64) -> u8 {
+    let ok: bool = match op {
+        "<" => lhs < rhs,
+        "<=" => lhs <= rhs,
+        ">" => lhs > rhs,
+        ">=" => lhs >= rhs,
+        "=" => (lhs - rhs).abs() < 0.001,
+        _ => return MQ_UNKNOWN,
+    }
+    if ok { MQ_TRUE } else { MQ_FALSE }
+}
+
+priv fn mq_eval_range_op(name: str, op: str, val_s: str, vw: f64, vh: f64) -> u8 {
+    if name == "width" || name == "device-width" {
+        let .Some(px) = mq_parse_length_px(val_s, vw, vh) else { return MQ_UNKNOWN }
+        return mq_cmp(vw, op, px)
+    }
+    if name == "height" || name == "device-height" {
+        let .Some(px) = mq_parse_length_px(val_s, vw, vh) else { return MQ_UNKNOWN }
+        return mq_cmp(vh, op, px)
+    }
+    if name == "aspect-ratio" || name == "device-aspect-ratio" {
+        let .Some(r) = mq_parse_ratio(val_s) else { return MQ_UNKNOWN }
+        if vh <= 0.0 { return MQ_FALSE }
+        return mq_cmp(vw / vh, op, r)
+    }
+    if name == "color" {
+        let .Some(v) = mq_parse_number(val_s) else { return MQ_UNKNOWN }
+        return mq_cmp(8.0, op, v)
+    }
+    if name == "monochrome" {
+        let .Some(v) = mq_parse_number(val_s) else { return MQ_UNKNOWN }
+        return mq_cmp(0.0, op, v)
+    }
+    if name == "resolution" {
+        let .Some(v) = mq_parse_resolution_dppx(val_s) else { return MQ_UNKNOWN }
+        return mq_cmp(1.0, op, v)
+    }
+    MQ_UNKNOWN
+}
+
+priv fn mq_flip_op(op: str) -> str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        "=" => "=",
+        _ => "",
+    }
+}
+
+/// Evaluates MQ4 range syntax inside `(...)`, e.g. `width >= 300px` or `300px <= width <= 500px`.
+priv fn mq_eval_range(inner: str, vw: f64, vh: f64) -> u8 {
+    let b: [u8] = inner
+    let n: u64 = b.len()
+    let parts: Vec<str> = []
+    let ops: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '<' || c == '>' || c == '=' {
+            parts.push(inner[from..i].trim().clone())
+            if (c == '<' || c == '>') && i + 1 < n && b[i + 1] == '=' {
+                ops.push(inner[i..i + 2].clone())
+                i += 2
+            } else {
+                ops.push(inner[i..i + 1].clone())
+                i += 1
+            }
+            from = i
+            continue
+        }
+        i += 1
+    }
+    parts.push(inner[from..].trim().clone())
+    if ops.len() == 1 && parts.len() == 2 {
+        let a: str = parts[0]
+        let op: str = ops[0]
+        let v: str = parts[1]
+        let r1: u8 = mq_eval_range_op(a, op, v, vw, vh)
+        if r1 != MQ_UNKNOWN { return r1 }
+        return mq_eval_range_op(v, mq_flip_op(op), a, vw, vh)
+    }
+    if ops.len() == 2 && parts.len() == 3 {
+        let lo: str = parts[0]
+        let op1: str = ops[0]
+        let mid: str = parts[1]
+        let op2: str = ops[1]
+        let hi: str = parts[2]
+        // Same-direction inequality chain required by CSS MQ4 (`<`/`<=` or `>`/`>=`).
+        let dir1_lt: bool = op1 == "<" || op1 == "<="
+        let dir2_lt: bool = op2 == "<" || op2 == "<="
+        let dir1_gt: bool = op1 == ">" || op1 == ">="
+        let dir2_gt: bool = op2 == ">" || op2 == ">="
+        if !((dir1_lt && dir2_lt) || (dir1_gt && dir2_gt)) { return MQ_UNKNOWN }
+        let r1: u8 = mq_eval_range_op(mid, mq_flip_op(op1), lo, vw, vh)
+        let r2: u8 = mq_eval_range_op(mid, op2, hi, vw, vh)
+        return mq_and(r1, r2)
+    }
+    MQ_UNKNOWN
+}
+
+priv fn mq_eval_feature(raw_inner: str, vw: f64, vh: f64) -> u8 {
+    let inner: str = raw_inner.trim().clone()
+    if inner.is_empty() { return MQ_UNKNOWN }
+    // Check if nested media condition (contains `(` or starts with `not `).
+    if inner.starts_with("(") || inner.starts_with("not ") || inner.starts_with("not(") {
+        return mq_eval_condition(inner, vw, vh)
+    }
+    // Check for standard `name: value`.
+    if (try inner.find(":")).ok() is .Some(colon) {
+        let k: str = inner[0..colon].trim().clone()
+        let v: str = inner[colon + 1..].trim().clone()
+        if k == "min-width" || k == "min-device-width" {
+            let .Some(px) = mq_parse_length_px(v, vw, vh) else { return MQ_UNKNOWN }
+            return if vw >= px { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "max-width" || k == "max-device-width" {
+            let .Some(px) = mq_parse_length_px(v, vw, vh) else { return MQ_UNKNOWN }
+            return if vw <= px { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "width" || k == "device-width" {
+            let .Some(px) = mq_parse_length_px(v, vw, vh) else { return MQ_UNKNOWN }
+            return if (vw - px).abs() < 0.001 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "min-height" || k == "min-device-height" {
+            let .Some(px) = mq_parse_length_px(v, vw, vh) else { return MQ_UNKNOWN }
+            return if vh >= px { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "max-height" || k == "max-device-height" {
+            let .Some(px) = mq_parse_length_px(v, vw, vh) else { return MQ_UNKNOWN }
+            return if vh <= px { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "height" || k == "device-height" {
+            let .Some(px) = mq_parse_length_px(v, vw, vh) else { return MQ_UNKNOWN }
+            return if (vh - px).abs() < 0.001 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "orientation" {
+            if v == "landscape" { return if vw >= vh { MQ_TRUE } else { MQ_FALSE } }
+            if v == "portrait" { return if vh > vw { MQ_TRUE } else { MQ_FALSE } }
+            return MQ_UNKNOWN
+        }
+        if k == "aspect-ratio" || k == "device-aspect-ratio" {
+            let .Some(r) = mq_parse_ratio(v) else { return MQ_UNKNOWN }
+            if vh <= 0.0 { return MQ_FALSE }
+            return if ((vw / vh) - r).abs() < 0.001 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "min-aspect-ratio" || k == "min-device-aspect-ratio" {
+            let .Some(r) = mq_parse_ratio(v) else { return MQ_UNKNOWN }
+            if vh <= 0.0 { return MQ_FALSE }
+            return if (vw / vh) + 0.0001 >= r { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "max-aspect-ratio" || k == "max-device-aspect-ratio" {
+            let .Some(r) = mq_parse_ratio(v) else { return MQ_UNKNOWN }
+            if vh <= 0.0 { return MQ_FALSE }
+            return if (vw / vh) <= r + 0.0001 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "prefers-color-scheme" {
+            if v == "light" { return MQ_TRUE }
+            if v == "dark" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "prefers-reduced-motion" {
+            if v == "no-preference" { return MQ_TRUE }
+            if v == "reduce" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "prefers-contrast" {
+            if v == "no-preference" { return MQ_TRUE }
+            if v == "more" || v == "less" || v == "custom" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "hover" || k == "any-hover" {
+            if v == "hover" { return MQ_TRUE }
+            if v == "none" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "pointer" || k == "any-pointer" {
+            if v == "fine" { return MQ_TRUE }
+            if v == "coarse" || v == "none" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "color" || k == "min-color" || k == "max-color" {
+            let .Some(cv) = mq_parse_number(v) else { return MQ_UNKNOWN }
+            if k == "min-color" { return if 8.0 >= cv { MQ_TRUE } else { MQ_FALSE } }
+            if k == "max-color" { return if 8.0 <= cv { MQ_TRUE } else { MQ_FALSE } }
+            return if (8.0 - cv).abs() < 0.001 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "monochrome" || k == "min-monochrome" || k == "max-monochrome" {
+            let .Some(mv) = mq_parse_number(v) else { return MQ_UNKNOWN }
+            if k == "min-monochrome" { return if 0.0 >= mv { MQ_TRUE } else { MQ_FALSE } }
+            if k == "max-monochrome" { return if 0.0 <= mv { MQ_TRUE } else { MQ_FALSE } }
+            return if mv == 0.0 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "resolution" || k == "min-resolution" || k == "max-resolution" {
+            let .Some(rv) = mq_parse_resolution_dppx(v) else { return MQ_UNKNOWN }
+            if k == "min-resolution" { return if 1.0 + 0.0001 >= rv { MQ_TRUE } else { MQ_FALSE } }
+            if k == "max-resolution" { return if 1.0 <= rv + 0.0001 { MQ_TRUE } else { MQ_FALSE } }
+            return if (1.0 - rv).abs() < 0.01 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "-webkit-min-device-pixel-ratio" || k == "min-device-pixel-ratio" {
+            let .Some(dv) = mq_parse_number(v) else { return MQ_UNKNOWN }
+            return if 1.0 + 0.0001 >= dv { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "-webkit-max-device-pixel-ratio" || k == "max-device-pixel-ratio" {
+            let .Some(dv) = mq_parse_number(v) else { return MQ_UNKNOWN }
+            return if 1.0 <= dv + 0.0001 { MQ_TRUE } else { MQ_FALSE }
+        }
+        if k == "display-mode" {
+            if v == "browser" { return MQ_TRUE }
+            if v == "fullscreen" || v == "standalone" || v == "minimal-ui" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "scripting" {
+            if v == "enabled" { return MQ_TRUE }
+            if v == "none" || v == "initial-only" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "forced-colors" {
+            if v == "none" { return MQ_TRUE }
+            if v == "active" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        if k == "update" {
+            if v == "fast" { return MQ_TRUE }
+            if v == "none" || v == "slow" { return MQ_FALSE }
+            return MQ_UNKNOWN
+        }
+        return MQ_UNKNOWN
+    }
+    // Check MQ4 range syntax (`<`, `<=`, `>`, `>=`, `=`).
+    if inner.contains("<") || inner.contains(">") || inner.contains("=") {
+        return mq_eval_range(inner, vw, vh)
+    }
+    // Boolean context feature checks, e.g. `(color)`, `(hover)`, `(monochrome)`, `(width)`.
+    match inner {
+        "color" | "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting" => MQ_TRUE,
+        "monochrome" | "grid" | "forced-colors" => MQ_FALSE,
+        "width" | "device-width" => if vw > 0.0 { MQ_TRUE } else { MQ_FALSE },
+        "height" | "device-height" => if vh > 0.0 { MQ_TRUE } else { MQ_FALSE },
+        _ => MQ_UNKNOWN,
+    }
+}
+
+/// Evaluates a media condition sequence (parenthesized features connected by `and` / `or` / `not`).
+priv fn mq_eval_condition(raw: str, vw: f64, vh: f64) -> u8 {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return MQ_TRUE }
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    // Single leading `not (...)` condition.
+    if s.starts_with("not") && n > 3 && (css_is_space(b[3]) || b[3] == '(') {
+        let j: u64 = 3
+        while j < n && css_is_space(b[j]) { j += 1 }
+        if j < n && b[j] == '(' {
+            let close: u64 = css_find_matching_paren(b, j)
+            if close < n && s[close + 1..].trim().is_empty() {
+                return mq_not(mq_eval_feature(s[j + 1..close], vw, vh))
+            }
+        }
+    }
+    let acc: u8 = MQ_TRUE
+    let has_first: bool = false
+    let pending_op: u8 = 0 // 0 none, 1 and, 2 or
+    while i < n {
+        while i < n && css_is_space(b[i]) { i += 1 }
+        if i >= n { break }
+        if b[i] == '(' {
+            let close: u64 = css_find_matching_paren(b, i)
+            if close >= n { return MQ_FALSE }
+            let term: u8 = mq_eval_feature(s[i + 1..close], vw, vh)
+            if !has_first {
+                acc = term
+                has_first = true
+            } else if pending_op == 1 {
+                acc = mq_and(acc, term)
+                pending_op = 0
+            } else if pending_op == 2 {
+                acc = mq_or(acc, term)
+                pending_op = 0
+            } else {
+                return MQ_FALSE
+            }
+            i = close + 1
+            continue
+        }
+        let start: u64 = i
+        while i < n && !css_is_space(b[i]) && b[i] != '(' && b[i] != ')' { i += 1 }
+        let tok: str = s[start..i].clone()
+        if tok == "and" {
+            if !has_first || pending_op != 0 { return MQ_FALSE }
+            pending_op = 1
+        } else if tok == "or" {
+            if !has_first || pending_op != 0 { return MQ_FALSE }
+            pending_op = 2
+        } else {
+            return MQ_FALSE
+        }
+    }
+    if pending_op != 0 { return MQ_FALSE }
+    if !has_first { MQ_FALSE } else { acc }
+}
+
+priv fn mq_eval_branch(raw: str, vw: f64, vh: f64) -> bool {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return true }
+    let negated: bool = false
+    let b: [u8] = s
+    if s.starts_with("not") && b.len() > 3 && css_is_space(b[3]) {
+        negated = true
+        s = s[3..].trim().clone()
+    } else if s.starts_with("only") && b.len() > 4 && css_is_space(b[4]) {
+        s = s[4..].trim().clone()
+    }
+    if s.is_empty() { return false }
+    // Case 1: starts with `(` -> media condition without media type (`not (min-width: 900px)` or `(min-width: 300px) and ...`).
+    if s.starts_with("(") {
+        let res: u8 = mq_eval_condition(s, vw, vh)
+        let eff: u8 = if negated { mq_not(res) } else { res }
+        return eff == MQ_TRUE
+    }
+    // Case 2: starts with a media type (`all`, `screen`, `print`, etc.), optionally followed by `and <condition>`.
+    let sb: [u8] = s
+    let i: u64 = 0
+    while i < sb.len() && !css_is_space(sb[i]) && sb[i] != '(' { i += 1 }
+    let mtype: str = s[0..i].clone()
+    let type_ok: u8 = if mtype == "all" || mtype == "screen" { MQ_TRUE } else { MQ_FALSE }
+    let rest: str = s[i..].trim().clone()
+    let res: u8 = type_ok
+    if !rest.is_empty() {
+        let rb: [u8] = rest
+        if rest.starts_with("and") && rb.len() > 3 && (css_is_space(rb[3]) || rb[3] == '(') {
+            let cond: str = rest[3..].trim().clone()
+            let cond_v: u8 = mq_eval_condition(cond, vw, vh)
+            res = mq_and(type_ok, cond_v)
+        } else {
+            // Malformed media query branch -> evaluates to `not all` (false regardless of `not`).
+            return false
+        }
+    }
+    let eff: u8 = if negated { mq_not(res) } else { res }
+    eff == MQ_TRUE
+}
+
+/// Evaluates a CSS Media Query List (`<link media>`, `@import ... <media>`, `<style media>`) against `(vw, vh)`.
+pub fn eval_css_media_query(raw: str, vw: f64, vh: f64) -> bool {
+    if raw.trim().is_empty() { return true }
+    let clean: str = marrow.vault.ascii_lower(css_strip_comments_clean(raw).trim())
+    if clean.is_empty() { return true }
+    for branch in css_split_top(clean, ',') {
+        if mq_eval_branch(branch.trim().clone(), vw, vh) { return true }
+    }
+    false
+}
+
+/// Returns true iff every media condition in `chain` matches `(vw, vh)`.
+pub fn ext_sheet_media_matches(chain: Vec<str>, vw: f64, vh: f64) -> bool {
+    for m in chain {
+        if !m.is_empty() && !eval_css_media_query(m, vw, vh) { return false }
+    }
+    true
+}
+
+/// Appends active loaded external stylesheets belonging to DOM node `owner` in exact cascade order.
+pub fn collect_ext_sheets_for_owner(
+    ext_sheets: Vec<ExtStylesheet>,
+    owner: u32,
+    vw: f64,
+    vh: f64,
+    mut out: Vec<str>,
+    mut sig: u64,
+) {
+    if ext_sheets.is_empty() { return }
+    for es in ext_sheets {
+        if es.owner_node != owner { continue }
+        if es.css_text.is_empty() { continue }
+        if !ext_sheet_media_matches(es.media_chain, vw, vh) { continue }
+        sig = fnv_mix_str(sig, es.css_text)
+        out.push(es.css_text.clone())
+    }
+}
+
+// ---- CSS `@import` Top-of-Sheet Parser ----
+
+/// Fast check before doing any comment stripping or allocation on `<style>` text.
+priv fn css_may_have_import(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n < 8 { return false }
+    let i: u64 = 0
+    while i + 7 <= n {
+        if b[i] == '@' {
+            let c1: u8 = b[i + 1] | 0x20
+            let c2: u8 = b[i + 2] | 0x20
+            let c3: u8 = b[i + 3] | 0x20
+            let c4: u8 = b[i + 4] | 0x20
+            let c5: u8 = b[i + 5] | 0x20
+            let c6: u8 = b[i + 6] | 0x20
+            if c1 == 'i' && c2 == 'm' && c3 == 'p' && c4 == 'o' && c5 == 'r' && c6 == 't' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses CSS string literal starting at `b[pos]` (`"` or `'`). Returns `.Some((unescaped, next_pos))`.
+priv fn parse_css_quoted(s: str, b: [u8], pos: u64) -> Option<(str, u64)> {
+    let n: u64 = b.len()
+    if pos >= n { return .None }
+    let q: u8 = b[pos]
+    if q != '"' && q != '\'' { return .None }
+    let i: u64 = pos + 1
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == q {
+            return .Some((css_unescape_string(s[pos + 1..i].clone()), i + 1))
+        }
+        if c == '\n' || c == '\r' || c == 12 { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Parses `@import` target URL (`"..."`, `'...'`, `url("...")`, `url('...')`, or `url(...)`).
+/// Returns `.Some((url, next_pos))`.
+priv fn parse_import_url(s: str, b: [u8], start: u64) -> Option<(str, u64)> {
+    let n: u64 = b.len()
+    let i: u64 = start
+    while i < n && css_is_space(b[i]) { i += 1 }
+    if i >= n { return .None }
+    if b[i] == '"' || b[i] == '\'' {
+        return parse_css_quoted(s, b, i)
+    }
+    if i + 4 <= n {
+        let u0: u8 = b[i] | 0x20
+        let u1: u8 = b[i + 1] | 0x20
+        let u2: u8 = b[i + 2] | 0x20
+        if u0 == 'u' && u1 == 'r' && u2 == 'l' && b[i + 3] == '(' {
+            let j: u64 = i + 4
+            while j < n && css_is_space(b[j]) { j += 1 }
+            if j >= n { return .None }
+            if b[j] == '"' || b[j] == '\'' {
+                let .Some((u, after_q)) = parse_css_quoted(s, b, j) else { return .None }
+                let k: u64 = after_q
+                while k < n && css_is_space(b[k]) { k += 1 }
+                if k < n && b[k] == ')' { return .Some((u, k + 1)) }
+                return .None
+            }
+            let close: u64 = css_find_matching_paren(b, i + 3)
+            if close >= n { return .None }
+            let raw_u: str = s[j..close].trim().clone()
+            if raw_u.is_empty() { return .None }
+            return .Some((css_unescape_string(raw_u), close + 1))
+        }
+    }
+    .None
+}
+
+/// Strips optional CSS Cascade 5 `layer` / `layer(name)` and `supports(...)` modifiers before media list.
+priv fn extract_import_media(raw_tail: str) -> str {
+    let s: str = raw_tail.trim().clone()
+    let guard: u32 = 0
+    while !s.is_empty() && guard < 4 {
+        guard += 1
+        let low: str = marrow.vault.ascii_lower(s)
+        let b: [u8] = low
+        if low.starts_with("layer(") {
+            let close: u64 = css_find_matching_paren(b, 5)
+            if close < b.len() {
+                s = s[close + 1..].trim().clone()
+                continue
+            }
+            return ""
+        }
+        if low == "layer" {
+            return ""
+        }
+        if low.starts_with("layer") && b.len() > 5 && css_is_space(b[5]) {
+            s = s[5..].trim().clone()
+            continue
+        }
+        if low.starts_with("supports(") {
+            let close: u64 = css_find_matching_paren(b, 8)
+            if close < b.len() {
+                s = s[close + 1..].trim().clone()
+                continue
+            }
+            return ""
+        }
+        break
+    }
+    s
+}
+
+/// Parses all valid leading `@import` rules from a CSS stylesheet per CSS Cascade Level 4:
+/// only `@charset` and `@layer` statement rules (no `{}`) may precede `@import`.
+/// Stops immediately upon encountering the first regular rule or non-statement at-rule.
+pub fn parse_css_imports(css: str) -> Vec<CssImportRule> {
+    if !css_may_have_import(css) { return [] }
+    let clean: str = css_strip_comments_clean(css)
+    let b: [u8] = clean
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let out: Vec<CssImportRule> = []
+
+    while i < n {
+        // Skip whitespace, stray semicolons, and HTML comment tokens `<!--` / `-->`.
+        while i < n {
+            if css_is_space(b[i]) || b[i] == ';' {
+                i += 1
+                continue
+            }
+            if b[i] == '<' && i + 3 < n && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+                i += 4
+                continue
+            }
+            if b[i] == '-' && i + 2 < n && b[i + 1] == '-' && b[i + 2] == '>' {
+                i += 3
+                continue
+            }
+            break
+        }
+        if i >= n || b[i] != '@' { break }
+
+        // Read at-rule keyword.
+        let kw_start: u64 = i + 1
+        let j: u64 = kw_start
+        while j < n && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '-' || b[j] == '_') {
+            j += 1
+        }
+        let kw: str = marrow.vault.ascii_lower(clean[kw_start..j])
+
+        // Scan to statement terminator `;` or block opener `{` (respecting strings and parens).
+        let end: u64 = j
+        let quote: u8 = 0
+        let paren: u32 = 0
+        let hit_brace: bool = false
+        while end < n {
+            let c: u8 = b[end]
+            if quote != 0 {
+                if c == '\\' && end + 1 < n { end += 2; continue }
+                if c == quote { quote = 0 }
+            } else {
+                if c == '"' || c == '\'' { quote = c }
+                else if c == '(' { paren += 1 }
+                else if c == ')' && paren > 0 { paren -= 1 }
+                else if paren == 0 && c == ';' { break }
+                else if paren == 0 && c == '{' { hit_brace = true; break }
+            }
+            end += 1
+        }
+
+        if kw == "charset" {
+            if hit_brace {
+                let close: u64 = css_find_matching_brace(b, end)
+                i = if close < n { close + 1 } else { n }
+            } else {
+                i = if end < n { end + 1 } else { n }
+            }
+            continue
+        }
+        if kw == "layer" {
+            // Only `@layer name1, name2;` statements (NO block `{`) may precede `@import`.
+            if hit_brace { break }
+            i = if end < n { end + 1 } else { n }
+            continue
+        }
+        if kw == "import" {
+            if hit_brace {
+                let close: u64 = css_find_matching_brace(b, end)
+                i = if close < n { close + 1 } else { n }
+                continue
+            }
+            let body: str = clean[j..end].clone()
+            let bb: [u8] = body
+            if parse_import_url(body, bb, 0) is .Some((raw_url, after_url)) {
+                let trimmed_u: str = raw_url.trim().clone()
+                if !trimmed_u.is_empty() {
+                    let media: str = extract_import_media(body[after_url..])
+                    out.push(CssImportRule { raw_url: trimmed_u, media })
+                }
+            }
+            i = if end < n { end + 1 } else { n }
+            continue
+        }
+        // Any other at-rule (`@media`, `@font-face`, `@supports`, etc.) ends the `@import` preamble!
+        break
+    }
+    out
+}
+
+// ---- CSS Text Decoding (BOM > HTTP Content-Type > @charset > attr > document > UTF-8) ----
+
+/// Parses byte-exact `@charset "<label>";` rule at byte offset 0 per CSS Syntax Level 3 §3.2.
+priv fn parse_at_charset_bytes(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 13 { return .None }
+    // Exact ASCII prefix `@charset "` (10 bytes).
+    if !(bytes[0] == '@' && bytes[1] == 'c' && bytes[2] == 'h' && bytes[3] == 'a'
+        && bytes[4] == 'r' && bytes[5] == 's' && bytes[6] == 'e' && bytes[7] == 't'
+        && bytes[8] == ' ' && bytes[9] == '"') {
+        return .None
+    }
+    let lim: u64 = std.num.min(bytes.len(), 1024u64)
+    let i: u64 = 10
+    while i + 1 < lim {
+        if bytes[i] == '"' {
+            if bytes[i + 1] == ';' && i > 10 {
+                let slice_vec: Vec<u8> = Vec.with_capacity(i - 10)
+                for k in 10u64..i { slice_vec.push(bytes[k]) }
+                return .Some(std.text.from_utf8_lossy(slice_vec))
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decodes raw stylesheet bytes to UTF-8 per CSS Syntax Level 3 §3.2.
+pub fn decode_css_bytes(bytes: Vec<u8>, content_type: str, attr_charset: str, doc_charset: str) -> str {
+    if bytes.is_empty() { return "" }
+    let has_at_cs: bool = bytes.len() >= 13 && bytes[0] == '@' && bytes[1] == 'c'
+    let ct_utf8_or_empty: bool = content_type.is_empty()
+        || content_type == "text/css"
+        || content_type == "text/css; charset=utf-8"
+        || content_type == "text/css; charset=UTF-8"
+        || content_type == "text/css;charset=utf-8"
+    if !has_any_bom(bytes) && !has_at_cs && attr_charset.is_empty() && ct_utf8_or_empty
+        && (doc_charset.is_empty() || doc_charset == "UTF-8")
+        && std.bytes.is_valid_utf8(bytes) {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    let cache: marrow_encoding.IndexCache = marrow_encoding.IndexCache.new()
+    let fallback: marrow_encoding.Encoding = .Utf8
+    let decided: bool = false
+    if marrow_encoding.parse_content_type_charset(content_type) is .Some(enc) {
+        fallback = enc
+        decided = true
+    }
+    if !decided {
+        if parse_at_charset_bytes(bytes) is .Some(lbl) {
+            if marrow_encoding.lookup_label(lbl) is .Some(enc) {
+                // CSS Syntax §3.2: UTF-16BE / UTF-16LE in `@charset` maps to UTF-8.
+                if enc.id() == marrow_encoding.Encoding.Utf16Be.id() || enc.id() == marrow_encoding.Encoding.Utf16Le.id() {
+                    fallback = .Utf8
+                } else {
+                    fallback = enc
+                }
+                decided = true
+            }
+        }
+    }
+    if !decided && !attr_charset.is_empty() {
+        if marrow_encoding.lookup_label(attr_charset) is .Some(enc) {
+            fallback = enc
+            decided = true
+        }
+    }
+    if !decided && !doc_charset.is_empty() && doc_charset != "UTF-8" {
+        if marrow_encoding.lookup_label(doc_charset) is .Some(enc) {
+            fallback = enc
+        }
+    }
+    let (decoded, _enc) = marrow_encoding.decode_with_bom_sniff(mut cache, bytes, fallback)
+    decoded
+}
+
+/// Decodes a `data:` URI stylesheet (accepting `text/css` or empty media type, capped at 2 MiB).
+priv fn decode_data_css(url: str) -> Option<str> {
+    if url.len() > MAX_CSS_SHEET_BYTES * 2 + 128 { return .None }
+    let .Some(comma) = (try url.find(",")).ok() else { return .None }
+    let meta: str = marrow.vault.ascii_lower(url[5..comma].trim())
+    let is_b64: bool = meta.ends_with(";base64") || meta == "base64"
+    let ct_part: str = if meta == "base64" {
+        ""
+    } else if meta.ends_with(";base64") {
+        meta[0..meta.len() - 7].trim().clone()
+    } else {
+        meta.clone()
+    }
+    let semi: u64 = ct_part.find(";") ?? ct_part.len()
+    let mime: str = ct_part[0..semi].trim().clone()
+    if !mime.is_empty() && mime != "text/css" { return .None }
+    let body_raw: str = url[comma + 1..].clone()
+    let raw_bytes: Vec<u8> = if is_b64 {
+        decode_b64_bytes(body_raw)
+    } else {
+        std.bytes.of_str(decode_pct(body_raw))
+    }
+    if raw_bytes.len() > MAX_CSS_SHEET_BYTES { return .None }
+    .Some(decode_css_bytes(raw_bytes, ct_part, "", "UTF-8"))
+}
+
+// ---- Strict Cache Isolation & MIME Helpers ----
+
+/// True ONLY when the outgoing HTTP request carries NO `Cookie`, `Authorization`, or `Proxy-Authorization`.
+pub fn css_req_is_anonymous(req: marrow.net.Request) -> bool {
+    for h in req.headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if (low == "cookie" || low == "authorization" || low == "proxy-authorization") && !h.1.trim().is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn css_strip_cc_quotes(raw: str) -> str {
+    let t: str = raw.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].trim().clone()
+    }
+    t
+}
+
+/// True when response headers forbid storing in the cross-tab shared CSS cache
+/// (`Set-Cookie`, `Cache-Control: private|no-store|no-cache|max-age=0|s-maxage=0`, `Pragma: no-cache`,
+/// or `Vary: Cookie|Authorization|Proxy-Authorization|*`).
+pub fn css_resp_forbids_cache(headers: Vec<(str, str)>) -> bool {
+    for h in headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "set-cookie" { return true }
+        if low == "pragma" && marrow.vault.ascii_lower(h.1).contains("no-cache") { return true }
+        if low == "vary" {
+            for tok in h.1.split(",") {
+                let vt: str = marrow.vault.ascii_lower(tok.trim())
+                if vt == "*" || vt == "cookie" || vt == "authorization" || vt == "proxy-authorization" {
+                    return true
+                }
+            }
+        }
+        if low == "cache-control" {
+            for tok in h.1.split(",") {
+                let d: str = marrow.vault.ascii_lower(tok.trim())
+                if d.is_empty() { continue }
+                if d == "private" || d.starts_with("private=") || d == "no-store" || d == "no-cache" || d.starts_with("no-cache=") {
+                    return true
+                }
+                if d.starts_with("max-age=") {
+                    if (try std.num.parse_i64(css_strip_cc_quotes(d[8..]))).ok() is .Some(n) {
+                        if n <= 0 { return true }
+                    }
+                } else if d.starts_with("s-maxage=") {
+                    if (try std.num.parse_i64(css_strip_cc_quotes(d[9..]))).ok() is .Some(n) {
+                        if n <= 0 { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn css_resp_has_explicit_cache_signal(headers: Vec<(str, str)>) -> bool {
+    for h in headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "etag" && !h.1.trim().is_empty() { return true }
+        if low == "cache-control" {
+            for tok in h.1.split(",") {
+                let d: str = marrow.vault.ascii_lower(tok.trim())
+                if d == "public" || d == "immutable" { return true }
+                if d.starts_with("max-age=") {
+                    if (try std.num.parse_i64(css_strip_cc_quotes(d[8..]))).ok() is .Some(n) {
+                        if n > 0 { return true }
+                    }
+                } else if d.starts_with("s-maxage=") {
+                    if (try std.num.parse_i64(css_strip_cc_quotes(d[9..]))).ok() is .Some(n) {
+                        if n > 0 { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates HTTP response `Content-Type` for external CSS stylesheets.
+priv fn css_resp_mime_ok(content_type: str, quirks: bool) -> bool {
+    let raw: str = content_type.trim().clone()
+    if raw.is_empty() { return true }
+    let cut: u64 = raw.find(";") ?? raw.len()
+    let mime: str = marrow.vault.ascii_lower(raw[0..cut].trim())
+    if mime.is_empty() || mime == "text/css" { return true }
+    quirks && mime == "text/plain"
+}
+
+priv fn css_parse_content_length(headers: Vec<(str, str)>) -> Option<u64> {
+    let raw: str = (marrow.net.header(headers, "content-length") ?? "").trim().clone()
+    if raw.is_empty() { return .None }
+    (try std.num.parse_u64(raw)).ok()
+}
+
+// ---- `Tab` Integration & Cooperative CSS Loading Pipeline ----
+
+priv fn Tab.ensure_css_loader(mut t: Tab) {
+    if t.css_loader.is_empty() {
+        t.css_loader.push(CssLoaderState.new())
+    }
+}
+
+/// Cancels all in-flight external CSS requests cleanly.
+pub fn Tab.cancel_css_flights(mut t: Tab) needs { marrow.net.Sys } {
+    for f in std.mem.take(mut t.css_flights) {
+        t.client.cancel(f.net_id)
+    }
+}
+
+/// Cancels stalled external CSS requests past the subresource budget, emitting clean diagnostics.
+pub fn Tab.cancel_stalled_css_flights(mut t: Tab) needs { marrow.net.Sys } {
+    if t.css_flights.is_empty() { return }
+    for f in std.mem.take(mut t.css_flights) {
+        t.client.cancel(f.net_id)
+        t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+        t.vm.log.push("Stylesheet timed out (${scrub_origin_path(f.req.url)})")
+        if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Stylesheet", "Subresource timed out") }
+        if !t.css_loader.is_empty() && f.slot_id.to_u64() < t.css_loader[0].nodes.len() {
+            t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+        }
+    }
+}
+
+/// Resets per-document CSS loader state on navigation commit.
+pub fn Tab.reset_css_loader(mut t: Tab) needs { marrow.net.Sys } {
+    t.cancel_css_flights()
+    t.css_loader.clear()
+    t.css_scan_nodes = 0
+    t.css_scan_attrs = 0
+    t.css_scan_text = 0
+}
+
+pub fn Tab.is_css_flight(t: Tab, id: u64) -> bool {
+    for f in t.css_flights {
+        if f.net_id == id { return true }
+    }
+    false
+}
+
+priv fn css_ancestors_contains(anc: Vec<str>, canon: str) -> bool {
+    for a in anc {
+        if a == canon { return true }
+    }
+    false
+}
+
+/// Rebuilds `t.vm.page.ext_sheets` in deterministic DFS post-order (imported sheets before importing sheet)
+/// and bumps `font_epoch` so `LayoutCache` refreshes without mutating `dom.version`.
+priv fn Tab.rebuild_page_ext_sheets(mut t: Tab) {
+    if t.css_loader.is_empty() {
+        if !t.vm.page.ext_sheets.is_empty() {
+            t.vm.page.ext_sheets.clear()
+            t.vm.page.font_epoch += 1
+        }
+        return
+    }
+    let out: Vec<ExtStylesheet> = []
+    let chain: Vec<str> = []
+    let roots: Vec<u32> = t.css_loader[0].roots.clone()
+    for root_slot in roots {
+        css_emit_tree_dfs(t.css_loader[0].nodes, root_slot, mut chain, mut out, 0)
+    }
+    t.vm.page.ext_sheets = move out
+    t.vm.page.font_epoch += 1
+}
+
+priv fn css_emit_tree_dfs(
+    nodes: Vec<CssTreeNode>,
+    slot_id: u32,
+    mut chain: Vec<str>,
+    mut out: Vec<ExtStylesheet>,
+    depth: u32,
+) {
+    if depth > MAX_CSS_IMPORT_DEPTH + 2 { return }
+    let idx: u64 = slot_id.to_u64()
+    if idx >= nodes.len() { return }
+    let pushed: bool = !nodes[idx].media.is_empty()
+    if pushed { chain.push(nodes[idx].media.clone()) }
+    // Emit imported children FIRST (per CSS Cascade: `@import` rules precede importing sheet's own rules).
+    for child_slot in nodes[idx].children {
+        css_emit_tree_dfs(nodes, child_slot, mut chain, mut out, depth + 1)
+    }
+    if !nodes[idx].is_style_root && nodes[idx].state == 1 && !nodes[idx].css_text.is_empty() {
+        out.push(ExtStylesheet {
+            owner_node: nodes[idx].owner_node,
+            url: nodes[idx].final_url.clone(),
+            media_chain: if chain.is_empty() { [] } else { chain.clone() },
+            css_text: nodes[idx].css_text.clone(),
+        })
+    }
+    if pushed { let _ = try chain.pop() }
+}
+
+/// Scans `t.vm.page.dom` for `<link rel="stylesheet">` and `<style>` `@import` candidates,
+/// launching any not-yet-started stylesheet loads cooperatively over `t.client`.
+/// Allocates zero heap memory on pages without `<link rel="stylesheet">` or `@import`.
+pub fn Tab.start_css_loads(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    t.css_scan_nodes = t.vm.page.dom.nodes_added
+    t.css_scan_attrs = t.vm.page.dom.attrs_changed
+    t.css_scan_text = t.vm.page.dom.text_changed
+
+    // Fast zero-alloc check: scan DOM for any stylesheet `<link>` or `<style>` with `@import`.
+    let has_any: bool = false
+    let scan: u32 = t.vm.page.dom.following(0, 0)
+    while scan != NIL {
+        if is_stylesheet_link(t.vm.page.dom, scan) {
+            has_any = true
+            break
+        }
+        if t.vm.page.dom.is(scan, "style") && !t.vm.page.dom.has_attr(scan, "disabled") {
+            if css_may_have_import(t.vm.page.dom.text_of(scan)) {
+                has_any = true
+                break
+            }
+        }
+        scan = t.vm.page.dom.following(scan, 0)
+    }
+    if !has_any { return }
+
+    t.ensure_css_loader()
+    let base: str = css_doc_base_url(t.vm.page)
+    let vw: f64 = if t.vm.page.viewport.0 > 0 { t.vm.page.viewport.0.to_f64() } else { 1280.0 }
+    let vh: f64 = if t.vm.page.viewport.1 > 0 { t.vm.page.viewport.1.to_f64() } else { 800.0 }
+
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if is_stylesheet_link(t.vm.page.dom, n) {
+            if t.vm.page.dom.has_attr(n, "disabled") {
+                n = t.vm.page.dom.following(n, 0)
+                continue
+            }
+            let media: str = (t.vm.page.dom.attr(n, "media") ?? "").trim().clone()
+            if !media.is_empty() && !eval_css_media_query(media, vw, vh) {
+                n = t.vm.page.dom.following(n, 0)
+                continue
+            }
+            let raw_href: str = (t.vm.page.dom.attr(n, "href") ?? "").trim().clone()
+            let resolved_opt: Option<str> = if marrow.vault.ascii_lower(raw_href).starts_with("data:") {
+                .Some(raw_href.clone())
+            } else {
+                match (try std.url.resolve(base, raw_href)).ok() {
+                    .Some(u) => .Some(u.text.clone()),
+                    .None => .None,
+                }
+            }
+            let .Some(url) = resolved_opt else {
+                n = t.vm.page.dom.following(n, 0)
+                continue
+            }
+            let cs_hint: str = (t.vm.page.dom.attr(n, "charset") ?? "").trim().clone()
+            let co_attr: str = marrow.vault.ascii_lower((t.vm.page.dom.attr(n, "crossorigin") ?? "").trim())
+            let sig: str = "L|$url|$media|$cs_hint"
+            if t.css_loader[0].owner_sig.lookup(n) is .Some((_, prev_sig)) {
+                if prev_sig == sig {
+                    n = t.vm.page.dom.following(n, 0)
+                    continue
+                }
+            }
+            if t.css_loader[0].sheet_count >= MAX_CSS_SHEETS_PER_PAGE {
+                t.vm.log.push("Stylesheet limit ($MAX_CSS_SHEETS_PER_PAGE) reached; skipping ${scrub_origin_path(url)}")
+                n = t.vm.page.dom.following(n, 0)
+                continue
+            }
+            let canon: str = marrow.net.canonical_asset_url(url)
+            let slot_id: u32 = t.css_loader[0].nodes.len().to_u32()
+            t.css_loader[0].nodes.push(CssTreeNode {
+                owner_node: n,
+                is_style_root: false,
+                url: url.clone(),
+                final_url: url.clone(),
+                media: media.clone(),
+                css_text: "",
+                state: 0,
+                children: [],
+            })
+            t.register_css_root(n, slot_id, sig)
+            t.css_loader[0].sheet_count += 1
+            let send_creds: bool = !(co_attr == "anonymous" && origin_of(url) != t.vm.page.origin())
+            t.launch_css_fetch(slot_id, url, 0, 0, [canon], cs_hint, send_creds, false)
+        } else if t.vm.page.dom.is(n, "style") && !t.vm.page.dom.has_attr(n, "disabled") {
+            let media: str = (t.vm.page.dom.attr(n, "media") ?? "").trim().clone()
+            if !media.is_empty() && !eval_css_media_query(media, vw, vh) {
+                n = t.vm.page.dom.following(n, 0)
+                continue
+            }
+            let txt: str = t.vm.page.dom.text_of(n)
+            if css_may_have_import(txt) {
+                let sig: str = "S|${css_fnv64(txt)}|$media"
+                let already: bool = false
+                if t.css_loader[0].owner_sig.lookup(n) is .Some((_, prev_sig)) {
+                    if prev_sig == sig { already = true }
+                }
+                if !already {
+                    let imports: Vec<CssImportRule> = parse_css_imports(txt)
+                    if !imports.is_empty() {
+                        let root_slot: u32 = t.css_loader[0].nodes.len().to_u32()
+                        t.css_loader[0].nodes.push(CssTreeNode {
+                            owner_node: n,
+                            is_style_root: true,
+                            url: base.clone(),
+                            final_url: base.clone(),
+                            media: media.clone(),
+                            css_text: "",
+                            state: 1,
+                            children: [],
+                        })
+                        t.register_css_root(n, root_slot, sig)
+                        t.spawn_css_imports(root_slot, n, base, imports, 1, [], t.vm.page.charset.clone())
+                    } else {
+                        t.css_loader[0].owner_sig.insert(n, (NIL, sig))
+                    }
+                }
+            }
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
+}
+
+priv fn Tab.register_css_root(mut t: Tab, owner_node: u32, slot_id: u32, sig: str) {
+    if t.css_loader[0].owner_sig.lookup(owner_node) is .Some((old_slot, _)) {
+        if old_slot != NIL {
+            for i in 0u64..t.css_loader[0].roots.len() {
+                if t.css_loader[0].roots[i] == old_slot {
+                    t.css_loader[0].roots[i] = slot_id
+                    t.css_loader[0].owner_sig.insert(owner_node, (slot_id, sig.clone()))
+                    return
+                }
+            }
+        }
+    }
+    t.css_loader[0].roots.push(slot_id)
+    t.css_loader[0].owner_sig.insert(owner_node, (slot_id, sig.clone()))
+}
+
+/// O(1) fast check on settle/event-loop ticks; rescans DOM only when nodes/attrs/text mutated.
+pub fn Tab.maybe_scan_dynamic_css(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.vm.page.dom.nodes_added == t.css_scan_nodes
+        && t.vm.page.dom.attrs_changed == t.css_scan_attrs
+        && t.vm.page.dom.text_changed == t.css_scan_text {
+        return
+    }
+    t.start_css_loads()
+}
+
+/// Spawns child `@import` fetches under `parent_slot`, enforcing depth, cycle, and total-sheet caps.
+priv fn Tab.spawn_css_imports(
+    mut t: Tab,
+    parent_slot: u32,
+    owner_node: u32,
+    parent_base_url: str,
+    imports: Vec<CssImportRule>,
+    next_depth: u32,
+    ancestors: Vec<str>,
+    parent_charset: str,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    if next_depth > MAX_CSS_IMPORT_DEPTH {
+        t.vm.log.push("Stylesheet @import max depth ($MAX_CSS_IMPORT_DEPTH) exceeded; ignoring deeper imports")
+        return
+    }
+    let vw: f64 = if t.vm.page.viewport.0 > 0 { t.vm.page.viewport.0.to_f64() } else { 1280.0 }
+    let vh: f64 = if t.vm.page.viewport.1 > 0 { t.vm.page.viewport.1.to_f64() } else { 800.0 }
+
+    for imp in imports {
+        if !imp.media.is_empty() && !eval_css_media_query(imp.media, vw, vh) {
+            continue
+        }
+        let resolved_opt: Option<str> = if marrow.vault.ascii_lower(imp.raw_url).starts_with("data:") {
+            .Some(imp.raw_url.clone())
+        } else {
+            match (try std.url.resolve(parent_base_url, imp.raw_url)).ok() {
+                .Some(u) => .Some(u.text.clone()),
+                .None => .None,
+            }
+        }
+        let .Some(url) = resolved_opt else { continue }
+        let canon: str = marrow.net.canonical_asset_url(url)
+        if !canon.is_empty() && css_ancestors_contains(ancestors, canon) {
+            t.vm.log.push("Stylesheet @import cycle detected; skipping ${scrub_origin_path(url)}")
+            continue
+        }
+        if t.css_loader[0].sheet_count >= MAX_CSS_SHEETS_PER_PAGE {
+            t.vm.log.push("Stylesheet limit ($MAX_CSS_SHEETS_PER_PAGE) reached; skipping @import ${scrub_origin_path(url)}")
+            break
+        }
+        let child_slot: u32 = t.css_loader[0].nodes.len().to_u32()
+        t.css_loader[0].nodes.push(CssTreeNode {
+            owner_node,
+            is_style_root: false,
+            url: url.clone(),
+            final_url: url.clone(),
+            media: imp.media.clone(),
+            css_text: "",
+            state: 0,
+            children: [],
+        })
+        t.css_loader[0].nodes[parent_slot.to_u64()].children.push(child_slot)
+        t.css_loader[0].sheet_count += 1
+        let next_anc: Vec<str> = ancestors.clone()
+        if !canon.is_empty() { next_anc.push(canon) }
+        t.launch_css_fetch(child_slot, url, next_depth, 0, next_anc, parent_charset.clone(), true, false)
+    }
+}
+
+/// Launches one stylesheet fetch with strict security ordering:
+/// scheme -> mixed-content -> Tab guard (`CapabilityPolicy` + `TabPolicy` + `require_approval`)
+/// -> `Client.check_metadata_ssrf` -> `Client.check_firewall` -> `Client.check_ssrf`
+/// -> anonymous-only `SharedAssetCache` lookup -> network dispatch.
+priv fn Tab.launch_css_fetch(
+    mut t: Tab,
+    slot_id: u32,
+    url: str,
+    depth: u32,
+    hops: u32,
+    ancestors: Vec<str>,
+    charset_hint: str,
+    send_creds: bool,
+    is_redirect: bool,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    let low_u: str = marrow.vault.ascii_lower(url)
+    if low_u.starts_with("data:") {
+        if is_redirect {
+            t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+            return
+        }
+        if decode_data_css(url) is .Some(css_text) {
+            t.finish_css_text(slot_id, url.clone(), css_text, depth, ancestors, charset_hint)
+        } else {
+            t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        }
+        return
+    }
+    if !low_u.starts_with("http://") && !low_u.starts_with("https://") {
+        t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        return
+    }
+    // Block mixed-content HTTP stylesheet on HTTPS pages.
+    if marrow.vault.ascii_lower(t.vm.page.url).starts_with("https://") && low_u.starts_with("http://") {
+        t.vm.log.push("MixedContentBlocked: refusing insecure stylesheet ${scrub_origin_path(url)}")
+        t.vm.page.effects.record_net_blocked("GET", url, "mixed_content")
+        t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        return
+    }
+
+    // 1. Tab-level policy guard (CapabilityPolicy, TabPolicy allow/deny domains, require_approval,
+    //    dry-run, NetPolicy, CoW origin scope). Runs BEFORE any cache lookup or DNS/TCP!
+    let chan: str = if is_redirect { "redirect" } else { "stylesheet" }
+    if t.check_guard_subreq_chan("GET", url, false, chan).is_some() {
+        t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        return
+    }
+
+    // 2. Build and dress HTTP request (so we know exact Cookie/Authorization headers for isolation).
+    let req: marrow.net.Request = marrow.net.Request {
+        method: "GET",
+        url: url.clone(),
+        headers: [("Accept", "text/css,*/*;q=0.1")],
+        body: [],
+    }
+    let own: str = t.vm.page.origin()
+    let cross: bool = origin_of(url) != own
+    let secure_down: bool = marrow.vault.ascii_lower(t.vm.page.url).starts_with("https://") && !low_u.starts_with("https://")
+    if !secure_down && !t.vm.page.url.is_empty() && t.vm.page.url != "about:blank" {
+        let ref_u: str = if cross {
+            "$own/"
+        } else {
+            let cut: u64 = t.vm.page.url.find("#") ?? t.vm.page.url.len()
+            t.vm.page.url[0..cut].clone()
+        }
+        if !ref_u.is_empty() && ref_u != "null/" {
+            req.headers.push(("Referer", ref_u))
+        }
+    }
+    let site: marrow.vault.Site = if site_between(t.vm.page.url, url) { .Same } else { .CrossResource }
+    t.apply_extra_headers(mut req)
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, send_creds)
+
+    // 3. Client-level defense-in-depth security checks (Metadata SSRF + Firewall DNS-SSRF + TabPolicy SSRF).
+    //    MUST run STRICTLY BEFORE SharedAssetCache lookup or network dispatch!
+    let block_priv: bool = false
+    let allow_priv: Vec<str> = []
+    let has_fw: bool = false
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), own.clone())
+            has_fw = fw.active
+        }
+        if t.guard[0].policy is .Some(pol) {
+            if pol.block_private_ips {
+                block_priv = true
+                allow_priv = pol.allow_domains.clone()
+            }
+        }
+    }
+    if (try t.client.check_metadata_ssrf(req, t.who.proxy)) is .Err(e) {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "cloud metadata IP blocked by SSRF policy")
+        }
+        t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        return
+    }
+    if has_fw {
+        if (try t.client.check_firewall(req, t.who.proxy, false)) is .Err(e) {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_fw_block(pm, pu, rule, chan)
+            }
+            t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+            return
+        }
+    }
+    if block_priv {
+        if (try t.client.check_ssrf(req, t.who.proxy, true, allow_priv)) is .Err(e) {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
+            t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+            return
+        }
+    }
+
+    // 4. Strict profile isolation: shared CSS cache is ONLY queried/populated for anonymous requests
+    //    (zero Cookie / Authorization / Proxy-Authorization headers).
+    let allow_shared_cache: bool = css_req_is_anonymous(req)
+    if allow_shared_cache && marrow.net.Sys.det_mode() == 0 {
+        if marrow.js.Host.net_cache_lookup(req) is .Some(cached) {
+            let f_tmp: CssFlight = CssFlight {
+                net_id: 0, slot_id, req, depth, hops, ancestors: ancestors.clone(),
+                charset_hint: charset_hint.clone(), allow_shared_cache: true, send_creds: false,
+                cdp_req_id: "", started_ms: marrow.net.Sys.det_now_ms(),
+            }
+            t.process_css_response(move f_tmp, move cached, true)
+            return
+        }
+    }
+
+    // 5. Same-page deduplication for non-cyclic diamond `@import`s (security checks already passed!).
+    let canon: str = marrow.net.canonical_asset_url(url)
+    if !canon.is_empty() && t.css_loader[0].page_fetched.lookup(canon) is .Some((furl, text)) {
+        t.finish_css_text(slot_id, furl, text, depth, ancestors, charset_hint)
+        return
+    }
+
+    // 6. Dispatch network request cooperatively via `t.client`.
+    let wait_ms: i64 = marrow.js.Host.net_rate_check(req.url)
+    let net_res: Result<u64, marrow.net.NetError> = if wait_ms > 0 {
+        .Ok(t.client.send_delayed(wait_ms, req.clone(), t.who.proxy, t.subresource_timeout(), block_priv, allow_priv))
+    } else if block_priv {
+        try t.client.send_checked(req.clone(), t.who.proxy, t.subresource_timeout(), true, allow_priv)
+    } else {
+        try t.client.send(req.clone(), t.who.proxy, t.subresource_timeout())
+    }
+    let net_id: u64 = match net_res {
+        .Ok(id) => id,
+        .Err(e) => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                if has_fw && !block_priv {
+                    t.record_fw_block(pm, pu, rule, chan)
+                } else {
+                    t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+                }
+            } else {
+                t.vm.page.effects.record_net(req.method, req.url, 0, true)
+                t.vm.log.push("Stylesheet request failed (${scrub_origin_path(req.url)}): $e")
+            }
+            t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+            return
+        },
+    }
+    let cdp_req_id: str = ""
+    if t.cdp_active {
+        cdp_req_id = "req-${t.next_req_id}"
+        t.next_req_id += 1
+        t.emit_net_req(cdp_req_id, req, "Stylesheet")
+    }
+    t.css_flights.push(CssFlight {
+        net_id,
+        slot_id,
+        req,
+        depth,
+        hops,
+        ancestors: ancestors.clone(),
+        charset_hint: charset_hint.clone(),
+        allow_shared_cache,
+        send_creds,
+        cdp_req_id,
+        started_ms: marrow.net.Sys.det_now_ms(),
+    })
+}
+
+/// Completes any ready CSS flights on `t.client`. Returns true if any CSS flight landed.
+pub fn Tab.land_css_flights(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    if t.css_flights.is_empty() { return false }
+    let landed: bool = false
+    for id in t.client.ready() {
+        let .Some(fi) = t.css_flights.find_index({ f => f.net_id == id }) else { continue }
+        let f: CssFlight = t.css_flights.remove(fi) catch { _ => continue }
+        landed = true
+        let (r, from_cache) = t.client.take_ex(id) catch { e => {
+            t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+            let is_to: bool = e == marrow.net.NetError.Timeout
+            if is_to {
+                t.vm.log.push("Stylesheet timed out (${scrub_origin_path(f.req.url)})")
+            } else if e == marrow.net.NetError.TooLarge {
+                t.vm.log.push("Stylesheet rejected (exceeds size limit): ${scrub_origin_path(f.req.url)}")
+            } else {
+                t.vm.log.push("Stylesheet request to ${scrub_origin_path(f.req.url)} failed: $e")
+            }
+            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Stylesheet", "$e") }
+            if !t.css_loader.is_empty() && f.slot_id.to_u64() < t.css_loader[0].nodes.len() {
+                t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+            }
+            continue
+        } }
+        t.process_css_response(move f, move r, from_cache)
+    }
+    landed
+}
+
+priv fn Tab.process_css_response(mut t: Tab, move f: CssFlight, move r0: marrow.net.Response, from_cache: bool) needs { marrow.js.Host, marrow.net.Sys } {
+    let r: marrow.net.Response = r0
+    if t.css_loader.is_empty() || f.slot_id.to_u64() >= t.css_loader[0].nodes.len() { return }
+    if !from_cache {
+        marrow.js.Host.net_rate_observe(f.req.url, r.status, marrow.net.header(r.headers, "retry-after"))
+        if f.send_creds {
+            t.absorb_cookies(r, marrow.net.Sys.det_unix_ms() / 1000)
+        }
+    }
+
+    // Handle HTTP redirects with full security re-checks on every hop!
+    if marrow.net.redirect(r, f.req) is .Some(next) {
+        t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
+        if f.hops >= MAX_CSS_REDIRECT_HOPS {
+            t.vm.log.push("Stylesheet redirect limit exceeded (${scrub_origin_path(f.req.url)})")
+            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Stylesheet", "TooManyRedirects") }
+            t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+            return
+        }
+        let next_anc: Vec<str> = f.ancestors.clone()
+        let next_canon: str = marrow.net.canonical_asset_url(next.url)
+        if !next_canon.is_empty() && !css_ancestors_contains(next_anc, next_canon) {
+            next_anc.push(next_canon)
+        }
+        let cross_after: bool = origin_of(next.url) != t.vm.page.origin()
+        let next_creds: bool = f.send_creds && !cross_after
+        t.launch_css_fetch(f.slot_id, next.url, f.depth, f.hops + 1, next_anc, f.charset_hint, next_creds, true)
+        return
+    }
+
+    t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
+    if r.status < 200 || r.status >= 300 {
+        if !f.cdp_req_id.is_empty() { t.emit_net_resp(f.cdp_req_id, r, "Stylesheet") }
+        t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+        return
+    }
+
+    let raw_ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+    if !css_resp_mime_ok(raw_ct, t.vm.page.dom.quirks) {
+        if !f.cdp_req_id.is_empty() { t.emit_net_resp(f.cdp_req_id, r, "Stylesheet") }
+        t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+        return
+    }
+
+    // Strict size limit check BEFORE decompression.
+    let cl_too_big: bool = match css_parse_content_length(r.headers) {
+        .Some(cl) => cl > MAX_CSS_SHEET_BYTES,
+        .None => false,
+    }
+    if cl_too_big || r.body.len() > MAX_CSS_SHEET_BYTES {
+        r.body.clear()
+        t.vm.log.push("Stylesheet rejected (exceeds 2 MiB limit): ${scrub_origin_path(f.req.url)}")
+        if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Stylesheet", "StylesheetTooLarge") }
+        t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+        return
+    }
+
+    if (try marrow.net.decompress(mut r)) is .Err(_) {
+        r.body.clear()
+        t.vm.log.push("Stylesheet decompression failed: ${scrub_origin_path(f.req.url)}")
+        if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Stylesheet", "DecompressError") }
+        t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+        return
+    }
+
+    // Strict size limit check AFTER decompression (blocks gzip/brotli bombs!).
+    if r.body.len() > MAX_CSS_SHEET_BYTES {
+        r.body.clear()
+        t.vm.log.push("Stylesheet rejected (decompressed size exceeds 2 MiB limit): ${scrub_origin_path(f.req.url)}")
+        if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Stylesheet", "StylesheetTooLarge") }
+        t.css_loader[0].nodes[f.slot_id.to_u64()].state = 2
+        return
+    }
+
+    // Store into daemon-shared `SharedAssetCache` ONLY when strictly anonymous AND cacheable!
+    if !from_cache && f.allow_shared_cache && marrow.net.Sys.det_mode() == 0 && r.status == 200 && !css_resp_forbids_cache(r.headers) {
+        let store_hdrs: Vec<(str, str)> = r.headers.clone()
+        if raw_ct.trim().is_empty() {
+            store_hdrs.push(("content-type", "text/css; charset=utf-8"))
+        }
+        if !css_resp_has_explicit_cache_signal(store_hdrs) {
+            // Heuristic short TTL (non-`public` so authenticated callers still never receive it).
+            store_hdrs.push(("cache-control", "max-age=60"))
+        }
+        let store_resp: marrow.net.Response = marrow.net.Response {
+            status: r.status,
+            headers: store_hdrs,
+            body: r.body.clone(),
+            url: r.url.clone(),
+            http2: r.http2,
+        }
+        marrow.js.Host.net_cache_store(f.req, store_resp)
+    }
+
+    if !f.cdp_req_id.is_empty() { t.emit_net_resp(f.cdp_req_id, r, "Stylesheet") }
+    if t.vm.page.perf_resources.len() < 256 {
+        let now_ms: i64 = marrow.net.Sys.det_now_ms()
+        let st_ms: f64 = std.num.max(f.started_ms - t.vm.page.started, 0).to_f64()
+        let dur_ms: f64 = std.num.max(now_ms - f.started_ms, 0).to_f64()
+        t.vm.page.perf_resources.push(PerfResource {
+            name: r.url.clone(),
+            initiator_type: "link",
+            start_ms: st_ms,
+            duration_ms: dur_ms,
+            transfer_size: r.body.len(),
+            status: r.status,
+        })
+    }
+
+    let final_url: str = if r.url.is_empty() { f.req.url.clone() } else { r.url.clone() }
+    let css_text: str = decode_css_bytes(r.body, raw_ct, f.charset_hint, t.vm.page.charset)
+    let req_canon: str = marrow.net.canonical_asset_url(f.req.url)
+    let fin_canon: str = marrow.net.canonical_asset_url(final_url)
+    let anc: Vec<str> = f.ancestors.clone()
+    if !fin_canon.is_empty() && !css_ancestors_contains(anc, fin_canon) {
+        anc.push(fin_canon.clone())
+    }
+    if css_text.len() <= MAX_CSS_SHEET_BYTES && !req_canon.is_empty() {
+        t.css_loader[0].page_fetched.insert(req_canon, (final_url.clone(), css_text.clone()))
+    }
+    t.finish_css_text(f.slot_id, final_url, css_text, f.depth, anc, f.charset_hint)
+}
+
+priv fn Tab.finish_css_text(
+    mut t: Tab,
+    slot_id: u32,
+    final_url: str,
+    css_text: str,
+    depth: u32,
+    ancestors: Vec<str>,
+    charset_hint: str,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.css_loader.is_empty() || slot_id.to_u64() >= t.css_loader[0].nodes.len() { return }
+    let sz: u64 = css_text.len()
+    if sz > MAX_CSS_SHEET_BYTES {
+        t.vm.log.push("Stylesheet rejected (decoded size exceeds 2 MiB limit): ${scrub_origin_path(final_url)}")
+        t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        return
+    }
+    if t.css_loader[0].total_bytes + sz > MAX_CSS_PAGE_BYTES {
+        t.vm.log.push("Stylesheet rejected (exceeds 8 MiB page CSS budget): ${scrub_origin_path(final_url)}")
+        t.css_loader[0].nodes[slot_id.to_u64()].state = 2
+        return
+    }
+    t.css_loader[0].total_bytes += sz
+    let owner_node: u32 = t.css_loader[0].nodes[slot_id.to_u64()].owner_node
+    t.css_loader[0].nodes[slot_id.to_u64()].final_url = final_url.clone()
+    t.css_loader[0].nodes[slot_id.to_u64()].css_text = css_text.clone()
+    t.css_loader[0].nodes[slot_id.to_u64()].state = 1
+
+    // Recursively process any leading `@import` rules inside this external stylesheet.
+    let imports: Vec<CssImportRule> = parse_css_imports(css_text)
+    if !imports.is_empty() {
+        t.spawn_css_imports(slot_id, owner_node, final_url, imports, depth + 1, ancestors, charset_hint)
+    }
+    t.rebuild_page_ext_sheets()
+}
+
+/// Synchronous bounded wait until all pending external CSS flights finish (used by `Tab.commit_with_charset`).
+pub fn Tab.finish_css_loads(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.css_flights.is_empty() { return }
+    let until: i64 = marrow.net.Sys.now_ms() + t.subresource_budget()
+    while !t.css_flights.is_empty() && marrow.net.Sys.now_ms() < until {
+        let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 250)
+        t.client.pump(left, -1)
+        let _ = t.land_css_flights()
+    }
+    if !t.css_flights.is_empty() {
+        t.cancel_stalled_css_flights()
+    }
+}
