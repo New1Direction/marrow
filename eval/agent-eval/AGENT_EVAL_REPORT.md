@@ -1,6 +1,6 @@
 # Real Autonomous Frontier-LLM Agent Benchmark: Marrow Native MCP vs. Chrome `@playwright/mcp`
 
-> Generated directly from [`agent_eval_results.json`](./agent_eval_results.json) · Model: `claude-sonnet-5-6` · CLI: `2.1.358 (Claude Code)` · Recorded: `2026-12-29T20:20:32.654Z` -> `2026-12-29T20:24:57.938Z`
+> Generated directly from [`agent_eval_results.json`](./agent_eval_results.json) · Model: `claude-sonnet-5-6` · CLI: `2.1.358 (Claude Code)` · Recorded: `2026-12-30T00:39:56.125Z` -> `2026-12-30T00:44:05.942Z`
 
 ## 1. Environment, Model & Binary Provenance
 
@@ -11,7 +11,7 @@
 | Published List Pricing | Input `$2.00/1M` · 1h Cache Write `$4.00/1M` · Cache Read `$0.10/1M` · Output `$10.00/1M` |
 | Host Silicon / OS | Apple M4 · Mac16,10 · 10 cores · 16 GiB RAM · 16384B pages · macOS 26.5.1 (`darwin/arm64`) |
 | Memory Metric | macOS kernel `proc_pid_rusage(RUSAGE_INFO_V4)` `ri_phys_footprint` + `ri_resident_size` (Browser + MCP server process tree; excludes `claude` CLI itself) |
-| Marrow Native MCP | `marrow 0.5.0 (7cc7745)` (`marrow mcp --profile core`: **5 tools**, **2,718 B** `tools/list`) · `marrow` `981b94806840` · `marrowd` `c97ce3fce3aa` |
+| Marrow Native MCP | `marrow 0.5.0 (a02ea7f)` (`marrow mcp --profile core`: **5 tools**, **2,839 B** `tools/list`) · `marrow` `2ef623b7ef13` · `marrowd` `b58c5c141385` |
 | Chrome `@playwright/mcp` | `Google Chrome 159.0.8154.113` + `@playwright/mcp Version 0.0.88` (**25 tools**, **21,901 B** `tools/list`) · Chrome SHA-256 `e0c92936cb30` |
 | Lightpanda `1.0.11` Note | Excluded from live MCP LLM run because Lightpanda fails **0/15** under `@playwright/mcp --cdp-endpoint` (`Protocol error (Page.navigate): No page on the STARTUP session`) and ships no native MCP server (documented in [`COMPARE_REPORT.md`](./COMPARE_REPORT.md) & [`M4_AIR_RESULTS.md`](../../bench/compare/M4_AIR_RESULTS.md)). |
 | Verification Standard | Independent ground-truth live DOM / `localStorage` / `IndexedDB` eval + `server.mjs` POST state check + final answer accuracy check after EVERY task (never trusting LLM self-report). |
@@ -21,27 +21,27 @@
 | Metric | Marrow Native MCP (`--profile core`) | Headless Chrome (`@playwright/mcp`) | Marrow Advantage |
 |---|---:|---:|---:|
 | **Verified Autonomous Pass Rate** | **15/15 (100%)** | **15/15 (100%)** | Parity / Ahead |
-| MCP Tool Schema (`tools/list`) | **5 tools / 2,718 B** | 25 tools / 21,901 B | **8.06x smaller schema** |
-| Total LLM Turns / Tool Calls | **101** turns / **86** calls (1 errs) | 106 turns / 91 calls (0 errs) | 1.05x fewer turns |
-| Total Effective Input Tokens (`in+cw+cr`) | **252,360** | 692,396 | **2.74x fewer input tok** |
-| ├─ Uncached Input Tokens | 120 | 138 | — |
-| ├─ Cache Creation Tokens (1h write) | **61,034** | 62,148 | 1.02x fewer writes |
-| └─ Cache Read Tokens | **191,206** | 630,110 | 3.30x fewer reads |
-| Total Output Tokens (incl. thinking) | **12,584** (404 thinking) | 8,447 (277 thinking) | 0.67x |
-| **Total Effective Tokens (Input + Output)** | **264,944** | 700,843 | **2.65x fewer tokens** |
-| **Exact Provider-Billed USD (15 Tasks, Cached)** | **$0.3893** | $0.3963 | **1.02x cheaper** |
-| Uncached API List-Price USD (15 Tasks) | **$0.6306** | $1.4693 | **2.33x cheaper** |
-| Total Wall-Clock Time (All 15 Tasks) | **114.0 s** (med 7.39 s) | 114.1 s (med 5.94 s) | **1.00x faster** |
-| Local Browser + MCP Overhead (Non-API Time) | **3.65 s** | 25.69 s | **7.03x lower overhead** |
-| Browser + MCP Memory (Active Med / Peak Phys Footprint) | **10.09 / 12.61 MiB** (2 procs) | 295.56 / 358.07 MiB (14 procs) | **29.29x less RAM** |
-| Browser + MCP RSS (Active Med / Peak RSS) | **17.15 / 19.94 MiB** | 994.09 / 1241.72 MiB | **57.96x less RSS** |
+| MCP Tool Schema (`tools/list`) | **5 tools / 2,839 B** | 25 tools / 21,901 B | **7.71x smaller schema** |
+| Total LLM Turns / Tool Calls | **69** turns / **54** calls (1 errs) | 102 turns / 87 calls (0 errs) | 1.48x fewer turns |
+| Total Effective Input Tokens (`in+cw+cr`) | **211,395** | 676,643 | **3.20x fewer input tok** |
+| ├─ Uncached Input Tokens | 118 | 136 | — |
+| ├─ Cache Creation Tokens (1h write) | **41,116** | 60,586 | 1.47x fewer writes |
+| └─ Cache Read Tokens | **170,161** | 615,921 | 3.62x fewer reads |
+| Total Output Tokens (incl. thinking) | **6,980** (323 thinking) | 8,035 (229 thinking) | 1.15x |
+| **Total Effective Tokens (Input + Output)** | **218,375** | 684,678 | **3.14x fewer tokens** |
+| **Exact Provider-Billed USD (15 Tasks, Cached)** | **$0.2515** | $0.3846 | **1.53x cheaper** |
+| Uncached API List-Price USD (15 Tasks) | **$0.4926** | $1.4336 | **2.91x cheaper** |
+| Total Wall-Clock Time (All 15 Tasks) | **92.3 s** (med 5.56 s) | 116.2 s (med 6.22 s) | **1.26x faster** |
+| Local Browser + MCP Overhead (Non-API Time) | **4.10 s** | 28.01 s | **6.83x lower overhead** |
+| Browser + MCP Memory (Active Med / Peak Phys Footprint) | **11.13 / 13.75 MiB** (2 procs) | 293.83 / 360.59 MiB (14 procs) | **26.40x less RAM** |
+| Browser + MCP RSS (Active Med / Peak RSS) | **18.42 / 21.23 MiB** | 1007.3 / 1238.11 MiB | **54.69x less RSS** |
 
 ## 3. Strict Apples-to-Apples Common-Passing Subset (15/15 Tasks Passed by Both)
 
 | Engine | Common Tasks | Turns / Calls | Effective Input Tok | Output Tok | Provider USD | Uncached List USD | Wall Time | Active Med Phys Footprint |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Marrow Native MCP** (`--profile core`) | **15/15** | 101 / 86 | **252,360** | 12,584 | **$0.3893** | **$0.6306** | **114.0 s** | **10.09 MiB** |
-| **Headless Chrome** (`@playwright/mcp`) | **15/15** | 106 / 91 | 692,396 | 8,447 | $0.3963 | $1.4693 | 114.1 s | 295.56 MiB |
+| **Marrow Native MCP** (`--profile core`) | **15/15** | 69 / 54 | **211,395** | 6,980 | **$0.2515** | **$0.4926** | **92.3 s** | **11.13 MiB** |
+| **Headless Chrome** (`@playwright/mcp`) | **15/15** | 102 / 87 | 676,643 | 8,035 | $0.3846 | $1.4336 | 116.2 s | 293.83 MiB |
 
 ## 4. Projected Real Autonomous Dollar Cost at Scale
 
@@ -49,29 +49,29 @@
 
 | Engine | Avg Provider USD / Task (All) | Steady-State Warm USD / Task | Cost / 1,000 Tasks (Warm Cached) | Cost / 100,000 Tasks (Warm Cached) | Cost / 1,000 Tasks (Uncached API) | Cost / 100,000 Tasks (Uncached API) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Marrow Native MCP** | **$0.02596** | **$0.02576** | **$25.76** | **$2,576.31** | **$42.04** | **$4,203.73** |
-| **Headless Chrome (`@playwright/mcp`)** | $0.02642 | $0.02656 | $26.56 | $2,656.00 | $97.95 | $9,795.08 |
-| **Net Marrow Savings** | — | — | **$0.80** | **$79.69** | **$55.91** | **$5,591.35** |
+| **Marrow Native MCP** | **$0.01677** | **$0.01666** | **$16.67** | **$1,666.54** | **$32.84** | **$3,283.93** |
+| **Headless Chrome (`@playwright/mcp`)** | $0.02564 | $0.02588 | $25.88 | $2,587.75 | $95.58 | $9,557.57 |
+| **Net Marrow Savings** | — | — | **$9.21** | **$921.21** | **$62.74** | **$6,273.64** |
 
 ## 5. Per-Task Breakdown (All 15 Autonomous Tasks)
 
 | Task ID | Domain | Marrow MCP (Result · Turns/Calls · Eff In / Out · USD · Wall · Phys Footprint) | Chrome `@playwright/mcp` (Result · Turns/Calls · Eff In / Out · USD · Wall · Phys Footprint) |
 |---|---|---|---|
-| `T01_ecom_search_filter_sort` | E-Commerce | **PASS** · 7t/6c · 12,641 / 847 · $0.0287 · 5.9s · 10.41 MiB | **PASS** · 6t/5c · 39,434 / 449 · $0.0245 · 5.2s · 295.77 MiB |
-| `T02_ecom_variant_cart_promo` | E-Commerce | **PASS** · 10t/9c · 30,645 / 1,273 · $0.0375 · 10.2s · 10.11 MiB | **PASS** · 13t/12c · 77,107 / 911 · $0.0415 · 9.9s · 315.94 MiB |
-| `T03_ecom_order_history` | E-Commerce | **PASS** · 8t/7c · 19,125 / 882 · $0.0260 · 7.4s · 10.12 MiB | **PASS** · 6t/5c · 38,143 / 388 · $0.0219 · 4.8s · 295.56 MiB |
-| `T04_ecom_interactive_diff_loop` | E-Commerce | **PASS** · 7t/6c · 24,990 / 862 · $0.0305 · 7.3s · 10.19 MiB | **PASS** · 10t/9c · 68,321 / 633 · $0.0420 · 8.0s · 334.52 MiB |
-| `T05_ecom_markdown_compare` | E-Commerce | **PASS** · 2t/1c · 5,396 / 289 · $0.0093 · 2.8s · 8.52 MiB | **PASS** · 3t/2c · 27,318 / 293 · $0.0154 · 3.7s · 275.4 MiB |
-| `T06_saas_idb_persist_reload` | SaaS Admin | **PASS** · 12t/11c · 40,281 / 1,588 · $0.0481 · 14.8s · 10.74 MiB | **PASS** · 6t/5c · 48,816 / 879 · $0.0274 · 22.7s · 332.95 MiB |
-| `T07_saas_bulk_table_filter` | SaaS Admin | **PASS** · 5t/4c · 13,069 / 653 · $0.0255 · 6.4s · 10.02 MiB | **PASS** · 6t/5c · 44,076 / 678 · $0.0361 · 6.6s · 300.14 MiB |
-| `T08_saas_semantic_form_entry` | SaaS Admin | **PASS** · 9t/8c · 11,954 / 1,184 · $0.0322 · 7.7s · 10.09 MiB | **PASS** · 6t/5c · 37,744 / 588 · $0.0232 · 5.7s · 294.1 MiB |
-| `T09_repo_browse_files` | Code Repo | **PASS** · 5t/4c · 14,182 / 624 · $0.0197 · 8.9s · 9.8 MiB | **PASS** · 8t/7c · 48,762 / 487 · $0.0247 · 6.2s · 293.1 MiB |
-| `T10_repo_filter_comment_issue` | Code Repo | **PASS** · 9t/8c · 21,477 / 1,105 · $0.0332 · 10.4s · 9.93 MiB | **PASS** · 12t/11c · 73,401 / 834 · $0.0374 · 12.9s · 338.56 MiB |
-| `T11_repo_label_triage` | Code Repo | **PASS** · 6t/5c · 10,700 / 706 · $0.0229 · 8.5s · 9.81 MiB | **PASS** · 4t/3c · 36,005 / 415 · $0.0155 · 5.9s · 295.54 MiB |
-| `T12_repo_markdown_readme` | Code Repo | **PASS** · 2t/1c · 5,206 / 302 · $0.0087 · 3.6s · 8.55 MiB | **PASS** · 3t/2c · 26,968 / 300 · $0.0141 · 3.5s · 268.57 MiB |
-| `T13_forum_search_upvote_reply` | Community Forum | **PASS** · 8t/7c · 18,781 / 1,003 · $0.0286 · 8.6s · 9.77 MiB | **PASS** · 11t/10c · 60,883 / 744 · $0.0340 · 9.4s · 343.66 MiB |
-| `T14_shadow_slotted_checkout` | Iframes & Shadow DOM | **PASS** · 5t/4c · 8,928 / 546 · $0.0157 · 4.6s · 12.43 MiB | **PASS** · 6t/5c · 36,641 / 385 · $0.0180 · 4.8s · 292.32 MiB |
-| `T15_iframe_same_origin_payment` | Iframes & Shadow DOM | **PASS** · 6t/5c · 14,985 / 720 · $0.0228 · 6.9s · 12.56 MiB | **PASS** · 6t/5c · 28,777 / 463 · $0.0204 · 4.6s · 283.22 MiB |
+| `T01_ecom_search_filter_sort` | E-Commerce | **PASS** · 4t/3c · 11,292 / 378 · $0.0182 · 4.8s · 9.95 MiB | **PASS** · 4t/3c · 38,835 / 465 · $0.0223 · 7.4s · 279.09 MiB |
+| `T02_ecom_variant_cart_promo` | E-Commerce | **PASS** · 7t/6c · 23,158 / 679 · $0.0223 · 8.1s · 11.2 MiB | **PASS** · 13t/12c · 77,107 / 902 · $0.0414 · 10.3s · 316.38 MiB |
+| `T03_ecom_order_history` | E-Commerce | **PASS** · 6t/5c · 13,882 / 491 · $0.0181 · 6.0s · 10.92 MiB | **PASS** · 6t/5c · 38,151 / 390 · $0.0220 · 5.5s · 266.82 MiB |
+| `T04_ecom_interactive_diff_loop` | E-Commerce | **PASS** · 5t/4c · 21,859 / 516 · $0.0220 · 6.7s · 11.45 MiB | **PASS** · 10t/9c · 67,491 / 660 · $0.0406 · 8.8s · 301.51 MiB |
+| `T05_ecom_markdown_compare` | E-Commerce | **PASS** · 2t/1c · 5,460 / 322 · $0.0097 · 3.4s · 9.31 MiB | **PASS** · 3t/2c · 27,318 / 290 · $0.0154 · 3.7s · 277.9 MiB |
+| `T06_saas_idb_persist_reload` | SaaS Admin | **PASS** · 9t/8c · 33,227 / 918 · $0.0281 · 13.3s · 11.44 MiB | **PASS** · 5t/4c · 37,815 / 710 · $0.0230 · 20.6s · 322.08 MiB |
+| `T07_saas_bulk_table_filter` | SaaS Admin | **PASS** · 4t/3c · 12,750 / 395 · $0.0211 · 4.8s · 11.52 MiB | **PASS** · 6t/5c · 44,662 / 495 · $0.0366 · 5.7s · 300.44 MiB |
+| `T08_saas_semantic_form_entry` | SaaS Admin | **PASS** · 3t/2c · 9,254 / 358 · $0.0130 · 4.1s · 10.46 MiB | **PASS** · 6t/5c · 37,770 / 575 · $0.0232 · 6.2s · 293.83 MiB |
+| `T09_repo_browse_files` | Code Repo | **PASS** · 4t/3c · 13,072 / 433 · $0.0153 · 6.6s · 10.84 MiB | **PASS** · 8t/7c · 48,767 / 479 · $0.0247 · 7.0s · 288.76 MiB |
+| `T10_repo_filter_comment_issue` | Code Repo | **PASS** · 7t/6c · 19,149 / 623 · $0.0227 · 8.9s · 11.13 MiB | **PASS** · 11t/10c · 60,697 / 782 · $0.0327 · 11.7s · 330.01 MiB |
+| `T11_repo_label_triage` | Code Repo | **PASS** · 4t/3c · 8,893 / 379 · $0.0128 · 5.3s · 10.06 MiB | **PASS** · 4t/3c · 36,099 / 415 · $0.0156 · 6.0s · 293.48 MiB |
+| `T12_repo_markdown_readme` | Code Repo | **PASS** · 2t/1c · 5,270 / 343 · $0.0092 · 4.2s · 8.84 MiB | **PASS** · 3t/2c · 26,968 / 312 · $0.0142 · 3.5s · 290.62 MiB |
+| `T13_forum_search_upvote_reply` | Community Forum | **PASS** · 6t/5c · 17,892 / 532 · $0.0197 · 6.6s · 11.25 MiB | **PASS** · 11t/10c · 60,889 / 720 · $0.0338 · 9.1s · 331.98 MiB |
+| `T14_shadow_slotted_checkout` | Iframes & Shadow DOM | **PASS** · 3t/2c · 7,920 / 254 · $0.0085 · 4.0s · 12.86 MiB | **PASS** · 6t/5c · 36,735 / 374 · $0.0180 · 5.1s · 278.67 MiB |
+| `T15_iframe_same_origin_payment` | Iframes & Shadow DOM | **PASS** · 3t/2c · 8,317 / 359 · $0.0107 · 5.6s · 12.63 MiB | **PASS** · 6t/5c · 37,339 / 466 · $0.0211 · 5.6s · 296.38 MiB |
 
 ## 6. Honest Failure Diagnostics
 

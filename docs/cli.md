@@ -104,6 +104,7 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | Command | Description |
 |---|---|
 | `marrow act P click\|submit\|clear REF [--check-occlusion] [--force] [--download-dir DIR] [--settled] [--max-ms MS] [--quiet-ms MS] [--no-snapshot] [-i] [--diff] [--sanitize] [--untrusted-boundaries] [--taint-wrap] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK] [--dry-run]` | Auto-scroll and click, submit, or clear (`input`, `textarea`, `contenteditable`) via `@eN`, `snap-ref:...`, semantic locator, or CSS selector; `--check-occlusion` rejects occluded clicks with exact `occluded_by` (`--force` bypasses); surfaces redacted `popup_opened`, `dialogs`, `downloads`, HTML5 validation errors, and anti-stuck `diagnostics` on blocked/no-op actions |
+| `marrow act P --steps JSON\|--steps-file FILE [--settled] [--no-snapshot] [-i] [--diff] [--dry-run] [same flags]` | Execute 1..64 sequential actions (`click`, `type`, `clear`, `select`, `submit`, `eval`) in one atomic RPC with a single final snapshot/diff (stops cleanly on first error/occlusion/firewall hold with `failed_step_index`; also supported via MCP `act` `steps:[{op,target,value}]`) |
 | `marrow act P type\|select REF VALUE [same flags]` | Type into inputs/`textarea`/`contenteditable` or select native `<select>` / ARIA `combobox`/`listbox`/`menu` options; returns candidate previews or redacted anti-stuck diagnostics on ambiguous, stale, hidden, disabled, or invalid targets |
 | `marrow act P eval EXPR [--settled] [--max-ms MS] [--quiet-ms MS] [--effects] [--idempotency-key K] [--approval-token T] [--lease-token TOK] [--dry-run]` | Evaluate JavaScript, await promises, and return `{"value": ...}` |
 | `marrow tab list\|switch\|close P [TAB_ID] [--lease-token TOK]` | Inspect, switch between, or close popup tabs opened by `<a target="_blank">` or `window.open(...)` |
@@ -123,6 +124,16 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | `marrow tool test P (ID \| --file F \| --json J) [--url URL] [--lease-token TOK]` | Live self-test a saved or candidate recipe without mutating speculative profiles |
 | `marrow tool run P ID [URL] [--lease-token TOK]` | Execute a verified domain tool under full firewall, SSRF, and origin-pinning checks |
 | `marrow tool adapt P URL [--no-shared-tools] [--lease-token TOK]` | End-to-end saved-tool reuse, bounded discovery, self-test, auto-repair, or honest `blocked_human_required` stop |
+
+### Saved Workflow Recipes (`marrow flow` — `login` | `search` | `checkout`)
+
+| Command | Description |
+|---|---|
+| `marrow flow list [--origin ORIGIN] [--kind login\|search\|checkout]` | List verified, secret-free saved workflow recipes from the encrypted AES-256-GCM `workflow_registry` |
+| `marrow flow show ID` / `delete ID [--profile P]` | Inspect or durably delete a saved workflow recipe (speculative/CoW profiles blocked with `-32015`) |
+| `marrow flow create P (--file F \| --json J) [--param k=v]... [--secret-env k=ENV]... [--lease-token TOK]` | Validate, live self-test (preview-only with `0` live orders on `checkout`), and save an encrypted parameterized workflow recipe |
+| `marrow flow test P (ID \| --file F \| --json J) [--param k=v]... [--secret-env k=ENV]... [--dry-run] [--lease-token TOK]` | Live self-test a saved or candidate workflow recipe (`read_only` on `checkout` — rejects `--approve` with `-32602`, `0` live orders) |
+| `marrow flow run P [ID] [--origin O --kind K] [--param k=v]... [--secret-env k=ENV]... [--dry-run] [--approve --idempotency-key KEY] [--lease-token TOK]` | Execute a saved parameterized workflow (`checkout` returns `requires_approval: true` preview with `0` mutations unless `--approve` AND durable `--idempotency-key` are supplied) |
 
 ### Swarm Leases, CoW Auth Forking & Checkpoints
 
@@ -199,7 +210,7 @@ Set via `--profile core|standard|full` or `MARROW_MCP_PROFILE`. Supports MCP `20
 
 | Profile | Tools in `tools/list` | Schema Footprint | Notes |
 |---|---|---:|---|
-| `core` | **5 tools**: `open`, `snapshot`, `act`, `wait`, `fetch` | **2,718 B** (`-91.5%` vs `full`) | Lean schemas for high-concurrency swarms; all 31 tools remain callable on demand via `tools/call` |
+| `core` | **5 tools**: `open`, `snapshot`, `act`, `wait`, `fetch` | **2,839 B** (`-91.4%` vs `full`) | Lean schemas with active-profile stickiness, concise interactive/diff defaults & atomic `act` `steps:[...]` batching; all 31+ tools remain callable on demand via `tools/call` |
 | `standard` | **11 tools**: `core` + `profile_create`, `profile_get`, `preview`, `checkpoint_create`, `checkpoint_restore`, `stats` | **14,373 B** (`-55.3%` vs `full`) | Balanced multi-profile, dry-run preview & checkpoint workflows |
 | `full` *(default)* | **All 31 canonical tools** | **32,152 B** | Complete surface with MCP safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) |
 
@@ -219,6 +230,7 @@ Set via `--profile core|standard|full` or `MARROW_MCP_PROFILE`. Supports MCP `20
 - `marrow://stats` — live daemon stats JSON
 - `marrow://tools/catalog` — active profile, profile rosters, and full 31-tool descriptions/annotations
 - `marrow://tools/registry` — read-only list of verified, secret-free declarative domain tools shared across agents
+- `marrow://flows/registry` — read-only list of verified, secret-free saved multi-step workflows (`login`, `search`, `checkout`) shared across agents
 - `marrow://profile/{id}/snapshot` — current snapshot (passwords masked as `"•••"`)
 - `marrow://profile/{id}/console` — secret-redacted console & JS error log
 
@@ -226,10 +238,11 @@ Set via `--profile core|standard|full` or `MARROW_MCP_PROFILE`. Supports MCP `20
 
 ## 6. Daemon JSON-RPC Surface & Error Codes
 
-In addition to the 31 tool RPCs above (plus on-demand `tools/call` support for `tool_*`, `tab_*`, and `dialog_policy`), `marrowd` exposes:
+In addition to the 31 tool RPCs above (plus on-demand `tools/call` support for `tool_*`, `flow_*`, `tab_*`, and `dialog_policy`), `marrowd` exposes:
 - `auth.bearer`, `cancel`, `console`, `evict`, `eval`, `html`, `cdp`, `cdp_init_nav`
 - `tab.list`, `tab.switch`, `tab.close`, `dialog.policy`
 - `tool.list`, `tool.show`, `tool.discover`, `tool.create`, `tool.test`, `tool.run`, `tool.adapt`, `tool.delete`
+- `flow.list`, `flow.show`, `flow.create`, `flow.test`, `flow.run`, `flow.delete`
 - `session.freeze`, `session.fork`, `session.release`, `ratelimit.config`
 - `firewall.policy`, `firewall.pending`, `firewall.approve`, `firewall.reject`, `firewall.ledger`
 - `checkpoint.discard_all`

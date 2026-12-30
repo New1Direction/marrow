@@ -8,12 +8,14 @@ Every figure in this index comes directly from committed machine-generated JSON 
 |---|---|---|
 | [`bench/compare/RESULTS.md`](../bench/compare/RESULTS.md) | 50-agent & 1-agent Linux ARM64 head-to-head (Marrow MCP & CDP vs. Lightpanda `1.0.11` vs. Chromium `161`), 8-probe matrix, 5-step token efficiency, `batch` & `checkpoint` | `bash tools/compare_bench.sh` |
 | [`bench/compare/M4_AIR_RESULTS.md`](../bench/compare/M4_AIR_RESULTS.md) | Native Apple M4 (`darwin/arm64`) 50-agent, 1-agent, 8-probe, and 15-task WebArena workflow benchmark (`phys_footprint` + RSS) | `bash tools/m4_bench.sh` |
-| [`eval/agent-eval/AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md) | Real autonomous **`claude-sonnet-5-6`** 15-task benchmark: Marrow Native MCP (`--profile core`) vs. Headless Chrome `@playwright/mcp` | `bash tools/agent_eval.sh` |
+| [`eval/agent-eval/AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md) | Real autonomous **`claude-sonnet-5-6`** 15-task benchmark on unified `a02ea7f`: Marrow Native MCP (`--profile core`) vs. Headless Chrome `@playwright/mcp` | `bash tools/agent_eval.sh` |
+| [`eval/toolsmith-100/TOOLSMITH_100_REPORT.md`](../eval/toolsmith-100/TOOLSMITH_100_REPORT.md) | Real-site 100-agent Toolsmith learning curve ("Agent #100 vs. Agent #1") across 6 live public origins + 20 wrong-page traps | `bash tools/toolsmith_100_experiment.sh` |
+| [`eval/agent-eval/REAL_SITE_SWARM_REPORT.md`](../eval/agent-eval/REAL_SITE_SWARM_REPORT.md) | Live **`claude-sonnet-5-6`** 10-site Cold vs. Warm Shared Toolsmith & Saved Search Flows cost-per-completed-task eval (all failures/retries counted) | `bash tools/real_site_swarm_eval.sh` |
 | [`eval/agent-eval/RELIABILITY_EVAL_REPORT.md`](../eval/agent-eval/RELIABILITY_EVAL_REPORT.md) | 30-task real-world autonomous reliability eval on **`claude-sonnet-5-6`** (20 hostile SPA + Adaptive Toolsmith Agent A->B + 10 live public web) | `bash tools/reliability_llm_eval.sh` |
-| [`eval/reliability-1000/RELIABILITY_1000_REPORT.md`](../eval/reliability-1000/RELIABILITY_1000_REPORT.md) | 1,000-task multi-domain reliability gauntlet (10 concurrent profiles × 100 tasks across 12 hostile classes, Linux ARM64) | `bash tools/reliability1000_gate.sh` |
+| [`eval/reliability-1000/RELIABILITY_1000_REPORT.md`](../eval/reliability-1000/RELIABILITY_1000_REPORT.md) | 1,000-task multi-domain reliability gauntlet (10 concurrent profiles × 100 tasks across 12 hostile classes, positive-control attack proofs & 36 wrong-page traps) | `bash tools/reliability1000_gate.sh` |
 | [`eval/agent-eval/COMPARE_REPORT.md`](../eval/agent-eval/COMPARE_REPORT.md) | Protocol-matched 15-task WebArena benchmark (CDP-vs-CDP & MCP-vs-MCP on 8-vCPU Linux ARM64) | `bash tools/compare_eval.sh` |
 | [`eval/agent-eval/EVAL_REPORT.md`](../eval/agent-eval/EVAL_REPORT.md) | 40-task offline-verified agent eval bundle (30 deterministic WebArena/Mind2Web + 10 live public web + 40 `.marrowtrace` files) | `bash tools/eval_bundle.sh --verify-offline` |
-| [`docs/web_audit.md`](web_audit.md) | Live honest-UA (`Marrow/0.1`) open-web compatibility audit across public sites | `node tools/web_audit.mjs` |
+| [`docs/web_audit.md`](web_audit.md) & [`docs/web_operate.md`](web_operate.md) | Live honest-UA (`Marrow/0.1`) 250-site compatibility audit (`246/250`, `173/221` clean 2xx) + 20-site multi-step operating suite (`20/20`, `73/73` steps) | `node tools/web_audit.mjs` / `node tools/web_operate_audit.mjs` |
 
 ---
 
@@ -73,28 +75,30 @@ Source: [`eval/agent-eval/COMPARE_REPORT.md`](../eval/agent-eval/COMPARE_REPORT.
 
 ## 3. Real Autonomous Frontier-LLM Eval (`claude-sonnet-5-6`, 15 Tasks)
 
-Source: [`eval/agent-eval/AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md) (Apple M4 `darwin/arm64`, identical system & task prompts, `--tools ""`, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task, verified `modelUsage` key `claude-sonnet-5-6`).
+Source: [`eval/agent-eval/AGENT_EVAL_REPORT.md`](../eval/agent-eval/AGENT_EVAL_REPORT.md) (unified `a02ea7f` binary on Apple M4 `darwin/arm64`, identical system & task prompts, `--tools ""`, `--strict-mcp-config`, independent live DOM/IDB/server verification after every task, verified `modelUsage` key `claude-sonnet-5-6`).
 
-**Cost & footprint summary:** Marrow uses **2.74× fewer effective input tokens** (`252k` vs `692k`) and **29.3× less RAM** (`10.1` vs `295.6 MiB`), saving **2.33× uncached (`$0.63` vs `$1.47`)** and **1.8% (`$0.389` vs `$0.396`) with 1h prompt caching** (under 1h caching, `$0.10/1M` cache reads heavily discount repeated input context relative to `$4.00/1M` cache writes and `$10.00/1M` output tokens).
+**Cost & footprint summary:** With atomic `act steps` batching, active-profile stickiness, and concise interactive/diff MCP defaults, Marrow beats Headless Chrome on **every metric** — **3.20× fewer effective input tokens** (`211k` vs `677k`), **1.15× fewer output tokens** (`6,980` vs `8,035`), **1.53× (34.6%) lower cached provider USD** (`$0.2515` vs `$0.3846`), **2.91× lower uncached list USD** (`$0.4926` vs `$1.4336`), **1.26× faster wall time** (`92.3 s` vs `116.2 s`), and **26.4× less RAM** (`11.13` vs `293.83 MiB`).
 
 | Metric (15 Autonomous Tasks) | Marrow Native MCP (`--profile core`) | Headless Chrome `159` (`@playwright/mcp 0.0.88`) | Marrow Advantage |
 |---|---:|---:|---:|
 | Verified Autonomous Pass Rate | **15/15 (100%)** | **15/15 (100%)** | 100% parity |
-| MCP `tools/list` Schema | **5 tools / 2,718 B** | 25 tools / 21,901 B | **8.06× smaller** |
-| LLM Turns / Tool Calls (Errors) | **101 / 86** (1 err) | 106 / 91 (0 errs) | **1.05× fewer turns** |
-| Real Provider Effective Input Tokens (`in+cw+cr`) | **252,360** | 692,396 | **2.74× fewer** |
-| Real Provider Output Tokens (Total) | **12,584** (**264,944**) | 8,447 (700,843) | **2.65× fewer total** |
-| Uncached List-Price USD (`$2/$10`, 15 Tasks) | **$0.6306** ($42.04 / 1k) | $1.4693 ($97.95 / 1k) | **2.33× lower uncached** |
-| Exact Provider-Billed USD (15 Tasks, 1h Prompt Caching) | **$0.3893** ($25.76 / 1k warm) | $0.3963 ($26.56 / 1k warm) | **1.8% lower cached** |
-| Wall-Clock Time (Local Browser + MCP Overhead) | **114.0 s** (**3.65 s** local) | 114.1 s (25.69 s local) | **1.00×** (**7.03×** local) |
-| Browser + MCP Memory (Med / Peak `phys_footprint`) | **10.09 / 12.61 MiB** (2 procs) | 295.56 / 358.07 MiB (14 procs) | **29.29× less RAM** (**57.96×** RSS) |
+| MCP `tools/list` Schema | **5 tools / 2,839 B** | 25 tools / 21,901 B | **7.71× smaller** |
+| LLM Turns / Tool Calls (Errors) | **69 / 54** (1 err) | 102 / 87 (0 errs) | **1.48× fewer turns** |
+| Real Provider Effective Input Tokens (`in+cw+cr`) | **211,395** | 676,643 | **3.20× fewer** |
+| Real Provider Output Tokens (Total) | **6,980** (**218,375**) | 8,035 (684,678) | **1.15× out · 3.14× total** |
+| Uncached List-Price USD (`$2/$10`, 15 Tasks) | **$0.4926** ($32.84 / 1k) | $1.4336 ($95.58 / 1k) | **2.91× lower uncached** |
+| Exact Provider-Billed USD (15 Tasks, 1h Prompt Caching) | **$0.2515** ($16.67 / 1k warm) | $0.3846 ($25.88 / 1k warm) | **1.53× (34.6%) lower cached** |
+| Wall-Clock Time (Local Browser + MCP Overhead) | **92.3 s** (**4.10 s** local) | 116.2 s (28.01 s local) | **1.26× wall** (**6.83×** local) |
+| Browser + MCP Memory (Med / Peak `phys_footprint`) | **11.13 / 13.75 MiB** (2 procs) | 293.83 / 360.59 MiB (14 procs) | **26.40× less RAM** (**54.69×** RSS) |
 
 ---
 
-## 4. 1,000-Task Reliability Gauntlet & 30-Task `claude-sonnet-5-6` Real-World Reliability Eval
+## 4. Real-Site 100-Agent Toolsmith Learning Curve, Live Cost-Per-Completed-Task & 1,000-Task Gauntlet
 
-- **1,000-Task Multi-Domain Reliability Gauntlet** ([`eval/reliability-1000/RELIABILITY_1000_REPORT.md`](../eval/reliability-1000/RELIABILITY_1000_REPORT.md), Linux ARM64): **1,000/1,000 (100%)** across all 12 real-world hostile classes (`10` concurrent profiles × `100` parameterized tasks: cookie-modal occlusion, popups, dialogs, SHA-256 downloads, `contenteditable`/Radix portals, HTML5 validation, `act --settled`/`observe api`, `429 Retry-After`/`502` + `--idempotency-key`, CoW + cross-origin iframe 6-part `safe_ref`, Shadow DOM + IDB across `evict`, prompt-injection + Firewall `0` evil bytes, Adaptive Toolsmith discovery/0-probe reuse/auto-repair/CAPTCHA stop). Wall **15.64 s** (**63.93 tasks/s**), p50 **15.72 ms** / p95 **650.24 ms**, PSS `17.52 -> 72.44 peak -> 39.04 MiB end`, **`fd_delta=0`**, **`thread_delta=0`**, `0` crashes/hangs.
-- **30-Task `claude-sonnet-5-6` Real-World Reliability Eval** ([`eval/agent-eval/RELIABILITY_EVAL_REPORT.md`](../eval/agent-eval/RELIABILITY_EVAL_REPORT.md), Apple M4 `darwin/arm64`, Marrow Native MCP `--profile full`): **30/30 (100%)** (`20/20` hostile SPA & Adaptive Toolsmith Agent A -> Agent B `0`-probe reuse + `10/10` live public web under honest `Marrow/0.1` UA), **102 turns / 72 tool calls (`0` errors)**, **6** tracked autonomous recoveries (popups, 502 retry, taint-wrap injection defense, 403 Toolsmith adaptation & 0-probe reuse), **$0.6869** total (**$0.0229**/completed task), **10.18 MiB** active med `phys_footprint` (`10.06 MiB` med / `15.74 MiB` peak on hostile SPAs).
+- **Real-Site 100-Agent Toolsmith Learning Curve ("Agent #100 vs. Agent #1")** ([`eval/toolsmith-100/TOOLSMITH_100_REPORT.md`](../eval/toolsmith-100/TOOLSMITH_100_REPORT.md), 6 live public origins under honest `Marrow/0.1` UA + polite `OriginScheduler`): **600/600 (100%)** across 100 distinct isolated profiles (`agent-1`..`agent-100`) vs. Cold `--no-shared-tools` (`51/60`, `11.6` probes/agent, `2,693 ms` mean). Agent #1 (`1,838.5 ms`, `7` probes) -> Agents #2..100 (**`346.5 ms` p50**, **`0` probes/agent**, **`57.8 ms` per-query p50**; **5.31× faster**, **-99.4% discovery probes** [`1,160` projected -> `7` actual]), **20/20** live negative wrong-page traps blocked (`0` leaks, `0` false `pass_count` increments), `0` cross-profile cookie leaks, `0600` vault with `0` plaintext leaks, `40` real `SharedAssetCache` hits + `50` JS `UnitCache` hits, and **20.47 MiB** peak swarm `phys_footprint` in **25.58 s**.
+- **Live `claude-sonnet-5-6` Real-Site Cost-Per-Successfully-Completed-Task Eval** ([`eval/agent-eval/REAL_SITE_SWARM_REPORT.md`](../eval/agent-eval/REAL_SITE_SWARM_REPORT.md), 10 diverse real public websites on unseen parameterized targets, counting every failure & retry): Warm agents inheriting 5 Shared Toolsmith recipes + 5 Saved `search` Flows completed **10/10 (100%)** in **20 turns / 10 tool calls (`0` errs)** vs. Cold **24t/14c (`1` err)**, cutting cost-per-completed-task to **`$0.01494`** cached (`$14.94/1k`) vs **`$0.02179`** Cold (**1.46× cheaper**), **`$0.02302`** vs **`$0.02671`** uncached (**1.16× cheaper**), **37.5 s** vs **52.9 s** wall (**1.41× faster**), and **33.91 MiB** vs **84.73 MiB** med `phys_footprint` (**2.50× less RAM**).
+- **1,000-Task Multi-Domain Reliability Gauntlet** ([`eval/reliability-1000/RELIABILITY_1000_REPORT.md`](../eval/reliability-1000/RELIABILITY_1000_REPORT.md), Linux ARM64): **1,000/1,000 (100%)** across all 12 hostile classes (`10` concurrent profiles × `100` parameterized tasks), **15.63 s** (**63.98 tasks/s**), p50 **18.29 ms** / p95 **635.08 ms**, PSS `17.75 -> 70.21 peak -> 37.40 MiB end`, **`fd_delta=0`**, **`thread_delta=0`**, `36/36` wrong-page traps blocked (`0` leaks, `0` false `pass_count` increments), and positive-control attack proofs (egress `7 reqs / 2,059 B -> 0/0`; prompt-injection `9 raw hits -> 0 leaks`).
+- **20-Site Live Operating Suite & 30-Task `claude-sonnet-5-6` Real-World Reliability Eval**: **20/20 (100%)** distinct live public domains operated end-to-end ([`docs/web_operate.md`](web_operate.md), `73/73` multi-step workflows, `0` crashes) + **30/30 (100%)** `claude-sonnet-5-6` reliability eval ([`eval/agent-eval/RELIABILITY_EVAL_REPORT.md`](../eval/agent-eval/RELIABILITY_EVAL_REPORT.md), `$0.0229`/task, `0` tool errors, `10.18 MiB` med FP).
 
 ---
 
