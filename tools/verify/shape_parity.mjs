@@ -202,6 +202,14 @@ body { margin: 0; font-family: 'NotoTestSans', sans-serif; font-size: 16px; line
   <div id="d-re" class="blk rtl ta-e"><span id="s-re">مرحبا</span></div>
   <div class="blk ta-c"><span id="ib" style="display:inline-block;width:100px;padding-left:10px;text-align:left"><span id="ib-in">Hi</span></span></div>
   <div class="blk ta-c"><span id="br1">Hi</span><br><span id="br2">Longer text</span></div>
+  <div class="blk ta-c"><span id="br-in-span">Short<br>A much longer second line</span></div>
+  <div class="blk ta-r"><a id="br-in-a" href="#">Short<br>A much longer second line</a></div>
+  <div class="ta-c" style="width:170px"><span id="wrap-c">Short Supercalifragilistic</span></div>
+  <div class="ta-r" style="width:170px"><a id="wrap-r" href="#">Short Supercalifragilistic</a></div>
+  <div class="ta-r" style="width:170px"><span id="wrap-sib1">Short</span> <span id="wrap-sib2">Supercalifragilistic</span></div>
+  <div class="blk ta-c"><span id="br-ib-wrap">Short<br><span id="br-ib-in" style="display:inline-block;width:120px;height:20px">Box</span></span></div>
+  <div class="blk rtl ta-c"><span id="rtl-br-c">قصير<br>سطر ثان أطول بكثير</span></div>
+  <div class="blk rtl ta-s"><span id="rtl-br-s">قصير<br>سطر ثان أطول بكثير</span></div>
 </body></html>`,
 };
 
@@ -530,7 +538,7 @@ const CASES = [
     page: '/text_align.html',
     expr: `(async () => {
       await document.fonts.ready;
-      const ids = ['s-ls', 's-ll', 's-lc', 's-lr', 's-le', 's-rs', 's-rl', 's-rc', 's-rr', 's-re', 'ib', 'ib-in', 'br1', 'br2'];
+      const ids = ['s-ls', 's-ll', 's-lc', 's-lr', 's-le', 's-rs', 's-rl', 's-rc', 's-rr', 's-re', 'ib', 'ib-in', 'br1', 'br2', 'br-in-span', 'br-in-a', 'wrap-c', 'wrap-r', 'wrap-sib1', 'wrap-sib2', 'br-ib-in'];
       const out = {};
       for (const id of ids) {
         const el = document.getElementById(id);
@@ -545,6 +553,30 @@ const CASES = [
         const rr = rg.getBoundingClientRect();
         out['rng_' + id] = { l: Math.round(rr.left * 10) / 10, r: Math.round(rr.right * 10) / 10 };
       }
+      // Verify per-line rects for <br> inside <span> (center), <a> (right), and RTL <span> (center/start)
+      const textRangeRect = (tn) => {
+        const rg = document.createRange();
+        rg.setStart(tn, 0); rg.setEnd(tn, tn.data.length);
+        const rr = rg.getBoundingClientRect();
+        return { l: Math.round(rr.left * 10) / 10, r: Math.round(rr.right * 10) / 10, w: Math.round(rr.width * 10) / 10 };
+      };
+      for (const id of ['br-in-span', 'br-in-a', 'rtl-br-c', 'rtl-br-s']) {
+        const el = document.getElementById(id);
+        out[id + '_l1'] = textRangeRect(el.childNodes[0]);
+        out[id + '_l2'] = textRangeRect(el.childNodes[2]);
+      }
+      // Verify per-line rects for soft-wrapped text where line 2 is wider than line 1
+      for (const id of ['wrap-c', 'wrap-r']) {
+        const tn = document.getElementById(id).firstChild;
+        const rg = document.createRange();
+        rg.setStart(tn, 0); rg.setEnd(tn, tn.data.length);
+        const crs = Array.from(rg.getClientRects()).map(rr => ({
+          l: Math.round(rr.left * 10) / 10,
+          r: Math.round(rr.right * 10) / 10,
+          w: Math.round(rr.width * 10) / 10,
+        }));
+        out[id + '_lines'] = crs;
+      }
       // Verify getComputedStyle().textAlign and hit-testing on centered/right-aligned spans
       out.cs = {
         s: getComputedStyle(document.getElementById('d-ls')).textAlign,
@@ -555,22 +587,38 @@ const CASES = [
       };
       const rc = document.getElementById('s-lc').getBoundingClientRect();
       const rr = document.getElementById('s-rs').getBoundingClientRect();
+      const rba = document.getElementById('br-in-a').getBoundingClientRect();
       const hitC = document.elementFromPoint(rc.left + rc.width * 0.5, rc.top + rc.height * 0.5);
       const hitR = document.elementFromPoint(rr.left + rr.width * 0.5, rr.top + rr.height * 0.5);
+      const hitA1 = document.elementFromPoint(out['br-in-a_l1'].l + out['br-in-a_l1'].w * 0.5, rba.top + 10);
       out.hitC = hitC ? hitC.id : null;
       out.hitR = hitR ? hitR.id : null;
+      out.hitA1 = hitA1 ? hitA1.id : null;
       return out;
     })()`,
     compare: (m, c) => {
-      const ids = ['s-ls', 's-ll', 's-lc', 's-lr', 's-le', 's-rs', 's-rl', 's-rc', 's-rr', 's-re', 'ib', 'ib-in', 'br1', 'br2'];
+      const ids = ['s-ls', 's-ll', 's-lc', 's-lr', 's-le', 's-rs', 's-rl', 's-rc', 's-rr', 's-re', 'ib', 'ib-in', 'br1', 'br2', 'br-in-span', 'br-in-a', 'wrap-c', 'wrap-r', 'wrap-sib1', 'wrap-sib2', 'br-ib-in'];
       for (const id of ids) {
         if (Math.abs(m[id].l - c[id].l) > 2.0 || Math.abs(m[id].r - c[id].r) > 2.0) return false;
       }
       for (const id of ['rng_s-lc', 'rng_s-rs', 'rng_s-re']) {
         if (Math.abs(m[id].l - c[id].l) > 2.0 || Math.abs(m[id].r - c[id].r) > 2.0) return false;
       }
+      for (const id of ['br-in-span', 'br-in-a', 'rtl-br-c', 'rtl-br-s']) {
+        for (const suf of ['_l1', '_l2']) {
+          const k = id + suf;
+          if (Math.abs(m[k].l - c[k].l) > 2.0 || Math.abs(m[k].r - c[k].r) > 2.0) return false;
+        }
+      }
+      for (const id of ['wrap-c', 'wrap-r']) {
+        const ml = m[id + '_lines'], cl = c[id + '_lines'];
+        if (!Array.isArray(ml) || !Array.isArray(cl) || ml.length !== 2 || cl.length !== 2) return false;
+        for (let i = 0; i < 2; i++) {
+          if (Math.abs(ml[i].l - cl[i].l) > 2.0 || Math.abs(ml[i].r - cl[i].r) > 2.0) return false;
+        }
+      }
       return m.cs.s === c.cs.s && m.cs.l === c.cs.l && m.cs.c === c.cs.c && m.cs.r === c.cs.r && m.cs.e === c.cs.e
-        && m.hitC === 's-lc' && m.hitR === 's-rs';
+        && m.hitC === 's-lc' && m.hitR === 's-rs' && m.hitA1 === 'br-in-a';
     },
   },
 ];
