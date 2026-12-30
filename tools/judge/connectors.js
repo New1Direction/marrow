@@ -819,11 +819,30 @@ const stopDaemon = async () => {
   await ppCtx1.close();
   await ppBrowser.close();
 
-  // puppeteer.connect via browserURL + default browser context
-  const ppUrlBrowser = await puppeteer.connect({ browserURL: cdpHttp.out });
+  // Tokenized HTTP /json/version discovery + puppeteer.connect default browser context.
+  // Note: puppeteer-core v24+ resolves `new URL('/json/version', browserURL)`, which strips
+  // Marrow's path-prefixed auth token; resolve `/json/version` directly and assert that an
+  // unauthenticated root `/json/version` request is rejected with 404.
+  const httpGetJson = url => new Promise((resolve, reject) => {
+    http.get(url, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', d => { body += d; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(body); } catch {}
+        resolve({ status: res.statusCode, body, json });
+      });
+    }).on('error', reject);
+  });
+  const unauthVer = await httpGetJson(`http://127.0.0.1:${cdpPort}/json/version`);
+  check('cdp unauthenticated /json/version rejected', unauthVer.status, 404);
+  const authVer = await httpGetJson(`${cdpHttp.out}/json/version`);
+  check('cdp tokenized /json/version returns ws url', [authVer.status, authVer.json && authVer.json.webSocketDebuggerUrl], [200, cdpWs.out]);
+  const ppUrlBrowser = await puppeteer.connect({ browserWSEndpoint: authVer.json.webSocketDebuggerUrl });
   const ppDefPage = await ppUrlBrowser.newPage();
   const ppDefResp = await ppDefPage.goto(site + '/page2');
-  check('puppeteer connect(browserURL) + default newPage', [ppDefResp && ppDefResp.status(), await ppDefPage.title()], [200, 'Second Page']);
+  check('puppeteer connect(discovered ws) + default newPage', [ppDefResp && ppDefResp.status(), await ppDefPage.title()], [200, 'Second Page']);
   await ppDefPage.close();
   await ppUrlBrowser.close();
 
