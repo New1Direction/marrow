@@ -675,7 +675,23 @@ def build_cldr_blob(cldr_root: pathlib.Path) -> tuple[bytes, dict]:
                 emit("K", k, cur[k])
         cache[loc] = cur
 
-    raw = ("\n".join(lines) + "\n").encode("utf-8")
+    # Intern repeated locale keys into a compact header pool so DEFLATE stays within its 32 KiB window.
+    key_pool: list[str] = []
+    key_ids: dict[str, int] = {}
+    packed_lines: list[str] = []
+    for ln in lines:
+        if ln.startswith("K\t"):
+            _, k, v = ln.split("\t", 2)
+            kid = key_ids.get(k)
+            if kid is None:
+                kid = len(key_pool)
+                key_ids[k] = kid
+                key_pool.append(k)
+            packed_lines.append(f"K\t{kid}\t{v}")
+        else:
+            packed_lines.append(ln)
+    header_lines = [f"I\t{k}" for k in key_pool]
+    raw = ("\n".join(header_lines + packed_lines) + "\n").encode("utf-8")
     meta = {
         "locales_loaded": len(loaded_locales),
         "lines": len(lines),

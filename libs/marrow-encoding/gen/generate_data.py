@@ -263,16 +263,48 @@ def main() -> None:
     parts.append("pub const ISO2022_KATAKANA: [u16; 63] = [\n" + "\n".join(kk_lines) + "\n]")
     parts.append("")
 
-    # Emit exact generated label matcher
+    # Emit compact deterministic byte table `[enc_id, len, ascii_bytes...]` for all WHATWG labels
+    enum_to_id = {
+        "Utf8": 0, "Ibm866": 1, "Iso8859_2": 2, "Iso8859_3": 3, "Iso8859_4": 4,
+        "Iso8859_5": 5, "Iso8859_6": 6, "Iso8859_7": 7, "Iso8859_8": 8, "Iso8859_8I": 9,
+        "Iso8859_10": 10, "Iso8859_13": 11, "Iso8859_14": 12, "Iso8859_15": 13, "Iso8859_16": 14,
+        "Koi8R": 15, "Koi8U": 16, "Macintosh": 17, "Windows874": 18, "Windows1250": 19,
+        "Windows1251": 20, "Windows1252": 21, "Windows1253": 22, "Windows1254": 23, "Windows1255": 24,
+        "Windows1256": 25, "Windows1257": 26, "Windows1258": 27, "XMacCyrillic": 28, "Gbk": 29,
+        "Gb18030": 30, "Big5": 31, "EucJp": 32, "Iso2022Jp": 33, "ShiftJis": 34,
+        "EucKr": 35, "Replacement": 36, "Utf16Be": 37, "Utf16Le": 38, "XUserDefined": 39,
+    }
+    lbl_blob = bytearray()
+    for ename in sorted(labels_by_enum.keys()):
+        eid = enum_to_id[ename]
+        for l in sorted(set(labels_by_enum[ename])):
+            lb = l.encode("ascii")
+            lbl_blob.append(eid)
+            lbl_blob.append(len(lb))
+            lbl_blob.extend(lb)
+    parts.append(fmt_u8_array("WHATWG_LABELS_TBL", bytes(lbl_blob)))
+    parts.append("")
     parts.append("/// Matches an already ASCII-whitespace-trimmed, ASCII-lowercased WHATWG label.")
     parts.append("pub fn match_lower_label(lower: str) -> Option<Encoding> {")
-    parts.append("    match lower {")
-    for ename in sorted(labels_by_enum.keys()):
-        lbls = sorted(set(labels_by_enum[ename]))
-        pat = " | ".join(f'"{l}"' for l in lbls)
-        parts.append(f"        {pat} => .Some(.{ename}),")
-    parts.append("        _ => .None,")
+    parts.append("    let target: [u8] = lower")
+    parts.append("    let tlen: u64 = target.len()")
+    parts.append("    if tlen == 0 || tlen > 64 { return .None }")
+    parts.append(f"    let n: u64 = {len(lbl_blob)}u64")
+    parts.append("    let i: u64 = 0")
+    parts.append("    while i + 2 <= n {")
+    parts.append("        let eid: u8 = WHATWG_LABELS_TBL[i]")
+    parts.append("        let llen: u64 = WHATWG_LABELS_TBL[i + 1].to_u64()")
+    parts.append("        let start: u64 = i + 2")
+    parts.append("        if llen == tlen {")
+    parts.append("            let eq: bool = true")
+    parts.append("            for k in 0u64..tlen {")
+    parts.append("                if WHATWG_LABELS_TBL[start + k] != target[k] { eq = false; break }")
+    parts.append("            }")
+    parts.append("            if eq { return Encoding.from_id(eid) }")
+    parts.append("        }")
+    parts.append("        i = start + llen")
     parts.append("    }")
+    parts.append("    .None")
     parts.append("}")
     parts.append("")
 
