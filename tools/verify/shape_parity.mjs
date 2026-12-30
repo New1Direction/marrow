@@ -177,6 +177,32 @@ body { margin: 0; padding: 0; font-family: 'NotoTestSans', sans-serif; font-size
 <div><span id="dyn">iiiiii</span></div>
 <div id="resp">One two three four five six seven eight nine ten eleven twelve</div>
 </body></html>`,
+  '/text_align.html': `<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face { font-family: 'NotoTestSans'; src: url('/fonts/NotoSans-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'NotoTestArabic'; src: url('/fonts/NotoSansArabic-Regular.ttf') format('truetype'); }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: 'NotoTestSans', sans-serif; font-size: 16px; line-height: 24px; }
+.blk { width: 400px; }
+.rtl { direction: rtl; font-family: 'NotoTestArabic', 'NotoTestSans', sans-serif; }
+.ta-s { text-align: start; }
+.ta-l { text-align: left; }
+.ta-c { text-align: center; }
+.ta-r { text-align: right; }
+.ta-e { text-align: end; }
+</style></head><body>
+  <div id="d-ls" class="blk ta-s"><span id="s-ls">Hello</span></div>
+  <div id="d-ll" class="blk ta-l"><span id="s-ll">Hello</span></div>
+  <div id="d-lc" class="blk ta-c"><span id="s-lc">Hello</span></div>
+  <div id="d-lr" class="blk ta-r"><span id="s-lr">Hello</span></div>
+  <div id="d-le" class="blk ta-e"><span id="s-le">Hello</span></div>
+  <div id="d-rs" class="blk rtl ta-s"><span id="s-rs">مرحبا</span></div>
+  <div id="d-rl" class="blk rtl ta-l"><span id="s-rl">مرحبا</span></div>
+  <div id="d-rc" class="blk rtl ta-c"><span id="s-rc">مرحبا</span></div>
+  <div id="d-rr" class="blk rtl ta-r"><span id="s-rr">مرحبا</span></div>
+  <div id="d-re" class="blk rtl ta-e"><span id="s-re">مرحبا</span></div>
+  <div class="blk ta-c"><span id="ib" style="display:inline-block;width:100px;padding-left:10px;text-align:left"><span id="ib-in">Hi</span></span></div>
+  <div class="blk ta-c"><span id="br1">Hi</span><br><span id="br2">Longer text</span></div>
+</body></html>`,
 };
 
 function startFixtureServer() {
@@ -498,6 +524,54 @@ const CASES = [
       && Math.abs(m.wAfterStyle - m.wAfterFont * 2.0) <= 1.0
       && m.grewOnResize === true && c.grewOnResize === true
       && Math.abs(m.hNarrow - c.hNarrow) <= 24.5,
+  },
+  {
+    id: 'text_align_ltr_and_rtl_parity',
+    page: '/text_align.html',
+    expr: `(async () => {
+      await document.fonts.ready;
+      const ids = ['s-ls', 's-ll', 's-lc', 's-lr', 's-le', 's-rs', 's-rl', 's-rc', 's-rr', 's-re', 'ib', 'ib-in', 'br1', 'br2'];
+      const out = {};
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        const r = el.getBoundingClientRect();
+        out[id] = { l: Math.round(r.left * 10) / 10, r: Math.round(r.right * 10) / 10, w: Math.round(r.width * 10) / 10 };
+      }
+      // Verify Range.getBoundingClientRect matches aligned text runs (LTR center + RTL end + RTL start)
+      for (const id of ['s-lc', 's-rs', 's-re']) {
+        const tn = document.getElementById(id).firstChild;
+        const rg = document.createRange();
+        rg.setStart(tn, 0); rg.setEnd(tn, tn.data.length);
+        const rr = rg.getBoundingClientRect();
+        out['rng_' + id] = { l: Math.round(rr.left * 10) / 10, r: Math.round(rr.right * 10) / 10 };
+      }
+      // Verify getComputedStyle().textAlign and hit-testing on centered/right-aligned spans
+      out.cs = {
+        s: getComputedStyle(document.getElementById('d-ls')).textAlign,
+        l: getComputedStyle(document.getElementById('d-ll')).textAlign,
+        c: getComputedStyle(document.getElementById('d-lc')).textAlign,
+        r: getComputedStyle(document.getElementById('d-lr')).textAlign,
+        e: getComputedStyle(document.getElementById('d-le')).textAlign,
+      };
+      const rc = document.getElementById('s-lc').getBoundingClientRect();
+      const rr = document.getElementById('s-rs').getBoundingClientRect();
+      const hitC = document.elementFromPoint(rc.left + rc.width * 0.5, rc.top + rc.height * 0.5);
+      const hitR = document.elementFromPoint(rr.left + rr.width * 0.5, rr.top + rr.height * 0.5);
+      out.hitC = hitC ? hitC.id : null;
+      out.hitR = hitR ? hitR.id : null;
+      return out;
+    })()`,
+    compare: (m, c) => {
+      const ids = ['s-ls', 's-ll', 's-lc', 's-lr', 's-le', 's-rs', 's-rl', 's-rc', 's-rr', 's-re', 'ib', 'ib-in', 'br1', 'br2'];
+      for (const id of ids) {
+        if (Math.abs(m[id].l - c[id].l) > 2.0 || Math.abs(m[id].r - c[id].r) > 2.0) return false;
+      }
+      for (const id of ['rng_s-lc', 'rng_s-rs', 'rng_s-re']) {
+        if (Math.abs(m[id].l - c[id].l) > 2.0 || Math.abs(m[id].r - c[id].r) > 2.0) return false;
+      }
+      return m.cs.s === c.cs.s && m.cs.l === c.cs.l && m.cs.c === c.cs.c && m.cs.r === c.cs.r && m.cs.e === c.cs.e
+        && m.hitC === 's-lc' && m.hitR === 's-rs';
+    },
   },
 ];
 
