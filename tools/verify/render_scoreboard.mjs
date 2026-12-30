@@ -256,6 +256,15 @@ const NOTO_CACHE = {};
 for (const [k, fp] of Object.entries(NOTO_FILES)) {
   if (existsSync(fp)) NOTO_CACHE[k] = readFileSync(fp);
 }
+const REQUIRED_NOTO = ['NotoSans-Regular.ttf', 'NotoSans-Bold.ttf'];
+const missingNoto = REQUIRED_NOTO.filter(k => !NOTO_CACHE[k]);
+if (missingNoto.length > 0) {
+  console.error(
+    `ERROR: Missing required Noto font(s) in ${fontsDir}: ${missingNoto.join(', ')}\n` +
+    `Pass --fonts <dir> or set MARROW_FONTS_DIR (e.g. ~/.marrow-four-libs/fonts).`
+  );
+  process.exit(2);
+}
 
 const NOTO_FACE_CSS = `
 @font-face { font-family: 'ScoreSans'; src: url('/fonts/NotoSans-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; }
@@ -328,7 +337,7 @@ html, body { margin: 0; padding: 0; }
 };
 
 const doc = (head, body) => `<!doctype html><html><head><meta charset="utf-8">${head}</head><body>${body}</body></html>`;
-const baseReset = `html, body { margin: 0; padding: 0; background: #ffffff; overflow: hidden; }`;
+const baseReset = `html { margin: 0; padding: 0; width: 400px; height: 300px; background: #ffffff; overflow: hidden; } body { margin: 0; padding: 0; background: #ffffff; }`;
 
 const CASES = [
   // ---- Wave 1 — Lane A: CSS loading (6) ----
@@ -686,7 +695,7 @@ const CASES = [
     html: doc(`<style>
       ${baseReset}
       .box {
-        width: 220px; height: 140px; margin: 55px 0 0 65px; background: #2563eb;
+        width: 220px; height: 140px; margin: 45px 0 0 55px; background: #2563eb;
         box-shadow: 48px 48px 0 12px #0f172a, -30px -30px 0 0 #f59e0b;
       }
     </style>`, `<div class="box"></div>`),
@@ -726,7 +735,7 @@ const CASES = [
     id: 'e08_transform', wave: 2, lane: 'E',
     html: doc(`<style>
       ${baseReset}
-      .box { width: 160px; height: 120px; background: #16a34a; transform: translate(180px, 110px) rotate(18deg) scale(1.2); }
+      .box { width: 180px; height: 130px; background: #16a34a; transform: translate(115px, 85px) rotate(18deg) scale(1.15); }
     </style>`, `<div class="box"></div>`),
   },
   {
@@ -769,19 +778,28 @@ const CASES = [
     id: 'f02_nbsp', wave: 2, lane: 'F',
     html: doc(`<style>
       ${baseReset}
-      body { font-family: sans-serif; font-size: 46px; line-height: 62px; padding: 8px 10px; color: #0f172a; }
-      .row { background: #dbeafe; margin-bottom: 8px; padding: 0 8px; }
-    </style>`, `<div class="row">A&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;B</div>
-      <div class="row">C&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;D</div>
-      <div class="row">E&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;F</div>
-      <div class="row">10&nbsp;20&nbsp;30&nbsp;40</div>`),
+      body { font-family: sans-serif; font-weight: 700; font-size: 46px; line-height: 68px; padding: 8px 10px; color: #ffffff; }
+      .row { margin-bottom: 4px; }
+      .pill { background: #1e3a8a; padding: 2px 10px; }
+    </style>`, `<div class="row"><span class="pill">A&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;B</span></div>
+      <div class="row"><span class="pill">C&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;D</span></div>
+      <div class="row"><span class="pill">E&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;F</span></div>
+      <div class="row"><span class="pill">G&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;H</span></div>`),
   },
   {
     id: 'f03_dashes_ellipsis', wave: 2, lane: 'F',
     html: doc(`<style>
       ${baseReset}
-      body { font-family: sans-serif; font-size: 56px; line-height: 68px; color: #0f172a; padding: 6px 12px; }
-    </style>`, `<div>&mdash;&ndash;&hellip;&mdash;&ndash;&hellip;</div><div>&ldquo;A&rdquo;&lsquo;B&rsquo;&mdash;</div><div>&hellip;&mdash;&ndash;&ldquo;&rdquo;&hellip;</div><div>&ndash;&mdash;&hellip;&lsquo;&rsquo;&mdash;</div>`),
+      body { font-family: sans-serif; font-weight: 700; font-size: 60px; line-height: 36px; color: #0f172a; padding: 4px 6px; }
+      div { white-space: nowrap; }
+    </style>`, `<div>&mdash;&mdash;&ndash;&hellip;&ldquo;&rdquo;&mdash;</div>
+      <div>&ldquo;&rdquo;&lsquo;&rsquo;&mdash;&mdash;&ndash;&hellip;</div>
+      <div>&hellip;&mdash;&mdash;&ndash;&ldquo;&rdquo;&lsquo;&rsquo;</div>
+      <div>&ndash;&mdash;&mdash;&hellip;&ldquo;&rdquo;&mdash;</div>
+      <div>&ldquo;&mdash;&rdquo;&mdash;&hellip;&ndash;&mdash;</div>
+      <div>&mdash;&hellip;&mdash;&ldquo;&rdquo;&lsquo;&rsquo;&ndash;</div>
+      <div>&ndash;&mdash;&ndash;&mdash;&hellip;&ldquo;&rdquo;</div>
+      <div>&ldquo;&rdquo;&mdash;&mdash;&hellip;&lsquo;&rsquo;&mdash;</div>`),
   },
   {
     id: 'f04_bold_italic', wave: 2, lane: 'F',
