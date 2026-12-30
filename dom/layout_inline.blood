@@ -1,0 +1,552 @@
+/// Inline formatting context, text shaping/line wrapping, and per-line text alignment.
+namespace marrow.dom
+
+/// Collapses contiguous ASCII whitespace runs to a single space while preserving
+/// leading/trailing collapsible spaces so spaces between inline elements are retained.
+@inline(never)
+priv fn collapse_text(s: str, pre: bool) -> str {
+    if pre { return s.clone() }
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0 { return "" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let in_sp: bool = false
+    for i in 0u64..n {
+        let c: u8 = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C {
+            if !in_sp {
+                buf.push_byte(' ')
+                in_sp = true
+            }
+        } else {
+            buf.push_byte(c)
+            in_sp = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn text_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+priv fn glyph_advance(font_size: f64) -> f64 { font_size * 0.6 }
+
+
+/// Resolves effective horizontal alignment (`0 = left`, `1 = center`, `2 = right`)
+/// from CSS `text-align` and `direction` (`ltr`/`rtl`).
+priv fn resolve_text_align(ta: u8, dir_rtl: bool) -> u8 {
+    match ta {
+        TA_LEFT => 0,
+        TA_CENTER | TA_WEBKIT_CENTER => 1,
+        TA_RIGHT => 2,
+        TA_END => if dir_rtl { 0 } else { 2 },
+        _ => if dir_rtl { 2 } else { 0 },
+    }
+}
+
+/// Returns true if a text run with `run_parent` belongs directly to `ifc_root`'s inline formatting
+/// context (either directly under `ifc_root` or inside `display: inline` descendants, NOT inside
+/// an atomic inline-level box like `inline-block`/`inline-flex`/`inline-grid`).
+priv fn run_belongs_to_ifc(d: Dom, styles: view Vec<CompStyle>, run_parent: u32, ifc_root: u32) -> bool {
+    let cur: u32 = run_parent
+    let guard: u32 = 0
+    while cur != NIL && guard < 64 {
+        if cur == ifc_root { return true }
+        if cur.to_u64() >= styles.len() || styles[cur.to_u64()].display != D_INLINE { return false }
+        cur = d.at(cur).parent
+        guard += 1
+    }
+    false
+}
+
+/// Walks an inline subtree in `parent`'s IFC, separating:
+/// - `atomic_boxes`: atomic inline-level boxes (`inline-block`, `<img>`, `<button>`, etc.) and
+///   empty `display: inline` boxes (shifted rigidly on their line via `translate_subtree`).
+/// - `inline_boxes`: non-empty `display: inline` containers (post-order: children before parents)
+///   whose bounding boxes are recomputed after per-line alignment from their shifted fragments.
+@inline(never)
+priv fn collect_ifc_boxes(
+    d: Dom,
+    ctx: view LayoutCtx,
+    k: u32,
+    run_start: u64,
+    run_end: u64,
+    mut atomic_boxes: Vec<u32>,
+    mut inline_boxes: Vec<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 64 || k.to_u64() >= ctx.styles.len() || d.at(k).kind != ELEMENT || d.is(k, "br") { return false }
+    let ks: CompStyle = ctx.styles[k.to_u64()]
+    if ks.position == P_ABSOLUTE || ks.position == P_FIXED || is_block_display(ks.display) || !ctx.boxes[k.to_u64()].rendered {
+        return false
+    }
+    if ks.display != D_INLINE {
+        atomic_boxes.push(k)
+        return true
+    }
+    let has_content: bool = false
+    let kids: Vec<u32> = []
+    collect_children(d, ctx.styles, k, mut kids, 0)
+    for c in kids {
+        if d.at(c).kind == ELEMENT && collect_ifc_boxes(d, ctx, c, run_start, run_end, mut atomic_boxes, mut inline_boxes, depth + 1) {
+            has_content = true
+        }
+    }
+    if !has_content {
+        for i in run_start..run_end {
+            if ctx.text_runs[i].parent_id == k { has_content = true; break }
+        }
+    }
+    if has_content { inline_boxes.push(k) } else { atomic_boxes.push(k) }
+    true
+}
+
+/// Applies CSS `text-align` (`align_mode`: `1 = center`, `2 = right`) independently to each visual
+/// line of an inline formatting segment of `parent`, then recomputes multi-line `display: inline`
+/// element bounding boxes from their aligned fragments.
+@inline(never)
+priv fn align_inline_segment(
+    d: Dom,
+    mut ctx: LayoutCtx,
+    parent: u32,
+    cx: f64,
+    cw: f64,
+    align_mode: u8,
+    run_start: u64,
+    kids: view Vec<u32>,
+    kid_start: u64,
+    kid_end: u64,
+) {
+    let run_end: u64 = ctx.text_runs.len()
+    let right_edge: f64 = cx + cw
+    if align_mode == 0 || cw <= 0.0 || (run_start >= run_end && kid_start >= kid_end) { return }
+    let atomic_boxes: Vec<u32> = []
+    let inline_boxes: Vec<u32> = []
+    for ki in kid_start..kid_end {
+        let _ = collect_ifc_boxes(d, ctx, kids[ki], run_start, run_end, mut atomic_boxes, mut inline_boxes, 0)
+    }
+    let min_y: f64 = -1.0e18
+    for _ in 0u32..4096 {
+        let cur_y: f64 = 1.0e18
+        let max_r: f64 = cx
+        let found: bool = false
+        for i in run_start..run_end {
+            let tr_p: u32 = ctx.text_runs[i].parent_id
+            if !run_belongs_to_ifc(d, ctx.styles, tr_p, parent) { continue }
+            let y: f64 = ctx.text_runs[i].y
+            if y <= min_y { continue }
+            let nid: u32 = ctx.text_runs[i].node_id
+            let ws_only: bool = !ctx.styles[tr_p.to_u64()].white_space_pre
+                && nid.to_u64() < d.nodes.len()
+                && d.at(nid).text.trim().is_empty()
+            let r: f64 = if ws_only { cx } else { ctx.text_runs[i].x + ctx.text_runs[i].width }
+            if !found || y < cur_y - 0.5 { cur_y = y; max_r = std.num.max(cx, r); found = true }
+            else if (y - cur_y).abs() <= 0.5 && r > max_r { max_r = r }
+        }
+        for ab in atomic_boxes {
+            let b: BoxGeo = ctx.boxes[ab.to_u64()]
+            let by: f64 = b.y - b.margin_top
+            if by <= min_y { continue }
+            let r: f64 = b.x + b.width + b.margin_right
+            if !found || by < cur_y - 0.5 { cur_y = by; max_r = std.num.max(cx, r); found = true }
+            else if (by - cur_y).abs() <= 0.5 && r > max_r { max_r = r }
+        }
+        if !found { break }
+        for ib in inline_boxes {
+            let b: BoxGeo = ctx.boxes[ib.to_u64()]
+            let er: f64 = b.pad_right + b.border_right + b.margin_right
+            if er <= 0.0 { continue }
+            let on_cur: bool = false
+            let after: bool = false
+            let ib_r: f64 = cx
+            for i in run_start..run_end {
+                if ctx.text_runs[i].parent_id == ib {
+                    let ty: f64 = ctx.text_runs[i].y
+                    if (ty - cur_y).abs() <= 0.5 {
+                        on_cur = true
+                        ib_r = std.num.max(ib_r, ctx.text_runs[i].x + ctx.text_runs[i].width)
+                    } else if ty > cur_y + 0.5 {
+                        after = true
+                    }
+                }
+            }
+            if on_cur && !after && ib_r + er > max_r { max_r = ib_r + er }
+        }
+        let rem: f64 = right_edge - max_r
+        let dx: f64 = if align_mode == 1 { rem * 0.5 } else { rem }
+        if dx > 0.0 {
+            for i in run_start..run_end {
+                if (ctx.text_runs[i].y - cur_y).abs() <= 0.5 && run_belongs_to_ifc(d, ctx.styles, ctx.text_runs[i].parent_id, parent) {
+                    ctx.text_runs[i].x += dx
+                }
+            }
+            for ab in atomic_boxes {
+                let b: BoxGeo = ctx.boxes[ab.to_u64()]
+                if ((b.y - b.margin_top) - cur_y).abs() <= 0.5 {
+                    translate_subtree(d, mut ctx, ab, dx, 0.0, true)
+                }
+            }
+        }
+        min_y = cur_y + 0.5
+    }
+    // Recompute non-empty `display: inline` bounding boxes (post-order) from their aligned fragments.
+    for ib in inline_boxes {
+        let min_x: f64 = 1.0e18
+        let min_iy: f64 = 1.0e18
+        let max_x: f64 = -1.0e18
+        let max_iy: f64 = -1.0e18
+        for i in run_start..run_end {
+            if ctx.text_runs[i].parent_id == ib {
+                let tr: view LayoutTextRun = ctx.text_runs[i]
+                if tr.x < min_x { min_x = tr.x }
+                if tr.y < min_iy { min_iy = tr.y }
+                if tr.x + tr.width > max_x { max_x = tr.x + tr.width }
+                if tr.y + tr.height > max_iy { max_iy = tr.y + tr.height }
+            }
+        }
+        let ch: Vec<u32> = []
+        collect_children(d, ctx.styles, ib, mut ch, 0)
+        for c in ch {
+            if d.at(c).kind == ELEMENT && !d.is(c, "br") && c.to_u64() < ctx.boxes.len() {
+                let cs: CompStyle = ctx.styles[c.to_u64()]
+                let cb: BoxGeo = ctx.boxes[c.to_u64()]
+                if cs.position != P_ABSOLUTE && cs.position != P_FIXED && cb.rendered && (cb.width > 0.0 || cb.height > 0.0) {
+                    if cb.x < min_x { min_x = cb.x }
+                    if cb.y < min_iy { min_iy = cb.y }
+                    if cb.x + cb.width > max_x { max_x = cb.x + cb.width }
+                    if cb.y + cb.height > max_iy { max_iy = cb.y + cb.height }
+                }
+            }
+        }
+        if min_x < 1.0e17 {
+            let idx: u64 = ib.to_u64()
+            let b: BoxGeo = ctx.boxes[idx]
+            let st: CompStyle = ctx.styles[idx]
+            let rel_dx: f64 = if st.position == P_RELATIVE { resolve_len(st.left, cw, true) ?? (if resolve_len(st.right, cw, true) is .Some(rv) { -rv } else { 0.0 }) } else { 0.0 }
+            let rel_dy: f64 = if st.position == P_RELATIVE { resolve_len(st.top, 0.0, false) ?? (if resolve_len(st.bottom, 0.0, false) is .Some(bv) { -bv } else { 0.0 }) } else { 0.0 }
+            let nx: f64 = min_x - b.pad_left - b.border_left
+            let ny: f64 = min_iy - b.pad_top - b.border_top
+            ctx.boxes[idx].x = nx + rel_dx
+            ctx.boxes[idx].y = ny + rel_dy
+            ctx.boxes[idx].width = std.num.max((max_x + b.pad_right + b.border_right) - nx, 0.0)
+            ctx.boxes[idx].height = std.num.max((max_iy + b.pad_bottom + b.border_bottom) - ny, 0.0)
+        }
+    }
+}
+
+
+/// Zero-allocation exact ASCII word/line wrapper using built-in OFL Noto Sans / Mono `hmtx` advances.
+/// Returns `.None` if any non-ASCII byte is present so caller seamlessly runs full `marrow_shape.layout_lines`.
+priv fn flow_ascii_fast(
+    txt: str,
+    mono: bool,
+    font_size: f64,
+    lh: f64,
+    lh_normal: bool,
+    cx: f64,
+    cw: f64,
+    line_x0: f64,
+    cur_y0: f64,
+    line_h0: f64,
+    pre: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    let b: [u8] = txt
+    let n: u64 = b.len()
+    let upem: f64 = if mono { marrow_shape.BUILTIN_MONO_UPEM.to_f64() } else { marrow_shape.BUILTIN_SANS_UPEM.to_f64() }
+    let scale: f64 = font_size / upem
+    let eff_lh: f64 = if lh_normal { marrow_shape.builtin_line_height(mono, font_size) } else { lh }
+    let sp_w: f64 = (if mono { marrow_shape.BUILTIN_MONO_ADV[0] } else { marrow_shape.BUILTIN_SANS_ADV[0] }).to_f64() * scale
+    let line_x: f64 = line_x0
+    let cur_y: f64 = cur_y0
+    let line_h: f64 = line_h0
+    let max_right: f64 = cx + line_x
+    if pre {
+        let run_fu: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let c: u8 = b[i]
+            if c == 0x0A {
+                if run_fu > 0 {
+                    line_x += run_fu.to_f64() * scale
+                    line_h = std.num.max(line_h, eff_lh)
+                    max_right = std.num.max(max_right, cx + line_x)
+                    run_fu = 0
+                }
+                cur_y += std.num.max(line_h, eff_lh)
+                line_x = 0.0
+                line_h = eff_lh
+                i += 1
+            } else if c >= 0x20 && c < 0x80 {
+                let idx: u64 = (c - 0x20).to_u64()
+                run_fu += if mono { marrow_shape.BUILTIN_MONO_ADV[idx].to_u64() } else { marrow_shape.BUILTIN_SANS_ADV[idx].to_u64() }
+                i += 1
+            } else if c == 0xC2 && i + 1 < n && b[i + 1] >= 0xA0 && b[i + 1] <= 0xBF {
+                let idx: u64 = (b[i + 1] - 0xA0).to_u64()
+                run_fu += if mono { marrow_shape.BUILTIN_MONO_L1_ADV[idx].to_u64() } else { marrow_shape.BUILTIN_SANS_L1_ADV[idx].to_u64() }
+                i += 2
+            } else if c == 0x09 || c == 0x0D {
+                i += 1
+            } else {
+                return .None
+            }
+        }
+        if run_fu > 0 {
+            line_x += run_fu.to_f64() * scale
+            line_h = std.num.max(line_h, eff_lh)
+            max_right = std.num.max(max_right, cx + line_x)
+        }
+        return .Some((line_x, cur_y, line_h, max_right))
+    }
+    let i: u64 = 0
+    if line_x == 0.0 {
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+    }
+    while i < n {
+        let need_sp: bool = false
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+            need_sp = true
+            i += 1
+        }
+        if i >= n {
+            if need_sp && line_x > 0.0 && (cw <= 0.0 || line_x + sp_w <= cw + 0.001) {
+                line_x += sp_w
+                line_h = std.num.max(line_h, eff_lh)
+                max_right = std.num.max(max_right, cx + line_x)
+            }
+            break
+        }
+        let word_fu: u64 = 0
+        while i < n && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+            let c: u8 = b[i]
+            if c >= 0x20 && c < 0x80 {
+                let idx: u64 = (c - 0x20).to_u64()
+                word_fu += if mono { marrow_shape.BUILTIN_MONO_ADV[idx].to_u64() } else { marrow_shape.BUILTIN_SANS_ADV[idx].to_u64() }
+                i += 1
+            } else if c == 0xC2 && i + 1 < n && b[i + 1] >= 0xA0 && b[i + 1] <= 0xBF {
+                let idx: u64 = (b[i + 1] - 0xA0).to_u64()
+                word_fu += if mono { marrow_shape.BUILTIN_MONO_L1_ADV[idx].to_u64() } else { marrow_shape.BUILTIN_SANS_L1_ADV[idx].to_u64() }
+                i += 2
+            } else {
+                return .None
+            }
+        }
+        let ww: f64 = word_fu.to_f64() * scale
+        let add_sp: f64 = if need_sp && line_x > 0.0 { sp_w } else { 0.0 }
+        if line_x > 0.0 && cw > 0.0 && line_x + add_sp + ww > cw + 0.001 && ww > 0.0 {
+            cur_y += std.num.max(line_h, eff_lh)
+            line_x = 0.0
+            line_h = eff_lh
+            add_sp = 0.0
+        }
+        line_x += add_sp + ww
+        if ww > 0.0 || add_sp > 0.0 { line_h = std.num.max(line_h, eff_lh) }
+        max_right = std.num.max(max_right, cx + line_x)
+    }
+    .Some((line_x, cur_y, line_h, max_right))
+}
+
+/// Flows a text string into an inline line cursor `(line_x, cur_y, line_h)` wrapping at `cw`
+/// using pure-Blood `marrow_shape` OpenType shaping, and records exact `LayoutTextRun`s
+/// for shared use by `Range.getClientRects()`, `caretPositionFromPoint()`, and Tier-2 painting.
+@inline(never)
+priv fn flow_text_run(
+    mut ctx: LayoutCtx,
+    node_id: u32,
+    parent_id: u32,
+    st: CompStyle,
+    txt: str,
+    cx: f64,
+    cw: f64,
+    line_x0: f64,
+    cur_y0: f64,
+    line_h0: f64,
+) -> (f64, f64, f64, f64) {
+    let pre: bool = st.white_space_pre
+    let s: str = if !pre && (line_x0 == 0.0 || ctx.inline_trail_sp) { txt.trim_start().clone() } else { txt.clone() }
+    if s.is_empty() { return (line_x0, cur_y0, line_h0, cx + line_x0) }
+    let trim_u16: u32 = if s.len() < txt.len() { (txt.len() - s.len()).to_u32() } else { 0u32 }
+    ctx.inline_trail_sp = !pre && s.ends_with(" ")
+    if !ctx.record_runs && !ctx.align_runs && ctx.loaded_fonts.is_empty() && !st.dir_rtl {
+        if flow_ascii_fast(s, ctx_is_mono(ctx, st), st.font_size, st.line_height, st.line_height_normal, cx, cw, line_x0, cur_y0, line_h0, pre) is .Some(res) {
+            return res
+        }
+    }
+    let fam: str = ctx_family_str(ctx, st)
+    let dir: marrow_shape.Direction = if st.dir_rtl { .Rtl } else { .Ltr }
+    let chain: Vec<marrow_shape.Font> = resolve_font_chain(mut ctx.shape_store, ctx.loaded_fonts, fam, st.font_weight, st.font_italic)
+
+    let line_x: f64 = line_x0
+    let cur_y: f64 = cur_y0
+    let line_h: f64 = line_h0
+    let max_right: f64 = cx + line_x
+
+    // If starting mid-line (`line_x0 > 0`) and text would overflow `cw`, measure single-line first.
+    if line_x > 0.0 && cw > 0.0 {
+        let single: marrow_shape.LaidOutText = marrow_shape.layout_lines(mut ctx.shape_store, chain, s, st.font_size, 0.0, dir, pre, [])
+        if single.lines.len() == 1 && line_x + single.lines[0].width <= cw + 0.001 {
+            let ln: marrow_shape.LaidOutLine = single.lines[0].clone()
+            let eff_lh: f64 = if st.line_height_normal { std.num.max(ln.height, st.font_size) } else { st.line_height }
+            let rx: f64 = cx + line_x
+            for sr in ln.runs {
+                let rw: f64 = sr.width
+                let run_c: marrow_shape.ShapedRun = sr.clone()
+                if trim_u16 > 0 { for gi in 0u64..run_c.glyphs.len() { run_c.glyphs[gi].utf16_cluster += trim_u16 } }
+                ctx.text_runs.push(LayoutTextRun {
+                    node_id, parent_id, x: rx, y: cur_y, baseline_y: cur_y + ln.ascent,
+                    width: rw, height: eff_lh, color: st.color, font_size: st.font_size,
+                    font_family_id: st.font_family_id, font_weight: st.font_weight,
+                    font_italic: st.font_italic, text_decor: st.eff_text_decor, run: run_c,
+                })
+                rx += rw
+            }
+            line_x += ln.width
+            line_h = std.num.max(line_h, eff_lh)
+            max_right = std.num.max(max_right, cx + line_x)
+            return (line_x, cur_y, line_h, max_right)
+        }
+        // Trailing collapsible space overflowing line end hangs without creating a blank line.
+        if !pre && s.trim().is_empty() {
+            return (line_x, cur_y, line_h, max_right)
+        }
+        // Wrap onto a fresh line if mid-line overflowed
+        cur_y += std.num.max(line_h, st.line_height)
+        line_x = 0.0
+        line_h = 0.0
+        if !pre {
+            let s2: str = s.trim_start().clone()
+            if s2.len() < s.len() { trim_u16 += (s.len() - s2.len()).to_u32() }
+            s = s2
+        }
+        if s.is_empty() { return (line_x, cur_y, line_h, max_right) }
+    }
+
+    let laid: marrow_shape.LaidOutText = marrow_shape.layout_lines(mut ctx.shape_store, chain, s, st.font_size, cw, dir, pre, [])
+    let nlines: u64 = laid.lines.len()
+    for li in 0u64..nlines {
+        let ln: marrow_shape.LaidOutLine = laid.lines[li].clone()
+        let eff_lh: f64 = if st.line_height_normal { std.num.max(ln.height, st.font_size) } else { st.line_height }
+        if li > 0 {
+            cur_y += std.num.max(line_h, eff_lh)
+            line_x = 0.0
+            line_h = eff_lh
+        }
+        let rx: f64 = cx + line_x
+        for sr in ln.runs {
+            let rw: f64 = sr.width
+            let run_c: marrow_shape.ShapedRun = sr.clone()
+            if trim_u16 > 0 { for gi in 0u64..run_c.glyphs.len() { run_c.glyphs[gi].utf16_cluster += trim_u16 } }
+            ctx.text_runs.push(LayoutTextRun {
+                node_id, parent_id, x: rx, y: cur_y, baseline_y: cur_y + ln.ascent,
+                width: rw, height: eff_lh, color: st.color, font_size: st.font_size,
+                font_family_id: st.font_family_id, font_weight: st.font_weight,
+                font_italic: st.font_italic, text_decor: st.eff_text_decor, run: run_c,
+            })
+            rx += rw
+        }
+        line_x += ln.width
+        line_h = std.num.max(line_h, eff_lh)
+        max_right = std.num.max(max_right, cx + line_x)
+    }
+    (line_x, cur_y, line_h, max_right)
+}
+
+/// Flows a `display: inline` element inside an inline formatting context and records its bounding box.
+priv fn layout_inline_element(
+    d: Dom,
+    mut ctx: LayoutCtx,
+    id: u32,
+    cx: f64,
+    cw: f64,
+    line_x0: f64,
+    cur_y0: f64,
+    line_h0: f64,
+    child_op: u32,
+    abs_cb: u32,
+    mut pending: Vec<PendingPos>,
+    depth: u32,
+) -> (f64, f64, f64, f64) {
+    if depth > 128 { return (line_x0, cur_y0, line_h0, cx + line_x0) }
+    let st: CompStyle = ctx.styles[id.to_u64()]
+    let pl: f64 = resolve_edge(st.pad_left, cw)
+    let pr: f64 = resolve_edge(st.pad_right, cw)
+    let pt: f64 = resolve_edge(st.pad_top, cw)
+    let pb: f64 = resolve_edge(st.pad_bottom, cw)
+    let ml: f64 = resolve_edge(st.margin_left, cw)
+    let mr: f64 = resolve_edge(st.margin_right, cw)
+
+    ctx.paint_seq += 1
+    let paint_ord: u32 = ctx.paint_seq
+    let line_x: f64 = line_x0 + ml + st.border_left + pl
+    let cur_y: f64 = cur_y0
+    let line_h: f64 = line_h0
+    let start_x: f64 = cx + line_x0 + ml
+    let start_y: f64 = cur_y0
+    let max_right: f64 = cx + line_x
+    let next_op: u32 = if st.position != P_STATIC { id } else { child_op }
+    let next_cb: u32 = if st.position != P_STATIC { id } else { abs_cb }
+
+    let kids: Vec<u32> = []
+    collect_children(d, ctx.styles, id, mut kids, 0)
+    for k in kids {
+        let kn: view Node = d.at(k)
+        if kn.kind == TEXT {
+            let txt: str = collapse_text(kn.text, st.white_space_pre)
+            if txt.is_empty() { continue }
+            let (nx, ny, nh, r) = flow_text_run(mut ctx, k, id, st, txt, cx, cw, line_x, cur_y, line_h)
+            line_x = nx; cur_y = ny; line_h = nh; max_right = std.num.max(max_right, r)
+        } else if kn.kind == ELEMENT {
+            let ks: CompStyle = ctx.styles[k.to_u64()]
+            if ks.position == P_ABSOLUTE || ks.position == P_FIXED {
+                pending.push(PendingPos { id: k, cb: if ks.position == P_FIXED { NIL } else { next_cb }, is_fixed: ks.position == P_FIXED, offset_parent: next_op, static_x: cx + line_x, static_y: cur_y })
+            } else if d.is(k, "br") {
+                cur_y += std.num.max(line_h, st.line_height)
+                line_x = 0.0
+                line_h = 0.0
+                ctx.inline_trail_sp = false
+            } else if ks.display == D_INLINE {
+                let (nx, ny, nh, r) = layout_inline_element(d, mut ctx, k, cx, cw, line_x, cur_y, line_h, next_op, next_cb, mut pending, depth + 1)
+                line_x = nx; cur_y = ny; line_h = nh; max_right = std.num.max(max_right, r)
+            } else {
+                let kml: f64 = resolve_edge(ks.margin_left, cw)
+                let kmr: f64 = resolve_edge(ks.margin_right, cw)
+                let kmt: f64 = resolve_edge(ks.margin_top, cw)
+                let kmb: f64 = resolve_edge(ks.margin_bottom, cw)
+                let sa: bool = ctx.align_runs
+                ctx.align_runs = false
+                layout_box(d, mut ctx, k, cx + line_x + kml, cur_y + kmt, cw, 0.0, false, .None, .None, true, next_op, next_cb, mut pending, depth + 1)
+                ctx.align_runs = sa
+                ctx.inline_trail_sp = false
+                let kb: BoxGeo = ctx.boxes[k.to_u64()]
+                line_x += kml + kb.width + kmr
+                line_h = std.num.max(line_h, kmt + kb.height + kmb)
+                max_right = std.num.max(max_right, cx + line_x)
+            }
+        }
+    }
+    line_x += pr + st.border_right
+    let end_x: f64 = cx + line_x
+    let box_x: f64 = if cur_y > start_y { cx } else { start_x }
+    let box_w: f64 = if cur_y > start_y { std.num.max(max_right - cx, 0.0) } else { std.num.max(end_x - start_x, 0.0) }
+    let box_h: f64 = if cur_y > start_y { (cur_y - start_y) + std.num.max(line_h, st.line_height) } else if box_w > 0.0 || pt > 0.0 || pb > 0.0 { std.num.max(line_h, st.line_height) + pt + pb + st.border_top + st.border_bottom } else { 0.0 }
+    let rel_dx: f64 = if st.position == P_RELATIVE { resolve_len(st.left, cw, true) ?? (if resolve_len(st.right, cw, true) is .Some(rv) { -rv } else { 0.0 }) } else { 0.0 }
+    let rel_dy: f64 = if st.position == P_RELATIVE { resolve_len(st.top, 0.0, false) ?? (if resolve_len(st.bottom, 0.0, false) is .Some(bv) { -bv } else { 0.0 }) } else { 0.0 }
+    ctx.boxes[id.to_u64()] = BoxGeo {
+        x: box_x + rel_dx, y: start_y + rel_dy, width: box_w, height: box_h,
+        pad_top: pt, pad_right: pr, pad_bottom: pb, pad_left: pl,
+        border_top: st.border_top, border_right: st.border_right, border_bottom: st.border_bottom, border_left: st.border_left,
+        margin_top: 0.0, margin_right: mr, margin_bottom: 0.0, margin_left: ml,
+        scroll_width: 0.0, scroll_height: 0.0,
+        offset_parent: child_op, visible: st.visibility == V_VISIBLE, rendered: true,
+        z_index: if st.z_auto { 0 } else { st.z_index },
+        creates_stacking: (st.position != P_STATIC && !st.z_auto) || st.opacity < 1.0,
+        is_positioned: st.position != P_STATIC, is_overlay: false,
+        eff_opacity: st.eff_opacity, pointer_none: st.pointer_none, paint_order: paint_ord,
+    }
+    line_x += mr
+    max_right = std.num.max(max_right, cx + line_x)
+    (line_x, cur_y, line_h, max_right)
+}
+

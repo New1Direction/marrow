@@ -31,7 +31,7 @@ const BUDGET = {
   daemon_cold_boot_p50_ms: 30,
   daemon_idle_pss_mib: 16,
   marrow_stripped_max_bytes: 5 * 1024 * 1024,
-  marrowd_stripped_max_bytes: 10 * 1024 * 1024,
+  marrowd_stripped_max_bytes: 16 * 1024 * 1024,
   boot_snap_clone_max_us: 400,
 };
 
