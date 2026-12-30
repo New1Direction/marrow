@@ -1,0 +1,998 @@
+/// Unit, integration, and security tests for `dom/css_loader.blood`:
+/// - `<link rel="stylesheet">` loading, `<base href>`, interleaved cascade order, dynamic `<link>`
+/// - `@import` in `<style>` and nested external `.css`, cycle detection, depth & sheet caps
+/// - CSS Media Queries L3/L4 evaluation (`media` attributes and `@import` media lists)
+/// - Stylesheet decoding (UTF-8 / BOM / UTF-16 BOM / `@charset` / HTTP Content-Type charset)
+/// - Non-negotiable security enforcement: `CapabilityPolicy` firewall egress block, SSRF direct
+///   and redirect-to-SSRF blocking, `require_approval`, oversized `> 2 MiB` rejection, and
+///   cross-tab `SharedAssetCache` sharing with strict anonymous-only profile isolation + per-tab
+///   firewall re-checking on cache hits.
+namespace marrow.dom
+
+// ---- Minimal Real Local TCP HTTP Test Server (runs on background std.sys.Thread) ----
+
+priv struct CssTestRoute {
+    path: str
+    status: u32
+    headers: Vec<(str, str)>
+    body: str
+    /// Optional Cookie-dependent override: `(cookie_substr, body_override)`.
+    cookie_variants: Vec<(str, str)> = []
+}
+
+priv struct CssTestServerState {
+    routes: Vec<CssTestRoute>
+    hits: Map<str, u64>
+    total_requests: u64
+    total_bytes_in: u64
+}
+
+priv struct CssServerArg {
+    lfd: i32
+    stop: Shared<std.sync.Atomic<u64>>
+    state: Shared<Mutex<CssTestServerState>>
+}
+
+priv fn css_test_send_all(fd: i32, data: [u8]) needs { marrow.net.Sys } {
+    let off: u64 = 0
+    let deadline: i64 = marrow.net.Sys.now_ms() + 5_000
+    while off < data.len() && marrow.net.Sys.now_ms() < deadline {
+        let n: i64 = marrow.net.Sys.send(fd, data[off..])
+        if n > 0 {
+            off += n.to_u64()
+        } else if n == -11 {
+            let fds: Vec<i32> = [fd]
+            let ev: Vec<u8> = [2u8]
+            let _ = marrow.net.Sys.poll(fds, mut ev, 20)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn css_test_serve_conn(cfd: i32, move state: Shared<Mutex<CssTestServerState>>) needs { marrow.net.Sys } {
+    defer marrow.net.Sys.close(cfd)
+    defer Shared.release_mutex(move state)
+    let buf: Vec<u8> = []
+    let scratch: Vec<u8> = Vec.filled(4096, 0)
+    let deadline: i64 = marrow.net.Sys.now_ms() + 2_000
+    while marrow.net.Sys.now_ms() < deadline {
+        let n: i64 = marrow.net.Sys.recv(cfd, mut scratch)
+        if n > 0 {
+            buf.push_bytes(scratch.view_of()[0..n.to_u64()])
+            let s: str = std.text.from_utf8_lossy(buf)
+            if s.contains("\r\n\r\n") { break }
+        } else if n == -11 {
+            let fds: Vec<i32> = [cfd]
+            let ev: Vec<u8> = [1u8]
+            let _ = marrow.net.Sys.poll(fds, mut ev, 10)
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() { return }
+    let req_txt: str = std.text.from_utf8_lossy(buf)
+    let line_end: u64 = req_txt.find("\r\n") ?? req_txt.len()
+    let line0: str = req_txt[0..line_end].clone()
+    let parts: Vec<str> = line0.split(" ")
+    let path: str = if parts.len() >= 2 { parts[1].clone() } else { "/" }
+    let cookie_hdr: str = ""
+    for line in req_txt.split("\r\n") {
+        let low: str = marrow.vault.ascii_lower(line)
+        if low.starts_with("cookie:") {
+            cookie_hdr = line[7..].trim().clone()
+            break
+        }
+    }
+    let resp_bytes: Vec<u8> = state.with_mutex { mut st => {
+        st.total_requests += 1
+        st.total_bytes_in += buf.len()
+        let prev: u64 = st.hits.lookup(path) ?? 0
+        st.hits.insert(path.clone(), prev + 1)
+        let matched: Option<CssTestRoute> = .None
+        for rt in st.routes {
+            if rt.path == path {
+                matched = .Some(CssTestRoute {
+                    path: rt.path.clone(),
+                    status: rt.status,
+                    headers: rt.headers.clone(),
+                    body: rt.body.clone(),
+                    cookie_variants: rt.cookie_variants.clone(),
+                })
+                break
+            }
+        }
+        match matched {
+            .None => std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"),
+            .Some(rt) => {
+                let body_s: str = rt.body.clone()
+                for cv in rt.cookie_variants {
+                    if cookie_hdr.contains(cv.0) {
+                        body_s = cv.1.clone()
+                        break
+                    }
+                }
+                let reason_s: str = match rt.status { 200 => "OK", 301 => "Moved Permanently", 302 => "Found", 404 => "Not Found", _ => "Status" }
+                let head: str = "HTTP/1.1 ${rt.status} $reason_s\r\n"
+                for h in rt.headers {
+                    head.push("${h.0}: ${h.1}\r\n")
+                }
+                head.push("Content-Length: ${body_s.len()}\r\nConnection: close\r\n\r\n")
+                let out: Vec<u8> = std.bytes.of_str(head)
+                out.push_bytes(std.bytes.of_str(body_s))
+                out
+            },
+        }
+    } }
+    css_test_send_all(cfd, resp_bytes)
+}
+
+priv fn css_test_server_loop(move arg: CssServerArg) needs { marrow.net.Sys } {
+    let CssServerArg { lfd, stop, state } = move arg
+    while (stop.with { a => a.load(.Acquire) }) == 0 {
+        let cfd: i32 = marrow.net.Sys.accept(lfd)
+        if cfd >= 0 {
+            let st_s: Shared<Mutex<CssTestServerState>> = state.share()
+            css_test_serve_conn(cfd, move st_s)
+            continue
+        }
+        let fds: Vec<i32> = [lfd]
+        let ev: Vec<u8> = [1u8]
+        let _ = marrow.net.Sys.poll(fds, mut ev, 15)
+    }
+    marrow.net.Sys.close(lfd)
+    Shared.release_atomic(move stop)
+    Shared.release_mutex(move state)
+}
+
+priv fn start_css_test_server(move routes: Vec<CssTestRoute>) -> (u32, Shared<std.sync.Atomic<u64>>, Shared<Mutex<CssTestServerState>>, std.sys.Thread<()>) needs { std.sys.Threads, marrow.net.Sys } fails { TabError } {
+    marrow.net.Sys.init()
+    let lfd: i32 = marrow.net.Sys.listen_tcp(0)
+    assert lfd >= 0
+    let port: u32 = marrow.net.Sys.port(lfd).to_u32()
+    let stop: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
+    let state: Shared<Mutex<CssTestServerState>> = Shared.new_mutex(CssTestServerState {
+        routes: move routes,
+        hits: Map.new(),
+        total_requests: 0,
+        total_bytes_in: 0,
+    })
+    let arg: CssServerArg = CssServerArg { lfd, stop: stop.share(), state: state.share() }
+    let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(4_194_304) }
+    let th: std.sys.Thread<()> = match std.sys.Thread.spawn(move arg, opts, { move a => css_test_server_loop(move a) }) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: back, .. } = move e
+            let CssServerArg { lfd: bf, stop: bs, state: bst } = move back
+            marrow.net.Sys.close(bf)
+            Shared.release_atomic(move bs)
+            Shared.release_mutex(move bst)
+            Shared.release_atomic(move stop)
+            Shared.release_mutex(move state)
+            fail TabError.BadAction("failed to spawn test server thread")
+        },
+    }
+    (port, move stop, move state, move th)
+}
+
+priv fn stop_css_test_server(move stop: Shared<std.sync.Atomic<u64>>, move state: Shared<Mutex<CssTestServerState>>, move th: std.sys.Thread<()>) needs { std.sys.Threads } {
+    stop.with { a => a.store(1u64, .Release) }
+    std.sys.Thread.join(move th)
+    Shared.release_atomic(move stop)
+    Shared.release_mutex(move state)
+}
+
+priv fn server_hits(move state: Shared<Mutex<CssTestServerState>>, path: str) -> u64 {
+    let n: u64 = state.with_mutex { st => st.hits.lookup(path) ?? 0 }
+    Shared.release_mutex(move state)
+    n
+}
+
+priv fn server_total_reqs(move state: Shared<Mutex<CssTestServerState>>) -> u64 {
+    let n: u64 = state.with_mutex { st => st.total_requests }
+    Shared.release_mutex(move state)
+    n
+}
+
+priv fn css_test_by_id(d: Dom, want: str) -> u32 {
+    let n: u32 = d.following(0, 0)
+    while n != NIL {
+        if d.at(n).kind == ELEMENT && d.attr_eq(n, "id", want) { return n }
+        n = d.following(n, 0)
+    }
+    NIL
+}
+
+priv fn elem_bg(mut t: Tab, id_attr: str) -> str {
+    let n: u32 = css_test_by_id(t.vm.page.dom, id_attr)
+    assert n != NIL
+    t.vm.page.computed_style(n, "background-color")
+}
+
+priv fn elem_width(mut t: Tab, id_attr: str) -> str {
+    let n: u32 = css_test_by_id(t.vm.page.dom, id_attr)
+    assert n != NIL
+    t.vm.page.computed_style(n, "width")
+}
+
+priv fn elem_height(mut t: Tab, id_attr: str) -> str {
+    let n: u32 = css_test_by_id(t.vm.page.dom, id_attr)
+    assert n != NIL
+    t.vm.page.computed_style(n, "height")
+}
+
+// ---- Test 1: Pure parser, link classifier, media query evaluator, and charset decoding ----
+
+test "css_loader: link rel classifier, @import parser, media queries L3/L4, and charset/BOM decoding" {
+    // 1. `<link>` stylesheet classification
+    let d: Dom = parse("""
+        <!doctype html><html><head>
+        <link id="l1" rel="stylesheet" href="/a.css">
+        <link id="l2" rel="STYLESHEET" href="/b.css">
+        <link id="l3" rel="preload stylesheet" href="/c.css" type="text/css; charset=utf-8">
+        <link id="l4" rel="alternate stylesheet" href="/alt.css">
+        <link id="l5" rel="icon" href="/fav.ico">
+        <link id="l6" rel="stylesheet" href="   ">
+        <link id="l7" rel="stylesheet" href="/js.css" type="text/javascript">
+        </head><body></body></html>
+        """, true)
+    assert is_stylesheet_link(d, css_test_by_id(d, "l1"))
+    assert is_stylesheet_link(d, css_test_by_id(d, "l2"))
+    assert is_stylesheet_link(d, css_test_by_id(d, "l3"))
+    assert !is_stylesheet_link(d, css_test_by_id(d, "l4"))
+    assert !is_stylesheet_link(d, css_test_by_id(d, "l5"))
+    assert !is_stylesheet_link(d, css_test_by_id(d, "l6"))
+    assert !is_stylesheet_link(d, css_test_by_id(d, "l7"))
+
+    // 2. `@import` parser: all forms, leading `@charset` / `@layer` statement, stops on regular rules!
+    let css_src: str = """
+        @charset "UTF-8";
+        /* leading comment */
+        @layer reset, base;
+        @import "one.css";
+        @import 'two.css' print;
+        @import url("three.css") screen and (min-width: 300px);
+        @import url('four.css') layer(base) (max-width: 500px);
+        @IMPORT URL( ./five.css?v=1 ) supports(display: flex) (min-width: 200px);
+        .rule { color: red; }
+        @import "ignored_after_rule.css";
+    """
+    let imps: Vec<CssImportRule> = parse_css_imports(css_src)
+    assert imps.len() == 5
+    assert imps[0].raw_url == "one.css" && imps[0].media == ""
+    assert imps[1].raw_url == "two.css" && imps[1].media == "print"
+    assert imps[2].raw_url == "three.css" && imps[2].media == "screen and (min-width: 300px)"
+    assert imps[3].raw_url == "four.css" && imps[3].media == "(max-width: 500px)"
+    assert imps[4].raw_url == "./five.css?v=1" && imps[4].media == "(min-width: 200px)"
+
+    // `@import` after `@media { ... }` block MUST be ignored per CSS Cascade!
+    let after_media: Vec<CssImportRule> = parse_css_imports("@media screen { .a { color: red; } } @import \"nope.css\";")
+    assert after_media.is_empty()
+
+    // 3. CSS Media Queries Level 3 & Level 4 evaluator
+    assert eval_css_media_query("", 400.0, 300.0)
+    assert eval_css_media_query("all", 400.0, 300.0)
+    assert eval_css_media_query("SCREEN", 400.0, 300.0)
+    assert !eval_css_media_query("print", 400.0, 300.0)
+    assert !eval_css_media_query("speech", 400.0, 300.0)
+    assert !eval_css_media_query("tv", 400.0, 300.0)
+    assert eval_css_media_query("not print", 400.0, 300.0)
+    assert !eval_css_media_query("not screen", 400.0, 300.0)
+    assert eval_css_media_query("only screen and (min-width: 300px) and (max-width: 500px)", 400.0, 300.0)
+    assert !eval_css_media_query("(min-width: 300px) and (max-width: 500px)", 250.0, 300.0)
+    assert !eval_css_media_query("(min-width: 300px) and (max-width: 500px)", 600.0, 300.0)
+    assert eval_css_media_query("(min-width:300px)and(max-width:500px)", 400.0, 300.0)
+    assert eval_css_media_query("not screen and (min-width: 900px)", 400.0, 300.0)
+    assert !eval_css_media_query("not screen and (min-width: 900px)", 1000.0, 300.0)
+    assert eval_css_media_query("print, (min-width: 300px)", 400.0, 300.0)
+    assert !eval_css_media_query("print, (min-width: 900px)", 400.0, 300.0)
+    assert eval_css_media_query("(min-height: 250px) and (max-height: 350px)", 400.0, 300.0)
+    assert eval_css_media_query("(min-width: 20em)", 400.0, 300.0)
+    assert !eval_css_media_query("(min-width: 30em)", 400.0, 300.0)
+    assert eval_css_media_query("(width >= 300px) and (width <= 500px)", 400.0, 300.0)
+    assert eval_css_media_query("(300px <= width <= 500px)", 400.0, 300.0)
+    assert !eval_css_media_query("(500px <= width <= 900px)", 400.0, 300.0)
+    assert eval_css_media_query("(prefers-color-scheme: light)", 400.0, 300.0)
+    assert !eval_css_media_query("(prefers-color-scheme: dark)", 400.0, 300.0)
+    assert eval_css_media_query("(orientation: landscape)", 400.0, 300.0)
+    assert !eval_css_media_query("(orientation: portrait)", 400.0, 300.0)
+    assert eval_css_media_query("((min-width: 900px) or (max-width: 500px))", 400.0, 300.0)
+    assert !eval_css_media_query("(unknown-feature: 1)", 400.0, 300.0)
+    assert !eval_css_media_query("not (unknown-feature: 1)", 400.0, 300.0)
+
+    // 4. Stylesheet text decoding (UTF-8 BOM, UTF-16LE BOM, `@charset`, Content-Type charset)
+    let bom_utf8: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    bom_utf8.push_bytes(std.bytes.of_str(".a{width:10px}"))
+    assert decode_css_bytes(bom_utf8, "text/css", "", "UTF-8") == ".a{width:10px}"
+
+    let bom_u16: Vec<u8> = [0xFFu8, 0xFEu8, '.', 0u8, 'a', 0u8]
+    assert decode_css_bytes(bom_u16, "text/css", "", "UTF-8") == ".a"
+
+    let latin1: Vec<u8> = std.bytes.of_str("@charset \"iso-8859-1\"; /* ")
+    latin1.push(0xE9u8) // 'é' in ISO-8859-1
+    latin1.push_bytes(std.bytes.of_str(" */ .a{width:20px}"))
+    let dec_l1: str = decode_css_bytes(latin1, "text/css", "", "UTF-8")
+    assert dec_l1.contains("é") && dec_l1.contains(".a{width:20px}")
+}
+
+// ---- Test 2: End-to-end <link>, <base href>, interleaved cascade, @import, nested @import, media & dynamic <link> ----
+
+test "css_loader: <link>, <base href>, interleaved cascade, nested @import, media queries, and dynamic <link>" {
+    provide { std.sys.Threads.Live, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let routes: Vec<CssTestRoute> = [
+            CssTestRoute {
+                path: "/cascade.html",
+                status: 200,
+                headers: [("Content-Type", "text/html; charset=utf-8")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>#t, #b { width: 400px; height: 150px; background: #dc2626; }</style>
+                    <link rel="stylesheet" href="/c1.css">
+                    <link rel="stylesheet" href="/c2.css">
+                    <style>#b { background: #16a34a; }</style>
+                    </head><body><div id="t"></div><div id="b"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/c1.css", status: 200,
+                headers: [("Content-Type", "text/css; charset=utf-8"), ("Cache-Control", "no-store")],
+                body: "#t { background: #16a34a; } #b { background: #f59e0b; }",
+            },
+            CssTestRoute {
+                path: "/c2.css", status: 200,
+                headers: [("Content-Type", "text/css; charset=utf-8"), ("Cache-Control", "no-store")],
+                body: "#t { background: #2563eb; }",
+            },
+            CssTestRoute {
+                path: "/base.html", status: 200,
+                headers: [("Content-Type", "text/html; charset=utf-8")],
+                body: """
+                    <!doctype html><html><head>
+                    <base href="/nested/dir/">
+                    <link rel="stylesheet" href="rel.css">
+                    </head><body><div id="box"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/nested/dir/rel.css", status: 200,
+                headers: [("Content-Type", "text/css")],
+                body: "#box { width: 321px; height: 123px; background: #059669; }",
+            },
+            CssTestRoute {
+                path: "/import.html", status: 200,
+                headers: [("Content-Type", "text/html; charset=utf-8")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>
+                        @import url("/outer.css");
+                        #own { width: 150px; }
+                    </style>
+                    </head><body><div id="own"></div><div id="mid"></div><div id="deep"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/outer.css", status: 200,
+                headers: [("Content-Type", "text/css")],
+                body: """
+                    @import "./sub/inner.css";
+                    #own { width: 50px; }
+                    #mid { height: 60px; }
+                    """,
+            },
+            CssTestRoute {
+                path: "/sub/inner.css", status: 200,
+                headers: [("Content-Type", "text/css")],
+                body: """
+                    #mid { height: 20px; }
+                    #deep { height: 80px; }
+                    """,
+            },
+            CssTestRoute {
+                path: "/media.html", status: 200,
+                headers: [("Content-Type", "text/html; charset=utf-8")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>#box { width: 400px; height: 300px; background: #facc15; }</style>
+                    <link rel="stylesheet" media="(min-width: 300px) and (max-width: 500px)" href="/m_match.css">
+                    <link rel="stylesheet" media="print" href="/m_print.css">
+                    <link rel="stylesheet" media="(min-width: 900px)" href="/m_wide.css">
+                    <link rel="stylesheet" disabled href="/m_disabled.css">
+                    </head><body><div id="box"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/m_match.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#box { background: #1d4ed8; }",
+            },
+            CssTestRoute {
+                path: "/m_print.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#box { background: #dc2626; }",
+            },
+            CssTestRoute {
+                path: "/m_wide.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#box { background: #dc2626; }",
+            },
+            CssTestRoute {
+                path: "/m_disabled.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#box { background: #dc2626; }",
+            },
+            CssTestRoute {
+                path: "/dynamic.html", status: 200,
+                headers: [("Content-Type", "text/html; charset=utf-8")],
+                body: """
+                    <!doctype html><html><head></head><body><div id="d"></div><script>
+                    const l = document.createElement('link');
+                    l.setAttribute('rel', 'stylesheet');
+                    l.setAttribute('href', '/dyn.css');
+                    document.head.appendChild(l);
+                    </script></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/dyn.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#d { width: 277px; height: 99px; }",
+            },
+            CssTestRoute {
+                path: "/imp_media.html", status: 200, headers: [("Content-Type", "text/html; charset=utf-8")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>
+                        @import url("/imp_match.css") (min-width: 300px);
+                        @import url("/imp_print.css") print;
+                        #b { width: 50px; }
+                    </style>
+                    <link rel="stylesheet" href="data:text/css,#d{width:77px}">
+                    </head><body><div id="m"></div><div id="b"></div><div id="d"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/imp_match.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#m { width: 210px; } #b { width: 999px; }",
+            },
+            CssTestRoute {
+                path: "/imp_print.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#m { width: 888px; }",
+            },
+        ]
+        let (port, stop, srv_state, th) = start_css_test_server(move routes)?
+        defer stop_css_test_server(move stop, move srv_state, move th)
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            let t: Tab = Tab.new(marrow.vault.Profile.new(701), Limits { settle_ms: 150 })?
+            t.vm.page.viewport = (400, 300)
+
+            // 1. Interleaved `<style>` + `<link>` + `<link>` + `<style>` cascade order
+            t.open("http://127.0.0.1:$port/cascade.html")?
+            assert elem_bg(mut t, "t") == "#2563eb"   // from c2.css
+            assert elem_bg(mut t, "b") == "#16a34a"   // from trailing <style>
+
+            // 2. Relative URL resolved against `<base href>`
+            t.open("http://127.0.0.1:$port/base.html")?
+            assert elem_width(mut t, "box") == "321px"
+            assert elem_height(mut t, "box") == "123px"
+
+            // 3. `@import` in `<style>` + nested relative `@import` in external CSS + cascade order
+            t.open("http://127.0.0.1:$port/import.html")?
+            assert elem_width(mut t, "own") == "150px"  // <style> own rule beats @import outer.css (50px)
+            assert elem_height(mut t, "mid") == "60px"  // outer.css beats inner.css (20px)
+            assert elem_height(mut t, "deep") == "80px" // inner.css applies!
+
+            // 4. Media queries & `disabled` attribute
+            t.open("http://127.0.0.1:$port/media.html")?
+            assert elem_bg(mut t, "box") == "#1d4ed8" // from m_match.css
+            assert server_hits(srv_state.share(), "/m_match.css") == 1
+            assert server_hits(srv_state.share(), "/m_print.css") == 0
+            assert server_hits(srv_state.share(), "/m_wide.css") == 0
+            assert server_hits(srv_state.share(), "/m_disabled.css") == 0
+
+            // 5. Dynamically inserted `<link rel="stylesheet">` during page load
+            t.open("http://127.0.0.1:$port/dynamic.html")?
+            assert elem_width(mut t, "d") == "277px"
+            assert elem_height(mut t, "d") == "99px"
+
+            // 6. `@import` with media queries, live viewport resize re-evaluation, and `data:` URI CSS
+            t.open("http://127.0.0.1:$port/imp_media.html")?
+            assert elem_width(mut t, "m") == "210px"
+            assert elem_width(mut t, "b") == "50px" // importing <style> beats @import
+            assert elem_width(mut t, "d") == "77px" // data:text/css URI
+            assert server_hits(srv_state.share(), "/imp_print.css") == 0
+            // Shrinking viewport below 300px immediately stops applying `(min-width: 300px)` @import!
+            t.vm.page.viewport = (200, 300)
+            assert elem_width(mut t, "m") != "210px"
+
+            t.close()
+        }
+    }
+}
+
+// ---- Test 3: Security — Firewall egress block, SSRF direct & redirect-to-SSRF, and require_approval ----
+
+test "css_loader security: firewall block, SSRF direct & redirect-to-SSRF, and require_approval refuse with 0 bytes" {
+    provide { std.sys.Threads.Live, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        // Evil server: MUST NEVER receive a single request in any blocked scenario!
+        let evil_routes: Vec<CssTestRoute> = [
+            CssTestRoute { path: "/evil.css", status: 200, headers: [("Content-Type", "text/css")], body: "#x { width: 999px; }" },
+            CssTestRoute { path: "/evil_imp.css", status: 200, headers: [("Content-Type", "text/css")], body: "#y { width: 888px; }" },
+            CssTestRoute { path: "/ssrf.css", status: 200, headers: [("Content-Type", "text/css")], body: "#x { width: 777px; }" },
+            CssTestRoute { path: "/gated.css", status: 200, headers: [("Content-Type", "text/css")], body: "#x { width: 666px; }" },
+        ]
+        let (evil_port, evil_stop, evil_state, evil_th) = start_css_test_server(move evil_routes)?
+        defer stop_css_test_server(move evil_stop, move evil_state, move evil_th)
+
+        // Good server: serves pages referencing evil_port and redirect-to-SSRF
+        let good_routes: Vec<CssTestRoute> = [
+            CssTestRoute {
+                path: "/fw-page", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>#x, #y { width: 100px; }</style>
+                    <link rel="stylesheet" href="http://127.0.0.1:$evil_port/evil.css">
+                    <style>@import url("http://127.0.0.1:$evil_port/evil_imp.css");</style>
+                    </head><body><div id="x"></div><div id="y"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/redir-page", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>#x { width: 100px; }</style>
+                    <link rel="stylesheet" href="/redir-to-ssrf.css">
+                    </head><body><div id="x"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/redir-to-ssrf.css", status: 302,
+                headers: [("Location", "http://127.0.0.1:$evil_port/ssrf.css")],
+                body: "",
+            },
+        ]
+        let (good_port, good_stop, good_state, good_th) = start_css_test_server(move good_routes)?
+        defer stop_css_test_server(move good_stop, move good_state, move good_th)
+
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            // 1. CapabilityPolicy firewall blocks egress `<link>` and `@import` (0 bytes sent to evil!)
+            let t1: Tab = Tab.new(marrow.vault.Profile.new(711), Limits { settle_ms: 100 })?
+            let fw: marrow.net.CapabilityPolicy = marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: ["http://127.0.0.1:$good_port"],
+                denied_origins: ["http://127.0.0.1:$evil_port"],
+                allowed_methods: [],
+                block_third_party_exfil: true,
+                block_private_ips: false,
+                dry_run: false,
+                require_approval_methods: [],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }
+            t1.arm_firewall(.Some(fw))
+            t1.open("http://127.0.0.1:$good_port/fw-page")?
+            assert server_total_reqs(evil_state.share()) == 0
+            assert t1.blocked_requests >= 2
+            assert t1.take_fw_blocks().len() >= 2
+            assert elem_width(mut t1, "x") == "100px"
+            assert elem_width(mut t1, "y") == "100px"
+            t1.close()
+
+            // 2. Direct SSRF block (`TabPolicy.block_private_ips = true`) blocks 127.0.0.1 & 169.254.169.254
+            let t2: Tab = Tab.new(marrow.vault.Profile.new(712), Limits { settle_ms: 100 })?
+            let ssrf_pol: TabPolicy = TabPolicy {
+                allow_domains: [], deny_domains: [], allow_methods: [], deny_methods: [], domain_methods: [],
+                block_private_ips: true, max_requests_per_action: 0,
+                require_approval: [], approved_rule: "", approved_sig: "",
+            }
+            t2.arm_policy(.Some(ssrf_pol), false)
+            t2.commit("http://public.example.test/", "", 200, """
+                <!doctype html><html><head>
+                <style>#x { width: 100px; }</style>
+                <link rel="stylesheet" href="http://127.0.0.1:$evil_port/ssrf.css">
+                <link rel="stylesheet" href="http://169.254.169.254/latest/meta-data/style.css">
+                </head><body><div id="x"></div></body></html>
+                """)
+            assert server_total_reqs(evil_state.share()) == 0
+            assert t2.blocked_requests >= 2
+            assert elem_width(mut t2, "x") == "100px"
+            let .Some(v2) = t2.guard_violation() else { assert false; return }
+            assert !v2.is_approval && v2.rule == "block_private_ips"
+            t2.close()
+
+            // 3. Redirect-to-SSRF blocked on redirect hop (good_port -> 302 -> evil_port blocked!)
+            let t3: Tab = Tab.new(marrow.vault.Profile.new(713), Limits { settle_ms: 100 })?
+            let redir_pol: TabPolicy = TabPolicy {
+                allow_domains: ["127.0.0.1:$good_port"], deny_domains: [], allow_methods: [], deny_methods: [], domain_methods: [],
+                block_private_ips: true, max_requests_per_action: 0,
+                require_approval: [], approved_rule: "", approved_sig: "",
+            }
+            t3.arm_policy(.Some(redir_pol), false)
+            t3.open("http://127.0.0.1:$good_port/redir-page")?
+            assert server_hits(good_state.share(), "/redir-to-ssrf.css") == 1
+            assert server_total_reqs(evil_state.share()) == 0
+            assert t3.blocked_requests >= 1
+            assert elem_width(mut t3, "x") == "100px"
+            t3.close()
+
+            // 4. `require_approval` (`TabPolicy`) blocks external CSS when unapproved (0 bytes sent!)
+            let t4: Tab = Tab.new(marrow.vault.Profile.new(714), Limits { settle_ms: 100 })?
+            let appr_pol: TabPolicy = TabPolicy {
+                allow_domains: [], deny_domains: [], allow_methods: [], deny_methods: [], domain_methods: [],
+                block_private_ips: false, max_requests_per_action: 0,
+                require_approval: [ApprovalRule {
+                    name: "approve_css",
+                    methods: ["GET"],
+                    url_pattern: "*gated.css*",
+                    actions: [],
+                    label_pattern: "",
+                    roles: [],
+                }],
+                approved_rule: "", approved_sig: "",
+            }
+            t4.arm_policy(.Some(appr_pol), false)
+            t4.commit("http://127.0.0.1:$evil_port/", "", 200, """
+                <!doctype html><html><head>
+                <style>#x { width: 100px; }</style>
+                <link rel="stylesheet" href="http://127.0.0.1:$evil_port/gated.css">
+                </head><body><div id="x"></div></body></html>
+                """)
+            assert server_total_reqs(evil_state.share()) == 0
+            assert t4.blocked_requests >= 1
+            assert elem_width(mut t4, "x") == "100px"
+            let .Some(v4) = t4.guard_violation() else { assert false; return }
+            assert v4.is_approval && v4.rule == "approve_css"
+            t4.close()
+
+            // 5. `CapabilityPolicy.require_approval_methods` also blocks external CSS when unapproved
+            let t5: Tab = Tab.new(marrow.vault.Profile.new(715), Limits { settle_ms: 100 })?
+            let fw_appr: marrow.net.CapabilityPolicy = marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: ["http://127.0.0.1:$evil_port"],
+                denied_origins: [],
+                allowed_methods: [],
+                block_third_party_exfil: false,
+                block_private_ips: false,
+                dry_run: false,
+                require_approval_methods: ["GET"],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }
+            t5.arm_firewall(.Some(fw_appr))
+            t5.commit("http://127.0.0.1:$evil_port/", "", 200, """
+                <!doctype html><html><head>
+                <style>#x { width: 100px; }</style>
+                <link rel="stylesheet" href="http://127.0.0.1:$evil_port/gated.css">
+                </head><body><div id="x"></div></body></html>
+                """)
+            assert server_total_reqs(evil_state.share()) == 0
+            assert t5.blocked_requests >= 1
+            assert elem_width(mut t5, "x") == "100px"
+            t5.close()
+
+            // 6. Mixed-content HTTP stylesheet on HTTPS page is refused with 0 bytes
+            let t6: Tab = Tab.new(marrow.vault.Profile.new(716), Limits { settle_ms: 100 })?
+            t6.commit("https://secure.example.test/", "", 200, """
+                <!doctype html><html><head>
+                <style>#x { width: 100px; }</style>
+                <link rel="stylesheet" href="http://127.0.0.1:$evil_port/evil.css">
+                </head><body><div id="x"></div></body></html>
+                """)
+            assert server_total_reqs(evil_state.share()) == 0
+            assert elem_width(mut t6, "x") == "100px"
+            t6.close()
+
+            // 7. Redirect-to-SSRF also blocked under CapabilityPolicy firewall
+            let t7: Tab = Tab.new(marrow.vault.Profile.new(717), Limits { settle_ms: 100 })?
+            let fw_redir: marrow.net.CapabilityPolicy = marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: ["http://127.0.0.1:$good_port"],
+                denied_origins: [],
+                allowed_methods: [],
+                block_third_party_exfil: false,
+                block_private_ips: true,
+                dry_run: false,
+                require_approval_methods: [],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }
+            t7.arm_firewall(.Some(fw_redir))
+            t7.open("http://127.0.0.1:$good_port/redir-page")?
+            assert server_total_reqs(evil_state.share()) == 0
+            assert t7.blocked_requests >= 1
+            assert elem_width(mut t7, "x") == "100px"
+            t7.close()
+        }
+    }
+}
+
+// ---- Test 4: Oversized (> 2 MiB) rejection, @import cycle, max depth (> 8), and max sheet cap (> 32) ----
+
+test "css_loader limits: >2 MiB rejected, @import cycle terminates, max depth 8 and max 32 sheets enforced" {
+    provide { std.sys.Threads.Live, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        // Build a 2.2 MiB CSS body (> MAX_CSS_SHEET_BYTES = 2_097_152)
+        let pad_bytes: Vec<u8> = Vec.filled(2_200_000, 'a')
+        let huge_css: str = "/* "
+        huge_css.push(std.text.from_utf8_lossy(pad_bytes))
+        huge_css.push(" */ #huge { width: 555px; }")
+
+        let routes: Vec<CssTestRoute> = [
+            CssTestRoute {
+                path: "/huge.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>#huge { width: 100px; }</style>
+                    <link rel="stylesheet" href="/huge.css">
+                    </head><body><div id="huge"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/huge.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: huge_css,
+            },
+            CssTestRoute {
+                path: "/cycle.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <link rel="stylesheet" href="/cyc_a.css">
+                    </head><body><div id="a"></div><div id="b"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/cyc_a.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "@import \"./cyc_b.css\"; #a { width: 111px; }",
+            },
+            CssTestRoute {
+                path: "/cyc_b.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "@import \"./cyc_a.css\"; #b { width: 222px; }",
+            },
+            CssTestRoute {
+                path: "/depth.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <link rel="stylesheet" href="/d0.css">
+                    </head><body><div id="d8"></div><div id="d9"></div></body></html>
+                    """,
+            },
+        ]
+        // Depth chain d0 -> d1 -> ... -> d10 (depth 0..8 allowed, depth 9+ stopped!)
+        for k in 0u32..11u32 {
+            let next_k: u32 = k + 1
+            let body_k: str = if k < 10 {
+                "@import \"./d$next_k.css\"; #d$k { width: ${100 + k}px; }"
+            } else {
+                "#d10 { width: 110px; }"
+            }
+            routes.push(CssTestRoute {
+                path: "/d$k.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: body_k,
+            })
+        }
+        // 36 linked stylesheets -> capped cleanly at MAX_CSS_SHEETS_PER_PAGE = 32!
+        let many_links: str = "<!doctype html><html><head>"
+        for m in 0u32..36u32 {
+            many_links.push("<link rel=\"stylesheet\" href=\"/m$m.css\">")
+            routes.push(CssTestRoute {
+                path: "/m$m.css", status: 200, headers: [("Content-Type", "text/css")],
+                body: "#m$m { width: ${50 + m}px; }",
+            })
+        }
+        many_links.push("</head><body><div id=\"m0\"></div><div id=\"m31\"></div><div id=\"m35\"></div></body></html>")
+        routes.push(CssTestRoute { path: "/many.html", status: 200, headers: [("Content-Type", "text/html")], body: many_links })
+
+        let (port, stop, srv_state, th) = start_css_test_server(move routes)?
+        defer stop_css_test_server(move stop, move srv_state, move th)
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            let t: Tab = Tab.new(marrow.vault.Profile.new(720), Limits { settle_ms: 150 })?
+
+            // 1. Oversized > 2 MiB stylesheet rejected cleanly
+            t.open("http://127.0.0.1:$port/huge.html")?
+            assert t.vm.page.ext_sheets.is_empty()
+            assert elem_width(mut t, "huge") == "100px"
+
+            // 2. `@import` cycle `cyc_a.css -> cyc_b.css -> cyc_a.css` terminates cleanly
+            t.open("http://127.0.0.1:$port/cycle.html")?
+            assert elem_width(mut t, "a") == "111px"
+            assert elem_width(mut t, "b") == "222px"
+            assert server_hits(srv_state.share(), "/cyc_a.css") == 1
+            assert server_hits(srv_state.share(), "/cyc_b.css") == 1
+
+            // 3. Max `@import` depth 8 enforced (`d8` applies, `d9` is NOT fetched!)
+            t.open("http://127.0.0.1:$port/depth.html")?
+            assert elem_width(mut t, "d8") == "108px"
+            assert server_hits(srv_state.share(), "/d8.css") == 1
+            assert server_hits(srv_state.share(), "/d9.css") == 0
+
+            // 4. Max 32 stylesheets per page enforced (`m0` & `m31` apply, `m35` is NOT fetched!)
+            t.open("http://127.0.0.1:$port/many.html")?
+            assert elem_width(mut t, "m0") == "50px"
+            assert elem_width(mut t, "m31") == "81px"
+            assert server_hits(srv_state.share(), "/m35.css") == 0
+
+            t.close()
+        }
+    }
+}
+
+// ---- Test 5: Cross-tab Shared CSS Cache + Strict Profile Isolation + Per-Tab Firewall Denial on Cache Hit ----
+
+test "css_loader cache: cross-tab shared hit, per-tab firewall denial, and strict anonymous-only profile isolation" {
+    provide { std.sys.Threads.Live, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let routes: Vec<CssTestRoute> = [
+            CssTestRoute {
+                path: "/shared.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <style>#box { width: 10px; }</style>
+                    <link rel="stylesheet" href="/shared.css">
+                    </head><body><div id="box"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/shared.css", status: 200,
+                headers: [("Content-Type", "text/css"), ("Cache-Control", "public, max-age=300")],
+                body: "#box { width: 333px; }",
+            },
+            CssTestRoute {
+                path: "/priv.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <link rel="stylesheet" href="/priv.css">
+                    </head><body><div id="box"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/priv.css", status: 200,
+                headers: [("Content-Type", "text/css"), ("Cache-Control", "private, max-age=300")],
+                body: "#box { width: 120px; }",
+            },
+            CssTestRoute {
+                path: "/nostore.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <link rel="stylesheet" href="/nostore.css">
+                    </head><body><div id="box"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/nostore.css", status: 200,
+                headers: [("Content-Type", "text/css"), ("Cache-Control", "no-store")],
+                body: "#box { width: 140px; }",
+            },
+            CssTestRoute {
+                path: "/auth.html", status: 200, headers: [("Content-Type", "text/html")],
+                body: """
+                    <!doctype html><html><head>
+                    <link rel="stylesheet" href="/auth.css">
+                    </head><body><div id="box"></div></body></html>
+                    """,
+            },
+            CssTestRoute {
+                path: "/auth.css", status: 200,
+                // Even if origin misconfigures `Cache-Control: public`, credentialed requests NEVER share cache!
+                headers: [("Content-Type", "text/css"), ("Cache-Control", "public, max-age=300")],
+                body: "#box { width: 300px; }",
+                cookie_variants: [
+                    ("sid=alice", "#box { width: 111px; }"),
+                    ("sid=bob", "#box { width: 222px; }"),
+                ],
+            },
+        ]
+        let (port, stop, srv_state, th) = start_css_test_server(move routes)?
+        defer stop_css_test_server(move stop, move srv_state, move th)
+
+        let swarm_state: Shared<Mutex<SwarmCacheState>> = Shared.new_mutex(SwarmCacheState.new())
+        defer Shared.release_mutex(move swarm_state)
+        let swarm_units: Shared<Mutex<marrow.js.SharedUnitCache>> = Shared.new_mutex(marrow.js.SharedUnitCache.default_new())
+        defer Shared.release_mutex_with(move swarm_units) { move uc => uc.release() }
+        let swarm_flags: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move swarm_flags)
+        let fast_misses: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move fast_misses)
+        let fast_bypassed: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
+        defer Shared.release_atomic(move fast_bypassed)
+        let swarm_intl: Shared<Mutex<Vec<marrow_intl.IntlStore>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move swarm_intl)
+        let swarm_enc: Shared<Mutex<Vec<marrow_encoding.IndexCache>>> = Shared.new_mutex([])
+        defer Shared.release_mutex(move swarm_enc)
+        let boot: BootSnap = prelude_boot()
+
+        provide { SwarmPageHost(boot, swarm_state, swarm_units, swarm_flags, fast_misses, fast_bypassed, swarm_intl, swarm_enc) } {
+            // 1. Tab 1 (Profile 801, anonymous) fetches `/shared.css` -> server hit == 1
+            let t1: Tab = Tab.new(marrow.vault.Profile.new(801), Limits { settle_ms: 100 })?
+            t1.open("http://127.0.0.1:$port/shared.html")?
+            assert elem_width(mut t1, "box") == "333px"
+            assert server_hits(srv_state.share(), "/shared.css") == 1
+
+            // 2. Tab 2 (Profile 802, anonymous) hits cross-tab shared CSS cache -> server hit STILL == 1!
+            let t2: Tab = Tab.new(marrow.vault.Profile.new(802), Limits { settle_ms: 100 })?
+            t2.open("http://127.0.0.1:$port/shared.html")?
+            assert elem_width(mut t2, "box") == "333px"
+            assert server_hits(srv_state.share(), "/shared.css") == 1
+
+            // 3. Tab 3 (Profile 803) has firewall denying that origin -> cache MUST NOT bypass firewall!
+            let t3: Tab = Tab.new(marrow.vault.Profile.new(803), Limits { settle_ms: 100 })?
+            let deny_fw: marrow.net.CapabilityPolicy = marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: [],
+                denied_origins: ["http://127.0.0.1:$port"],
+                allowed_methods: [],
+                block_third_party_exfil: false,
+                block_private_ips: false,
+                dry_run: false,
+                require_approval_methods: [],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }
+            t3.arm_firewall(.Some(deny_fw))
+            t3.commit("http://127.0.0.1:$port/shared.html", "", 200, """
+                <!doctype html><html><head>
+                <style>#box { width: 10px; }</style>
+                <link rel="stylesheet" href="/shared.css">
+                </head><body><div id="box"></div></body></html>
+                """)
+            assert t3.blocked_requests >= 1
+            assert elem_width(mut t3, "box") == "10px" // NOT 333px!
+            assert server_hits(srv_state.share(), "/shared.css") == 1
+
+            // 3b. Tab 4 (Profile 806) with `block_private_ips` + `require_approval` MUST NOT get cache hit!
+            let t4: Tab = Tab.new(marrow.vault.Profile.new(806), Limits { settle_ms: 100 })?
+            let cached_appr: TabPolicy = TabPolicy {
+                allow_domains: [], deny_domains: [], allow_methods: [], deny_methods: [], domain_methods: [],
+                block_private_ips: false, max_requests_per_action: 0,
+                require_approval: [ApprovalRule {
+                    name: "gate_shared", methods: ["GET"], url_pattern: "*shared.css*",
+                    actions: [], label_pattern: "", roles: [],
+                }],
+                approved_rule: "", approved_sig: "",
+            }
+            t4.arm_policy(.Some(cached_appr), false)
+            t4.commit("http://127.0.0.1:$port/shared.html", "", 200, """
+                <!doctype html><html><head>
+                <style>#box { width: 10px; }</style>
+                <link rel="stylesheet" href="/shared.css">
+                </head><body><div id="box"></div></body></html>
+                """)
+            assert t4.blocked_requests >= 1
+            assert elem_width(mut t4, "box") == "10px" // NOT 333px from cache!
+            assert server_hits(srv_state.share(), "/shared.css") == 1
+            t4.close()
+
+            // 4. `Cache-Control: private` & `Cache-Control: no-store` are NEVER shared across tabs!
+            t1.open("http://127.0.0.1:$port/priv.html")?
+            t2.open("http://127.0.0.1:$port/priv.html")?
+            assert server_hits(srv_state.share(), "/priv.css") == 2
+
+            t1.open("http://127.0.0.1:$port/nostore.html")?
+            t2.open("http://127.0.0.1:$port/nostore.html")?
+            assert server_hits(srv_state.share(), "/nostore.css") == 2
+
+            // 5. Strict profile isolation for credentialed requests (`Cookie` sent -> NEVER store or serve shared cache!)
+            let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+            let .Some(target) = marrow.net.target_of("http://127.0.0.1:$port/auth.css") else { assert false; return }
+
+            let p_alice: marrow.vault.Profile = marrow.vault.Profile.new(804)
+            if marrow.vault.parse_set_cookie("sid=alice; Path=/", target, now_s) is .Some(ck) { p_alice.jar.store(move ck, now_s) }
+            let t_alice: Tab = Tab.new(p_alice, Limits { settle_ms: 100 })?
+            t_alice.open("http://127.0.0.1:$port/auth.html")?
+            assert elem_width(mut t_alice, "box") == "111px"
+            assert server_hits(srv_state.share(), "/auth.css") == 1
+
+            let p_bob: marrow.vault.Profile = marrow.vault.Profile.new(805)
+            if marrow.vault.parse_set_cookie("sid=bob; Path=/", target, now_s) is .Some(ck) { p_bob.jar.store(move ck, now_s) }
+            let t_bob: Tab = Tab.new(p_bob, Limits { settle_ms: 100 })?
+            t_bob.open("http://127.0.0.1:$port/auth.html")?
+            assert elem_width(mut t_bob, "box") == "222px"
+            assert server_hits(srv_state.share(), "/auth.css") == 2
+
+            // Anonymous tab fetches `/auth.css` -> gets 300px and populates shared cache for anonymous tabs only!
+            t1.open("http://127.0.0.1:$port/auth.html")?
+            assert elem_width(mut t1, "box") == "300px"
+            assert server_hits(srv_state.share(), "/auth.css") == 3
+
+            // Alice re-opens `/auth.html`: MUST NOT get anonymous cached 300px; re-fetches with Alice's cookie -> 111px!
+            t_alice.open("http://127.0.0.1:$port/auth.html")?
+            assert elem_width(mut t_alice, "box") == "111px"
+            assert server_hits(srv_state.share(), "/auth.css") == 4
+
+            t1.close()
+            t2.close()
+            t3.close()
+            t_alice.close()
+            t_bob.close()
+        }
+    }
+}
