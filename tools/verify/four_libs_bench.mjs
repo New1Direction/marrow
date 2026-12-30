@@ -187,7 +187,7 @@ async function launchChromium(bin) {
   const proc = spawnTracked(bin, [
     '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
     '--disable-background-networking', '--disable-extensions', '--disable-sync',
-    '--metrics-recording-only', '--no-first-run', '--window-size=1280,800',
+    '--metrics-recording-only', '--no-first-run', '--use-mock-keychain', '--password-store=basic', '--window-size=1280,800',
     `--user-data-dir=${workDir}`, `--remote-debugging-port=${port}`, 'about:blank',
   ], { PATH: process.env.PATH, HOME: workDir, LANG: 'C.UTF-8', TZ: 'UTC' });
   let ver = null;

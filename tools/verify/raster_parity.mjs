@@ -224,6 +224,7 @@ async function launchChrome(bin) {
   const flags = [
     ...(isFullChrome ? ['--headless=new'] : []),
     '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
+    '--use-mock-keychain', '--password-store=basic',
     '--disable-background-networking', '--disable-extensions',
     `--remote-debugging-port=${port}`, `--user-data-dir=${workDir}`, 'about:blank',
   ];

@@ -305,6 +305,35 @@ def main() -> None:
     sans_advs, sans_upem, sans_asc, sans_desc, sans_gap = extract_ascii_advances(sans_ttf)
     mono_advs, mono_upem, mono_asc, mono_desc, mono_gap = extract_ascii_advances(mono_ttf)
 
+    def extract_l1_punct_advs(ttf_path: pathlib.Path) -> list[int]:
+        data = ttf_path.read_bytes()
+        nt = struct.unpack_from(">H", data, 4)[0]
+        tabs = {}
+        for i in range(nt):
+            tag = data[12 + i * 16 : 16 + i * 16].decode("ascii")
+            off, _ln = struct.unpack_from(">II", data, 20 + i * 16)
+            tabs[tag] = off
+        nhm = struct.unpack_from(">H", data, tabs["hhea"] + 34)[0]
+        hmtx = tabs["hmtx"]
+        advs = [struct.unpack_from(">H", data, hmtx + i * 4)[0] for i in range(nhm)]
+        cmap = tabs["cmap"]
+        nsub = struct.unpack_from(">H", data, cmap + 2)[0]
+        c2g = {}
+        for i in range(nsub):
+            _pid, _eid, suboff = struct.unpack_from(">HHI", data, cmap + 4 + i * 8)
+            so = cmap + suboff
+            if struct.unpack_from(">H", data, so)[0] == 12:
+                ng = struct.unpack_from(">I", data, so + 12)[0]
+                for g in range(ng):
+                    sc, ec, sg = struct.unpack_from(">III", data, so + 16 + g * 12)
+                    for cp in range(max(sc, 0xA0), min(ec, 0xBF) + 1):
+                        c2g[cp] = sg + (cp - sc)
+                break
+        return [advs[c2g.get(cp, 0)] if c2g.get(cp, 0) < nhm else advs[-1] for cp in range(0xA0, 0xC0)]
+
+    sans_l1_advs = extract_l1_punct_advs(sans_path)
+    mono_l1_advs = extract_l1_punct_advs(mono_path)
+
     bidi_c = deflate_raw(bidi_raw)
     scr_c = deflate_raw(scr_raw)
     arab_c = deflate_raw(arab_raw)
@@ -346,12 +375,14 @@ def main() -> None:
         f"pub const BUILTIN_SANS_DESC: i16 = {sans_desc}",
         f"pub const BUILTIN_SANS_GAP: i16 = {sans_gap}",
         fmt_u16_array("BUILTIN_SANS_ADV", sans_advs),
+        fmt_u16_array("BUILTIN_SANS_L1_ADV", sans_l1_advs),
         "",
         f"pub const BUILTIN_MONO_UPEM: u16 = {mono_upem}",
         f"pub const BUILTIN_MONO_ASC: i16 = {mono_asc}",
         f"pub const BUILTIN_MONO_DESC: i16 = {mono_desc}",
         f"pub const BUILTIN_MONO_GAP: i16 = {mono_gap}",
         fmt_u16_array("BUILTIN_MONO_ADV", mono_advs),
+        fmt_u16_array("BUILTIN_MONO_L1_ADV", mono_l1_advs),
         "",
     ]
 

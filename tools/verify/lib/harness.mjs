@@ -207,6 +207,8 @@ export async function launchPinnedChromium(chromiumBin = DEFAULT_CHROMIUM) {
     '--disable-extensions',
     '--metrics-recording-only',
     '--no-first-run',
+    '--use-mock-keychain',
+    '--password-store=basic',
     '--window-size=1280,800',
     '--lang=en-US',
     '--remote-debugging-address=127.0.0.1',

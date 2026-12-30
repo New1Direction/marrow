@@ -391,6 +391,8 @@ export async function launchEngine(engine, concurrency, bins) {
           '--disable-extensions',
           '--metrics-recording-only',
           '--no-first-run',
+          '--use-mock-keychain',
+          '--password-store=basic',
           '--remote-debugging-address=127.0.0.1',
           `--remote-debugging-port=${port}`,
           `--user-data-dir=${workDir}/profile`
