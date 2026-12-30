@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/new1direction/marrow.svg)](https://bloodpkg.org/pkg/new1direction/marrow/)
+
 <h1 align="center">
   <img src="assets/marrow-banner.webp" alt="Marrow" width="100%" />
 </h1>
