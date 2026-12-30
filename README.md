@@ -125,7 +125,13 @@ Marrow's internationalization, text encoding, OpenType shaping, and 2D software 
 | [`marrow-shape`](libs/marrow-shape/README.md) (`marrow-shape-v0.1.0`) | OpenType/TrueType parser, UAX #9 BiDi, GSUB/GPOS shaping (Latin, Arabic, Hebrew, Devanagari, Thai, CJK, emoji ZWJ), line layout, hit-testing, `FontFace`/`@font-face` + daemon-shared `SwarmFontCache` | **16/16** exact (`0.00 px`) vs HarfBuzz `15.2.0` · **10/10** macOS Chrome 159 parity · **7/10** Linux Chrome 161 (FreeType integer-hinting delta) |
 | [`marrow-raster`](libs/marrow-raster/README.md) (`marrow-raster-v0.1.0`) | Pure-Blood CPU 2D Canvas/OffscreenCanvas rasterizer (paths, winding, strokes, gradients, Porter-Duff/CSS blend modes, glyph outlines, RFC 2083 PNG) & `marrow screenshot --native` / CDP `Page.captureScreenshot` | **7/7** Chrome 159 & Chrome 161 pixel parity · **61/90** WPT `html/canvas/element/` files (`94/123` subtests, `0` crashes/timeouts) |
 
-On a combined multilingual interactive workload (Shift_JIS stream + `Intl` + multi-script Noto shaping + Canvas 2D + `1280×800` PNG screenshot + verified click, `20/20`), Marrow Tier 2 runs at **`36.7 tasks/s` / `43.4 MiB`** on Apple M4 (`28.2 ms` cold vs Chrome 159 `101.9 ms` / `24.4/s` / `147.4 MiB`) and **`29.7 tasks/s` / `37.0 MiB` PSS** on Linux ARM64 (vs Chrome 161 `101.3 ms` / `20.1/s` / `219.1 MiB`), while keeping stripped Linux `marrowd` at **`9.94 MiB`** (`<10 MiB`) and idle PSS at **`15.29 MiB`**.
+On a combined multilingual interactive workload (Shift_JIS stream + `Intl` + multi-script Noto shaping + Canvas 2D + `1280×800` PNG screenshot + verified click, `20/20`, each engine launched fresh in [`bench/compare/four_libs_m4_results.json`](bench/compare/four_libs_m4_results.json)), Marrow Tier 2 runs at **`35.3 tasks/s` warm (`27.9 ms` p50) / `35.7 MiB` `phys_footprint`** on Apple M4 vs Chrome 159 **`28.7 tasks/s` warm (`33.3 ms` p50) / `147.3 MiB`** (`4.1×` less RAM), while keeping stripped Linux ARM64 `marrowd` at **`9.94 MiB`** (`<10 MiB`) and idle PSS at **`15.29 MiB`**. Each library README includes a tested `package.blood` Git install snippet (`blood pkg lock && blood pkg fetch && blood run`).
+
+<p align="center">
+  <img src="assets/marrow-vs-chrome-multilingual.png" alt="Side-by-side rendering of identical Arabic, Hindi, Emoji ZWJ, Japanese Shift_JIS, Intl, and Canvas 2D page in Marrow Tier 2 vs Google Chrome 159" width="100%" />
+</p>
+
+*Real `Page.captureScreenshot` output on identical HTML/CSS/JS and OFL 1.1 Noto fonts (unretouched — including visible remaining Tier-2 painting gaps: RTL block right-alignment, explicit CSS `border-color`, and the `fr-CA` `"à"` date/time connector).*
 
 ---
 

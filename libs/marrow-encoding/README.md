@@ -14,6 +14,36 @@ Standalone, zero-dependency, **100% pure Blood** implementation of the [WHATWG E
 - **Fast Paths & Lazy Tables:** Zero-allocation ASCII/valid-UTF-8 fast paths; compressed read-only tables (`~70.5 KiB`) inflated lazily per encoding family.
 - **Web Integration Helpers:** `bom_sniff`, `parse_content_type_charset`, WHATWG HTML 1,024-byte `<meta charset>` prescan (`sniff_html_charset`), and `application/x-www-form-urlencoded` serialization with HTML `&#N;` fallback.
 
+## Install
+
+Add `marrow_encoding` to your project's `package.blood` (Blood `0.0.25+`):
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "my_app.main"
+    caps: [.Stdio]
+    deps: [
+        Dep {
+            name: "marrow_encoding",
+            source: .Git {
+                url: "https://github.com/New1Direction/marrow.git",
+                tag: "marrow-encoding-v0.1.0",
+                path: "libs/marrow-encoding",
+            },
+            caps: [],
+        }
+    ]
+}
+```
+
+Then lock, fetch, and run:
+
+```sh
+blood pkg lock && blood pkg fetch && blood run
+```
+
 ## Quick Start
 
 ```blood

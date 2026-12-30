@@ -7,6 +7,41 @@ Standalone, pure-Blood Unicode CLDR `48.2.0` / UTS 35 / IANA `tzdata2026a` / Uni
 - **Reuses tested Blood primitives:** Uses Blood's official `time.TimeZone` (`parse`, `offset_at`, `resolve_local`) for RFC 8536 TZif + POSIX TZ evaluation and `std.text.next_grapheme_bytes` (with a UAX #29 GB9c guard) for grapheme segmentation.
 - **Zero Marrow dependency:** Imports only Blood's standard library and official `time` package.
 
+## Install
+
+Add `marrow_intl` to your project's `package.blood` (Blood `0.0.25+`):
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "my_app.main"
+    caps: [.Stdio, .Fs]
+    deps: [
+        Dep {
+            name: "marrow_intl",
+            source: .Git {
+                url: "https://github.com/New1Direction/marrow.git",
+                tag: "marrow-intl-v0.1.0",
+                path: "libs/marrow-intl",
+            },
+            caps: [.Fs],
+        }
+    ]
+    grants: [
+        Grant { via: ["marrow_intl", "time"], caps: [.Fs] }
+    ]
+}
+```
+
+Then lock, fetch, and run:
+
+```sh
+blood pkg lock && blood pkg fetch && blood run
+```
+
+*(Note: `marrow_intl` itself performs zero filesystem I/O; the `.Fs` grant satisfies the transitive capability declaration of Blood's official `time` package.)*
+
 ## Public API Overview (`namespace marrow_intl`)
 
 - **Store lifecycle:** `IntlStore.new()` (lazy, zero tables inflated until called; safe to share behind a `Mutex` across VMs/threads).

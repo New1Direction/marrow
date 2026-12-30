@@ -517,16 +517,32 @@ async function measurePerTabGrowth(eng, srv, wl, counts = [1, 10, 50]) {
 }
 
 const srv = await startFixtureServer();
-const marrow = await launchMarrow(marrowdBin);
 let chrome = null;
+let marrowMeta = null;
 try {
+  // Run EVERY workload on a fresh, isolated `marrowd` process so no prior workload
+  // pre-warms `SwarmFontCache`, `SwarmHub.unit_cache`, or `IntlStore` (apples-to-apples with fresh Chrome).
   const marrowResults = [];
+  const memKey = process.platform === 'darwin' ? 'phys_footprint_mib' : 'pss_mib';
   for (const wl of WORKLOADS) {
     const iters = wl.id === 'combined_multilingual_react' ? Math.min(20, warmIters) : warmIters;
-    const r = await benchWorkloadOnEngine(marrow, srv, wl, iters);
-    marrowResults.push(r);
-    const memKey = process.platform === 'darwin' ? 'phys_footprint_mib' : 'pss_mib';
-    console.log(`[marrow] ${wl.id.padEnd(28)} ${r.verified} cold=${r.coldFirstUseMs}ms warm=${r.warmTasksPerSec}/s p50=${r.p50Ms}ms p95=${r.p95Ms}ms cpu=${r.cpuMsPerTask}ms/t mem=${r.memAfter[memKey]}MiB`);
+    const fresh = await launchMarrow(marrowdBin);
+    try {
+      if (!marrowMeta) {
+        marrowMeta = {
+          binary: 'build/marrowd',
+          sha256: fresh.sha256,
+          version: fresh.version,
+          startupMs: fresh.startupMs,
+          idleSample: fresh.idleSample,
+        };
+      }
+      const r = await benchWorkloadOnEngine(fresh, srv, wl, iters);
+      marrowResults.push(r);
+      console.log(`[marrow] ${wl.id.padEnd(28)} ${r.verified} cold=${r.coldFirstUseMs}ms warm=${r.warmTasksPerSec}/s p50=${r.p50Ms}ms p95=${r.p95Ms}ms cpu=${r.cpuMsPerTask}ms/t mem=${r.memAfter[memKey]}MiB`);
+    } finally {
+      await fresh.stop();
+    }
   }
 
   // Per-tab memory growth (1 -> 10 -> 50 live tabs) for no_use vs each active library
@@ -543,26 +559,30 @@ try {
     }
   }
 
-  // Reference Chromium comparison on combined_multilingual_react at matched output quality!
+  // Reference Chromium comparison on combined_multilingual_react at matched output quality (both fresh!)
   let chromeCombined = null;
   if (existsSync(chromiumBin)) {
     chrome = await launchChromium(chromiumBin);
     const combWl = WORKLOADS.find(w => w.id === 'combined_multilingual_react');
     chromeCombined = await benchWorkloadOnEngine(chrome, srv, combWl, Math.min(20, warmIters));
-    const memKey = process.platform === 'darwin' ? 'phys_footprint_mib' : 'pss_mib';
     console.log(`[chrome] combined_multilingual_react  ${chromeCombined.verified} cold=${chromeCombined.coldFirstUseMs}ms warm=${chromeCombined.warmTasksPerSec}/s p50=${chromeCombined.p50Ms}ms p95=${chromeCombined.p95Ms}ms cpu=${chromeCombined.cpuMsPerTask}ms/t mem=${chromeCombined.memAfter[memKey]}MiB`);
   }
 
+  let gitHead = '';
+  try { gitHead = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch {}
+
   const report = {
-    schemaVersion: 'marrow.fourlibs.active_bench.v1',
+    schemaVersion: 'marrow.fourlibs.active_bench.v2',
+    freshProcessPerWorkload: true,
+    gitHead,
     timestamp: new Date().toISOString(),
     host: {
       platform: platform(), arch: arch(), release: release(),
       cpus: availableParallelism(), ramGib: Number((totalmem() / (1024 ** 3)).toFixed(2)),
     },
     engines: {
-      marrow: { binary: marrow.binary, sha256: marrow.sha256, version: marrow.version, startupMs: marrow.startupMs, idleSample: marrow.idleSample },
-      chromium: chrome ? { binary: chrome.binary, sha256: chrome.sha256, version: chrome.version, startupMs: chrome.startupMs, idleSample: chrome.idleSample } : null,
+      marrow: marrowMeta,
+      chromium: chrome ? { binary: chrome.binary.split('/').pop(), sha256: chrome.sha256, version: chrome.version, startupMs: chrome.startupMs, idleSample: chrome.idleSample } : null,
     },
     marrowWorkloads: marrowResults,
     marrowTabGrowth: tabGrowth,
@@ -574,6 +594,5 @@ try {
   }
 } finally {
   if (chrome) await chrome.stop();
-  await marrow.stop();
   await srv.close();
 }
