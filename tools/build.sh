@@ -1,6 +1,11 @@
 #!/bin/sh
 # Builds marrow, marrowd and every gate binary into build/ (supports Linux and macOS).
 cd "$(dirname "$0")/.." || exit 1
+if [ "$(uname -s)" = "Linux" ]; then
+  export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-1}"
+  export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
+  export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+fi
 BLOOD="${BLOOD:-blood}"
 bad=0
 b() {
