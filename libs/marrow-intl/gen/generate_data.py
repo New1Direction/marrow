@@ -134,18 +134,20 @@ def sha256_file(p: pathlib.Path) -> str:
 
 def write_blob_blood(out_path: pathlib.Path, comment: str, const_prefix: str, raw: bytes) -> tuple[int, int]:
     comp = deflate_raw(raw)
-    b85 = encode_b85(comp)
+    lines = []
+    for i in range(0, len(comp), 24):
+        lines.append("    " + ", ".join(str(b) for b in comp[i:i + 24]) + ",")
+    arr = "\n".join(lines)
     text = (
         f"/// {comment}\n"
         f"/// Auto-generated deterministically by libs/marrow-intl/gen/generate_data.py.\n"
-        f"/// Uncompressed: {len(raw)} bytes | Raw DEFLATE: {len(comp)} bytes | Base85: {len(b85)} bytes\n"
+        f"/// Uncompressed: {len(raw)} bytes | Raw DEFLATE: {len(comp)} bytes\n"
         f"namespace marrow_intl\n\n"
         f"pub const {const_prefix}_RAW_LEN: u64 = {len(raw)}\n"
-        f"pub const {const_prefix}_COMP_LEN: u64 = {len(comp)}\n"
-        f"pub const {const_prefix}_B85: str = r##\"{b85}\"##\n"
+        f"pub const {const_prefix}_COMP: [u8; {len(comp)}] = [\n{arr}\n]\n"
     )
     out_path.write_text(text, encoding="utf-8")
-    return len(raw), len(b85)
+    return len(raw), len(comp)
 
 
 def trim_tzif_since_1970(data: bytes) -> bytes:

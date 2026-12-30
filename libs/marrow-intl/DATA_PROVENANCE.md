@@ -23,11 +23,11 @@ All embedded locale, time zone, and Unicode segmentation tables in `libs/marrow-
 
 ## Deterministic Generated Outputs
 
-| File | Contents | Uncompressed | Raw DEFLATE | Base85 `.rodata` | SHA-256 |
-|---|---|---:|---:|---:|---|
-| `src/data_tz.blood` | 597 IANA zones, 340 deduplicated RFC 8536 TZif v2 blobs (`zic -b slim`) | 187,594 B | 42,027 B | 52,534 B | `51ef37fa080d1c2b737e6d00ab2ff7700c32b4d1a111ed4f64b0834946d828b6` |
-| `src/data_cldr.blood` | 82 locales, parent-diffed CLDR 48.2.0 supplemental + locale tables | 670,057 B | 122,393 B | 152,992 B | `6ab55dee6a3341a4af02fb45516b306e8477850b4665aad1c8cddc5a633648ab` |
-| `src/data_seg.blood` | UCD 17.0.0 Word/Sentence/Emoji + InCB ranges | 11,434 B | 4,578 B | 5,723 B | `df4918dcf0f1730898b64453a81bd2da0611c70e82998266b8ffd3abaa320ea3` |
+| File | Contents | Uncompressed | Raw DEFLATE `[u8; N]` | SHA-256 |
+|---|---|---:|---:|---|
+| `src/data_tz.blood` | 597 IANA zones, 340 deduplicated RFC 8536 TZif v2 blobs (`zic -b slim`) | 187,594 B | 42,027 B | `2b13976e5d490f481411669c3274a8f0bdfc8fc88923795043c266b0ef3f4aef` |
+| `src/data_cldr.blood` | 82 locales, parent-diffed CLDR 48.2.0 supplemental + locale tables | 670,057 B | 122,393 B | `63db0c1ecb96c1acd8a5e5e646edf485151f9acea71bac02823d389dc341303a` |
+| `src/data_seg.blood` | UCD 17.0.0 Word/Sentence/Emoji + InCB ranges | 11,434 B | 4,578 B | `0cd9d0dc5f4672b21069d54988e4977bad5f811dbbdc420cf22e9f1d38025dd5` |
 
 ## Regeneration Command
 
