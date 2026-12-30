@@ -1,0 +1,1013 @@
+/// Streaming decoders for all 40 WHATWG encodings.
+///
+/// Zero heap allocation per `Decoder` instance. Supports arbitrary chunk splits,
+/// BOM stripping (`ignore_bom`), fatal vs replacement error modes, `reset`,
+/// UTF-16 & UTF-8 output, and bounded output buffers with exact read/written counts.
+namespace marrow_encoding
+
+// ISO-2022-JP decoder states
+const ISO_ASCII: u8 = 0
+const ISO_ROMAN: u8 = 1
+const ISO_KATAKANA: u8 = 2
+const ISO_LEAD: u8 = 3
+const ISO_TRAIL: u8 = 4
+const ISO_ESC_START: u8 = 5
+const ISO_ESC: u8 = 6
+
+// Single-step handler result tags
+const STEP_CONTINUE: u8 = 0
+const STEP_CP: u8 = 1
+const STEP_TWO_CP: u8 = 2
+const STEP_ERROR: u8 = 3
+const STEP_FINISHED: u8 = 4
+
+struct StepOut {
+    tag: u8 = 0
+    cp1: u32 = 0
+    cp2: u32 = 0
+}
+
+pub struct Decoder {
+    pub enc: Encoding = .Utf8
+    pub fatal: bool = false
+    pub ignore_bom: bool = false
+    pub bom_seen: bool = false
+    // UTF-8 state
+    utf8_cp: u32 = 0
+    utf8_needed: u8 = 0
+    utf8_seen: u8 = 0
+    utf8_lower: u8 = 0x80
+    utf8_upper: u8 = 0xBF
+    // Multi-byte leading bytes (GB18030 / Big5 / EUC-JP / Shift_JIS / EUC-KR / ISO-2022-JP)
+    lead1: u8 = 0
+    lead2: u8 = 0
+    lead3: u8 = 0
+    eucjp_jis0212: bool = false
+    // UTF-16 state
+    u16_has_lead: bool = false
+    u16_lead_byte: u8 = 0
+    u16_lead_sur: u16 = 0
+    // ISO-2022-JP state
+    iso_state: u8 = 0
+    iso_out_state: u8 = 0
+    iso_output_flag: bool = false
+    // Replacement decoder state
+    rep_errored: bool = false
+    // Bounded-buffer pending second codepoint (Big5 2-CP sequences or paused emission)
+    pending_cp: u32 = 0
+    has_pending_cp: bool = false
+    // Small LIFO/FIFO pushback queue for WHATWG "restore" (max 3 bytes ever restored at once)
+    restore: [u8; 4] = [0, 0, 0, 0]
+    restore_len: u8 = 0
+    // Whether the stream already finished (used by replacement decoder)
+    finished: bool = false
+}
+
+pub fn Decoder.new(enc: Encoding, fatal: bool, ignore_bom: bool) -> Decoder {
+    Decoder { enc: enc.clone(), fatal, ignore_bom, bom_seen: !enc.uses_bom() || ignore_bom }
+}
+
+pub fn Decoder.reset(mut d: Decoder) {
+    d.bom_seen = !d.enc.uses_bom() || d.ignore_bom
+    d.utf8_cp = 0
+    d.utf8_needed = 0
+    d.utf8_seen = 0
+    d.utf8_lower = 0x80
+    d.utf8_upper = 0xBF
+    d.lead1 = 0
+    d.lead2 = 0
+    d.lead3 = 0
+    d.eucjp_jis0212 = false
+    d.u16_has_lead = false
+    d.u16_lead_byte = 0
+    d.u16_lead_sur = 0
+    d.iso_state = 0
+    d.iso_out_state = 0
+    d.iso_output_flag = false
+    d.rep_errored = false
+    d.pending_cp = 0
+    d.has_pending_cp = false
+    d.restore = [0, 0, 0, 0]
+    d.restore_len = 0
+    d.finished = false
+}
+
+/// Prepends 1 byte to the front of the restore queue (so it is read first next).
+priv fn Decoder.restore1(mut d: Decoder, b0: u8) {
+    let n: u64 = d.restore_len.to_u64()
+    if n < 4 {
+        let k: u64 = n
+        while k > 0 {
+            d.restore[k] = d.restore[k - 1]
+            k -= 1
+        }
+        d.restore[0] = b0
+        d.restore_len += 1
+    }
+}
+
+priv fn Decoder.restore2(mut d: Decoder, b0: u8, b1: u8) {
+    d.restore1(b1)
+    d.restore1(b0)
+}
+
+priv fn Decoder.restore3(mut d: Decoder, b0: u8, b1: u8, b2: u8) {
+    d.restore1(b2)
+    d.restore1(b1)
+    d.restore1(b0)
+}
+
+priv fn Decoder.pop_restore(mut d: Decoder) -> u8 {
+    let b: u8 = d.restore[0]
+    let n: u64 = d.restore_len.to_u64()
+    let i: u64 = 1
+    while i < n {
+        d.restore[i - 1] = d.restore[i]
+        i += 1
+    }
+    d.restore_len -= 1
+    b
+}
+
+/// Runs one WHATWG decoder handler step on `byte` (or EOF when `is_eof == true`).
+priv fn Decoder.step(mut d: Decoder, mut cache: IndexCache, byte: u8, is_eof: bool) -> StepOut {
+    match d.enc {
+        .Utf8 => {
+            if is_eof {
+                if d.utf8_needed != 0 {
+                    d.utf8_cp = 0
+                    d.utf8_needed = 0
+                    d.utf8_seen = 0
+                    d.utf8_lower = 0x80
+                    d.utf8_upper = 0xBF
+                    return StepOut { tag: STEP_ERROR }
+                }
+                return StepOut { tag: STEP_FINISHED }
+            }
+            if d.utf8_needed == 0 {
+                if byte < 0x80 {
+                    return StepOut { tag: STEP_CP, cp1: byte.to_u32() }
+                }
+                if byte >= 0xC2 && byte <= 0xDF {
+                    d.utf8_needed = 1
+                    d.utf8_cp = (byte & 0x1F).to_u32()
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if byte >= 0xE0 && byte <= 0xEF {
+                    d.utf8_lower = if byte == 0xE0 { 0xA0 } else { 0x80 }
+                    d.utf8_upper = if byte == 0xED { 0x9F } else { 0xBF }
+                    d.utf8_needed = 2
+                    d.utf8_cp = (byte & 0x0F).to_u32()
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if byte >= 0xF0 && byte <= 0xF4 {
+                    d.utf8_lower = if byte == 0xF0 { 0x90 } else { 0x80 }
+                    d.utf8_upper = if byte == 0xF4 { 0x8F } else { 0xBF }
+                    d.utf8_needed = 3
+                    d.utf8_cp = (byte & 0x07).to_u32()
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if byte < d.utf8_lower || byte > d.utf8_upper {
+                d.utf8_cp = 0
+                d.utf8_needed = 0
+                d.utf8_seen = 0
+                d.utf8_lower = 0x80
+                d.utf8_upper = 0xBF
+                d.restore1(byte)
+                return StepOut { tag: STEP_ERROR }
+            }
+            d.utf8_lower = 0x80
+            d.utf8_upper = 0xBF
+            d.utf8_cp = (d.utf8_cp << 6) | (byte & 0x3F).to_u32()
+            d.utf8_seen += 1
+            if d.utf8_seen != d.utf8_needed {
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            let cp: u32 = d.utf8_cp
+            d.utf8_cp = 0
+            d.utf8_needed = 0
+            d.utf8_seen = 0
+            StepOut { tag: STEP_CP, cp1: cp }
+        },
+        .Utf16Be | .Utf16Le => {
+            let is_be: bool = match d.enc { .Utf16Be => true, _ => false }
+            if is_eof {
+                if d.u16_has_lead || d.u16_lead_sur != 0 {
+                    d.u16_has_lead = false
+                    d.u16_lead_byte = 0
+                    d.u16_lead_sur = 0
+                    return StepOut { tag: STEP_ERROR }
+                }
+                return StepOut { tag: STEP_FINISHED }
+            }
+            if !d.u16_has_lead {
+                d.u16_has_lead = true
+                d.u16_lead_byte = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            let cu: u16 = if is_be {
+                (d.u16_lead_byte.to_u16() << 8) | byte.to_u16()
+            } else {
+                (byte.to_u16() << 8) | d.u16_lead_byte.to_u16()
+            }
+            d.u16_has_lead = false
+            d.u16_lead_byte = 0
+            if d.u16_lead_sur != 0 {
+                let hi: u32 = d.u16_lead_sur.to_u32()
+                d.u16_lead_sur = 0
+                if cu >= 0xDC00 && cu <= 0xDFFF {
+                    let cp: u32 = 0x10000 + ((hi - 0xD800) << 10) + (cu.to_u32() - 0xDC00)
+                    return StepOut { tag: STEP_CP, cp1: cp }
+                }
+                let b1: u8 = (cu >> 8).to_u8()
+                let b2: u8 = (cu & 0xFF).to_u8()
+                if is_be { d.restore2(b1, b2) } else { d.restore2(b2, b1) }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if cu >= 0xD800 && cu <= 0xDBFF {
+                d.u16_lead_sur = cu
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            if cu >= 0xDC00 && cu <= 0xDFFF {
+                return StepOut { tag: STEP_ERROR }
+            }
+            StepOut { tag: STEP_CP, cp1: cu.to_u32() }
+        },
+        .Gbk | .Gb18030 => {
+            if is_eof {
+                if d.lead1 == 0 && d.lead2 == 0 && d.lead3 == 0 {
+                    return StepOut { tag: STEP_FINISHED }
+                }
+                d.lead1 = 0
+                d.lead2 = 0
+                d.lead3 = 0
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.lead3 != 0 {
+                if byte < 0x30 || byte > 0x39 {
+                    let s2: u8 = d.lead2
+                    let s3: u8 = d.lead3
+                    d.lead1 = 0
+                    d.lead2 = 0
+                    d.lead3 = 0
+                    d.restore3(s2, s3, byte)
+                    return StepOut { tag: STEP_ERROR }
+                }
+                let ptr: u32 = (d.lead1.to_u32() - 0x81) * 12600
+                    + (d.lead2.to_u32() - 0x30) * 1260
+                    + (d.lead3.to_u32() - 0x81) * 10
+                    + (byte.to_u32() - 0x30)
+                d.lead1 = 0
+                d.lead2 = 0
+                d.lead3 = 0
+                let cp: u32 = cache.gb18030_range_cp(ptr)
+                if cp == UNMAPPED_CP { return StepOut { tag: STEP_ERROR } }
+                return StepOut { tag: STEP_CP, cp1: cp }
+            }
+            if d.lead2 != 0 {
+                if byte >= 0x81 && byte <= 0xFE {
+                    d.lead3 = byte
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                let s2: u8 = d.lead2
+                d.lead1 = 0
+                d.lead2 = 0
+                d.restore2(s2, byte)
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.lead1 != 0 {
+                if byte >= 0x30 && byte <= 0x39 {
+                    d.lead2 = byte
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                let leading: u32 = d.lead1.to_u32()
+                d.lead1 = 0
+                let offset: u32 = if byte < 0x7F { 0x40 } else { 0x41 }
+                if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0x80 && byte <= 0xFE) {
+                    let ptr: u32 = (leading - 0x81) * 190 + (byte.to_u32() - offset)
+                    let cp: u32 = cache.gb18030_cp(ptr)
+                    if cp != UNMAPPED_CP {
+                        return StepOut { tag: STEP_CP, cp1: cp }
+                    }
+                }
+                if byte < 0x80 { d.restore1(byte) }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if byte < 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            if byte == 0x80 { return StepOut { tag: STEP_CP, cp1: 0x20AC } }
+            if byte >= 0x81 && byte <= 0xFE {
+                d.lead1 = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            StepOut { tag: STEP_ERROR }
+        },
+        .Big5 => {
+            if is_eof {
+                if d.lead1 != 0 {
+                    d.lead1 = 0
+                    return StepOut { tag: STEP_ERROR }
+                }
+                return StepOut { tag: STEP_FINISHED }
+            }
+            if d.lead1 != 0 {
+                let leading: u32 = d.lead1.to_u32()
+                d.lead1 = 0
+                let offset: u32 = if byte < 0x7F { 0x40 } else { 0x62 }
+                if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0xA1 && byte <= 0xFE) {
+                    let ptr: u32 = (leading - 0x81) * 157 + (byte.to_u32() - offset)
+                    if ptr == 1133 { return StepOut { tag: STEP_TWO_CP, cp1: 0x00CA, cp2: 0x0304 } }
+                    if ptr == 1135 { return StepOut { tag: STEP_TWO_CP, cp1: 0x00CA, cp2: 0x030C } }
+                    if ptr == 1164 { return StepOut { tag: STEP_TWO_CP, cp1: 0x00EA, cp2: 0x0304 } }
+                    if ptr == 1166 { return StepOut { tag: STEP_TWO_CP, cp1: 0x00EA, cp2: 0x030C } }
+                    let cp: u32 = cache.big5_cp(ptr)
+                    if cp != UNMAPPED_CP {
+                        return StepOut { tag: STEP_CP, cp1: cp }
+                    }
+                }
+                if byte < 0x80 { d.restore1(byte) }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if byte < 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            if byte >= 0x81 && byte <= 0xFE {
+                d.lead1 = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            StepOut { tag: STEP_ERROR }
+        },
+        .EucJp => {
+            if is_eof {
+                if d.lead1 != 0 {
+                    d.lead1 = 0
+                    return StepOut { tag: STEP_ERROR }
+                }
+                return StepOut { tag: STEP_FINISHED }
+            }
+            if d.lead1 == 0x8E && byte >= 0xA1 && byte <= 0xDF {
+                d.lead1 = 0
+                return StepOut { tag: STEP_CP, cp1: 0xFF61 + (byte.to_u32() - 0xA1) }
+            }
+            if d.lead1 == 0x8F && byte >= 0xA1 && byte <= 0xFE {
+                d.eucjp_jis0212 = true
+                d.lead1 = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            if d.lead1 != 0 {
+                let leading: u8 = d.lead1
+                d.lead1 = 0
+                let is_212: bool = d.eucjp_jis0212
+                d.eucjp_jis0212 = false
+                if leading >= 0xA1 && leading <= 0xFE && byte >= 0xA1 && byte <= 0xFE {
+                    let ptr: u32 = (leading.to_u32() - 0xA1) * 94 + (byte.to_u32() - 0xA1)
+                    let cp: u32 = if is_212 { cache.jis0212_cp(ptr) } else { cache.jis0208_cp(ptr) }
+                    if cp != UNMAPPED_CP {
+                        return StepOut { tag: STEP_CP, cp1: cp }
+                    }
+                }
+                if byte < 0x80 { d.restore1(byte) }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if byte < 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            if byte == 0x8E || byte == 0x8F || (byte >= 0xA1 && byte <= 0xFE) {
+                d.lead1 = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            StepOut { tag: STEP_ERROR }
+        },
+        .Iso2022Jp => {
+            if d.iso_state == ISO_ASCII {
+                if is_eof { return StepOut { tag: STEP_FINISHED } }
+                if byte == 0x1B {
+                    d.iso_state = ISO_ESC_START
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if byte < 0x80 && byte != 0x0E && byte != 0x0F {
+                    d.iso_output_flag = false
+                    return StepOut { tag: STEP_CP, cp1: byte.to_u32() }
+                }
+                d.iso_output_flag = false
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.iso_state == ISO_ROMAN {
+                if is_eof { return StepOut { tag: STEP_FINISHED } }
+                if byte == 0x1B {
+                    d.iso_state = ISO_ESC_START
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if byte == 0x5C {
+                    d.iso_output_flag = false
+                    return StepOut { tag: STEP_CP, cp1: 0x00A5 }
+                }
+                if byte == 0x7E {
+                    d.iso_output_flag = false
+                    return StepOut { tag: STEP_CP, cp1: 0x203E }
+                }
+                if byte < 0x80 && byte != 0x0E && byte != 0x0F {
+                    d.iso_output_flag = false
+                    return StepOut { tag: STEP_CP, cp1: byte.to_u32() }
+                }
+                d.iso_output_flag = false
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.iso_state == ISO_KATAKANA {
+                if is_eof { return StepOut { tag: STEP_FINISHED } }
+                if byte == 0x1B {
+                    d.iso_state = ISO_ESC_START
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if byte >= 0x21 && byte <= 0x5F {
+                    d.iso_output_flag = false
+                    return StepOut { tag: STEP_CP, cp1: 0xFF61 + (byte.to_u32() - 0x21) }
+                }
+                d.iso_output_flag = false
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.iso_state == ISO_LEAD {
+                if is_eof { return StepOut { tag: STEP_FINISHED } }
+                if byte == 0x1B {
+                    d.iso_state = ISO_ESC_START
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if byte >= 0x21 && byte <= 0x7E {
+                    d.iso_output_flag = false
+                    d.lead1 = byte
+                    d.iso_state = ISO_TRAIL
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                d.iso_output_flag = false
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.iso_state == ISO_TRAIL {
+                if is_eof {
+                    d.iso_state = ISO_LEAD
+                    return StepOut { tag: STEP_ERROR }
+                }
+                if byte == 0x1B {
+                    d.iso_state = ISO_ESC_START
+                    return StepOut { tag: STEP_ERROR }
+                }
+                d.iso_state = ISO_LEAD
+                if byte >= 0x21 && byte <= 0x7E {
+                    let ptr: u32 = (d.lead1.to_u32() - 0x21) * 94 + (byte.to_u32() - 0x21)
+                    let cp: u32 = cache.jis0208_cp(ptr)
+                    if cp != UNMAPPED_CP {
+                        return StepOut { tag: STEP_CP, cp1: cp }
+                    }
+                }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if d.iso_state == ISO_ESC_START {
+                if !is_eof && (byte == 0x24 || byte == 0x28) {
+                    d.lead1 = byte
+                    d.iso_state = ISO_ESC
+                    return StepOut { tag: STEP_CONTINUE }
+                }
+                if !is_eof { d.restore1(byte) }
+                d.iso_output_flag = false
+                d.iso_state = d.iso_out_state
+                return StepOut { tag: STEP_ERROR }
+            }
+            // ISO_ESC
+            let leading: u8 = d.lead1
+            d.lead1 = 0
+            if !is_eof {
+                let next_st: u8 = 255
+                if leading == 0x28 && byte == 0x42 { next_st = ISO_ASCII }
+                else if leading == 0x28 && byte == 0x4A { next_st = ISO_ROMAN }
+                else if leading == 0x28 && byte == 0x49 { next_st = ISO_KATAKANA }
+                else if leading == 0x24 && (byte == 0x40 || byte == 0x42) { next_st = ISO_LEAD }
+                if next_st != 255 {
+                    d.iso_state = next_st
+                    d.iso_out_state = next_st
+                    let was_out: bool = d.iso_output_flag
+                    d.iso_output_flag = true
+                    return if was_out { StepOut { tag: STEP_ERROR } } else { StepOut { tag: STEP_CONTINUE } }
+                }
+            }
+            if is_eof {
+                d.restore1(leading)
+            } else {
+                d.restore2(leading, byte)
+            }
+            d.iso_output_flag = false
+            d.iso_state = d.iso_out_state
+            StepOut { tag: STEP_ERROR }
+        },
+        .ShiftJis => {
+            if is_eof {
+                if d.lead1 != 0 {
+                    d.lead1 = 0
+                    return StepOut { tag: STEP_ERROR }
+                }
+                return StepOut { tag: STEP_FINISHED }
+            }
+            if d.lead1 != 0 {
+                let leading: u32 = d.lead1.to_u32()
+                d.lead1 = 0
+                let offset: u32 = if byte < 0x7F { 0x40 } else { 0x41 }
+                let lead_off: u32 = if leading < 0xA0 { 0x81 } else { 0xC1 }
+                if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0x80 && byte <= 0xFC) {
+                    let ptr: u32 = (leading - lead_off) * 188 + (byte.to_u32() - offset)
+                    if ptr >= 8836 && ptr <= 10715 {
+                        return StepOut { tag: STEP_CP, cp1: 0xE000 + (ptr - 8836) }
+                    }
+                    let cp: u32 = cache.jis0208_cp(ptr)
+                    if cp != UNMAPPED_CP {
+                        return StepOut { tag: STEP_CP, cp1: cp }
+                    }
+                }
+                if byte < 0x80 { d.restore1(byte) }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if byte <= 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            if byte >= 0xA1 && byte <= 0xDF {
+                return StepOut { tag: STEP_CP, cp1: 0xFF61 + (byte.to_u32() - 0xA1) }
+            }
+            if (byte >= 0x81 && byte <= 0x9F) || (byte >= 0xE0 && byte <= 0xFC) {
+                d.lead1 = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            StepOut { tag: STEP_ERROR }
+        },
+        .EucKr => {
+            if is_eof {
+                if d.lead1 != 0 {
+                    d.lead1 = 0
+                    return StepOut { tag: STEP_ERROR }
+                }
+                return StepOut { tag: STEP_FINISHED }
+            }
+            if d.lead1 != 0 {
+                let leading: u32 = d.lead1.to_u32()
+                d.lead1 = 0
+                if byte >= 0x41 && byte <= 0xFE {
+                    let ptr: u32 = (leading - 0x81) * 190 + (byte.to_u32() - 0x41)
+                    let cp: u32 = cache.euc_kr_cp(ptr)
+                    if cp != UNMAPPED_CP {
+                        return StepOut { tag: STEP_CP, cp1: cp }
+                    }
+                }
+                if byte < 0x80 { d.restore1(byte) }
+                return StepOut { tag: STEP_ERROR }
+            }
+            if byte < 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            if byte >= 0x81 && byte <= 0xFE {
+                d.lead1 = byte
+                return StepOut { tag: STEP_CONTINUE }
+            }
+            StepOut { tag: STEP_ERROR }
+        },
+        .Replacement => {
+            if is_eof { return StepOut { tag: STEP_FINISHED } }
+            if !d.rep_errored {
+                d.rep_errored = true
+                return StepOut { tag: STEP_ERROR }
+            }
+            d.finished = true
+            StepOut { tag: STEP_FINISHED }
+        },
+        .XUserDefined => {
+            if is_eof { return StepOut { tag: STEP_FINISHED } }
+            if byte < 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            StepOut { tag: STEP_CP, cp1: 0xF780 + (byte.to_u32() - 0x80) }
+        },
+        _ => {
+            // Single-byte encoding
+            if is_eof { return StepOut { tag: STEP_FINISHED } }
+            if byte < 0x80 { return StepOut { tag: STEP_CP, cp1: byte.to_u32() } }
+            let cp: u32 = cache.sb_codepoint(d.enc.single_byte_slot(), byte - 0x80)
+            if cp == UNMAPPED_CP { StepOut { tag: STEP_ERROR } } else { StepOut { tag: STEP_CP, cp1: cp } }
+        },
+    }
+}
+
+/// Applies WHATWG `TextDecoderCommon` BOM stripping rule on the first scalar value emitted.
+/// Returns `true` if `cp` should be emitted, `false` if it was a stripped leading BOM.
+priv fn Decoder.filter_bom(mut d: Decoder, cp: u32) -> bool {
+    if !d.bom_seen {
+        d.bom_seen = true
+        if cp == 0xFEFF { return false }
+    }
+    true
+}
+
+/// Streaming decode appending UTF-16 code units into `out`.
+/// Returns `had_errors` (`true` if any U+FFFD replacement occurred in non-fatal mode).
+/// On fatal error, resets the decoder per WHATWG `TextDecoder.decode()` and fails with `EncodingError`.
+pub fn Decoder.decode_to_utf16(mut d: Decoder, mut cache: IndexCache, input: Vec<u8>, last: bool, mut out: Vec<u16>) -> bool fails { EncodingError } {
+    let had_err: bool = false
+    if d.has_pending_cp {
+        let cp: u32 = d.pending_cp
+        d.has_pending_cp = false
+        if d.filter_bom(cp) { push_utf16_cp(mut out, cp) }
+    }
+    let pos: u64 = 0
+    let n: u64 = input.len()
+
+    // Fast path for UTF-8 ASCII runs when state is clean.
+    if match d.enc { .Utf8 => true, _ => false } && d.restore_len == 0 && d.utf8_needed == 0 {
+        while pos < n && input[pos] < 0x80 {
+            d.bom_seen = true
+            out.push(input[pos].to_u16())
+            pos += 1
+        }
+    }
+
+    while !d.finished {
+        let is_eof: bool = false
+        let byte: u8 = 0
+        if d.restore_len > 0 {
+            byte = d.pop_restore()
+        } else if pos < n {
+            // Inline UTF-8 ASCII burst inside main loop
+            if match d.enc { .Utf8 => true, _ => false } && d.utf8_needed == 0 && input[pos] < 0x80 {
+                d.bom_seen = true
+                out.push(input[pos].to_u16())
+                pos += 1
+                continue
+            }
+            byte = input[pos]
+            pos += 1
+        } else if last {
+            is_eof = true
+        } else {
+            break
+        }
+        let s: StepOut = d.step(mut cache, byte, is_eof)
+        if s.tag == STEP_CONTINUE { continue }
+        if s.tag == STEP_FINISHED { break }
+        if s.tag == STEP_CP {
+            if d.filter_bom(s.cp1) { push_utf16_cp(mut out, s.cp1) }
+            continue
+        }
+        if s.tag == STEP_TWO_CP {
+            if d.filter_bom(s.cp1) { push_utf16_cp(mut out, s.cp1) }
+            if d.filter_bom(s.cp2) { push_utf16_cp(mut out, s.cp2) }
+            continue
+        }
+        // STEP_ERROR
+        had_err = true
+        if d.fatal {
+            d.reset()
+            fail EncodingError { message: "The encoded data was not valid for encoding ${d.enc.dom_name()}" }
+        }
+        if d.filter_bom(0xFFFD) { out.push(0xFFFD) }
+        if match d.enc { .Replacement => true, _ => false } {
+            d.finished = true
+            break
+        }
+    }
+    if last { d.reset() }
+    had_err
+}
+
+/// Streaming decode returning a UTF-8 Blood `str`.
+pub fn Decoder.decode_to_str(mut d: Decoder, mut cache: IndexCache, input: Vec<u8>, last: bool) -> str fails { EncodingError } {
+    // Super-fast path: clean UTF-8 state on valid UTF-8 slice with no BOM needed!
+    if match d.enc { .Utf8 => true, _ => false }
+        && d.restore_len == 0
+        && d.utf8_needed == 0
+        && !d.has_pending_cp
+        && std.bytes.is_valid_utf8(input)
+    {
+        if input.is_empty() {
+            if last { d.reset() }
+            return ""
+        }
+        let start: u64 = 0
+        if !d.bom_seen {
+            d.bom_seen = true
+            if input.len() >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+                start = 3
+            }
+        }
+        let res: str = if start == 0 {
+            std.text.from_utf8_lossy(input)
+        } else {
+            std.text.from_utf8_lossy(input.slice(start, input.len()))
+        }
+        if last { d.reset() }
+        return res
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    if d.has_pending_cp {
+        let cp: u32 = d.pending_cp
+        d.has_pending_cp = false
+        if d.filter_bom(cp) { push_utf8_cp(mut out, cp) }
+    }
+    let pos: u64 = 0
+    let n: u64 = input.len()
+    while !d.finished {
+        let is_eof: bool = false
+        let byte: u8 = 0
+        if d.restore_len > 0 {
+            byte = d.pop_restore()
+        } else if pos < n {
+            if match d.enc { .Utf8 => true, _ => false } && d.utf8_needed == 0 && input[pos] < 0x80 {
+                d.bom_seen = true
+                out.push(input[pos])
+                pos += 1
+                continue
+            }
+            byte = input[pos]
+            pos += 1
+        } else if last {
+            is_eof = true
+        } else {
+            break
+        }
+        let s: StepOut = d.step(mut cache, byte, is_eof)
+        if s.tag == STEP_CONTINUE { continue }
+        if s.tag == STEP_FINISHED { break }
+        if s.tag == STEP_CP {
+            if d.filter_bom(s.cp1) { push_utf8_cp(mut out, s.cp1) }
+            continue
+        }
+        if s.tag == STEP_TWO_CP {
+            if d.filter_bom(s.cp1) { push_utf8_cp(mut out, s.cp1) }
+            if d.filter_bom(s.cp2) { push_utf8_cp(mut out, s.cp2) }
+            continue
+        }
+        if d.fatal {
+            d.reset()
+            fail EncodingError { message: "The encoded data was not valid for encoding ${d.enc.dom_name()}" }
+        }
+        if d.filter_bom(0xFFFD) { push_utf8_cp(mut out, 0xFFFD) }
+        if match d.enc { .Replacement => true, _ => false } {
+            d.finished = true
+            break
+        }
+    }
+    if last { d.reset() }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn write_utf8_at(mut out: Vec<u8>, at: u64, cp: u32) -> u64 {
+    if cp < 0x80 {
+        out[at] = cp.to_u8()
+        1
+    } else if cp < 0x800 {
+        out[at] = (0xC0 | (cp >> 6)).to_u8()
+        out[at + 1] = (0x80 | (cp & 0x3F)).to_u8()
+        2
+    } else if cp < 0x10000 {
+        out[at] = (0xE0 | (cp >> 12)).to_u8()
+        out[at + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        out[at + 2] = (0x80 | (cp & 0x3F)).to_u8()
+        3
+    } else {
+        out[at] = (0xF0 | (cp >> 18)).to_u8()
+        out[at + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8()
+        out[at + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+        out[at + 3] = (0x80 | (cp & 0x3F)).to_u8()
+        4
+    }
+}
+
+priv fn write_utf16_at(mut out: Vec<u16>, at: u64, cp: u32) -> u64 {
+    if cp <= 0xFFFF {
+        out[at] = cp.to_u16()
+        1
+    } else {
+        let v: u32 = cp - 0x10000
+        out[at] = (0xD800 + (v >> 10)).to_u16()
+        out[at + 1] = (0xDC00 + (v & 0x3FF)).to_u16()
+        2
+    }
+}
+
+/// Bounded-buffer UTF-8 streaming decoder.
+/// Reads from `input[in_off .. in_off + in_len]` and writes into `out[out_off .. out_off + out_cap]`.
+/// Returns exact `read` (input bytes consumed), `written` (UTF-8 bytes written), and `DecodeStatus`.
+pub fn Decoder.decode_to_utf8_buf(
+    mut d: Decoder,
+    mut cache: IndexCache,
+    input: Vec<u8>,
+    in_off: u64,
+    in_len: u64,
+    mut out: Vec<u8>,
+    out_off: u64,
+    out_cap: u64,
+    last: bool,
+) -> DecodeResult {
+    let in_end: u64 = if in_off + in_len <= input.len() { in_off + in_len } else { input.len() }
+    let eff_cap: u64 = if out_off + out_cap <= out.len() { out_cap } else if out_off <= out.len() { out.len() - out_off } else { 0 }
+    let pos: u64 = if in_off <= input.len() { in_off } else { input.len() }
+    let start_pos: u64 = pos
+    let written: u64 = 0
+    let had_errors: bool = false
+
+    // Flush any pending scalar value from a prior OutputFull pause.
+    if d.has_pending_cp {
+        let cp: u32 = d.pending_cp
+        let need: u64 = if !d.bom_seen && cp == 0xFEFF { 0 } else { utf8_len_cp(cp) }
+        if written + need > eff_cap {
+            return DecodeResult { status: .OutputFull, read: 0, written: 0, had_errors: false }
+        }
+        d.has_pending_cp = false
+        if d.filter_bom(cp) {
+            written += write_utf8_at(mut out, out_off + written, cp)
+        }
+    }
+
+    while !d.finished {
+        // Reserve check: worst-case single step emits 1 codepoint (up to 4 UTF-8 bytes) or 2 codepoints (Big5 BMP = 4 bytes).
+        if written + 4 > eff_cap {
+            // Only stop if we actually have more bytes or pending flush work that might emit.
+            let have_work: bool = d.restore_len > 0 || pos < in_end || last
+            if !have_work { break }
+            // Check single-byte ASCII fast fit if only 1..3 bytes remain
+            if d.restore_len == 0 && pos < in_end && written < eff_cap && input[pos] < 0x80
+                && match d.enc { .Utf8 | .Gbk | .Gb18030 | .Big5 | .EucJp | .ShiftJis | .EucKr | .XUserDefined => true, _ => d.enc.single_byte_slot() >= 0 }
+                && d.utf8_needed == 0 && d.lead1 == 0 && d.lead2 == 0 && d.lead3 == 0
+            {
+                d.bom_seen = true
+                out[out_off + written] = input[pos]
+                written += 1
+                pos += 1
+                continue
+            }
+            // If we cannot guarantee space for the next scalar value, do a step only when capacity >= 4;
+            // if eff_cap < 4, allow emitting into pending_cp only if nothing yet written? No: check exact need!
+            if eff_cap < 4 {
+                // Exact fit path for tiny output buffers (e.g., 1..3 bytes): step and stash into pending_cp if it doesn't fit.
+            } else {
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+            }
+        }
+        let is_eof: bool = false
+        let byte: u8 = 0
+        if d.restore_len > 0 {
+            byte = d.pop_restore()
+        } else if pos < in_end {
+            byte = input[pos]
+            pos += 1
+        } else if last {
+            is_eof = true
+        } else {
+            break
+        }
+        let s: StepOut = d.step(mut cache, byte, is_eof)
+        if s.tag == STEP_CONTINUE { continue }
+        if s.tag == STEP_FINISHED { break }
+        if s.tag == STEP_ERROR {
+            had_errors = true
+            if d.fatal {
+                d.reset()
+                return DecodeResult { status: .Malformed, read: pos - start_pos, written, had_errors: true }
+            }
+            if !d.bom_seen { d.bom_seen = true }
+            if written + 3 > eff_cap {
+                d.pending_cp = 0xFFFD
+                d.has_pending_cp = true
+                if match d.enc { .Replacement => true, _ => false } { d.finished = true }
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors: true }
+            }
+            written += write_utf8_at(mut out, out_off + written, 0xFFFD)
+            if match d.enc { .Replacement => true, _ => false } {
+                d.finished = true
+                break
+            }
+            continue
+        }
+        if s.tag == STEP_CP {
+            if !d.filter_bom(s.cp1) { continue }
+            let need: u64 = utf8_len_cp(s.cp1)
+            if written + need > eff_cap {
+                d.pending_cp = s.cp1
+                d.has_pending_cp = true
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+            }
+            written += write_utf8_at(mut out, out_off + written, s.cp1)
+            continue
+        }
+        // STEP_TWO_CP (Big5 4 pointers; both CPs are BMP 2-byte UTF-8)
+        if d.filter_bom(s.cp1) {
+            let n1: u64 = utf8_len_cp(s.cp1)
+            if written + n1 <= eff_cap {
+                written += write_utf8_at(mut out, out_off + written, s.cp1)
+                let n2: u64 = utf8_len_cp(s.cp2)
+                if written + n2 <= eff_cap {
+                    written += write_utf8_at(mut out, out_off + written, s.cp2)
+                } else {
+                    d.pending_cp = s.cp2
+                    d.has_pending_cp = true
+                    return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+                }
+            } else {
+                // Output buffer too tiny for even first CP of pair; caller must provide >= 4 bytes to make progress.
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+            }
+        }
+    }
+    if last { d.reset() }
+    DecodeResult { status: .Ok, read: pos - start_pos, written, had_errors }
+}
+
+/// Bounded-buffer UTF-16 streaming decoder.
+pub fn Decoder.decode_to_utf16_buf(
+    mut d: Decoder,
+    mut cache: IndexCache,
+    input: Vec<u8>,
+    in_off: u64,
+    in_len: u64,
+    mut out: Vec<u16>,
+    out_off: u64,
+    out_cap: u64,
+    last: bool,
+) -> DecodeResult {
+    let in_end: u64 = if in_off + in_len <= input.len() { in_off + in_len } else { input.len() }
+    let eff_cap: u64 = if out_off + out_cap <= out.len() { out_cap } else if out_off <= out.len() { out.len() - out_off } else { 0 }
+    let pos: u64 = if in_off <= input.len() { in_off } else { input.len() }
+    let start_pos: u64 = pos
+    let written: u64 = 0
+    let had_errors: bool = false
+
+    if d.has_pending_cp {
+        let cp: u32 = d.pending_cp
+        let need: u64 = if !d.bom_seen && cp == 0xFEFF { 0 } else { utf16_len_cp(cp) }
+        if written + need > eff_cap {
+            return DecodeResult { status: .OutputFull, read: 0, written: 0, had_errors: false }
+        }
+        d.has_pending_cp = false
+        if d.filter_bom(cp) {
+            written += write_utf16_at(mut out, out_off + written, cp)
+        }
+    }
+
+    while !d.finished {
+        if written + 2 > eff_cap && eff_cap >= 2 {
+            let have_work: bool = d.restore_len > 0 || pos < in_end || last
+            if !have_work { break }
+            return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+        }
+        let is_eof: bool = false
+        let byte: u8 = 0
+        if d.restore_len > 0 {
+            byte = d.pop_restore()
+        } else if pos < in_end {
+            byte = input[pos]
+            pos += 1
+        } else if last {
+            is_eof = true
+        } else {
+            break
+        }
+        let s: StepOut = d.step(mut cache, byte, is_eof)
+        if s.tag == STEP_CONTINUE { continue }
+        if s.tag == STEP_FINISHED { break }
+        if s.tag == STEP_ERROR {
+            had_errors = true
+            if d.fatal {
+                d.reset()
+                return DecodeResult { status: .Malformed, read: pos - start_pos, written, had_errors: true }
+            }
+            if !d.bom_seen { d.bom_seen = true }
+            if written + 1 > eff_cap {
+                d.pending_cp = 0xFFFD
+                d.has_pending_cp = true
+                if match d.enc { .Replacement => true, _ => false } { d.finished = true }
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors: true }
+            }
+            out[out_off + written] = 0xFFFD
+            written += 1
+            if match d.enc { .Replacement => true, _ => false } {
+                d.finished = true
+                break
+            }
+            continue
+        }
+        if s.tag == STEP_CP {
+            if !d.filter_bom(s.cp1) { continue }
+            let need: u64 = utf16_len_cp(s.cp1)
+            if written + need > eff_cap {
+                d.pending_cp = s.cp1
+                d.has_pending_cp = true
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+            }
+            written += write_utf16_at(mut out, out_off + written, s.cp1)
+            continue
+        }
+        // STEP_TWO_CP
+        if d.filter_bom(s.cp1) {
+            if written + 1 <= eff_cap {
+                out[out_off + written] = s.cp1.to_u16()
+                written += 1
+                if written + 1 <= eff_cap {
+                    out[out_off + written] = s.cp2.to_u16()
+                    written += 1
+                } else {
+                    d.pending_cp = s.cp2
+                    d.has_pending_cp = true
+                    return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+                }
+            } else {
+                return DecodeResult { status: .OutputFull, read: pos - start_pos, written, had_errors }
+            }
+        }
+    }
+    if last { d.reset() }
+    DecodeResult { status: .Ok, read: pos - start_pos, written, had_errors }
+}
