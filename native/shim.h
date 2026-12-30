@@ -78,6 +78,7 @@ int64_t  mw_resolve(const uint8_t *host, size_t n, uint8_t *out, size_t cap);
 int32_t  mw_event_new(void);
 void     mw_event_set(int32_t fd);
 void     mw_event_clear(int32_t fd);
+int32_t  mw_event_wait(int32_t fd, int32_t timeout_ms);
 int64_t  mw_now_ms(void);
 int64_t  mw_unix_ms(void);
 

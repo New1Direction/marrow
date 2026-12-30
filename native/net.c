@@ -471,6 +471,17 @@ void mw_event_clear(int32_t fd) {
 #endif
 }
 
+int32_t mw_event_wait(int32_t fd, int32_t timeout_ms) {
+    struct pollfd p;
+    p.fd = fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    int rc = poll(&p, 1, timeout_ms);
+    if (rc < 0) return errno == EINTR ? 0 : -mw_portable_errno(errno);
+    if (rc > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) return 1;
+    return 0;
+}
+
 static int64_t clock_ms(clockid_t c) {
     struct timespec t;
     clock_gettime(c, &t);
