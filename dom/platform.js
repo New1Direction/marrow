@@ -982,7 +982,7 @@ class CanvasRenderingContext2D {
     const fpx = fm ? Number(fm[1]) : 12;
     this._rec(4, px, py, 0, 0, this._st.strokeStyle, fpx, String(text));
   }
-  measureText(text) { return new TextMetrics(CANVAS_TOK, $.plat(420, this._st.font, String(text))); }
+  measureText(text) { return new TextMetrics(CANVAS_TOK, $.plat(420, this._st.font, String(text), this._st.direction || 'inherit')); }
   drawImage() {}
   createLinearGradient() { return new CanvasGradient(); }
   createRadialGradient() { return new CanvasGradient(); }
@@ -1045,7 +1045,12 @@ class OffscreenCanvas extends EventTarget {
   get [Symbol.toStringTag]() { return 'OffscreenCanvas'; }
 }
 
-// ---- FontFace & FontFaceSet (`document.fonts`) ----
+// ---- FontFace & FontFaceSet (`document.fonts`) backed by pure-Blood `marrow_shape` ----
+const extractFontUrl = (src) => {
+  const s = String(src || '').trim();
+  const m = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)/i.exec(s);
+  return m ? (m[1] || m[2] || m[3] || '') : '';
+};
 class FontFace {
   constructor(family, source, desc = {}) {
     this.family = String(family);
@@ -1055,27 +1060,149 @@ class FontFace {
     this.unicodeRange = (desc && desc.unicodeRange) || 'U+0-10FFFF';
     this.variant = (desc && desc.variant) || 'normal';
     this.display = (desc && desc.display) || 'auto';
-    this.status = 'loaded';
-    this.loaded = Promise.resolve(this);
-    void source;
+    def(this, { _fid: 0, _src: source, _inSet: false, _loadP: null });
+    if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+      try {
+        this._fid = $.plat(425, this.family, source, String(this.weight), String(this.style));
+        this.status = 'loaded';
+        this.loaded = Promise.resolve(this);
+      } catch (e) {
+        this.status = 'error';
+        const err = new DOMException(String((e && e.message) || e), 'SyntaxError');
+        this.loaded = Promise.reject(err);
+        this.loaded.catch(() => {});
+      }
+    } else {
+      this.status = 'unloaded';
+      let res, rej;
+      this.loaded = new Promise((ok, no) => { res = ok; rej = no; });
+      this.loaded.catch(() => {});
+      def(this, { _res: res, _rej: rej });
+    }
   }
-  load() { return this.loaded; }
+  load() {
+    if (this.status === 'loaded' || this.status === 'error') return this.loaded;
+    if (this._loadP) return this._loadP;
+    const u = extractFontUrl(this._src);
+    if (!u || typeof W.fetch !== 'function') {
+      this.status = 'error';
+      const err = new DOMException('Invalid or unsupported FontFace source', 'NetworkError');
+      if (this._rej) this._rej(err);
+      return this.loaded;
+    }
+    this.status = 'loading';
+    this._loadP = W.fetch(u).then(resp => {
+      if (!resp || !resp.ok) throw new DOMException('HTTP ' + (resp ? resp.status : 0) + ' loading font ' + u, 'NetworkError');
+      return resp.arrayBuffer();
+    }).then(ab => {
+      this._fid = $.plat(425, this.family, ab, String(this.weight), String(this.style));
+      if (this._inSet && this._fid > 0) $.plat(426, 1, this._fid);
+      this.status = 'loaded';
+      if (this._res) this._res(this);
+      return this;
+    }).catch(e => {
+      this.status = 'error';
+      const err = e instanceof Error ? e : new DOMException(String(e), 'NetworkError');
+      if (this._rej) this._rej(err);
+      throw err;
+    });
+    return this._loadP;
+  }
   get [Symbol.toStringTag]() { return 'FontFace'; }
 }
 class FontFaceSet extends EventTarget {
-  constructor() { super(); def(this, { _s: new Set() }); this.status = 'loaded'; this.ready = Promise.resolve(this); }
-  get size() { return this._s.size; }
-  add(ff) { this._s.add(ff); return this; }
-  delete(ff) { return this._s.delete(ff); }
-  has(ff) { return this._s.has(ff); }
-  clear() { this._s.clear(); }
-  check(font, text) { void text; return typeof font === 'string' && font.trim().length > 0; }
-  load(font, text) { void font; void text; return Promise.resolve([...this._s]); }
-  forEach(f, t) { this._s.forEach((v, k) => f.call(t, v, k, this)); }
-  entries() { return this._s.entries(); }
-  keys() { return this._s.keys(); }
-  values() { return this._s.values(); }
-  [Symbol.iterator]() { return this._s.values(); }
+  constructor() {
+    super();
+    def(this, { _s: new Set(), _cssSeen: new Set(), _styleSig: '' });
+    this.status = 'loaded';
+  }
+  _scanAtFontFace() {
+    const doc = W.document;
+    if (!doc || typeof doc.querySelectorAll !== 'function') return;
+    const els = doc.querySelectorAll('style');
+    let sig = '';
+    for (let i = 0; i < els.length; i++) sig += (els[i].textContent || '') + '\x00';
+    if (sig === this._styleSig) return;
+    this._styleSig = sig;
+    if (sig.indexOf('@font-face') < 0 && sig.indexOf('@FONT-FACE') < 0) return;
+    const re = /@font-face\s*\{([^}]*)\}/gi;
+    let m;
+    while ((m = re.exec(sig)) !== null) {
+      const body = m[1];
+      const fm = /font-family\s*:\s*([^;]+)/i.exec(body);
+      const sm = /src\s*:\s*([^;]+)/i.exec(body);
+      if (!fm || !sm) continue;
+      const fam = fm[1].trim().replace(/^["']|["']$/g, '');
+      const url = extractFontUrl(sm[1]);
+      if (!fam || !url) continue;
+      const wm = /font-weight\s*:\s*([^;]+)/i.exec(body);
+      const stm = /font-style\s*:\s*([^;]+)/i.exec(body);
+      const weight = wm ? wm[1].trim() : 'normal';
+      const style = stm ? stm[1].trim() : 'normal';
+      const key = fam + '|' + weight + '|' + style + '|' + url;
+      if (this._cssSeen.has(key)) continue;
+      this._cssSeen.add(key);
+      const ff = new FontFace(fam, 'url("' + url + '")', { weight, style });
+      this.add(ff);
+      ff.load().catch(() => {});
+    }
+  }
+  get ready() {
+    this._scanAtFontFace();
+    const pending = [];
+    for (const ff of this._s) {
+      if (ff.status === 'unloaded') pending.push(ff.load().catch(() => {}));
+      else if (ff.status === 'loading') pending.push(ff.loaded.catch(() => {}));
+    }
+    if (!pending.length) { this.status = 'loaded'; return Promise.resolve(this); }
+    this.status = 'loading';
+    return Promise.all(pending).then(() => { this.status = 'loaded'; return this; });
+  }
+  get size() { this._scanAtFontFace(); return this._s.size; }
+  add(ff) {
+    if (!ff || !(ff instanceof FontFace)) return this;
+    if (!this._s.has(ff)) {
+      this._s.add(ff);
+      ff._inSet = true;
+      if (ff._fid > 0) $.plat(426, 1, ff._fid);
+      else if (ff.status === 'unloaded') ff.load().catch(() => {});
+    }
+    return this;
+  }
+  delete(ff) {
+    const ok = this._s.delete(ff);
+    if (ok && ff) {
+      ff._inSet = false;
+      if (ff._fid > 0) $.plat(426, 0, ff._fid);
+    }
+    return ok;
+  }
+  has(ff) { this._scanAtFontFace(); return this._s.has(ff); }
+  clear() {
+    for (const ff of this._s) ff._inSet = false;
+    this._s.clear();
+    $.plat(426, 2, 0);
+  }
+  check(font, text) {
+    this._scanAtFontFace();
+    if (typeof font !== 'string' || !font.trim().length) return false;
+    return !!$.plat(427, font, text === undefined ? '' : String(text));
+  }
+  load(font, text) {
+    this._scanAtFontFace();
+    void font; void text;
+    const ps = [];
+    for (const ff of this._s) {
+      if (ff.status === 'unloaded' || ff.status === 'loading') ps.push(ff.load().catch(() => ff));
+      else ps.push(Promise.resolve(ff));
+    }
+    return Promise.all(ps);
+  }
+  forEach(f, t) { this._scanAtFontFace(); this._s.forEach((v, k) => f.call(t, v, k, this)); }
+  entries() { this._scanAtFontFace(); return this._s.entries(); }
+  keys() { this._scanAtFontFace(); return this._s.keys(); }
+  values() { this._scanAtFontFace(); return this._s.values(); }
+  [Symbol.iterator]() { this._scanAtFontFace(); return this._s.values(); }
   get [Symbol.toStringTag]() { return 'FontFaceSet'; }
 }
 handlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);

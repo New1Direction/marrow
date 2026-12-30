@@ -951,7 +951,7 @@ class Document extends Node {
   createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createTreeWalker(root, what, filter); }
   createNodeIterator(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createNodeIterator(root, what, filter); }
   importNode(n, d = false) { const c = wrap($.hyd(17, this[ID], idOf(n), !!d)); if (ceActive) _plat.ceUpgradeTree(c[ID]); return c; } adoptNode(n) { const oldDoc = n.ownerDocument || document; if (n.parentNode) n.parentNode.removeChild(n); adoptTree(n, oldDoc, this); return n; }
-  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y)).map(wrap).filter(Boolean); } execCommand() { return false; } queryCommandSupported() { return false; }
+  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y)).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand() { return false; } queryCommandSupported() { return false; }
   write(...a) {
     const html = a.join('');
     if (!html) return;

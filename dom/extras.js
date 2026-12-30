@@ -147,8 +147,27 @@ class Range {
   cloneRange() { const r = new Range(); r.startContainer = this.startContainer; r.startOffset = this.startOffset; r.endContainer = this.endContainer; r.endOffset = this.endOffset; return r; }
   detach() {}
   createContextualFragment(h) { const ctx = this.startContainer instanceof Element ? this.startContainer : (this.startContainer.parentElement || document.body || document.documentElement); return wrap($.fragment(ctx[ID], String(h))); }
-  getBoundingClientRect() { const e = this.startContainer instanceof Element ? this.startContainer : this.startContainer.parentElement; return e ? e.getBoundingClientRect() : rect(); }
-  getClientRects() { const e = this.startContainer instanceof Element ? this.startContainer : this.startContainer.parentElement; return e ? e.getClientRects() : []; }
+  getClientRects() {
+    if (this.startContainer && this.endContainer && this.startContainer[ID] && this.endContainer[ID]) {
+      const rs = $.plat(428, this.startContainer[ID], Number(this.startOffset) || 0, this.endContainer[ID], Number(this.endOffset) || 0);
+      if (rs && rs.length) return rs.map(b => new W.DOMRect(b[0], b[1], b[2], b[3]));
+    }
+    if (this.collapsed) return [];
+    const e = this.startContainer instanceof Element ? this.startContainer : this.startContainer.parentElement;
+    return e ? e.getClientRects() : [];
+  }
+  getBoundingClientRect() {
+    const rs = this.getClientRects();
+    if (!rs || !rs.length) return rect();
+    let x0 = rs[0].left, y0 = rs[0].top, x1 = rs[0].right, y1 = rs[0].bottom;
+    for (let i = 1; i < rs.length; i++) {
+      if (rs[i].left < x0) x0 = rs[i].left;
+      if (rs[i].top < y0) y0 = rs[i].top;
+      if (rs[i].right > x1) x1 = rs[i].right;
+      if (rs[i].bottom > y1) y1 = rs[i].bottom;
+    }
+    return new W.DOMRect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+  }
   toString() {
     if (this.collapsed) return '';
     if (this.startContainer === this.endContainer) {

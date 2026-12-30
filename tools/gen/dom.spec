@@ -228,6 +228,12 @@ pub struct Page {
     pub dialog_prompt_text: str = ""
     pub dialog_seq: u64 = 0
     pub dialogs: Vec<DialogRecord> = []
+    /// Lazy per-page loaded `FontFace` / `@font-face` registry (empty at rest -> 0 heap allocs).
+    pub fonts: Vec<LoadedFont> = []
+    /// Monotonic font registry mutation counter (invalidates `Page.layout` on any font change).
+    pub font_epoch: u64 = 0
+    /// Lazy 0-or-1 `marrow_shape.ShapeStore` (empty at rest -> 0 heap allocs).
+    pub shape_store: Vec<marrow_shape.ShapeStore> = []
     /// Pending popup requests from `<a target="_blank">` or `window.open(url)` (empty at rest -> 0 heap).
     pub popup_reqs: Vec<PopupRequest> = []
     /// Pending download requests from `<a download>` (empty at rest -> 0 heap).
@@ -2061,6 +2067,7 @@ plat/9=10300:
     //   411:      Hit-testing all elements at point (`layout_elements_from_point_native`)
     //   420:      Headless Canvas 2D text metrics (`canvas_measure_text_native`)
     //   421:      Bounded Canvas 2D draw command recording (`canvas_record_native`)
+    //   424..429: Pure-Blood `marrow_shape` FontFace registry, resolved family, Range rects & caret hit-testing
     //   430:      WebCrypto SHA-256 digest via BoringSSL (`marrow.vault.Sys.sha256`)
     let raw_op: u32 = num_at(vm, args, 0).to_u32()
     if raw_op < 100 {
@@ -2118,6 +2125,18 @@ plat/9=10300:
         canvas_measure_text_native(mut vm, args)?
     } else if raw_op == 421 {
         canvas_record_native(mut vm, args)?
+    } else if raw_op == 424 {
+        font_resolved_family_native(mut vm, args)?
+    } else if raw_op == 425 {
+        font_register_native(mut vm, args)?
+    } else if raw_op == 426 {
+        font_set_active_native(mut vm, args)?
+    } else if raw_op == 427 {
+        font_check_native(mut vm, args)?
+    } else if raw_op == 428 {
+        range_client_rects_native(mut vm, args)?
+    } else if raw_op == 429 {
+        caret_from_point_native(mut vm, args)?
     } else if raw_op == 430 {
         let alg: u32 = num_at(vm, args, 1).to_u32()
         let src: marrow.js.Val = vm.arg(args, 2)
