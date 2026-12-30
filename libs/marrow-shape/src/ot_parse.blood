@@ -1,0 +1,664 @@
+/// Bounded, panic-free pure-Blood OpenType / TrueType parser.
+///
+/// Parses `head`, `hhea`, `maxp`, `OS/2`, `name`, `hmtx`, `cmap` (formats 0/4/6/12),
+/// `kern` (format 0), `GDEF`, `GSUB`, `GPOS`, `loca`, and `glyf` (simple + composite outlines).
+/// Rejects truncated, out-of-bounds, invalid-magic, or cyclic font data cleanly via `ShapeError`.
+namespace marrow_shape
+
+pub const MAX_FONT_BYTES: u64 = 33_554_432 // 32 MiB cap
+const MAX_COMPOSITE_DEPTH: u32 = 16
+
+/// Read-only big-endian slice helpers (strictly bounds-checked).
+pub fn be_u16(b: Vec<u8>, off: u64) -> u16 {
+    if off + 2 > b.len() { return 0 }
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+pub fn be_i16(b: Vec<u8>, off: u64) -> i16 {
+    let u: u32 = be_u16(b, off).to_u32()
+    if u >= 0x8000 { (u.to_i32() - 0x10000).to_i16() } else { u.to_i16() }
+}
+
+pub fn be_u32(b: Vec<u8>, off: u64) -> u32 {
+    if off + 4 > b.len() { return 0 }
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+pub struct TableSpan {
+    pub off: u64 = 0
+    pub len: u64 = 0
+}
+
+pub fn TableSpan.valid(t: TableSpan) -> bool { t.len > 0 }
+
+/// Parsed OpenType / TrueType font face backed by immutable font bytes.
+pub struct Font {
+    pub data: Vec<u8>
+    pub metrics: FontMetrics
+    pub num_hmetrics: u16
+    pub loca_fmt: i16
+    pub cmap_sub_off: u64
+    pub cmap_fmt: u16
+    pub cmap_bmp_off: u64
+    pub cmap_bmp_fmt: u16
+    pub hmtx: TableSpan
+    pub loca: TableSpan
+    pub glyf: TableSpan
+    pub kern: TableSpan
+    pub gdef: TableSpan
+    pub gsub: TableSpan
+    pub gpos: TableSpan
+    // GDEF cached subtable offsets (absolute within `data`, 0 if absent)
+    pub gdef_glyph_class_off: u64
+    pub gdef_mark_attach_off: u64
+    pub gdef_mark_sets_off: u64
+}
+
+pub fn Font.empty(family: str) -> Font {
+    Font {
+        data: [],
+        metrics: FontMetrics {
+            units_per_em: 1000,
+            ascender: 800,
+            descender: -200,
+            line_gap: 0,
+            x_min: 0,
+            y_min: -200,
+            x_max: 1000,
+            y_max: 800,
+            num_glyphs: 1,
+            family_name: family.clone(),
+            subfamily_name: "Regular",
+        },
+        num_hmetrics: 0,
+        loca_fmt: 0,
+        cmap_sub_off: 0,
+        cmap_fmt: 0,
+        cmap_bmp_off: 0,
+        cmap_bmp_fmt: 0,
+        hmtx: TableSpan {},
+        loca: TableSpan {},
+        glyf: TableSpan {},
+        kern: TableSpan {},
+        gdef: TableSpan {},
+        gsub: TableSpan {},
+        gpos: TableSpan {},
+        gdef_glyph_class_off: 0,
+        gdef_mark_attach_off: 0,
+        gdef_mark_sets_off: 0,
+    }
+}
+
+pub fn Font.duplicate(f: Font) -> Font {
+    f.clone()
+}
+
+priv fn decode_name_str(data: Vec<u8>, off: u64, len: u64, pid: u16) -> str {
+    if off + len > data.len() || len == 0 { return "" }
+    if pid == 3 || pid == 0 {
+        // UTF-16BE
+        let out: Vec<u8> = []
+        let i: u64 = 0
+        while i + 1 < len {
+            let cu: u32 = be_u16(data, off + i).to_u32()
+            if cu < 0x80 { out.push(cu.to_u8()) }
+            else if cu < 0x800 {
+                out.push((0xC0 | (cu >> 6)).to_u8())
+                out.push((0x80 | (cu & 0x3F)).to_u8())
+            } else if cu < 0xD800 || cu > 0xDFFF {
+                out.push((0xE0 | (cu >> 12)).to_u8())
+                out.push((0x80 | ((cu >> 6) & 0x3F)).to_u8())
+                out.push((0x80 | (cu & 0x3F)).to_u8())
+            }
+            i += 2
+        }
+        return std.text.from_utf8_lossy(out)
+    }
+    // Mac Roman / ASCII
+    let out: Vec<u8> = []
+    for i in 0u64..len {
+        let b: u8 = data[off + i]
+        if b >= 0x20 && b < 0x7F { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn parse_name_table(data: Vec<u8>, span: TableSpan) -> (str, str) {
+    if span.len < 6 || span.off + span.len > data.len() { return ("", "Regular") }
+    let count: u64 = be_u16(data, span.off + 2).to_u64()
+    let str_off: u64 = span.off + be_u16(data, span.off + 4).to_u64()
+    let fam: str = ""
+    let sub: str = "Regular"
+    let best_fam_prio: u8 = 0
+    let best_sub_prio: u8 = 0
+    for i in 0u64..count {
+        let rec: u64 = span.off + 6 + i * 12
+        if rec + 12 > span.off + span.len { break }
+        let pid: u16 = be_u16(data, rec)
+        let eid: u16 = be_u16(data, rec + 2)
+        let lid: u16 = be_u16(data, rec + 4)
+        let nid: u16 = be_u16(data, rec + 6)
+        let nlen: u64 = be_u16(data, rec + 8).to_u64()
+        let noff: u64 = str_off + be_u16(data, rec + 10).to_u64()
+        if nid != 1 && nid != 2 && nid != 16 { continue }
+        let prio: u8 = if pid == 3 && eid == 1 && lid == 0x0409 { 4 }
+            else if pid == 3 { 3 }
+            else if pid == 0 { 2 }
+            else if pid == 1 { 1 }
+            else { 0 }
+        if prio == 0 { continue }
+        let s: str = decode_name_str(data, noff, nlen, pid)
+        if s.is_empty() { continue }
+        if (nid == 16 && prio + 2 > best_fam_prio) || (nid == 1 && prio > best_fam_prio) {
+            best_fam_prio = if nid == 16 { prio + 2 } else { prio }
+            fam = s
+        } else if nid == 2 && prio > best_sub_prio {
+            best_sub_prio = prio
+            sub = s
+        }
+    }
+    (fam, sub)
+}
+
+/// Parses and validates an OpenType/TrueType font from raw bytes.
+pub fn Font.parse(bytes: Vec<u8>) -> Font fails { ShapeError } {
+    let n: u64 = bytes.len()
+    if n < 12 || n > MAX_FONT_BYTES {
+        fail ShapeError { message: "Font byte buffer empty, truncated, or exceeds 32 MiB cap" }
+    }
+    let sfnt: u32 = be_u32(bytes, 0)
+    // Accept TrueType (0x00010000), Apple TrueType ('true'), and OpenType CFF ('OTTO').
+    if sfnt != 0x0001_0000 && sfnt != 0x7472_7565 && sfnt != 0x4F54_544F {
+        fail ShapeError { message: "Unsupported or invalid OpenType sfnt signature" }
+    }
+    let num_tables: u64 = be_u16(bytes, 4).to_u64()
+    if num_tables == 0 || num_tables > 256 || 12 + num_tables * 16 > n {
+        fail ShapeError { message: "Invalid OpenType table directory" }
+    }
+
+    let head: TableSpan = TableSpan {}
+    let hhea: TableSpan = TableSpan {}
+    let maxp: TableSpan = TableSpan {}
+    let hmtx: TableSpan = TableSpan {}
+    let cmap: TableSpan = TableSpan {}
+    let name_t: TableSpan = TableSpan {}
+    let os2: TableSpan = TableSpan {}
+    let loca: TableSpan = TableSpan {}
+    let glyf: TableSpan = TableSpan {}
+    let kern: TableSpan = TableSpan {}
+    let gdef: TableSpan = TableSpan {}
+    let gsub: TableSpan = TableSpan {}
+    let gpos: TableSpan = TableSpan {}
+
+    for i in 0u64..num_tables {
+        let rec: u64 = 12 + i * 16
+        let tag: u32 = be_u32(bytes, rec)
+        let off: u64 = be_u32(bytes, rec + 8).to_u64()
+        let len: u64 = be_u32(bytes, rec + 12).to_u64()
+        if off > n || len > n || off + len > n {
+            fail ShapeError { message: "OpenType table record out of bounds" }
+        }
+        let sp: TableSpan = TableSpan { off, len }
+        if tag == 0x6865_6164 { head = sp } // head
+        else if tag == 0x6868_6561 { hhea = sp } // hhea
+        else if tag == 0x6D61_7870 { maxp = sp } // maxp
+        else if tag == 0x686D_7478 { hmtx = sp } // hmtx
+        else if tag == 0x636D_6170 { cmap = sp } // cmap
+        else if tag == 0x6E61_6D65 { name_t = sp } // name
+        else if tag == 0x4F53_2F32 { os2 = sp } // OS/2
+        else if tag == 0x6C6F_6361 { loca = sp } // loca
+        else if tag == 0x676C_7966 { glyf = sp } // glyf
+        else if tag == 0x6B65_726E { kern = sp } // kern
+        else if tag == 0x4744_4546 { gdef = sp } // GDEF
+        else if tag == 0x4753_5542 { gsub = sp } // GSUB
+        else if tag == 0x4750_4F53 { gpos = sp } // GPOS
+    }
+
+    if head.len < 54 || hhea.len < 36 || maxp.len < 6 || !hmtx.valid() || cmap.len < 4 {
+        fail ShapeError { message: "Missing required OpenType tables (head/hhea/maxp/hmtx/cmap)" }
+    }
+    let upem: u16 = be_u16(bytes, head.off + 18)
+    if upem < 16 || upem > 16384 {
+        fail ShapeError { message: "Invalid unitsPerEm in head table" }
+    }
+    let x_min: i16 = be_i16(bytes, head.off + 36)
+    let y_min: i16 = be_i16(bytes, head.off + 38)
+    let x_max: i16 = be_i16(bytes, head.off + 40)
+    let y_max: i16 = be_i16(bytes, head.off + 42)
+    let loca_fmt: i16 = be_i16(bytes, head.off + 50)
+    if loca_fmt != 0 && loca_fmt != 1 {
+        fail ShapeError { message: "Invalid indexToLocFormat in head table" }
+    }
+
+    let ascender: i16 = be_i16(bytes, hhea.off + 4)
+    let descender: i16 = be_i16(bytes, hhea.off + 6)
+    let line_gap: i16 = be_i16(bytes, hhea.off + 8)
+    let num_hmetrics: u16 = be_u16(bytes, hhea.off + 34)
+    let num_glyphs: u16 = be_u16(bytes, maxp.off + 4)
+    if num_glyphs == 0 || num_hmetrics == 0 || num_hmetrics > num_glyphs {
+        fail ShapeError { message: "Invalid numGlyphs / numberOfHMetrics" }
+    }
+    let hmtx_min: u64 = num_hmetrics.to_u64() * 4 + (num_glyphs - num_hmetrics).to_u64() * 2
+    if hmtx.len < hmtx_min {
+        fail ShapeError { message: "Truncated hmtx table" }
+    }
+
+    // Check OS/2 USE_TYPO_METRICS (bit 7 of fsSelection) if present
+    if os2.len >= 74 {
+        let fs_sel: u16 = be_u16(bytes, os2.off + 62)
+        if (fs_sel & 0x80) != 0 {
+            let ta: i16 = be_i16(bytes, os2.off + 68)
+            let td: i16 = be_i16(bytes, os2.off + 70)
+            let tg: i16 = be_i16(bytes, os2.off + 72)
+            if ta > 0 && td <= 0 {
+                ascender = ta
+                descender = td
+                line_gap = tg
+            }
+        }
+    }
+
+    // Select best full-Unicode (format 12) and BMP (format 4/6/0) cmap subtables
+    let nsub: u64 = be_u16(bytes, cmap.off + 2).to_u64()
+    if 4 + nsub * 8 > cmap.len {
+        fail ShapeError { message: "Truncated cmap subtable directory" }
+    }
+    let best_full_off: u64 = 0
+    let best_full_fmt: u16 = 0
+    let best_full_prio: u8 = 0
+    let best_bmp_off: u64 = 0
+    let best_bmp_fmt: u16 = 0
+    let best_bmp_prio: u8 = 0
+    for i in 0u64..nsub {
+        let rec: u64 = cmap.off + 4 + i * 8
+        let pid: u16 = be_u16(bytes, rec)
+        let eid: u16 = be_u16(bytes, rec + 2)
+        let rel: u64 = be_u32(bytes, rec + 4).to_u64()
+        if rel + 2 > cmap.len { continue }
+        let so: u64 = cmap.off + rel
+        let fmt: u16 = be_u16(bytes, so)
+        if fmt == 12 && rel + 16 <= cmap.len {
+            let p: u8 = if pid == 3 && eid == 10 { 3 } else if pid == 0 && eid == 4 { 2 } else { 1 }
+            if p > best_full_prio { best_full_prio = p; best_full_off = so; best_full_fmt = 12 }
+        } else if fmt == 4 && rel + 14 <= cmap.len {
+            let p: u8 = if pid == 3 && eid == 1 { 4 } else if pid == 0 && eid == 3 { 3 } else if pid == 0 { 2 } else { 1 }
+            if p > best_bmp_prio { best_bmp_prio = p; best_bmp_off = so; best_bmp_fmt = 4 }
+        } else if (fmt == 6 || fmt == 0) && best_bmp_prio == 0 {
+            best_bmp_off = so
+            best_bmp_fmt = fmt
+        }
+    }
+    if best_full_off == 0 && best_bmp_off == 0 {
+        fail ShapeError { message: "No supported cmap subtable (format 0/4/6/12) found" }
+    }
+    let cmap_sub_off: u64 = if best_full_off != 0 { best_full_off } else { best_bmp_off }
+    let cmap_fmt: u16 = if best_full_off != 0 { best_full_fmt } else { best_bmp_fmt }
+
+    // Parse GDEF header if present
+    let gdef_gc: u64 = 0
+    let gdef_ma: u64 = 0
+    let gdef_ms: u64 = 0
+    if gdef.len >= 12 {
+        let minor: u16 = be_u16(bytes, gdef.off + 2)
+        let gc_r: u64 = be_u16(bytes, gdef.off + 4).to_u64()
+        let ma_r: u64 = be_u16(bytes, gdef.off + 10).to_u64()
+        if gc_r != 0 && gc_r < gdef.len { gdef_gc = gdef.off + gc_r }
+        if ma_r != 0 && ma_r < gdef.len { gdef_ma = gdef.off + ma_r }
+        if minor >= 2 && gdef.len >= 14 {
+            let ms_r: u64 = be_u16(bytes, gdef.off + 12).to_u64()
+            if ms_r != 0 && ms_r < gdef.len { gdef_ms = gdef.off + ms_r }
+        }
+    }
+
+    let (fam, sub) = parse_name_table(bytes, name_t)
+    Font {
+        data: bytes.clone(),
+        metrics: FontMetrics {
+            units_per_em: upem,
+            ascender,
+            descender,
+            line_gap,
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+            num_glyphs,
+            family_name: fam,
+            subfamily_name: sub,
+        },
+        num_hmetrics,
+        loca_fmt,
+        cmap_sub_off,
+        cmap_fmt,
+        cmap_bmp_off: best_bmp_off,
+        cmap_bmp_fmt: best_bmp_fmt,
+        hmtx,
+        loca,
+        glyf,
+        kern,
+        gdef,
+        gsub,
+        gpos,
+        gdef_glyph_class_off: gdef_gc,
+        gdef_mark_attach_off: gdef_ma,
+        gdef_mark_sets_off: gdef_ms,
+    }
+}
+
+priv fn cmap_lookup_fmt4(data: Vec<u8>, off: u64, cp: u32) -> u16 {
+    if cp > 0xFFFF || off + 14 > data.len() { return 0 }
+    let seg2: u64 = be_u16(data, off + 6).to_u64()
+    let segs: u64 = seg2 / 2
+    if segs == 0 || off + 16 + seg2 * 4 > data.len() { return 0 }
+    let end_base: u64 = off + 14
+    let start_base: u64 = off + 16 + seg2
+    let delta_base: u64 = off + 16 + seg2 * 2
+    let ro_base: u64 = off + 16 + seg2 * 3
+    // Binary search on endCode
+    let lo: u64 = 0
+    let hi: u64 = segs
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let ec: u32 = be_u16(data, end_base + mid * 2).to_u32()
+        if ec < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= segs { return 0 }
+    let sc: u32 = be_u16(data, start_base + lo * 2).to_u32()
+    if cp < sc { return 0 }
+    let ro: u64 = be_u16(data, ro_base + lo * 2).to_u64()
+    let delta: i32 = be_i16(data, delta_base + lo * 2).to_i32()
+    if ro == 0 {
+        return ((cp.to_i32() + delta) & 0xFFFF).to_u16()
+    }
+    let addr: u64 = ro_base + lo * 2 + ro + (cp - sc).to_u64() * 2
+    if addr + 2 > data.len() { return 0 }
+    let g: u16 = be_u16(data, addr)
+    if g == 0 { return 0 }
+    ((g.to_i32() + delta) & 0xFFFF).to_u16()
+}
+
+priv fn cmap_lookup_fmt12(data: Vec<u8>, off: u64, cp: u32) -> u16 {
+    if off + 16 > data.len() { return 0 }
+    let ngroups: u64 = be_u32(data, off + 12).to_u64()
+    let base: u64 = off + 16
+    if base + ngroups * 12 > data.len() { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = ngroups
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let rec: u64 = base + mid * 12
+        let sc: u32 = be_u32(data, rec)
+        let ec: u32 = be_u32(data, rec + 4)
+        if cp < sc { hi = mid }
+        else if cp > ec { lo = mid + 1 }
+        else {
+            let start_gid: u32 = be_u32(data, rec + 8)
+            return (start_gid + (cp - sc)).to_u16()
+        }
+    }
+    0
+}
+
+/// Maps a Unicode scalar value to a glyph ID (`0` = `.notdef`).
+pub fn Font.glyph_id(f: Font, cp: u32) -> u16 {
+    if f.cmap_sub_off == 0 { return 0 }
+    let g: u16 = if f.cmap_fmt == 12 {
+        cmap_lookup_fmt12(f.data, f.cmap_sub_off, cp)
+    } else if f.cmap_fmt == 4 {
+        cmap_lookup_fmt4(f.data, f.cmap_sub_off, cp)
+    } else if f.cmap_fmt == 6 && cp <= 0xFFFF {
+        let fc: u32 = be_u16(f.data, f.cmap_sub_off + 6).to_u32()
+        let ec: u32 = be_u16(f.data, f.cmap_sub_off + 8).to_u32()
+        if cp >= fc && cp < fc + ec { be_u16(f.data, f.cmap_sub_off + 10 + (cp - fc).to_u64() * 2) } else { 0 }
+    } else if f.cmap_fmt == 0 && cp < 256 {
+        let idx: u64 = f.cmap_sub_off + 6 + cp.to_u64()
+        if idx < f.data.len() { f.data[idx].to_u16() } else { 0 }
+    } else {
+        0
+    }
+    if g >= f.metrics.num_glyphs { 0 } else { g }
+}
+
+/// Returns `(advance_width, lsb)` in font design units for `gid`.
+pub fn Font.hmetrics(f: Font, gid: u16) -> (u16, i16) {
+    if !f.hmtx.valid() || f.num_hmetrics == 0 { return (500, 0) }
+    let g: u64 = if gid < f.metrics.num_glyphs { gid.to_u64() } else { 0 }
+    let nh: u64 = f.num_hmetrics.to_u64()
+    if g < nh {
+        let at: u64 = f.hmtx.off + g * 4
+        return (be_u16(f.data, at), be_i16(f.data, at + 2))
+    }
+    let last_adv: u16 = be_u16(f.data, f.hmtx.off + (nh - 1) * 4)
+    let lsb_at: u64 = f.hmtx.off + nh * 4 + (g - nh) * 2
+    let lsb: i16 = if lsb_at + 2 <= f.hmtx.off + f.hmtx.len { be_i16(f.data, lsb_at) } else { 0 }
+    (last_adv, lsb)
+}
+
+/// Legacy `kern` table format 0 lookup (in font design units).
+pub fn Font.kern_pair(f: Font, left_gid: u16, right_gid: u16) -> i32 {
+    if f.kern.len < 4 { return 0 }
+    let ntables: u64 = be_u16(f.data, f.kern.off + 2).to_u64()
+    let pos: u64 = f.kern.off + 4
+    let end: u64 = f.kern.off + f.kern.len
+    let key: u32 = (left_gid.to_u32() << 16) | right_gid.to_u32()
+    for _t in 0u64..ntables {
+        if pos + 6 > end { break }
+        let sub_len: u64 = be_u16(f.data, pos + 2).to_u64()
+        let cov: u16 = be_u16(f.data, pos + 4)
+        let fmt: u16 = cov >> 8
+        let horiz: bool = (cov & 1) != 0
+        if fmt == 0 && horiz && pos + 14 <= end {
+            let npairs: u64 = be_u16(f.data, pos + 6).to_u64()
+            let pbase: u64 = pos + 14
+            if pbase + npairs * 6 <= end {
+                let lo: u64 = 0
+                let hi: u64 = npairs
+                while lo < hi {
+                    let mid: u64 = lo + (hi - lo) / 2
+                    let k: u32 = be_u32(f.data, pbase + mid * 6)
+                    if k == key { return be_i16(f.data, pbase + mid * 6 + 4).to_i32() }
+                    if k < key { lo = mid + 1 } else { hi = mid }
+                }
+            }
+        }
+        if sub_len < 6 { break }
+        pos += sub_len
+    }
+    0
+}
+
+// ---- TrueType `loca` + `glyf` Outline Extraction (Simple & Composite Glyphs) ----
+
+priv fn Font.glyf_slice(f: Font, gid: u16) -> Option<(u64, u64)> {
+    if !f.loca.valid() || !f.glyf.valid() || gid >= f.metrics.num_glyphs { return .None }
+    let g: u64 = gid.to_u64()
+    let (o0, o1) = if f.loca_fmt == 0 {
+        if (g + 2) * 2 > f.loca.len { return .None }
+        (be_u16(f.data, f.loca.off + g * 2).to_u64() * 2, be_u16(f.data, f.loca.off + (g + 1) * 2).to_u64() * 2)
+    } else {
+        if (g + 2) * 4 > f.loca.len { return .None }
+        (be_u32(f.data, f.loca.off + g * 4).to_u64(), be_u32(f.data, f.loca.off + (g + 1) * 4).to_u64())
+    }
+    if o1 <= o0 || o1 > f.glyf.len { return .None }
+    .Some((f.glyf.off + o0, f.glyf.off + o1))
+}
+
+priv fn Font.extract_outline_rec(f: Font, gid: u16, depth: u32, mut contours: Vec<GlyphContour>) -> (i16, i16, i16, i16) {
+    if depth > MAX_COMPOSITE_DEPTH { return (0, 0, 0, 0) }
+    let .Some((start, end)) = f.glyf_slice(gid) else { return (0, 0, 0, 0) }
+    if start + 10 > end { return (0, 0, 0, 0) }
+    let n_cont: i16 = be_i16(f.data, start)
+    let x_min: i16 = be_i16(f.data, start + 2)
+    let y_min: i16 = be_i16(f.data, start + 4)
+    let x_max: i16 = be_i16(f.data, start + 6)
+    let y_max: i16 = be_i16(f.data, start + 8)
+    let pos: u64 = start + 10
+
+    if n_cont >= 0 {
+        let nc: u64 = n_cont.to_u64()
+        if nc == 0 || pos + nc * 2 + 2 > end { return (x_min, y_min, x_max, y_max) }
+        let ends: Vec<u16> = Vec.with_capacity(nc)
+        let max_pt: u64 = 0
+        for i in 0u64..nc {
+            let ep: u16 = be_u16(f.data, pos + i * 2)
+            ends.push(ep)
+            if ep.to_u64() > max_pt { max_pt = ep.to_u64() }
+        }
+        let npts: u64 = max_pt + 1
+        if npts > 16384 { return (x_min, y_min, x_max, y_max) }
+        pos += nc * 2
+        let instr_len: u64 = be_u16(f.data, pos).to_u64()
+        pos += 2 + instr_len
+        if pos > end { return (x_min, y_min, x_max, y_max) }
+
+        // Flags
+        let flags: Vec<u8> = Vec.with_capacity(npts)
+        while flags.len() < npts && pos < end {
+            let fl: u8 = f.data[pos]
+            pos += 1
+            flags.push(fl)
+            if (fl & 8) != 0 && pos < end {
+                let rep: u64 = f.data[pos].to_u64()
+                pos += 1
+                for _r in 0u64..rep {
+                    if flags.len() >= npts { break }
+                    flags.push(fl)
+                }
+            }
+        }
+        if flags.len() < npts { return (x_min, y_min, x_max, y_max) }
+
+        // X coordinates
+        let xs: Vec<f64> = Vec.with_capacity(npts)
+        let cx: i32 = 0
+        for i in 0u64..npts {
+            let fl: u8 = flags[i]
+            if (fl & 2) != 0 {
+                if pos >= end { return (x_min, y_min, x_max, y_max) }
+                let dx: i32 = f.data[pos].to_i32()
+                pos += 1
+                cx += if (fl & 16) != 0 { dx } else { -dx }
+            } else if (fl & 16) == 0 {
+                if pos + 2 > end { return (x_min, y_min, x_max, y_max) }
+                cx += be_i16(f.data, pos).to_i32()
+                pos += 2
+            }
+            xs.push(cx.to_f64())
+        }
+
+        // Y coordinates
+        let ys: Vec<f64> = Vec.with_capacity(npts)
+        let cy: i32 = 0
+        for i in 0u64..npts {
+            let fl: u8 = flags[i]
+            if (fl & 4) != 0 {
+                if pos >= end { return (x_min, y_min, x_max, y_max) }
+                let dy: i32 = f.data[pos].to_i32()
+                pos += 1
+                cy += if (fl & 32) != 0 { dy } else { -dy }
+            } else if (fl & 32) == 0 {
+                if pos + 2 > end { return (x_min, y_min, x_max, y_max) }
+                cy += be_i16(f.data, pos).to_i32()
+                pos += 2
+            }
+            ys.push(cy.to_f64())
+        }
+
+        let p_start: u64 = 0
+        for ci in 0u64..nc {
+            let p_end: u64 = ends[ci].to_u64()
+            if p_end >= npts || p_end < p_start { break }
+            let pts: Vec<OutlinePoint> = Vec.with_capacity(p_end - p_start + 1)
+            for pi in p_start..(p_end + 1) {
+                pts.push(OutlinePoint { x: xs[pi], y: ys[pi], on_curve: (flags[pi] & 1) != 0 })
+            }
+            contours.push(GlyphContour { points: pts })
+            p_start = p_end + 1
+        }
+        return (x_min, y_min, x_max, y_max)
+    }
+
+    // Composite glyph (n_cont == -1)
+    let more: bool = true
+    while more && pos + 4 <= end {
+        let fl: u16 = be_u16(f.data, pos)
+        let comp_gid: u16 = be_u16(f.data, pos + 2)
+        pos += 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        if (fl & 1) != 0 {
+            if pos + 4 > end { break }
+            if (fl & 2) != 0 {
+                dx = be_i16(f.data, pos).to_f64()
+                dy = be_i16(f.data, pos + 2).to_f64()
+            }
+            pos += 4
+        } else {
+            if pos + 2 > end { break }
+            if (fl & 2) != 0 {
+                let b0: i32 = f.data[pos].to_i32()
+                let b1: i32 = f.data[pos + 1].to_i32()
+                dx = (if b0 >= 128 { b0 - 256 } else { b0 }).to_f64()
+                dy = (if b1 >= 128 { b1 - 256 } else { b1 }).to_f64()
+            }
+            pos += 2
+        }
+        let m00: f64 = 1.0
+        let m01: f64 = 0.0
+        let m10: f64 = 0.0
+        let m11: f64 = 1.0
+        if (fl & 8) != 0 {
+            if pos + 2 > end { break }
+            let s: f64 = be_i16(f.data, pos).to_f64() / 16384.0
+            m00 = s; m11 = s
+            pos += 2
+        } else if (fl & 64) != 0 {
+            if pos + 4 > end { break }
+            m00 = be_i16(f.data, pos).to_f64() / 16384.0
+            m11 = be_i16(f.data, pos + 2).to_f64() / 16384.0
+            pos += 4
+        } else if (fl & 128) != 0 {
+            if pos + 8 > end { break }
+            m00 = be_i16(f.data, pos).to_f64() / 16384.0
+            m01 = be_i16(f.data, pos + 2).to_f64() / 16384.0
+            m10 = be_i16(f.data, pos + 4).to_f64() / 16384.0
+            m11 = be_i16(f.data, pos + 6).to_f64() / 16384.0
+            pos += 8
+        }
+        let sub_c: Vec<GlyphContour> = []
+        let _ = f.extract_outline_rec(comp_gid, depth + 1, mut sub_c)
+        for sc in sub_c {
+            let tpts: Vec<OutlinePoint> = Vec.with_capacity(sc.points.len())
+            for pt in sc.points {
+                tpts.push(OutlinePoint {
+                    x: pt.x * m00 + pt.y * m10 + dx,
+                    y: pt.x * m01 + pt.y * m11 + dy,
+                    on_curve: pt.on_curve,
+                })
+            }
+            contours.push(GlyphContour { points: tpts })
+        }
+        more = (fl & 32) != 0
+    }
+    (x_min, y_min, x_max, y_max)
+}
+
+/// Extracts TrueType quadratic outlines for `gid` in font design units.
+/// Returns `.None` for empty glyphs (e.g., space) or fonts without `glyf`/`loca`.
+pub fn Font.glyph_outline(f: Font, gid: u16) -> Option<GlyphOutline> {
+    if !f.glyf.valid() || !f.loca.valid() { return .None }
+    let contours: Vec<GlyphContour> = []
+    let (x_min, y_min, x_max, y_max) = f.extract_outline_rec(gid, 0, mut contours)
+    if contours.is_empty() { return .None }
+    .Some(GlyphOutline { gid, x_min, y_min, x_max, y_max, contours })
+}
+
+/// Returns glyph bounding box `(x_min, y_min, x_max, y_max)` from `glyf` header without decoding contours.
+pub fn Font.glyph_bbox(f: Font, gid: u16) -> Option<(i16, i16, i16, i16)> {
+    let .Some((start, end)) = f.glyf_slice(gid) else { return .None }
+    if start + 10 > end { return .None }
+    .Some((be_i16(f.data, start + 2), be_i16(f.data, start + 4), be_i16(f.data, start + 6), be_i16(f.data, start + 8)))
+}
