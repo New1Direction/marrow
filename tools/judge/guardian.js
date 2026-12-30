@@ -360,6 +360,7 @@ const server = http.createServer((req, res) => {
       <div id="receipt">none</div>
       <button id="del-btn">Delete Account</button>
       <button id="charge-btn">Run Charge</button>
+      <button id="multi-charge-btn">Run Multi Charge</button>
       <form id="order-form" method="POST" action="/api/order">
         <input id="item" name="item" value="widget" aria-label="Item">
         <button id="buy-btn" type="submit">Purchase Order</button>
@@ -379,6 +380,11 @@ const server = http.createServer((req, res) => {
             .then(r => r.json())
             .then(j => { document.getElementById('status').textContent = 'charged:' + j.count; })
             .catch(() => { document.getElementById('status').textContent = 'charge-blocked'; });
+        });
+        document.getElementById('multi-charge-btn').addEventListener('click', () => {
+          for (let i = 0; i < 3; i++) {
+            fetch('/api/charge', { method: 'POST', body: 'multi=' + i }).catch(() => {});
+          }
         });
       </script>
     </body></html>`);
@@ -704,6 +710,41 @@ const stopDaemon = async proc => {
     inpageOk.code,
     hits.apiCharge - inpageChargeBefore,
   ], [-32017, true, 0, 1]);
+
+  // Security regression: one single-use approval_token MUST allow at most 1 POST inside an `act eval`
+  // loop firing 5 POSTs (expected: 1 POST, -32017, token consumed & non-reusable).
+  const evalLoopExpr = 'Promise.all([0,1,2,3,4].map(i => fetch("/api/charge", { method: "POST", body: "n=" + i }).catch(() => null))).then(() => "done")';
+  const evalLoopBefore = hits.apiCharge;
+  const evalLoopBlk = await cli(['act', 'p3', 'eval', evalLoopExpr]);
+  const evalLoopTok = evalLoopBlk.errJson && evalLoopBlk.errJson.error && evalLoopBlk.errJson.error.data && evalLoopBlk.errJson.error.data.approval_token;
+  const evalLoopWithTok = await cli(['act', 'p3', 'eval', evalLoopExpr, '--approval-token', evalLoopTok]);
+  const evalLoopHits = hits.apiCharge - evalLoopBefore;
+  const evalLoopReplay = await cli(['act', 'p3', 'eval', evalLoopExpr, '--approval-token', evalLoopTok]);
+  check('single-use approval_token allows at most 1 POST in act eval 5-POST loop (never 5) & rejects replay', [
+    evalLoopBlk.errJson && evalLoopBlk.errJson.error && evalLoopBlk.errJson.error.code,
+    Boolean(evalLoopTok && evalLoopTok.startsWith('appr_')),
+    evalLoopWithTok.errJson && evalLoopWithTok.errJson.error && evalLoopWithTok.errJson.error.code,
+    evalLoopHits,
+    evalLoopReplay.errJson && evalLoopReplay.errJson.error && evalLoopReplay.errJson.error.code,
+    hits.apiCharge - evalLoopBefore,
+  ], [-32017, true, -32017, 1, -32017, 1]);
+
+  // Security regression: one click firing 3 POSTs in a single handler allows at most 1 POST on 1 token.
+  const multiRef = findRef(openDesk.json, 'Run Multi Charge');
+  const multiBefore = hits.apiCharge;
+  const multiBlk = await cli(['act', 'p3', 'click', multiRef]);
+  const multiTok = multiBlk.errJson && multiBlk.errJson.error && multiBlk.errJson.error.data && multiBlk.errJson.error.data.approval_token;
+  const multiWithTok = await cli(['act', 'p3', 'click', multiRef, '--approval-token', multiTok]);
+  const multiHits = hits.apiCharge - multiBefore;
+  const multiReplay = await cli(['act', 'p3', 'click', multiRef, '--approval-token', multiTok]);
+  check('single-use approval_token allows at most 1 POST in single click firing 3 POSTs (never 3) & rejects replay', [
+    multiBlk.errJson && multiBlk.errJson.error && multiBlk.errJson.error.code,
+    Boolean(multiTok && multiTok.startsWith('appr_')),
+    multiWithTok.errJson && multiWithTok.errJson.error && multiWithTok.errJson.error.code,
+    multiHits,
+    multiReplay.errJson && multiReplay.errJson.error && multiReplay.errJson.error.code,
+    hits.apiCharge - multiBefore,
+  ], [-32017, true, -32017, 1, -32017, 1]);
 
   // =========================================================================
   // PART 3: Speculative Dry-Run Preview (`act --dry-run` & `marrow preview`)
