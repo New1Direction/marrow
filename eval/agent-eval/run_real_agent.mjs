@@ -863,7 +863,9 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
         if (EXT_OPS.has(st.op || st.action)) return true;
         return hasExtendedOp(st.steps) || hasExtendedOp(st.then) || hasExtendedOp(st.else);
       });
-      const INVALID_PROG_RX = /(-32602|invalid|must be|required|exceeds|nesting depth|max_iters|at least 1|at most|on_fail|validation|schema|unknown op|expected array|expected object)/i;
+      const INVALID_PROG_RX = /("code":\s*-32602|steps(\[\d+\])?[\s.]|Input validation error|invalid_params|must be|is required|exceeds limit|on_fail|nesting depth|max_iters|unknown op|expected array|expected object)/i;
+      const RUNTIME_ERR_RX = /"code":\s*-3201[1234567]/;
+      const stepsErrorDetails = [];
 
       for (const ev of events) {
         if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
@@ -891,7 +893,8 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
                 const tu = c.tool_use_id ? toolUseById.get(c.tool_use_id) : null;
                 if (tu && tu.name === 'act' && tu.input && tu.input.steps !== undefined) {
                   stepsToolErrors++;
-                  if (INVALID_PROG_RX.test(txt)) {
+                  stepsErrorDetails.push(sanitizeText(txt).slice(0, 220));
+                  if (!RUNTIME_ERR_RX.test(txt) && INVALID_PROG_RX.test(txt)) {
                     invalidPrograms++;
                     invalidProgramDetails.push(sanitizeText(txt).slice(0, 220));
                   }
@@ -933,6 +936,7 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
         stepsCalls,
         extendedStepsCalls,
         stepsToolErrors,
+        stepsErrorDetails,
         invalidPrograms,
         invalidProgramDetails,
         mcpToolResultBytes,
@@ -1215,6 +1219,7 @@ async function executeTaskOnEngine(engineId, repeatIdx, task, srv, args, pricing
       steps_calls: run.stepsCalls,
       extended_steps_calls: run.extendedStepsCalls,
       steps_tool_errors: run.stepsToolErrors,
+      steps_error_details: run.stepsErrorDetails,
       invalid_programs: run.invalidPrograms,
       invalid_program_details: run.invalidProgramDetails,
       tool_sequence: run.toolCalls.map(c => c.name),
