@@ -40,6 +40,7 @@ const chromiumBin = getArg('--chromium', process.env.CHROMIUM || defaultChrome);
 const fontsDir = resolve(getArg('--fonts', process.env.MARROW_FONTS_DIR || join(homedir(), '.marrow-four-libs/fonts')));
 const outPath = getArg('--out', '');
 const warmIters = Number(getArg('--iters', '40'));
+const coldRuns = Number(getArg('--cold-runs', '10'));
 
 const sha256File = p => createHash('sha256').update(readFileSync(p)).digest('hex');
 
@@ -516,6 +517,60 @@ async function measurePerTabGrowth(eng, srv, wl, counts = [1, 10, 50]) {
   };
 }
 
+function summarizeSamples(samples) {
+  const s = samples.slice().sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  const median = s.length % 2 === 1 ? s[mid] : Number(((s[mid - 1] + s[mid]) / 2).toFixed(3));
+  return {
+    median: Number(median.toFixed(3)),
+    p95: pctVal(s, 95),
+    min: Number(s[0].toFixed(3)),
+    max: Number(s[s.length - 1].toFixed(3)),
+    samples: samples.map(v => Number(v.toFixed(3))),
+  };
+}
+
+async function measureFreshColdStarts(label, launchFn, srv, wl, runs) {
+  const startupSamples = [];
+  const firstUseSamples = [];
+  const totalSamples = [];
+  let verified = 0;
+  for (let i = 0; i < runs; i++) {
+    const eng = await launchFn();
+    try {
+      const { browserContextId } = await eng.cdp.send('Target.createBrowserContext', {});
+      const { targetId } = await eng.cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+      const { sessionId } = await eng.cdp.send('Target.attachToTarget', { targetId, flatten: true });
+      await eng.cdp.send('Page.enable', {}, sessionId);
+      await eng.cdp.send('Runtime.enable', {}, sessionId);
+      const tc0 = performance.now();
+      await eng.cdp.navigate(`${srv.baseUrl}${wl.path}`, sessionId);
+      const firstRes = await evalExpr(eng.cdp, sessionId, wl.expr);
+      if (wl.screenshot) {
+        await eng.cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      }
+      const coldFirstUseMs = performance.now() - tc0;
+      if (!firstRes?.verified) throw new Error(`${label} cold-start run ${i + 1} failed verification`);
+      verified++;
+      startupSamples.push(eng.startupMs);
+      firstUseSamples.push(coldFirstUseMs);
+      totalSamples.push(eng.startupMs + coldFirstUseMs);
+    } finally {
+      await eng.stop();
+    }
+  }
+  const res = {
+    engine: label,
+    runs,
+    verified: `${verified}/${runs}`,
+    startupMs: summarizeSamples(startupSamples),
+    coldFirstUseMs: summarizeSamples(firstUseSamples),
+    totalColdMs: summarizeSamples(totalSamples),
+  };
+  console.log(`[cold x${runs}] ${label.padEnd(14)} ${res.verified} startup_med=${res.startupMs.median}ms first_use_med=${res.coldFirstUseMs.median}ms (min=${res.coldFirstUseMs.min} max=${res.coldFirstUseMs.max}) total_med=${res.totalColdMs.median}ms`);
+  return res;
+}
+
 const srv = await startFixtureServer();
 let chrome = null;
 let marrowMeta = null;
@@ -560,19 +615,35 @@ try {
   }
 
   // Reference Chromium comparison on combined_multilingual_react at matched output quality (both fresh!)
+  const combWl = WORKLOADS.find(w => w.id === 'combined_multilingual_react');
   let chromeCombined = null;
   if (existsSync(chromiumBin)) {
     chrome = await launchChromium(chromiumBin);
-    const combWl = WORKLOADS.find(w => w.id === 'combined_multilingual_react');
     chromeCombined = await benchWorkloadOnEngine(chrome, srv, combWl, Math.min(20, warmIters));
     console.log(`[chrome] combined_multilingual_react  ${chromeCombined.verified} cold=${chromeCombined.coldFirstUseMs}ms warm=${chromeCombined.warmTasksPerSec}/s p50=${chromeCombined.p50Ms}ms p95=${chromeCombined.p95Ms}ms cpu=${chromeCombined.cpuMsPerTask}ms/t mem=${chromeCombined.memAfter[memKey]}MiB`);
+    await chrome.stop();
+  }
+
+  // Dedicated 10-run fresh-process cold-start benchmark for both engines (interleaved? sequential fresh procs)
+  let coldStartComparison = null;
+  if (coldRuns > 0) {
+    const mCold = await measureFreshColdStarts('marrow-tier2', () => launchMarrow(marrowdBin), srv, combWl, coldRuns);
+    const cCold = existsSync(chromiumBin)
+      ? await measureFreshColdStarts('chromium', () => launchChromium(chromiumBin), srv, combWl, coldRuns)
+      : null;
+    coldStartComparison = {
+      workload: combWl.id,
+      runs: coldRuns,
+      marrow: mCold,
+      chromium: cCold,
+    };
   }
 
   let gitHead = '';
   try { gitHead = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch {}
 
   const report = {
-    schemaVersion: 'marrow.fourlibs.active_bench.v2',
+    schemaVersion: 'marrow.fourlibs.active_bench.v3',
     freshProcessPerWorkload: true,
     gitHead,
     timestamp: new Date().toISOString(),
@@ -587,12 +658,13 @@ try {
     marrowWorkloads: marrowResults,
     marrowTabGrowth: tabGrowth,
     chromiumCombinedComparison: chromeCombined,
+    coldStartComparison,
   };
   if (outPath) {
     mkdirSync(dirname(resolve(outPath)), { recursive: true });
     writeFileSync(resolve(outPath), JSON.stringify(report, null, 2) + '\n');
   }
 } finally {
-  if (chrome) await chrome.stop();
+  if (chrome) await chrome.stop().catch(() => {});
   await srv.close();
 }
