@@ -229,6 +229,28 @@ def fmt_u8_array(name: str, data: bytes) -> str:
     return f"pub const {name}: [u8; {len(data)}] = [\n" + "\n".join(lines) + "\n]"
 
 
+def extract_ascii_advances(ttf_bytes: bytes) -> tuple[list[int], int, int, int, int]:
+    """Reads exact ASCII [0x20..=0x7E] design-unit advances + (upem, asc, desc, gap) from minimal TTF."""
+    nt = struct.unpack(">H", ttf_bytes[4:6])[0]
+    tabs = {}
+    for i in range(nt):
+        tag, _, off, ln = struct.unpack(">4sIII", ttf_bytes[12 + i * 16 : 28 + i * 16])
+        tabs[tag.decode("ascii")] = (off, ln)
+    upem = struct.unpack(">H", ttf_bytes[tabs["head"][0] + 18 : tabs["head"][0] + 20])[0]
+    asc, desc, gap = struct.unpack(">hhh", ttf_bytes[tabs["hhea"][0] + 4 : tabs["hhea"][0] + 10])
+    hmtx_off = tabs["hmtx"][0]
+    # Glyph 1..=95 correspond to ASCII 0x20..=0x7E
+    advs = [struct.unpack(">H", ttf_bytes[hmtx_off + (g * 4) : hmtx_off + (g * 4) + 2])[0] for g in range(1, 96)]
+    return advs, upem, asc, desc, gap
+
+
+def fmt_u16_array(name: str, vals: list[int]) -> str:
+    lines = []
+    for i in range(0, len(vals), 16):
+        lines.append("    " + ", ".join(f"{v}u16" for v in vals[i : i + 16]) + ",")
+    return f"pub const {name}: [u16; {len(vals)}] = [\n" + "\n".join(lines) + "\n]"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ucd", required=True)
@@ -280,6 +302,8 @@ def main() -> None:
     hasher.update(b"NotoSansMono-Regular.ttf\0" + mono_path.read_bytes())
     sans_ttf = build_minimal_ascii_ttf(sans_path, "Noto Sans")
     mono_ttf = build_minimal_ascii_ttf(mono_path, "Noto Sans Mono")
+    sans_advs, sans_upem, sans_asc, sans_desc, sans_gap = extract_ascii_advances(sans_ttf)
+    mono_advs, mono_upem, mono_asc, mono_desc, mono_gap = extract_ascii_advances(mono_ttf)
 
     bidi_c = deflate_raw(bidi_raw)
     scr_c = deflate_raw(scr_raw)
@@ -316,6 +340,18 @@ def main() -> None:
         "",
         f"pub const BUILTIN_MONO_RAW_LEN: u64 = {len(mono_ttf)}",
         fmt_u8_array("BUILTIN_MONO_COMP", mono_c),
+        "",
+        f"pub const BUILTIN_SANS_UPEM: u16 = {sans_upem}",
+        f"pub const BUILTIN_SANS_ASC: i16 = {sans_asc}",
+        f"pub const BUILTIN_SANS_DESC: i16 = {sans_desc}",
+        f"pub const BUILTIN_SANS_GAP: i16 = {sans_gap}",
+        fmt_u16_array("BUILTIN_SANS_ADV", sans_advs),
+        "",
+        f"pub const BUILTIN_MONO_UPEM: u16 = {mono_upem}",
+        f"pub const BUILTIN_MONO_ASC: i16 = {mono_asc}",
+        f"pub const BUILTIN_MONO_DESC: i16 = {mono_desc}",
+        f"pub const BUILTIN_MONO_GAP: i16 = {mono_gap}",
+        fmt_u16_array("BUILTIN_MONO_ADV", mono_advs),
         "",
     ]
 
