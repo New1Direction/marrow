@@ -2,6 +2,23 @@
 
 All notable changes to Marrow are documented in this file. Versions follow semantic versioning and correspond to annotated git tags on `main`.
 
+## `v0.6.0` — 2026-12-30
+
+### Four Standalone Pure-Blood Engine Libraries (`libs/`, Zero Runtime FFI)
+- **[`marrow-intl`](libs/marrow-intl/README.md) (`marrow-intl-v0.1.0`):** Pure-Blood ECMA-402 `Intl` (`Locale`, `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `Segmenter`) backed by pinned `CLDR 48.2.0`, `tzdata2026a`, and `UCD 17.0.0` (`15/15` Chrome 159/161 parity; `882/1,179` executed Test262 `intl402` with `2,256` unsupported skipped).
+- **[`marrow-encoding`](libs/marrow-encoding/README.md) (`marrow-encoding-v0.1.0`):** Complete WHATWG Encoding Standard (`TextDecoder`/`TextEncoder`, streaming decode/encode, HTML `<meta charset>` prescan, BOM/HTTP/script/form/XHR/Blob decoding; `17/17` Chrome 159/161 parity, `4,142/4,217` WPT `encoding` subtests, `8/8` WPT `<meta charset>`).
+- **[`marrow-shape`](libs/marrow-shape/README.md) (`marrow-shape-v0.1.0`):** Pure-Blood OpenType/TrueType parser, UAX #9 BiDi, GSUB/GPOS shaping (Latin, Arabic, Hebrew, Devanagari, Thai, CJK, emoji ZWJ), line layout, hit-testing, `FontFace`/`@font-face`, and daemon-shared `SwarmFontCache` (`16/16` exact `0.00 px` vs HarfBuzz `15.2.0`; `11/11` macOS Chrome 159 parity; `7/10` Linux Chrome 161).
+- **[`marrow-raster`](libs/marrow-raster/README.md) (`marrow-raster-v0.1.0`):** Pure-Blood CPU 2D Canvas/OffscreenCanvas rasterizer (paths, winding, strokes, gradients, Porter-Duff/CSS blend modes, TrueType glyph outline rasterization, RFC 2083 PNG encoder; `7/7` Chrome 159/161 pixel parity, `61/90` WPT `html/canvas/element/` files / `94/123` subtests).
+- Each library ships standalone with tested `package.blood` Git install snippets and `0` runtime FFI dependencies.
+
+### Native Tier-2 Screenshots & CSS `text-align` (LTR / RTL)
+- **Native Tier-2 PNG Screenshots:** Added pure-Blood `marrow screenshot --native` and CDP `Page.captureScreenshot` powered directly by `marrow-shape` + `marrow-raster` (zero Chromium, zero CoreText/FreeType/HarfBuzz/Skia), along with committed multilingual comparison fixture [`tools/verify/fixtures/multilingual_comparison.html`](tools/verify/fixtures/multilingual_comparison.html) and generator [`tools/verify/render_multilingual_comparison.mjs`](tools/verify/render_multilingual_comparison.mjs).
+- **CSS `text-align` & Per-Line Inline Alignment:** Implemented cascaded `text-align` (`left`, `center`, `right`, `start`, `end`, `justify`) across LTR and RTL block containers with `getComputedStyle().textAlign` and independent per-line alignment for `<br>` inside inline elements (`<span>`, `<a>`), soft-wrapped wider later lines, sibling wraps, and atomic `inline-block` children (`0.0 px` left/right parity vs Chrome 159 across all 11 shape parity suites) while keeping stripped Linux ARM64 `marrowd` at `9.94 MiB`.
+
+### Release Pipeline & Benchmarks
+- **Resilient Automated Release Pipeline (`.github/workflows/release.yml`):** Upgraded macOS ARM64 release builds to `macos-26` with an automatic `macos-15` fallback job using distinct artifact names (`dist-darwin-arm64-26` / `dist-darwin-arm64-15`), enforced `minos 15.0` (`otool -l`) + `-mmacosx-version-min=15.0`, added end-to-end stripped-binary verification (`tools/release_smoke.sh`: `--version`, `Intl`, `TextDecoder('shift_jis')`, `screenshot --native`), and gated GHCR `:latest` container publishing on GitHub Release publication.
+- **Fair 10-Run Fresh-Process Benchmarks:** Published 10-run fresh-process cold-start medians for the four-library multilingual workload on Apple M4 ([`bench/compare/four_libs_m4_results.json`](bench/compare/four_libs_m4_results.json)) and Linux ARM64 ([`bench/compare/four_libs_linux_results.json`](bench/compare/four_libs_linux_results.json)).
+
 ## `v0.5.0` — 2026-12-29
 
 ### Spec Compliance & Engine Throughput
