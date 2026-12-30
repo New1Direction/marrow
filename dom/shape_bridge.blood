@@ -6,15 +6,130 @@
 namespace marrow.dom
 
 pub const MAX_PAGE_FONTS: u64 = 64
+pub const MAX_SWARM_FONTS: u64 = 64
+pub const MAX_SWARM_FONT_BYTES: u64 = 67_108_864 // 64 MiB daemon-wide cap
 
 /// One parsed OpenType/TrueType font face registered on a `Page` via `FontFace` or `@font-face`.
+/// In `marrowd`, `swarm_id != 0` points into the daemon-shared `SwarmFontCache` and `local_font`
+/// stays empty at rest (`0` bytes of font data per tab across 50+ agents).
 pub struct LoadedFont {
     pub id: u32
     pub family_lower: str
     pub weight: u16
     pub italic: bool
     pub active: bool
+    pub swarm_id: u32 = 0
+    pub local_font: Vec<marrow_shape.Font> = []
+}
+
+/// One deduplicated immutable OpenType font stored inside daemon-wide `SwarmFontCache`.
+pub struct SwarmFontEntry {
+    pub id: u32
+    pub byte_len: u64
+    pub h1: u64
+    pub h2: u64
     pub font: marrow_shape.Font
+}
+
+/// Bounded daemon-wide parsed OpenType font cache shared across all tabs & worker lanes.
+/// Allocates 0 heap bytes at rest when no page loads custom fonts.
+pub struct SwarmFontCache {
+    pub next_id: u32 = 1
+    pub total_bytes: u64 = 0
+    pub entries: Vec<SwarmFontEntry> = []
+}
+
+priv fn font_bytes_hash(b: Vec<u8>) -> (u64, u64) {
+    let h1: u64 = 14695981039346656037u64
+    let h2: u64 = 0x9E3779B97F4A7C15u64 ^ b.len()
+    let n: u64 = b.len()
+    let step: u64 = if n > 4096 { n / 2048 } else { 1 }
+    let i: u64 = 0
+    while i < n {
+        let v: u64 = b[i].to_u64()
+        h1 = (h1 ^ v).wrapping_mul(1099511628211u64)
+        h2 = ((h2 << 5) ^ (h2 >> 2) ^ (v + 0x9E3779B9u64))
+        i += step
+    }
+    // Always mix first 16 and last 16 bytes for strong collision resistance on TTF headers/tables.
+    let head_lim: u64 = std.num.min(n, 16u64)
+    for k in 0u64..head_lim {
+        h1 = (h1 ^ b[k].to_u64()).wrapping_mul(1099511628211u64)
+        h2 = (h2 ^ (b[n - 1 - k].to_u64() + k)).wrapping_mul(1099511628211u64)
+    }
+    (h1, h2)
+}
+
+priv fn font_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn SwarmFontCache.lookup(c: SwarmFontCache, bytes: Vec<u8>, h1: u64, h2: u64) -> Option<(u32, str)> {
+    let n: u64 = bytes.len()
+    for e in c.entries {
+        if e.byte_len == n && e.h1 == h1 && e.h2 == h2 && font_bytes_equal(e.font.data, bytes) {
+            return .Some((e.id, e.font.metrics.family_name.clone()))
+        }
+    }
+    .None
+}
+
+pub fn SwarmFontCache.insert(mut c: SwarmFontCache, h1: u64, h2: u64, move f: marrow_shape.Font) -> u32 {
+    let sz: u64 = f.data.len()
+    // Re-check under mutex in case a sibling lane inserted the exact same font concurrently.
+    for e in c.entries {
+        if e.byte_len == sz && e.h1 == h1 && e.h2 == h2 && font_bytes_equal(e.font.data, f.data) {
+            return e.id
+        }
+    }
+    while !c.entries.is_empty() && (c.entries.len() >= MAX_SWARM_FONTS || c.total_bytes + sz > MAX_SWARM_FONT_BYTES) {
+        let old: SwarmFontEntry = c.entries.remove(0) catch { _ => break }
+        if c.total_bytes >= old.byte_len { c.total_bytes -= old.byte_len } else { c.total_bytes = 0 }
+    }
+    let id: u32 = c.next_id
+    c.next_id += 1
+    c.total_bytes += sz
+    c.entries.push(SwarmFontEntry { id, byte_len: sz, h1, h2, font: move f })
+    id
+}
+
+pub fn SwarmFontCache.get_clone(c: SwarmFontCache, id: u32) -> Option<marrow_shape.Font> {
+    if id == 0 { return .None }
+    for e in c.entries {
+        if e.id == id { return .Some(e.font.duplicate()) }
+    }
+    .None
+}
+
+/// Temporarily hydrates active swarm-cached fonts onto `p.fonts` for the duration of a single
+/// layout/shaping/paint operation. Returns true if any font was hydrated (caller must dehydrate).
+pub fn hydrate_page_fonts(mut p: Page, sf: Shared<Mutex<SwarmFontCache>>) -> bool {
+    if p.fonts.is_empty() { return false }
+    let did: bool = false
+    for i in 0u64..p.fonts.len() {
+        if p.fonts[i].active && p.fonts[i].swarm_id != 0 && p.fonts[i].local_font.is_empty() {
+            let sid: u32 = p.fonts[i].swarm_id
+            let got: Option<marrow_shape.Font> = sf.with_mutex { sc => sc.get_clone(sid) }
+            if got is .Some(f) {
+                p.fonts[i].local_font.push(move f)
+                did = true
+            }
+        }
+    }
+    did
+}
+
+/// Releases transient per-tab copies of swarm-cached fonts immediately after shaping/layout/paint.
+pub fn dehydrate_page_fonts(mut p: Page) {
+    for i in 0u64..p.fonts.len() {
+        if p.fonts[i].swarm_id != 0 && !p.fonts[i].local_font.is_empty() {
+            p.fonts[i].local_font.clear()
+        }
+    }
 }
 
 /// One laid-out shaped text run recorded during CSS layout for shared use by
@@ -39,13 +154,18 @@ pub fn clone_loaded_fonts(src: Vec<LoadedFont>) -> Vec<LoadedFont> {
     if src.is_empty() { return [] }
     let out: Vec<LoadedFont> = Vec.with_capacity(src.len())
     for lf in src {
+        let loc: Vec<marrow_shape.Font> = []
+        if !lf.local_font.is_empty() {
+            loc.push(lf.local_font[0].duplicate())
+        }
         out.push(LoadedFont {
             id: lf.id,
             family_lower: lf.family_lower.clone(),
             weight: lf.weight,
             italic: lf.italic,
             active: lf.active,
-            font: lf.font.duplicate(),
+            swarm_id: lf.swarm_id,
+            local_font: move loc,
         })
     }
     out
@@ -131,8 +251,10 @@ pub fn resolve_font_chain(
         }
         if best_i >= 0 {
             let bi: u64 = best_i.to_u64()
-            chain.push(loaded[bi].font.duplicate())
-            used_ids.push(loaded[bi].id)
+            if !loaded[bi].local_font.is_empty() {
+                chain.push(loaded[bi].local_font[0].duplicate())
+                used_ids.push(loaded[bi].id)
+            }
         }
     }
     // Append built-in OFL fallback font at end of chain
@@ -267,15 +389,30 @@ pub fn utf16_to_utf8_byte_offset(s: str, target_u16: u32) -> u32 {
     b.len().to_u32()
 }
 
-/// `$.plat(425, family, buf_source, weight_str, style_str)` -> registers a parsed OpenType font
-/// on `vm.page.fonts` and returns its font handle ID (`>= 1`), or throws on invalid font bytes.
+priv fn font_buf_take_or_copy(mut vm: marrow.js.Vm, v: marrow.js.Val, detach_ab: bool) -> Option<Vec<u8>> {
+    if detach_ab && v.is_obj() {
+        let at: u64 = v.id().to_u64()
+        if vm.h.objs[at].cls == marrow.js.Cls.ArrayBuffer {
+            let d: u64 = vm.h.objs[at].data.to_u64()
+            if vm.h.buffers.items[d].detached { return .Some([]) }
+            let moved: Vec<u8> = std.mem.replace(mut vm.h.buffers.items[d].bytes, [])
+            vm.h.buffers.items[d].detached = true
+            return .Some(moved)
+        }
+    }
+    buf_bytes_copy(vm, v)
+}
+
+/// `$.plat(425, family, buf_source, weight_str, style_str, [detach_internal])` -> registers a parsed
+/// OpenType font on `vm.page.fonts` (local fallback for standalone `PageHost` tests/CLI).
 @inline(never)
 pub fn font_register_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
     let family_raw: str = text_at(mut vm, args, 1)
     let src: marrow.js.Val = vm.arg(args, 2)
     let weight_raw: str = text_at(mut vm, args, 3)
     let style_raw: str = text_at(mut vm, args, 4)
-    let .Some(bytes) = buf_bytes_copy(vm, src) else {
+    let detach_ab: bool = num_at(vm, args, 5) == 1.0
+    let .Some(bytes) = font_buf_take_or_copy(mut vm, src, detach_ab) else {
         fail vm.type_error("FontFace source must be an ArrayBuffer or ArrayBufferView")
     }
     if vm.page.fonts.len() >= MAX_PAGE_FONTS {
@@ -296,7 +433,59 @@ pub fn font_register_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marro
         weight,
         italic,
         active: false,
-        font: parsed,
+        swarm_id: 0,
+        local_font: [move parsed],
+    })
+    marrow.js.Val.num(id.to_f64())
+}
+
+/// Daemon-shared `$.plat(425, ...)` path: deduplicates identical TTF/OTF binaries across all tabs
+/// & worker lanes inside `SwarmFontCache` so each tab retains 0 bytes of raw font data at rest.
+@inline(never)
+pub fn font_register_shared(mut vm: marrow.js.Vm, args: marrow.js.Args, sf: Shared<Mutex<SwarmFontCache>>) -> marrow.js.Val fails { marrow.js.Throw } {
+    let family_raw: str = text_at(mut vm, args, 1)
+    let src: marrow.js.Val = vm.arg(args, 2)
+    let weight_raw: str = text_at(mut vm, args, 3)
+    let style_raw: str = text_at(mut vm, args, 4)
+    let detach_ab: bool = num_at(vm, args, 5) == 1.0
+    let .Some(bytes) = font_buf_take_or_copy(mut vm, src, detach_ab) else {
+        fail vm.type_error("FontFace source must be an ArrayBuffer or ArrayBufferView")
+    }
+    if vm.page.fonts.len() >= MAX_PAGE_FONTS {
+        fail vm.type_error("Page font face limit reached")
+    }
+    let (h1, h2) = font_bytes_hash(bytes)
+    let hit: Option<(u32, str)> = sf.with_mutex { sc => sc.lookup(bytes, h1, h2) }
+    let swarm_id: u32 = 0
+    let parsed_fam: str = ""
+    match hit {
+        .Some((sid, pfam)) => {
+            swarm_id = sid
+            parsed_fam = pfam
+        },
+        .None => {
+            let parsed: marrow_shape.Font = marrow_shape.Font.parse(bytes) catch { e => {
+                fail vm.type_error("Failed to decode font: ${e.message}")
+            } }
+            parsed_fam = parsed.metrics.family_name.clone()
+            let sid: u32 = sf.with_mutex { mut sc => sc.insert(h1, h2, move parsed) }
+            swarm_id = sid
+        },
+    }
+    let fam_low: str = normalize_font_family(family_raw)
+    if fam_low.is_empty() { fam_low = marrow.vault.ascii_lower(parsed_fam) }
+    let weight: u16 = parse_css_font_weight(weight_raw)
+    let st_low: str = marrow.vault.ascii_lower(style_raw.trim())
+    let italic: bool = st_low == "italic" || st_low == "oblique"
+    let id: u32 = (vm.page.fonts.len() + 1).to_u32()
+    vm.page.fonts.push(LoadedFont {
+        id,
+        family_lower: fam_low,
+        weight,
+        italic,
+        active: false,
+        swarm_id,
+        local_font: [],
     })
     marrow.js.Val.num(id.to_f64())
 }

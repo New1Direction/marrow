@@ -1263,12 +1263,14 @@ const Body = {
   _take() {
     if (this._bu) return Promise.reject(new TypeError('body stream already read'));
     this._bu = true;
-    if (this._bs && this._b === null) return getPlat().readStream(this._bs);
-    return Promise.resolve(this._b);
+    const b = this._b;
+    this._b = null;
+    if (this._bs && b === null) return getPlat().readStream(this._bs);
+    return Promise.resolve(b);
   },
   text() { return this._take().then(b => $.abIs(b) ? new TextDecoder().decode(b) : (typeof b === 'string' && b.charCodeAt(0) === 0xFEFF ? b.slice(1) : b)); },
   json() { return this.text().then(t => JSON.parse(t)); },
-  arrayBuffer() { return this._take().then(b => $.abIs(b) ? b.slice(0) : $.utf8Buf(b, ArrayBuffer.prototype)); },
+  arrayBuffer() { return this._take().then(b => $.abIs(b) ? b : $.utf8Buf(b, ArrayBuffer.prototype)); },
   bytes() { return this.arrayBuffer().then(ab => new W.Uint8Array(ab)); },
   blob() { return this._take().then(b => new Blob([b], { type: this.headers.get('content-type') || '' })); },
   formData() { return this.text().then(t => parseFormData(t, this.headers.get('content-type') || '')); }

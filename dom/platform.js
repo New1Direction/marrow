@@ -1234,10 +1234,12 @@ class FontFace {
     def(this, { _fid: 0, _src: source, _inSet: false, _loadP: null });
     if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
       try {
-        this._fid = $.plat(425, this.family, source, String(this.weight), String(this.style));
+        this._fid = $.plat(425, this.family, source, String(this.weight), String(this.style), 0);
+        this._src = null;
         this.status = 'loaded';
         this.loaded = Promise.resolve(this);
       } catch (e) {
+        this._src = null;
         this.status = 'error';
         const err = new DOMException(String((e && e.message) || e), 'SyntaxError');
         this.loaded = Promise.reject(err);
@@ -1259,6 +1261,7 @@ class FontFace {
       this.status = 'error';
       const err = new DOMException('Invalid or unsupported FontFace source', 'NetworkError');
       if (this._rej) this._rej(err);
+      this._src = null; this._res = null; this._rej = null;
       return this.loaded;
     }
     this.status = 'loading';
@@ -1266,15 +1269,19 @@ class FontFace {
       if (!resp || !resp.ok) throw new DOMException('HTTP ' + (resp ? resp.status : 0) + ' loading font ' + u, 'NetworkError');
       return resp.arrayBuffer();
     }).then(ab => {
-      this._fid = $.plat(425, this.family, ab, String(this.weight), String(this.style));
+      this._fid = $.plat(425, this.family, ab, String(this.weight), String(this.style), 1);
       if (this._inSet && this._fid > 0) $.plat(426, 1, this._fid);
       this.status = 'loaded';
-      if (this._res) this._res(this);
+      const res = this._res;
+      this._src = null; this._res = null; this._rej = null; this._loadP = null;
+      if (res) res(this);
       return this;
     }).catch(e => {
       this.status = 'error';
       const err = e instanceof Error ? e : new DOMException(String(e), 'NetworkError');
-      if (this._rej) this._rej(err);
+      const rej = this._rej;
+      this._src = null; this._res = null; this._rej = null; this._loadP = null;
+      if (rej) rej(err);
       throw err;
     });
     return this._loadP;
