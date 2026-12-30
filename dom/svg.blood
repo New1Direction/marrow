@@ -1,0 +1,1245 @@
+/// Pure-Blood SVG 1.1 / SVG 2 Intrinsic Sizing & Vector Rasterizer backed by `marrow_raster`.
+///
+/// Supports BOTH inline `<svg>` DOM subtrees and external `.svg` / `data:image/svg+xml` documents:
+/// - `viewBox`, `width`/`height`, `preserveAspectRatio` (`none`, `xMin/xMid/xMax` + `YMin/YMid/YMax`, `meet`/`slice`)
+/// - Shapes: `<rect>` (incl. `rx`/`ry`), `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`,
+///   `<path>` (full `M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/A/a/Z/z` incl. compact arc flags)
+/// - Structure: `<svg>` (nested), `<g>`, `<defs>`, `<symbol>`, `<use href="#id">`, `<clipPath>`
+/// - Paint & Style: `fill`, `fill-opacity`, `fill-rule`, `stroke`, `stroke-width`, `stroke-opacity`,
+///   `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`,
+///   `opacity`, `color`, `currentColor`, `<linearGradient>`, `<radialGradient>`, inline `style`, `<style>`
+/// - Transforms: `translate`, `scale`, `rotate`, `skewX`, `skewY`, `matrix`
+/// - Security: bounded elements (`<= 4096`), bounded nesting (`<= 32`), bounded `<use>` depth (`<= 8`),
+///   ZERO external network requests from `<image>` / `<use>` / `url(...)` (only local `#id` fragments!).
+namespace marrow.dom
+
+const SVG_MAX_ELEMENTS: u32 = 4096
+const SVG_MAX_DEPTH: u32 = 32
+const SVG_MAX_USE_DEPTH: u32 = 8
+const SVG_DEG_TO_RAD: f64 = 0.01745329251994329577
+
+// ---- Number & length parsing helpers ----
+
+priv fn svg_is_sep(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C || c == ','
+}
+
+priv fn svg_parse_len(raw: str, ref_dim: f64) -> Option<f64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.ends_with("%") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 1].clone()) else { return .None }
+        return .Some(v * ref_dim / 100.0)
+    }
+    if low.ends_with("px") { return parse_css_num(low[0..low.len() - 2].clone()) }
+    if low.ends_with("pt") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 2].clone()) else { return .None }
+        return .Some(v * 4.0 / 3.0)
+    }
+    if low.ends_with("pc") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 2].clone()) else { return .None }
+        return .Some(v * 16.0)
+    }
+    if low.ends_with("in") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 2].clone()) else { return .None }
+        return .Some(v * 96.0)
+    }
+    if low.ends_with("cm") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 2].clone()) else { return .None }
+        return .Some(v * 96.0 / 2.54)
+    }
+    if low.ends_with("mm") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 2].clone()) else { return .None }
+        return .Some(v * 96.0 / 25.4)
+    }
+    if low.ends_with("rem") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 3].clone()) else { return .None }
+        return .Some(v * 16.0)
+    }
+    if low.ends_with("em") {
+        let .Some(v) = parse_css_num(low[0..low.len() - 2].clone()) else { return .None }
+        return .Some(v * 16.0)
+    }
+    parse_css_num(low)
+}
+
+priv fn svg_parse_abs_len(raw: str) -> Option<f64> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() || s.ends_with("%") { return .None }
+    svg_parse_len(s, 0.0)
+}
+
+priv struct SvgNumScan {
+    src: str
+    pos: u64
+}
+
+priv fn SvgNumScan.skip_sep(mut sc: SvgNumScan) {
+    let b: [u8] = sc.src
+    while sc.pos < b.len() && svg_is_sep(b[sc.pos]) { sc.pos += 1 }
+}
+
+priv fn SvgNumScan.next_num(mut sc: SvgNumScan) -> Option<f64> {
+    sc.skip_sep()
+    let b: [u8] = sc.src
+    let n: u64 = b.len()
+    if sc.pos >= n { return .None }
+    let start: u64 = sc.pos
+    let i: u64 = sc.pos
+    if i < n && (b[i] == '+' || b[i] == '-') { i += 1 }
+    let has_dig: bool = false
+    while i < n && b[i] >= '0' && b[i] <= '9' { has_dig = true; i += 1 }
+    if i < n && b[i] == '.' {
+        i += 1
+        while i < n && b[i] >= '0' && b[i] <= '9' { has_dig = true; i += 1 }
+    }
+    if !has_dig { return .None }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        let k: u64 = i + 1
+        if k < n && (b[k] == '+' || b[k] == '-') { k += 1 }
+        let e0: u64 = k
+        while k < n && b[k] >= '0' && b[k] <= '9' { k += 1 }
+        if k > e0 { i = k }
+    }
+    let slice: str = sc.src[start..i].clone()
+    let .Some(v) = parse_css_num(slice) else { return .None }
+    sc.pos = i
+    .Some(v)
+}
+
+priv fn SvgNumScan.next_flag(mut sc: SvgNumScan) -> Option<bool> {
+    sc.skip_sep()
+    let b: [u8] = sc.src
+    if sc.pos >= b.len() { return .None }
+    let c: u8 = b[sc.pos]
+    if c == '0' { sc.pos += 1; return .Some(false) }
+    if c == '1' { sc.pos += 1; return .Some(true) }
+    .None
+}
+
+priv fn svg_parse_viewbox(raw: str) -> Option<(f64, f64, f64, f64)> {
+    let sc: SvgNumScan = SvgNumScan { src: raw.clone(), pos: 0 }
+    let .Some(vx) = sc.next_num() else { return .None }
+    let .Some(vy) = sc.next_num() else { return .None }
+    let .Some(vw) = sc.next_num() else { return .None }
+    let .Some(vh) = sc.next_num() else { return .None }
+    if vw <= 0.0 || vh <= 0.0 { return .None }
+    .Some((vx, vy, vw, vh))
+}
+
+priv fn svg_attr(d: Dom, id: u32, name: str) -> Option<str> {
+    if d.attr(id, name) is .Some(v) { return .Some(v) }
+    let low: str = marrow.vault.ascii_lower(name)
+    for a in d.at(id).attrs {
+        if marrow.vault.ascii_lower(a.name) == low { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Locates the root `<svg>` element inside a parsed `Dom` (ignoring HTML vs SVG namespace).
+pub fn find_svg_root(d: Dom) -> u32 {
+    let n: u32 = d.following(0, 0)
+    while n != NIL {
+        if d.at(n).kind == ELEMENT && marrow.vault.ascii_lower(d.at(n).name) == "svg" {
+            return n
+        }
+        n = d.following(n, 0)
+    }
+    NIL
+}
+
+/// Computes intrinsic `(width, height)` in CSS px for an `<svg>` element (Stage 1: zero pixel allocation!).
+pub fn svg_intrinsic_size(d: Dom, svg_id: u32) -> (f64, f64) {
+    let w_opt: Option<f64> = match svg_attr(d, svg_id, "width") {
+        .Some(s) => svg_parse_abs_len(s),
+        .None => .None,
+    }
+    let h_opt: Option<f64> = match svg_attr(d, svg_id, "height") {
+        .Some(s) => svg_parse_abs_len(s),
+        .None => .None,
+    }
+    let vb_opt: Option<(f64, f64, f64, f64)> = match svg_attr(d, svg_id, "viewBox") {
+        .Some(s) => svg_parse_viewbox(s),
+        .None => .None,
+    }
+    match (w_opt, h_opt) {
+        (.Some(w), .Some(h)) => (std.num.max(w, 0.0), std.num.max(h, 0.0)),
+        (.Some(w), .None) => {
+            if vb_opt is .Some((_vx, _vy, vw, vh)) {
+                (std.num.max(w, 0.0), std.num.max(w * vh / vw, 0.0))
+            } else {
+                (std.num.max(w, 0.0), 150.0)
+            }
+        },
+        (.None, .Some(h)) => {
+            if vb_opt is .Some((_vx, _vy, vw, vh)) {
+                (std.num.max(h * vw / vh, 0.0), std.num.max(h, 0.0))
+            } else {
+                (300.0, std.num.max(h, 0.0))
+            }
+        },
+        (.None, .None) => {
+            if vb_opt is .Some((_vx, _vy, vw, vh)) {
+                (vw, vh)
+            } else {
+                (300.0, 150.0)
+            }
+        },
+    }
+}
+
+/// Probes standalone SVG bytes for `(width, height)` with strict bounds checking (Stage 1: zero pixels!).
+pub fn probe_svg_bytes(bytes: [u8]) -> Result<(u32, u32), str> {
+    if bytes.is_empty() || bytes.len() > IMG_MAX_BYTES {
+        return .Err("SVG byte size invalid or exceeds limit")
+    }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let d: Dom = parse(text, false)
+    let root: u32 = find_svg_root(d)
+    if root == NIL { return .Err("No <svg> root element found") }
+    let (wf, hf) = svg_intrinsic_size(d, root)
+    if !wf.is_finite() || !hf.is_finite() || wf <= 0.0 || hf <= 0.0 {
+        return .Err("SVG has non-positive intrinsic dimensions")
+    }
+    let wi: u32 = std.num.max(wf.round(), 1.0).to_u32()
+    let hi: u32 = std.num.max(hf.round(), 1.0).to_u32()
+    if wi > IMG_MAX_DIM || hi > IMG_MAX_DIM || wi.to_u64() * hi.to_u64() > IMG_MAX_PIXELS {
+        return .Err("SVG intrinsic dimensions exceed 4096x4096 limit")
+    }
+    .Ok((wi, hi))
+}
+
+// ---- SVG Transform Parser ----
+
+priv fn svg_parse_transform(raw: str) -> marrow_raster.Affine2D {
+    let m: marrow_raster.Affine2D = marrow_raster.Affine2D.identity()
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && svg_is_sep(b[i]) { i += 1 }
+        if i >= n { break }
+        let fn_start: u64 = i
+        while i < n && b[i] != '(' && !svg_is_sep(b[i]) { i += 1 }
+        let fname: str = marrow.vault.ascii_lower(raw[fn_start..i])
+        while i < n && svg_is_sep(b[i]) { i += 1 }
+        if i >= n || b[i] != '(' { break }
+        i += 1
+        let arg_start: u64 = i
+        while i < n && b[i] != ')' { i += 1 }
+        let args_str: str = raw[arg_start..i].clone()
+        if i < n { i += 1 }
+
+        let sc: SvgNumScan = SvgNumScan { src: args_str, pos: 0 }
+        let nums: Vec<f64> = []
+        while sc.next_num() is .Some(v) { nums.push(v) }
+        if fname == "translate" && !nums.is_empty() {
+            let tx: f64 = nums[0]
+            let ty: f64 = if nums.len() >= 2 { nums[1] } else { 0.0 }
+            m = m.mul(marrow_raster.Affine2D.translate(tx, ty))
+        } else if fname == "scale" && !nums.is_empty() {
+            let sx: f64 = nums[0]
+            let sy: f64 = if nums.len() >= 2 { nums[1] } else { sx }
+            m = m.mul(marrow_raster.Affine2D.scale(sx, sy))
+        } else if fname == "rotate" && !nums.is_empty() {
+            let rad: f64 = nums[0] * SVG_DEG_TO_RAD
+            if nums.len() >= 3 {
+                m = m.mul(marrow_raster.Affine2D.translate(nums[1], nums[2]))
+                m = m.mul(marrow_raster.Affine2D.rotate(rad))
+                m = m.mul(marrow_raster.Affine2D.translate(-nums[1], -nums[2]))
+            } else {
+                m = m.mul(marrow_raster.Affine2D.rotate(rad))
+            }
+        } else if fname == "skewx" && !nums.is_empty() {
+            let t: f64 = (nums[0] * SVG_DEG_TO_RAD).tan()
+            m = m.mul(marrow_raster.Affine2D { a: 1.0, b: 0.0, c: t, d: 1.0, e: 0.0, f: 0.0 })
+        } else if fname == "skewy" && !nums.is_empty() {
+            let t: f64 = (nums[0] * SVG_DEG_TO_RAD).tan()
+            m = m.mul(marrow_raster.Affine2D { a: 1.0, b: t, c: 0.0, d: 1.0, e: 0.0, f: 0.0 })
+        } else if fname == "matrix" && nums.len() >= 6 {
+            m = m.mul(marrow_raster.Affine2D { a: nums[0], b: nums[1], c: nums[2], d: nums[3], e: nums[4], f: nums[5] })
+        }
+    }
+    m
+}
+
+// ---- SVG viewBox + preserveAspectRatio Transform ----
+
+priv fn svg_viewbox_transform(vp_x: f64, vp_y: f64, vp_w: f64, vp_h: f64, vb: (f64, f64, f64, f64), par_raw: str) -> marrow_raster.Affine2D {
+    let (vx, vy, vw, vh) = vb
+    if vw <= 0.0 || vh <= 0.0 || vp_w <= 0.0 || vp_h <= 0.0 {
+        return marrow_raster.Affine2D.translate(vp_x, vp_y)
+    }
+    let sx: f64 = vp_w / vw
+    let sy: f64 = vp_h / vh
+    let toks: Vec<str> = split_css_tokens(par_raw.trim().clone())
+    let align: str = "xMidYMid"
+    let slice: bool = false
+    for tok in toks {
+        let low: str = marrow.vault.ascii_lower(tok)
+        if low == "defer" { continue }
+        if low == "slice" { slice = true }
+        else if low == "meet" { slice = false }
+        else { align = tok.clone() }
+    }
+    let alow: str = marrow.vault.ascii_lower(align)
+    if alow == "none" {
+        return marrow_raster.Affine2D {
+            a: sx, b: 0.0, c: 0.0, d: sy,
+            e: vp_x - vx * sx, f: vp_y - vy * sy,
+        }
+    }
+    let sc: f64 = if slice { std.num.max(sx, sy) } else { std.num.min(sx, sy) }
+    let ex_w: f64 = vp_w - vw * sc
+    let ex_h: f64 = vp_h - vh * sc
+    let tx: f64 = if alow.starts_with("xmin") { 0.0 } else if alow.starts_with("xmax") { ex_w } else { ex_w * 0.5 }
+    let ty: f64 = if alow.ends_with("ymin") { 0.0 } else if alow.ends_with("ymax") { ex_h } else { ex_h * 0.5 }
+    marrow_raster.Affine2D {
+        a: sc, b: 0.0, c: 0.0, d: sc,
+        e: vp_x + tx - vx * sc,
+        f: vp_y + ty - vy * sc,
+    }
+}
+
+// ---- Full SVG Path Data (`d="..."`) Parser incl. W3C Elliptical Arcs ----
+
+priv fn svg_vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot: f64 = ux * vx + uy * vy
+    let len: f64 = ((ux * ux + uy * uy) * (vx * vx + vy * vy)).sqrt()
+    if len <= 1e-12 { return 0.0 }
+    let c: f64 = std.num.clamp(dot / len, -1.0, 1.0)
+    let ang: f64 = c.acos()
+    if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+}
+
+priv fn svg_append_arc(
+    mut p: marrow_raster.Path,
+    x1: f64, y1: f64,
+    rx_in: f64, ry_in: f64,
+    phi_deg: f64,
+    large_arc: bool, sweep: bool,
+    x2: f64, y2: f64,
+) {
+    if (x1 - x2).abs() < 1e-9 && (y1 - y2).abs() < 1e-9 { return }
+    let rx: f64 = rx_in.abs()
+    let ry: f64 = ry_in.abs()
+    if rx < 1e-9 || ry < 1e-9 {
+        p.line_to(x2, y2)
+        return
+    }
+    let phi: f64 = phi_deg * SVG_DEG_TO_RAD
+    let cp: f64 = phi.cos()
+    let sp: f64 = phi.sin()
+    let dx2: f64 = (x1 - x2) * 0.5
+    let dy2: f64 = (y1 - y2) * 0.5
+    let x1p: f64 = cp * dx2 + sp * dy2
+    let y1p: f64 = -sp * dx2 + cp * dy2
+
+    let rx2: f64 = rx * rx
+    let ry2: f64 = ry * ry
+    let x1p2: f64 = x1p * x1p
+    let y1p2: f64 = y1p * y1p
+    let lam: f64 = x1p2 / rx2 + y1p2 / ry2
+    if lam > 1.0 {
+        let s: f64 = lam.sqrt()
+        rx *= s; ry *= s
+        rx2 = rx * rx; ry2 = ry * ry
+    }
+    let num: f64 = std.num.max(rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2, 0.0)
+    let den: f64 = rx2 * y1p2 + ry2 * x1p2
+    let k: f64 = if den <= 1e-12 { 0.0 } else { (num / den).sqrt() }
+    let sign: f64 = if large_arc == sweep { -1.0 } else { 1.0 }
+    let cxp: f64 = sign * k * (rx * y1p / ry)
+    let cyp: f64 = sign * k * (-ry * x1p / rx)
+    let cx: f64 = cp * cxp - sp * cyp + (x1 + x2) * 0.5
+    let cy: f64 = sp * cxp + cp * cyp + (y1 + y2) * 0.5
+
+    let ux: f64 = (x1p - cxp) / rx
+    let uy: f64 = (y1p - cyp) / ry
+    let vx: f64 = (-x1p - cxp) / rx
+    let vy: f64 = (-y1p - cyp) / ry
+    let theta1: f64 = svg_vec_angle(1.0, 0.0, ux, uy)
+    let dtheta: f64 = svg_vec_angle(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 { dtheta -= marrow_raster.TAU }
+    else if sweep && dtheta < 0.0 { dtheta += marrow_raster.TAU }
+
+    // Approximate elliptical arc with cubic Bézier segments (<= 90 deg per segment)
+    let segs: u64 = std.num.clamp((dtheta.abs() / (marrow_raster.PI * 0.5)).ceil(), 1.0, 16.0).to_u64()
+    let dt: f64 = dtheta / segs.to_f64()
+    let alpha: f64 = (4.0 / 3.0) * (dt * 0.25).tan()
+    for si in 0u64..segs {
+        let a0: f64 = theta1 + dt * si.to_f64()
+        let a1: f64 = a0 + dt
+        let ca0: f64 = a0.cos(); let sa0: f64 = a0.sin()
+        let ca1: f64 = a1.cos(); let sa1: f64 = a1.sin()
+        let p1x: f64 = ca0 - alpha * sa0; let p1y: f64 = sa0 + alpha * ca0
+        let p2x: f64 = ca1 + alpha * sa1; let p2y: f64 = sa1 - alpha * ca1
+        let c1x: f64 = cx + cp * (rx * p1x) - sp * (ry * p1y)
+        let c1y: f64 = cy + sp * (rx * p1x) + cp * (ry * p1y)
+        let c2x: f64 = cx + cp * (rx * p2x) - sp * (ry * p2y)
+        let c2y: f64 = cy + sp * (rx * p2x) + cp * (ry * p2y)
+        let ex: f64 = if si + 1 == segs { x2 } else { cx + cp * (rx * ca1) - sp * (ry * sa1) }
+        let ey: f64 = if si + 1 == segs { y2 } else { cy + sp * (rx * ca1) + cp * (ry * sa1) }
+        p.cubic_to(c1x, c1y, c2x, c2y, ex, ey)
+    }
+}
+
+priv fn is_path_cmd(c: u8) -> bool {
+    match c {
+        'M' | 'm' | 'L' | 'l' | 'H' | 'h' | 'V' | 'v' | 'C' | 'c' | 'S' | 's' | 'Q' | 'q' | 'T' | 't' | 'A' | 'a' | 'Z' | 'z' => true,
+        _ => false,
+    }
+}
+
+pub fn svg_parse_path(d_str: str) -> marrow_raster.Path {
+    let p: marrow_raster.Path = marrow_raster.Path.new()
+    let sc: SvgNumScan = SvgNumScan { src: d_str.clone(), pos: 0 }
+    let b: [u8] = d_str
+    let n: u64 = b.len()
+    let cmd: u8 = 0
+    let cx: f64 = 0.0; let cy: f64 = 0.0
+    let sx: f64 = 0.0; let sy: f64 = 0.0
+    let last_c2x: f64 = 0.0; let last_c2y: f64 = 0.0
+    let last_qx: f64 = 0.0; let last_qy: f64 = 0.0
+    let prev_cmd: u8 = 0
+    let guard: u32 = 0
+
+    while guard < 65536 {
+        guard += 1
+        sc.skip_sep()
+        if sc.pos >= n { break }
+        if is_path_cmd(b[sc.pos]) {
+            cmd = b[sc.pos]
+            sc.pos += 1
+        } else if cmd == 0 {
+            break
+        }
+        if cmd == 'Z' || cmd == 'z' {
+            p.close()
+            cx = sx; cy = sy
+            prev_cmd = cmd
+            cmd = 0
+            continue
+        }
+        if cmd == 'M' || cmd == 'm' {
+            let .Some(x0) = sc.next_num() else { break }
+            let .Some(y0) = sc.next_num() else { break }
+            let nx: f64 = if cmd == 'm' { cx + x0 } else { x0 }
+            let ny: f64 = if cmd == 'm' { cy + y0 } else { y0 }
+            p.move_to(nx, ny)
+            cx = nx; cy = ny; sx = nx; sy = ny
+            prev_cmd = cmd
+            cmd = if cmd == 'm' { 'l' } else { 'L' }
+        } else if cmd == 'L' || cmd == 'l' {
+            let .Some(x0) = sc.next_num() else { break }
+            let .Some(y0) = sc.next_num() else { break }
+            let nx: f64 = if cmd == 'l' { cx + x0 } else { x0 }
+            let ny: f64 = if cmd == 'l' { cy + y0 } else { y0 }
+            p.line_to(nx, ny)
+            cx = nx; cy = ny; prev_cmd = cmd
+        } else if cmd == 'H' || cmd == 'h' {
+            let .Some(x0) = sc.next_num() else { break }
+            let nx: f64 = if cmd == 'h' { cx + x0 } else { x0 }
+            p.line_to(nx, cy)
+            cx = nx; prev_cmd = cmd
+        } else if cmd == 'V' || cmd == 'v' {
+            let .Some(y0) = sc.next_num() else { break }
+            let ny: f64 = if cmd == 'v' { cy + y0 } else { y0 }
+            p.line_to(cx, ny)
+            cy = ny; prev_cmd = cmd
+        } else if cmd == 'C' || cmd == 'c' {
+            let .Some(a) = sc.next_num() else { break }
+            let .Some(b1) = sc.next_num() else { break }
+            let .Some(c) = sc.next_num() else { break }
+            let .Some(d1) = sc.next_num() else { break }
+            let .Some(e) = sc.next_num() else { break }
+            let .Some(f) = sc.next_num() else { break }
+            let rel: bool = cmd == 'c'
+            let x1: f64 = if rel { cx + a } else { a }; let y1: f64 = if rel { cy + b1 } else { b1 }
+            let x2: f64 = if rel { cx + c } else { c }; let y2: f64 = if rel { cy + d1 } else { d1 }
+            let ex: f64 = if rel { cx + e } else { e }; let ey: f64 = if rel { cy + f } else { f }
+            p.cubic_to(x1, y1, x2, y2, ex, ey)
+            last_c2x = x2; last_c2y = y2
+            cx = ex; cy = ey; prev_cmd = cmd
+        } else if cmd == 'S' || cmd == 's' {
+            let .Some(c) = sc.next_num() else { break }
+            let .Some(d1) = sc.next_num() else { break }
+            let .Some(e) = sc.next_num() else { break }
+            let .Some(f) = sc.next_num() else { break }
+            let x1: f64 = if prev_cmd == 'C' || prev_cmd == 'c' || prev_cmd == 'S' || prev_cmd == 's' { 2.0 * cx - last_c2x } else { cx }
+            let y1: f64 = if prev_cmd == 'C' || prev_cmd == 'c' || prev_cmd == 'S' || prev_cmd == 's' { 2.0 * cy - last_c2y } else { cy }
+            let rel: bool = cmd == 's'
+            let x2: f64 = if rel { cx + c } else { c }; let y2: f64 = if rel { cy + d1 } else { d1 }
+            let ex: f64 = if rel { cx + e } else { e }; let ey: f64 = if rel { cy + f } else { f }
+            p.cubic_to(x1, y1, x2, y2, ex, ey)
+            last_c2x = x2; last_c2y = y2
+            cx = ex; cy = ey; prev_cmd = cmd
+        } else if cmd == 'Q' || cmd == 'q' {
+            let .Some(a) = sc.next_num() else { break }
+            let .Some(b1) = sc.next_num() else { break }
+            let .Some(e) = sc.next_num() else { break }
+            let .Some(f) = sc.next_num() else { break }
+            let rel: bool = cmd == 'q'
+            let qx: f64 = if rel { cx + a } else { a }; let qy: f64 = if rel { cy + b1 } else { b1 }
+            let ex: f64 = if rel { cx + e } else { e }; let ey: f64 = if rel { cy + f } else { f }
+            p.quad_to(qx, qy, ex, ey)
+            last_qx = qx; last_qy = qy
+            cx = ex; cy = ey; prev_cmd = cmd
+        } else if cmd == 'T' || cmd == 't' {
+            let .Some(e) = sc.next_num() else { break }
+            let .Some(f) = sc.next_num() else { break }
+            let qx: f64 = if prev_cmd == 'Q' || prev_cmd == 'q' || prev_cmd == 'T' || prev_cmd == 't' { 2.0 * cx - last_qx } else { cx }
+            let qy: f64 = if prev_cmd == 'Q' || prev_cmd == 'q' || prev_cmd == 'T' || prev_cmd == 't' { 2.0 * cy - last_qy } else { cy }
+            let rel: bool = cmd == 't'
+            let ex: f64 = if rel { cx + e } else { e }; let ey: f64 = if rel { cy + f } else { f }
+            p.quad_to(qx, qy, ex, ey)
+            last_qx = qx; last_qy = qy
+            cx = ex; cy = ey; prev_cmd = cmd
+        } else if cmd == 'A' || cmd == 'a' {
+            let .Some(rx) = sc.next_num() else { break }
+            let .Some(ry) = sc.next_num() else { break }
+            let .Some(rot) = sc.next_num() else { break }
+            let .Some(fa) = sc.next_flag() else { break }
+            let .Some(fs) = sc.next_flag() else { break }
+            let .Some(e) = sc.next_num() else { break }
+            let .Some(f) = sc.next_num() else { break }
+            let rel: bool = cmd == 'a'
+            let ex: f64 = if rel { cx + e } else { e }; let ey: f64 = if rel { cy + f } else { f }
+            svg_append_arc(mut p, cx, cy, rx, ry, rot, fa, fs, ex, ey)
+            cx = ex; cy = ey; prev_cmd = cmd
+        } else {
+            break
+        }
+    }
+    p
+}
+
+// ---- SVG Style State, Defs Index & Paint Resolution ----
+
+priv struct SvgPaintRef {
+    kind: u8       // 0 = none, 1 = solid, 2 = url(#id)
+    color: u32
+    ref_id: str
+}
+
+priv struct SvgStyle {
+    fill: SvgPaintRef
+    fill_opacity: f64
+    fill_rule: marrow_raster.FillRule
+    stroke: SvgPaintRef
+    stroke_width: f64
+    stroke_opacity: f64
+    stroke_cap: marrow_raster.LineCap
+    stroke_join: marrow_raster.LineJoin
+    stroke_miter: f64
+    stroke_dash: Vec<f64>
+    stroke_dashoffset: f64
+    opacity: f64
+    current_color: u32
+    visible: bool
+    display_none: bool
+}
+
+priv fn svg_style_initial(current_color: u32) -> SvgStyle {
+    SvgStyle {
+        fill: SvgPaintRef { kind: 1, color: 0x000000FF, ref_id: "" },
+        fill_opacity: 1.0,
+        fill_rule: .NonZero,
+        stroke: SvgPaintRef { kind: 0, color: 0x00000000, ref_id: "" },
+        stroke_width: 1.0,
+        stroke_opacity: 1.0,
+        stroke_cap: .Butt,
+        stroke_join: .Miter,
+        stroke_miter: 4.0,
+        stroke_dash: [],
+        stroke_dashoffset: 0.0,
+        opacity: 1.0,
+        current_color,
+        visible: true,
+        display_none: false,
+    }
+}
+
+priv fn svg_style_clone(s: SvgStyle) -> SvgStyle {
+    SvgStyle {
+        fill: SvgPaintRef { kind: s.fill.kind, color: s.fill.color, ref_id: s.fill.ref_id.clone() },
+        fill_opacity: s.fill_opacity,
+        fill_rule: s.fill_rule,
+        stroke: SvgPaintRef { kind: s.stroke.kind, color: s.stroke.color, ref_id: s.stroke.ref_id.clone() },
+        stroke_width: s.stroke_width,
+        stroke_opacity: s.stroke_opacity,
+        stroke_cap: s.stroke_cap,
+        stroke_join: s.stroke_join,
+        stroke_miter: s.stroke_miter,
+        stroke_dash: s.stroke_dash.clone(),
+        stroke_dashoffset: s.stroke_dashoffset,
+        opacity: s.opacity,
+        current_color: s.current_color,
+        visible: s.visible,
+        display_none: s.display_none,
+    }
+}
+
+/// Extracts local `#id` fragment from `url(#foo)` / `url('#foo')` / `url("#foo")`.
+/// SECURITY: rejects any non-fragment URL (never allows network fetches!).
+priv fn svg_extract_url_id(raw: str) -> Option<str> {
+    let s: str = raw.trim().clone()
+    let low: str = marrow.vault.ascii_lower(s)
+    if !low.starts_with("url(") { return .None }
+    let .Some(close) = (try s.find(")")).ok() else { return .None }
+    let inner: str = s[4..close].trim().clone()
+    if inner.len() >= 2 && ((inner.starts_with("\"") && inner.ends_with("\"")) || (inner.starts_with("'") && inner.ends_with("'"))) {
+        inner = inner[1..inner.len() - 1].trim().clone()
+    }
+    if inner.starts_with("#") && inner.len() > 1 {
+        return .Some(inner[1..].clone())
+    }
+    .None
+}
+
+priv fn svg_parse_paint_ref(raw: str, current_color: u32) -> Option<SvgPaintRef> {
+    let s: str = raw.trim().clone()
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.is_empty() { return .None }
+    if low == "none" { return .Some(SvgPaintRef { kind: 0, color: 0, ref_id: "" }) }
+    if low == "currentcolor" { return .Some(SvgPaintRef { kind: 1, color: current_color, ref_id: "" }) }
+    if svg_extract_url_id(s) is .Some(rid) {
+        return .Some(SvgPaintRef { kind: 2, color: 0, ref_id: rid })
+    }
+    if parse_css_color(low, current_color) is .Some(c) {
+        return .Some(SvgPaintRef { kind: 1, color: c, ref_id: "" })
+    }
+    .None
+}
+
+priv fn svg_apply_prop(mut st: SvgStyle, raw_k: str, raw_v: str) {
+    let k: str = marrow.vault.ascii_lower(raw_k.trim())
+    let v: str = raw_v.trim().clone()
+    let vl: str = marrow.vault.ascii_lower(v)
+    if vl.is_empty() || vl == "inherit" { return }
+    match k {
+        "color" => {
+            if parse_css_color(vl, st.current_color) is .Some(c) { st.current_color = c }
+        },
+        "fill" => {
+            if svg_parse_paint_ref(v, st.current_color) is .Some(pr) { st.fill = pr }
+        },
+        "fill-opacity" => {
+            if parse_css_num(vl) is .Some(x) { st.fill_opacity = std.num.clamp(x, 0.0, 1.0) }
+        },
+        "fill-rule" => {
+            if vl == "evenodd" { st.fill_rule = .EvenOdd } else if vl == "nonzero" { st.fill_rule = .NonZero }
+        },
+        "stroke" => {
+            if svg_parse_paint_ref(v, st.current_color) is .Some(pr) { st.stroke = pr }
+        },
+        "stroke-width" => {
+            if svg_parse_len(v, 100.0) is .Some(w) { st.stroke_width = std.num.max(w, 0.0) }
+        },
+        "stroke-opacity" => {
+            if parse_css_num(vl) is .Some(x) { st.stroke_opacity = std.num.clamp(x, 0.0, 1.0) }
+        },
+        "stroke-linecap" => {
+            if vl == "round" { st.stroke_cap = .Round }
+            else if vl == "square" { st.stroke_cap = .Square }
+            else if vl == "butt" { st.stroke_cap = .Butt }
+        },
+        "stroke-linejoin" => {
+            if vl == "round" { st.stroke_join = .Round }
+            else if vl == "bevel" { st.stroke_join = .Bevel }
+            else if vl == "miter" { st.stroke_join = .Miter }
+        },
+        "stroke-miterlimit" => {
+            if parse_css_num(vl) is .Some(m) { st.stroke_miter = std.num.max(m, 1.0) }
+        },
+        "stroke-dasharray" => {
+            if vl == "none" {
+                st.stroke_dash.clear()
+            } else {
+                let ds: Vec<f64> = []
+                let sc: SvgNumScan = SvgNumScan { src: v, pos: 0 }
+                while sc.next_num() is .Some(x) { ds.push(std.num.max(x, 0.0)) }
+                st.stroke_dash = ds
+            }
+        },
+        "stroke-dashoffset" => {
+            if svg_parse_len(v, 100.0) is .Some(x) { st.stroke_dashoffset = x }
+        },
+        "opacity" => {
+            if parse_css_num(vl) is .Some(x) { st.opacity = st.opacity * std.num.clamp(x, 0.0, 1.0) }
+        },
+        "display" => {
+            if vl == "none" { st.display_none = true }
+        },
+        "visibility" => {
+            if vl == "hidden" || vl == "collapse" { st.visible = false }
+            else if vl == "visible" { st.visible = true }
+        },
+        _ => {},
+    }
+}
+
+priv struct SvgCssRule {
+    sel: str
+    decls: Vec<(str, str)>
+}
+
+priv struct SvgCtx {
+    defs: Map<str, u32>
+    css_rules: Vec<SvgCssRule>
+    elem_count: u32
+}
+
+priv fn svg_parse_inline_decls(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let clean: str = strip_css_comments(raw)
+    for part in split_top_level(clean, ';') {
+        let item: str = part.trim().clone()
+        if item.is_empty() { continue }
+        let .Some(col) = (try item.find(":")).ok() else { continue }
+        let k: str = marrow.vault.ascii_lower(item[0..col].trim())
+        let v: str = item[col + 1..].trim().clone()
+        if v.ends_with("!important") { v = v[0..v.len() - 10].trim().clone() }
+        if !k.is_empty() && !v.is_empty() { out.push((k, v)) }
+    }
+    out
+}
+
+priv fn svg_collect_defs_and_styles(d: Dom, root: u32, mut defs: Map<str, u32>, mut css_rules: Vec<SvgCssRule>) {
+    let n: u32 = d.following(root, root)
+    let guard: u32 = 0
+    while n != NIL && guard < SVG_MAX_ELEMENTS * 2 {
+        guard += 1
+        if d.at(n).kind == ELEMENT {
+            if svg_attr(d, n, "id") is .Some(idv) {
+                let t: str = idv.trim().clone()
+                if !t.is_empty() { defs.insert(t, n) }
+            }
+            if marrow.vault.ascii_lower(d.at(n).name) == "style" {
+                let css: str = strip_css_comments(d.text_of(n))
+                let b: [u8] = css
+                let i: u64 = 0
+                while i < b.len() {
+                    while i < b.len() && (is_space(b[i]) || b[i] == ';') { i += 1 }
+                    if i >= b.len() { break }
+                    let st: u64 = i
+                    while i < b.len() && b[i] != '{' && b[i] != '}' { i += 1 }
+                    if i >= b.len() { break }
+                    if b[i] == '}' { i += 1; continue }
+                    let sel_list: str = css[st..i].trim().clone()
+                    let close: u64 = find_matching_brace(b, i)
+                    let body: str = if close > i + 1 { css[i + 1..close].clone() } else { "" }
+                    i = if close < b.len() { close + 1 } else { b.len() }
+                    let decls: Vec<(str, str)> = svg_parse_inline_decls(body)
+                    if decls.is_empty() { continue }
+                    for rs in split_top_level(sel_list, ',') {
+                        let s: str = rs.trim().clone()
+                        if !s.is_empty() { css_rules.push(SvgCssRule { sel: s, decls: decls.clone() }) }
+                    }
+                }
+            }
+        }
+        n = d.following(n, root)
+    }
+}
+
+priv fn svg_simple_sel_matches(d: Dom, id: u32, sel: str) -> bool {
+    let s: str = sel.trim().clone()
+    if s.is_empty() { return false }
+    if s == "*" { return true }
+    if s.starts_with("#") {
+        return (svg_attr(d, id, "id") ?? "") == s[1..]
+    }
+    if s.starts_with(".") {
+        let want: str = s[1..].clone()
+        let cls: str = svg_attr(d, id, "class") ?? ""
+        for tok in split_css_tokens(cls) { if tok == want { return true } }
+        return false
+    }
+    if (try s.find(".")).ok() is .Some(dot) {
+        let tag_ok: bool = marrow.vault.ascii_lower(d.at(id).name) == marrow.vault.ascii_lower(s[0..dot])
+        if !tag_ok { return false }
+        let want: str = s[dot + 1..].clone()
+        let cls: str = svg_attr(d, id, "class") ?? ""
+        for tok in split_css_tokens(cls) { if tok == want { return true } }
+        return false
+    }
+    marrow.vault.ascii_lower(d.at(id).name) == marrow.vault.ascii_lower(s)
+}
+
+priv fn svg_compute_style(d: Dom, ctx: SvgCtx, id: u32, parent: SvgStyle) -> SvgStyle {
+    let st: SvgStyle = svg_style_clone(parent)
+    // 1. Presentation attributes (apply `color` first so `currentColor` sees it!)
+    if svg_attr(d, id, "color") is .Some(cv) { svg_apply_prop(mut st, "color", cv) }
+    for a in d.at(id).attrs {
+        let k: str = marrow.vault.ascii_lower(a.name)
+        if k != "style" && k != "color" { svg_apply_prop(mut st, k, a.value) }
+    }
+    // 2. Matching `<style>` rules inside SVG
+    for r in ctx.css_rules {
+        if svg_simple_sel_matches(d, id, r.sel) {
+            for kv in r.decls { svg_apply_prop(mut st, kv.0, kv.1) }
+        }
+    }
+    // 3. Inline `style="..."` attribute (highest priority)
+    if svg_attr(d, id, "style") is .Some(sattr) {
+        let decls: Vec<(str, str)> = svg_parse_inline_decls(sattr)
+        for kv in decls { if kv.0 == "color" { svg_apply_prop(mut st, kv.0, kv.1) } }
+        for kv in decls { if kv.0 != "color" { svg_apply_prop(mut st, kv.0, kv.1) } }
+    }
+    st
+}
+
+priv fn svg_grad_stops(d: Dom, ctx: SvgCtx, grad_id: u32, current_color: u32, depth: u32) -> Vec<marrow_raster.GradientStop> {
+    let stops: Vec<marrow_raster.GradientStop> = []
+    if depth > 4 { return stops }
+    let c: u32 = d.at(grad_id).first
+    while c != NIL {
+        if d.at(c).kind == ELEMENT && marrow.vault.ascii_lower(d.at(c).name) == "stop" {
+            let off_s: str = (svg_attr(d, c, "offset") ?? "0").trim().clone()
+            let off: f64 = if off_s.ends_with("%") {
+                (parse_css_num(off_s[0..off_s.len() - 1].clone()) ?? 0.0) / 100.0
+            } else {
+                parse_css_num(off_s) ?? 0.0
+            }
+            let sc_str: str = svg_attr(d, c, "stop-color") ?? "black"
+            let so_str: str = svg_attr(d, c, "stop-opacity") ?? "1"
+            if svg_attr(d, c, "style") is .Some(sattr) {
+                for kv in svg_parse_inline_decls(sattr) {
+                    if kv.0 == "stop-color" { sc_str = kv.1.clone() }
+                    else if kv.0 == "stop-opacity" { so_str = kv.1.clone() }
+                }
+            }
+            let packed: u32 = parse_css_color(marrow.vault.ascii_lower(sc_str.trim()), current_color) ?? 0x000000FF
+            let so: f64 = std.num.clamp(parse_css_num(so_str) ?? 1.0, 0.0, 1.0)
+            let base_c: marrow_raster.Rgba = marrow_raster.Rgba.from_u32(packed)
+            let a_u32: u32 = std.num.clamp((base_c.a.to_f64() * so + 0.5).floor(), 0.0, 255.0).to_u32()
+            stops.push(marrow_raster.GradientStop {
+                offset: std.num.clamp(off, 0.0, 1.0),
+                color: marrow_raster.Rgba.rgba(base_c.r, base_c.g, base_c.b, a_u32.to_u8()),
+            })
+        }
+        c = d.at(c).next
+    }
+    if stops.is_empty() {
+        let href: str = (svg_attr(d, grad_id, "href") ?? (svg_attr(d, grad_id, "xlink:href") ?? "")).trim().clone()
+        if href.starts_with("#") && href.len() > 1 {
+            if ctx.defs.lookup(href[1..].clone()) is .Some(ref_nid) {
+                return svg_grad_stops(d, ctx, ref_nid, current_color, depth + 1)
+            }
+        }
+    }
+    stops
+}
+
+priv fn svg_grad_coord(raw: Option<str>, def_val: f64, is_obb: bool) -> f64 {
+    let .Some(s) = raw else { return def_val }
+    let t: str = s.trim().clone()
+    if t.ends_with("%") {
+        let v: f64 = parse_css_num(t[0..t.len() - 1].clone()) ?? (def_val * 100.0)
+        return if is_obb { v / 100.0 } else { v }
+    }
+    svg_parse_len(t, 100.0) ?? def_val
+}
+
+priv fn svg_resolve_paint(d: Dom, ctx: SvgCtx, pr: SvgPaintRef, current_color: u32, bbox: (f64, f64, f64, f64)) -> Option<marrow_raster.Paint> {
+    if pr.kind == 0 { return .None }
+    if pr.kind == 1 { return .Some(marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(pr.color))) }
+    let .Some(gid) = ctx.defs.lookup(pr.ref_id) else { return .None }
+    let gname: str = marrow.vault.ascii_lower(d.at(gid).name)
+    let stops: Vec<marrow_raster.GradientStop> = svg_grad_stops(d, ctx, gid, current_color, 0)
+    if stops.is_empty() { return .None }
+    let units: str = marrow.vault.ascii_lower((svg_attr(d, gid, "gradientUnits") ?? "objectBoundingBox").trim())
+    let is_obb: bool = units != "userspaceonuse"
+    let gmat: marrow_raster.Affine2D = match svg_attr(d, gid, "gradientTransform") {
+        .Some(t) => svg_parse_transform(t),
+        .None => marrow_raster.Affine2D.identity(),
+    }
+    let (bx, by, bw, bh) = bbox
+    let obb_mat: marrow_raster.Affine2D = if is_obb {
+        marrow_raster.Affine2D { a: bw, b: 0.0, c: 0.0, d: bh, e: bx, f: by }.mul(gmat)
+    } else { gmat }
+    if gname == "lineargradient" {
+        let x0: f64 = svg_grad_coord(svg_attr(d, gid, "x1"), 0.0, is_obb)
+        let y0: f64 = svg_grad_coord(svg_attr(d, gid, "y1"), 0.0, is_obb)
+        let x1: f64 = svg_grad_coord(svg_attr(d, gid, "x2"), if is_obb { 1.0 } else { bw }, is_obb)
+        let y1: f64 = svg_grad_coord(svg_attr(d, gid, "y2"), 0.0, is_obb)
+        return .Some(.LinearGradient { x0, y0, x1, y1, stops, transform: obb_mat })
+    }
+    if gname == "radialgradient" {
+        let cx: f64 = svg_grad_coord(svg_attr(d, gid, "cx"), if is_obb { 0.5 } else { bx + bw * 0.5 }, is_obb)
+        let cy: f64 = svg_grad_coord(svg_attr(d, gid, "cy"), if is_obb { 0.5 } else { by + bh * 0.5 }, is_obb)
+        let r: f64 = svg_grad_coord(svg_attr(d, gid, "r"), if is_obb { 0.5 } else { std.num.max(bw, bh) * 0.5 }, is_obb)
+        let fx: f64 = svg_grad_coord(svg_attr(d, gid, "fx"), cx, is_obb)
+        let fy: f64 = svg_grad_coord(svg_attr(d, gid, "fy"), cy, is_obb)
+        return .Some(.RadialGradient { x0: fx, y0: fy, r0: 0.0, x1: cx, y1: cy, r1: std.num.max(r, 1e-6), stops, transform: obb_mat })
+    }
+    .None
+}
+
+priv fn svg_path_bbox(p: marrow_raster.Path) -> (f64, f64, f64, f64) {
+    let min_x: f64 = 1e18; let min_y: f64 = 1e18
+    let max_x: f64 = -1e18; let max_y: f64 = -1e18
+    for c in p.cmds {
+        match c {
+            .MoveTo(x, y) | .LineTo(x, y) => {
+                if x < min_x { min_x = x }; if x > max_x { max_x = x }
+                if y < min_y { min_y = y }; if y > max_y { max_y = y }
+            },
+            .QuadTo(cx, cy, x, y) => {
+                for pt in [(cx, cy), (x, y)] {
+                    if pt.0 < min_x { min_x = pt.0 }; if pt.0 > max_x { max_x = pt.0 }
+                    if pt.1 < min_y { min_y = pt.1 }; if pt.1 > max_y { max_y = pt.1 }
+                }
+            },
+            .CubicTo(a, b, c1, d1, x, y) => {
+                for pt in [(a, b), (c1, d1), (x, y)] {
+                    if pt.0 < min_x { min_x = pt.0 }; if pt.0 > max_x { max_x = pt.0 }
+                    if pt.1 < min_y { min_y = pt.1 }; if pt.1 > max_y { max_y = pt.1 }
+                }
+            },
+            .Close => {},
+        }
+    }
+    if min_x > max_x { return (0.0, 0.0, 1.0, 1.0) }
+    (min_x, min_y, std.num.max(max_x - min_x, 1e-6), std.num.max(max_y - min_y, 1e-6))
+}
+
+priv fn svg_build_shape_path(d: Dom, id: u32, tag: str, vp_w: f64, vp_h: f64) -> Option<marrow_raster.Path> {
+    if tag == "rect" {
+        let x: f64 = svg_parse_len(svg_attr(d, id, "x") ?? "0", vp_w) ?? 0.0
+        let y: f64 = svg_parse_len(svg_attr(d, id, "y") ?? "0", vp_h) ?? 0.0
+        let w: f64 = svg_parse_len(svg_attr(d, id, "width") ?? "0", vp_w) ?? 0.0
+        let h: f64 = svg_parse_len(svg_attr(d, id, "height") ?? "0", vp_h) ?? 0.0
+        if w <= 0.0 || h <= 0.0 { return .None }
+        let rx_o: Option<f64> = match svg_attr(d, id, "rx") { .Some(s) => svg_parse_len(s, vp_w), .None => .None }
+        let ry_o: Option<f64> = match svg_attr(d, id, "ry") { .Some(s) => svg_parse_len(s, vp_h), .None => .None }
+        let rx: f64 = rx_o ?? (ry_o ?? 0.0)
+        let ry: f64 = ry_o ?? (rx_o ?? 0.0)
+        rx = std.num.clamp(rx, 0.0, w * 0.5)
+        ry = std.num.clamp(ry, 0.0, h * 0.5)
+        let p: marrow_raster.Path = marrow_raster.Path.new()
+        if rx <= 0.01 && ry <= 0.01 {
+            p.rect(x, y, w, h)
+        } else {
+            let kx: f64 = rx * 0.5522847498307936
+            let ky: f64 = ry * 0.5522847498307936
+            p.move_to(x + rx, y)
+            p.line_to(x + w - rx, y)
+            p.cubic_to(x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry)
+            p.line_to(x + w, y + h - ry)
+            p.cubic_to(x + w, y + h - ry + ky, x + w - rx + kx, y + h, x + w - rx, y + h)
+            p.line_to(x + rx, y + h)
+            p.cubic_to(x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry)
+            p.line_to(x, y + ry)
+            p.cubic_to(x, y + ry - ky, x + rx - kx, y, x + rx, y)
+            p.close()
+        }
+        return .Some(p)
+    }
+    if tag == "circle" {
+        let cx: f64 = svg_parse_len(svg_attr(d, id, "cx") ?? "0", vp_w) ?? 0.0
+        let cy: f64 = svg_parse_len(svg_attr(d, id, "cy") ?? "0", vp_h) ?? 0.0
+        let r: f64 = svg_parse_len(svg_attr(d, id, "r") ?? "0", (vp_w * vp_w + vp_h * vp_h).sqrt() / 1.41421356237) ?? 0.0
+        if r <= 0.0 { return .None }
+        let k: f64 = r * 0.5522847498307936
+        let p: marrow_raster.Path = marrow_raster.Path.new()
+        p.move_to(cx + r, cy)
+        p.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r)
+        p.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy)
+        p.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r)
+        p.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy)
+        p.close()
+        return .Some(p)
+    }
+    if tag == "ellipse" {
+        let cx: f64 = svg_parse_len(svg_attr(d, id, "cx") ?? "0", vp_w) ?? 0.0
+        let cy: f64 = svg_parse_len(svg_attr(d, id, "cy") ?? "0", vp_h) ?? 0.0
+        let rx: f64 = svg_parse_len(svg_attr(d, id, "rx") ?? "0", vp_w) ?? 0.0
+        let ry: f64 = svg_parse_len(svg_attr(d, id, "ry") ?? "0", vp_h) ?? 0.0
+        if rx <= 0.0 || ry <= 0.0 { return .None }
+        let kx: f64 = rx * 0.5522847498307936
+        let ky: f64 = ry * 0.5522847498307936
+        let p: marrow_raster.Path = marrow_raster.Path.new()
+        p.move_to(cx + rx, cy)
+        p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+        p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+        p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+        p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+        p.close()
+        return .Some(p)
+    }
+    if tag == "line" {
+        let x1: f64 = svg_parse_len(svg_attr(d, id, "x1") ?? "0", vp_w) ?? 0.0
+        let y1: f64 = svg_parse_len(svg_attr(d, id, "y1") ?? "0", vp_h) ?? 0.0
+        let x2: f64 = svg_parse_len(svg_attr(d, id, "x2") ?? "0", vp_w) ?? 0.0
+        let y2: f64 = svg_parse_len(svg_attr(d, id, "y2") ?? "0", vp_h) ?? 0.0
+        let p: marrow_raster.Path = marrow_raster.Path.new()
+        p.move_to(x1, y1)
+        p.line_to(x2, y2)
+        return .Some(p)
+    }
+    if tag == "polyline" || tag == "polygon" {
+        let pts_s: str = svg_attr(d, id, "points") ?? ""
+        let sc: SvgNumScan = SvgNumScan { src: pts_s, pos: 0 }
+        let p: marrow_raster.Path = marrow_raster.Path.new()
+        let first: bool = true
+        let count: u32 = 0
+        while sc.next_num() is .Some(px) {
+            let .Some(py) = sc.next_num() else { break }
+            if first { p.move_to(px, py); first = false } else { p.line_to(px, py) }
+            count += 1
+        }
+        if count < 2 { return .None }
+        if tag == "polygon" { p.close() }
+        return .Some(p)
+    }
+    if tag == "path" {
+        let d_s: str = svg_attr(d, id, "d") ?? ""
+        if d_s.trim().is_empty() { return .None }
+        let p: marrow_raster.Path = svg_parse_path(d_s)
+        if p.cmds.is_empty() { return .None }
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn svg_paint_node(
+    d: Dom,
+    mut ctx: SvgCtx,
+    mut cv: marrow_raster.Canvas,
+    id: u32,
+    parent_st: SvgStyle,
+    vp_w: f64,
+    vp_h: f64,
+    depth: u32,
+    use_depth: u32,
+) {
+    if depth > SVG_MAX_DEPTH || ctx.elem_count >= SVG_MAX_ELEMENTS { return }
+    if d.at(id).kind != ELEMENT { return }
+    ctx.elem_count += 1
+    let tag: str = marrow.vault.ascii_lower(d.at(id).name)
+    if tag == "defs" || tag == "symbol" || tag == "clippath" || tag == "mask" || tag == "style" || tag == "title" || tag == "desc" || tag == "metadata" || tag == "lineargradient" || tag == "radialgradient" || tag == "filter" || tag == "script" {
+        return
+    }
+    // SECURITY: never fetch external resources from `<image>` inside SVG
+    if tag == "image" { return }
+
+    let st: SvgStyle = svg_compute_style(d, ctx, id, parent_st)
+    if st.display_none { return }
+
+    cv.save()
+    if svg_attr(d, id, "transform") is .Some(tr_s) {
+        cv.transform(svg_parse_transform(tr_s))
+    }
+
+    // Optional local `clip-path="url(#id)"`
+    if svg_attr(d, id, "clip-path") is .Some(cp_s) {
+        if svg_extract_url_id(cp_s) is .Some(cp_id) {
+            if ctx.defs.lookup(cp_id) is .Some(cp_node) {
+                let c: u32 = d.at(cp_node).first
+                while c != NIL {
+                    if d.at(c).kind == ELEMENT {
+                        let ctag: str = marrow.vault.ascii_lower(d.at(c).name)
+                        if svg_build_shape_path(d, c, ctag, vp_w, vp_h) is .Some(cp_path) {
+                            let tr_p: marrow_raster.Path = match svg_attr(d, c, "transform") {
+                                .Some(ts) => cp_path.transformed(svg_parse_transform(ts)),
+                                .None => cp_path,
+                            }
+                            cv.clip_path(tr_p, .NonZero)
+                        }
+                    }
+                    c = d.at(c).next
+                }
+            }
+        }
+    }
+
+    if tag == "svg" {
+        let nx: f64 = svg_parse_len(svg_attr(d, id, "x") ?? "0", vp_w) ?? 0.0
+        let ny: f64 = svg_parse_len(svg_attr(d, id, "y") ?? "0", vp_h) ?? 0.0
+        let nw: f64 = match svg_attr(d, id, "width") { .Some(s) => svg_parse_len(s, vp_w) ?? vp_w, .None => vp_w }
+        let nh: f64 = match svg_attr(d, id, "height") { .Some(s) => svg_parse_len(s, vp_h) ?? vp_h, .None => vp_h }
+        let sub_w: f64 = nw
+        let sub_h: f64 = nh
+        if svg_attr(d, id, "viewBox") is .Some(vb_s) {
+            if svg_parse_viewbox(vb_s) is .Some(vb) {
+                let par: str = svg_attr(d, id, "preserveAspectRatio") ?? "xMidYMid meet"
+                cv.transform(svg_viewbox_transform(nx, ny, nw, nh, vb, par))
+                sub_w = vb.2; sub_h = vb.3
+            } else if nx != 0.0 || ny != 0.0 {
+                cv.translate(nx, ny)
+            }
+        } else if nx != 0.0 || ny != 0.0 {
+            cv.translate(nx, ny)
+        }
+        let c: u32 = d.at(id).first
+        while c != NIL {
+            svg_paint_node(d, mut ctx, mut cv, c, st, sub_w, sub_h, depth + 1, use_depth)
+            c = d.at(c).next
+        }
+        cv.restore()
+        return
+    }
+
+    if tag == "g" || tag == "a" {
+        let c: u32 = d.at(id).first
+        while c != NIL {
+            svg_paint_node(d, mut ctx, mut cv, c, st, vp_w, vp_h, depth + 1, use_depth)
+            c = d.at(c).next
+        }
+        cv.restore()
+        return
+    }
+
+    if tag == "use" {
+        if use_depth < SVG_MAX_USE_DEPTH {
+            let href: str = (svg_attr(d, id, "href") ?? (svg_attr(d, id, "xlink:href") ?? "")).trim().clone()
+            // SECURITY: ONLY local `#id` fragments allowed — NEVER external URLs!
+            if href.starts_with("#") && href.len() > 1 {
+                if ctx.defs.lookup(href[1..].clone()) is .Some(target) {
+                    let ux: f64 = svg_parse_len(svg_attr(d, id, "x") ?? "0", vp_w) ?? 0.0
+                    let uy: f64 = svg_parse_len(svg_attr(d, id, "y") ?? "0", vp_h) ?? 0.0
+                    if ux != 0.0 || uy != 0.0 { cv.translate(ux, uy) }
+                    let ttag: str = marrow.vault.ascii_lower(d.at(target).name)
+                    if ttag == "symbol" {
+                        let uw: f64 = match svg_attr(d, id, "width") { .Some(s) => svg_parse_len(s, vp_w) ?? vp_w, .None => vp_w }
+                        let uh: f64 = match svg_attr(d, id, "height") { .Some(s) => svg_parse_len(s, vp_h) ?? vp_h, .None => vp_h }
+                        let sw: f64 = uw; let sh: f64 = uh
+                        if svg_attr(d, target, "viewBox") is .Some(vb_s) {
+                            if svg_parse_viewbox(vb_s) is .Some(vb) {
+                                let par: str = svg_attr(d, target, "preserveAspectRatio") ?? "xMidYMid meet"
+                                cv.transform(svg_viewbox_transform(0.0, 0.0, uw, uh, vb, par))
+                                sw = vb.2; sh = vb.3
+                            }
+                        }
+                        let c: u32 = d.at(target).first
+                        while c != NIL {
+                            svg_paint_node(d, mut ctx, mut cv, c, st, sw, sh, depth + 1, use_depth + 1)
+                            c = d.at(c).next
+                        }
+                    } else {
+                        svg_paint_node(d, mut ctx, mut cv, target, st, vp_w, vp_h, depth + 1, use_depth + 1)
+                    }
+                }
+            }
+        }
+        cv.restore()
+        return
+    }
+
+    if st.visible {
+        if svg_build_shape_path(d, id, tag, vp_w, vp_h) is .Some(path) {
+            let bbox: (f64, f64, f64, f64) = svg_path_bbox(path)
+            if tag != "line" && st.fill.kind != 0 {
+                let fa: f64 = std.num.clamp(st.opacity * st.fill_opacity, 0.0, 1.0)
+                if fa > 0.0 {
+                    if svg_resolve_paint(d, ctx, st.fill, st.current_color, bbox) is .Some(paint) {
+                        cv.set_alpha(fa)
+                        cv.set_composite(.SourceOver)
+                        cv.fill_path(path.clone(), st.fill_rule, paint)
+                    }
+                }
+            }
+            if st.stroke.kind != 0 && st.stroke_width > 0.0 {
+                let sa: f64 = std.num.clamp(st.opacity * st.stroke_opacity, 0.0, 1.0)
+                if sa > 0.0 {
+                    if svg_resolve_paint(d, ctx, st.stroke, st.current_color, bbox) is .Some(paint) {
+                        let sstyle: marrow_raster.StrokeStyle = marrow_raster.StrokeStyle {
+                            width: st.stroke_width,
+                            cap: st.stroke_cap,
+                            join: st.stroke_join,
+                            miter_limit: st.stroke_miter,
+                            dash: st.stroke_dash.clone(),
+                            dash_offset: st.stroke_dashoffset,
+                        }
+                        cv.set_alpha(sa)
+                        cv.set_composite(.SourceOver)
+                        cv.stroke_path(path, sstyle, paint)
+                    }
+                }
+            }
+        }
+    }
+    cv.restore()
+}
+
+priv fn render_svg_root_to_surface(d: Dom, root: u32, out_w: u32, out_h: u32, current_color: u32) -> Option<marrow_raster.Surface> {
+    if out_w == 0 || out_h == 0 || out_w > IMG_MAX_DIM || out_h > IMG_MAX_DIM { return .None }
+    if out_w.to_u64() * out_h.to_u64() > IMG_MAX_PIXELS { return .None }
+    let cv: marrow_raster.Canvas = marrow_raster.Canvas.new(out_w, out_h) catch { _ => return .None }
+    let defs: Map<str, u32> = Map.new()
+    let css_rules: Vec<SvgCssRule> = []
+    svg_collect_defs_and_styles(d, root, mut defs, mut css_rules)
+    let ctx: SvgCtx = SvgCtx { defs, css_rules, elem_count: 0 }
+
+    let w_f: f64 = out_w.to_f64()
+    let h_f: f64 = out_h.to_f64()
+    let root_st: SvgStyle = svg_compute_style(d, ctx, root, svg_style_initial(current_color))
+    if root_st.display_none { return .Some(cv.surface) }
+    // Root opacity is handled by caller (or applied on root children via inherited `opacity = 1.0`)
+    let child_st: SvgStyle = svg_style_clone(root_st)
+    child_st.opacity = 1.0
+
+    let sub_w: f64 = w_f
+    let sub_h: f64 = h_f
+    if svg_attr(d, root, "viewBox") is .Some(vb_s) {
+        if svg_parse_viewbox(vb_s) is .Some(vb) {
+            let par: str = svg_attr(d, root, "preserveAspectRatio") ?? "xMidYMid meet"
+            cv.set_transform(svg_viewbox_transform(0.0, 0.0, w_f, h_f, vb, par))
+            sub_w = vb.2; sub_h = vb.3
+        }
+    } else {
+        // Scale from intrinsic SVG width/height to requested output surface if no viewBox
+        let (iw, ih) = svg_intrinsic_size(d, root)
+        if iw > 0.0 && ih > 0.0 && ((iw - w_f).abs() > 0.5 || (ih - h_f).abs() > 0.5) {
+            cv.set_transform(marrow_raster.Affine2D.scale(w_f / iw, h_f / ih))
+            sub_w = iw; sub_h = ih
+        }
+    }
+
+    let c: u32 = d.at(root).first
+    while c != NIL {
+        svg_paint_node(d, mut ctx, mut cv, c, child_st, sub_w, sub_h, 0, 0)
+        c = d.at(c).next
+    }
+    .Some(cv.surface)
+}
+
+/// Rasterizes standalone SVG bytes (`.svg` file or `data:image/svg+xml`) to a transient `marrow_raster.Surface`.
+pub fn render_svg_bytes(bytes: [u8], target_w: u32, target_h: u32, current_color: u32) -> Option<marrow_raster.Surface> {
+    if bytes.is_empty() || bytes.len() > IMG_MAX_BYTES { return .None }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let d: Dom = parse(text, false)
+    let root: u32 = find_svg_root(d)
+    if root == NIL { return .None }
+    let (iw, ih) = svg_intrinsic_size(d, root)
+    let out_w: u32 = if target_w > 0 { target_w } else { std.num.clamp(iw.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() }
+    let out_h: u32 = if target_h > 0 { target_h } else { std.num.clamp(ih.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() }
+    render_svg_root_to_surface(d, root, out_w, out_h, current_color)
+}
+
+/// Paints an inline `<svg>` DOM element directly onto page canvas `cv` at `(x, y, w, h)` with automatic
+/// viewport clipping and group opacity, dropping the transient SVG surface immediately after blitting.
+pub fn paint_inline_svg(
+    d: Dom,
+    svg_id: u32,
+    mut cv: marrow_raster.Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    current_color: u32,
+    opacity: f64,
+) {
+    if w <= 0.0 || h <= 0.0 || opacity <= 0.0 { return }
+    let out_w: u32 = std.num.clamp(w.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32()
+    let out_h: u32 = std.num.clamp(h.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32()
+    let .Some(surf) = render_svg_root_to_surface(d, svg_id, out_w, out_h, current_color) else { return }
+    cv.set_alpha(std.num.clamp(opacity, 0.0, 1.0))
+    cv.set_composite(.SourceOver)
+    cv.reset_transform()
+    let filt: marrow_raster.FilterMode = if (w - out_w.to_f64()).abs() < 0.01 && (h - out_h.to_f64()).abs() < 0.01 { .Nearest } else { .Bilinear }
+    cv.draw_image(surf, 0.0, 0.0, out_w.to_f64(), out_h.to_f64(), x, y, w, h, filt)
+}

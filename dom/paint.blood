@@ -1,11 +1,14 @@
 /// Native Tier-2 Page Painting & Screenshot Capture backed by `marrow_raster` and `marrow_shape`.
 ///
 /// Separate from `dom/visual.blood` Set-of-Marks wireframes (`marrow visual`):
-/// - Renders real CSS backgrounds, borders, live `<canvas>` RGBA pixel buffers, and real
-///   TrueType glyph outlines from the EXACT SAME `LayoutCache.text_runs` produced by `marrow_shape`!
+/// - Renders real CSS backgrounds (`background-color` + `background-image`), borders, `<img>`
+///   (PNG/JPEG/WebP/GIF/SVG & `data:` URIs with `object-fit`), inline `<svg>`, live `<canvas>`
+///   RGBA pixel buffers, and real TrueType glyph outlines from the EXACT SAME `LayoutCache.text_runs`
+///   produced by `marrow_shape`!
+/// - Two-Stage Low-Memory Image Pipeline: Stage 2 lazily decodes compressed bytes into transient
+///   `marrow_raster.Surface`s ONLY during painting and drops them immediately after blitting!
 /// - Zero framebuffer allocation on ordinary nonvisual tasks (allocated only when called).
 /// - Never emits wireframe overlays or pretends an overlay is a screenshot.
-/// - Explicitly detects and reports unsupported visual features (e.g., WebGL, `<video>`, external `<img>`, `<svg>`).
 namespace marrow.dom
 
 pub struct PagePaintResult {
@@ -108,6 +111,201 @@ priv fn paint_one_text_run(
     }
 }
 
+/// Resolves Stage-1 image metadata `(format, natural_w, natural_h)` for a resolved image URL.
+priv fn paint_img_meta(p: Page, url: str) -> Option<(u8, u32, u32)> {
+    if find_page_image(p.images, url) is .Some(idx) {
+        let im: view PageImage = p.images[idx]
+        if im.broken || im.natural_width == 0 || im.natural_height == 0 { return .None }
+        return .Some((im.format, im.natural_width, im.natural_height))
+    }
+    .None
+}
+
+/// Stage-2 lazy pixel decode for painting: retrieves compressed bytes (re-checking firewall/SSRF
+/// before pulling from `SharedAssetCache` for `cache_backed` entries), decodes into a transient
+/// `marrow_raster.Surface`, and returns it for immediate blit + drop!
+priv fn paint_decode_image(
+    mut t: Tab,
+    url: str,
+    target_w: u32,
+    target_h: u32,
+    cur_color: u32,
+) -> Option<marrow_raster.Surface> needs { marrow.js.Host, marrow.net.Sys } {
+    if url.starts_with("data:") && find_page_image(t.vm.page.images, url).is_none() {
+        page_register_data_image(mut t.vm.page, url)
+    }
+    let .Some(idx) = find_page_image(t.vm.page.images, url) else { return .None }
+    if t.vm.page.images[idx].broken { return .None }
+    let fmt: u8 = t.vm.page.images[idx].format
+    let tw: u32 = if target_w > 0 { std.num.min(target_w, IMG_MAX_DIM) } else { t.vm.page.images[idx].natural_width }
+    let th: u32 = if target_h > 0 { std.num.min(target_h, IMG_MAX_DIM) } else { t.vm.page.images[idx].natural_height }
+    if !t.vm.page.images[idx].compressed.is_empty() {
+        let bytes: Vec<u8> = t.vm.page.images[idx].compressed.clone()
+        return decode_image_to_surface(bytes, fmt, tw, th, cur_color)
+    }
+    if t.vm.page.images[idx].cache_backed {
+        let .Some(bytes) = t.resolve_cached_img_bytes(url) else { return .None }
+        return decode_image_to_surface(bytes, fmt, tw, th, cur_color)
+    }
+    .None
+}
+
+/// Resolves CSS `background-position` along one axis: percentage aligns `p%` of image to `p%` of box.
+priv fn resolve_bg_pos(l: Len, box_dim: f64, img_dim: f64) -> f64 {
+    match l.unit {
+        .Px => l.val,
+        .Pct => (box_dim - img_dim) * (l.val / 100.0),
+        .Calc => (box_dim - img_dim) * (l.val / 100.0) + l.px,
+        _ => 0.0,
+    }
+}
+
+/// Paints CSS `background-image` (`url(...)` / `data:`) with `background-size`, `background-position`,
+/// and `background-repeat`, clipped to the element's border box `(x, y, w, h)`.
+priv fn paint_background_image(
+    mut t: Tab,
+    mut cv: marrow_raster.Canvas,
+    base_url: str,
+    raw_url: str,
+    st: CompStyle,
+    b: BoxGeo,
+    x: f64, y: f64, w: f64, h: f64,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    if raw_url.is_empty() || w <= 0.0 || h <= 0.0 { return }
+    let .Some(res_url) = resolve_image_url(base_url, raw_url) else { return }
+    let .Some((fmt, nw_u, nh_u)) = paint_img_meta(t.vm.page, res_url) else { return }
+    let nw: f64 = nw_u.to_f64()
+    let nh: f64 = nh_u.to_f64()
+    if nw <= 0.0 || nh <= 0.0 { return }
+
+    // Default `background-origin: padding-box`, `background-clip: border-box`
+    let px: f64 = x + b.border_left
+    let py: f64 = y + b.border_top
+    let pw: f64 = std.num.max(w - b.border_left - b.border_right, 0.0)
+    let ph: f64 = std.num.max(h - b.border_top - b.border_bottom, 0.0)
+    if pw <= 0.0 || ph <= 0.0 { return }
+
+    let tw: f64 = nw
+    let th: f64 = nh
+    if st.bg_size_mode == BG_SIZE_COVER {
+        let s: f64 = std.num.max(pw / nw, ph / nh)
+        tw = nw * s
+        th = nh * s
+    } else if st.bg_size_mode == BG_SIZE_CONTAIN {
+        let s: f64 = std.num.min(pw / nw, ph / nh)
+        tw = nw * s
+        th = nh * s
+    } else if st.bg_size_mode == BG_SIZE_EXPLICIT {
+        let sw_o: Option<f64> = resolve_len(st.bg_size_w, pw, true)
+        let sh_o: Option<f64> = resolve_len(st.bg_size_h, ph, true)
+        match (sw_o, sh_o) {
+            (.Some(sw), .Some(sh)) => { tw = sw; th = sh },
+            (.Some(sw), .None) => { tw = sw; th = sw * (nh / nw) },
+            (.None, .Some(sh)) => { tw = sh * (nw / nh); th = sh },
+            _ => {},
+        }
+    }
+    if tw <= 0.0 || th <= 0.0 { return }
+
+    let svg_tw: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(tw.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nw_u }
+    let svg_th: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(th.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nh_u }
+    let .Some(surf) = paint_decode_image(mut t, res_url, svg_tw, svg_th, st.color) else { return }
+    let sw_f: f64 = surf.width.to_f64()
+    let sh_f: f64 = surf.height.to_f64()
+    if sw_f <= 0.0 || sh_f <= 0.0 { return }
+
+    let off_x: f64 = resolve_bg_pos(st.bg_pos_x, pw, tw)
+    let off_y: f64 = resolve_bg_pos(st.bg_pos_y, ph, th)
+    let rep: marrow_raster.RepeatMode = if st.bg_repeat_x == BG_REPEAT && st.bg_repeat_y == BG_REPEAT {
+        .Repeat
+    } else if st.bg_repeat_x == BG_REPEAT {
+        .RepeatX
+    } else if st.bg_repeat_y == BG_REPEAT {
+        .RepeatY
+    } else {
+        .NoRepeat
+    }
+    let filt: marrow_raster.FilterMode = if (tw - sw_f).abs() < 0.01 && (th - sh_f).abs() < 0.01 { .Nearest } else { .Bilinear }
+    let mat: marrow_raster.Affine2D = marrow_raster.Affine2D {
+        a: tw / sw_f, b: 0.0, c: 0.0, d: th / sh_f,
+        e: px + off_x, f: py + off_y,
+    }
+    let pat: marrow_raster.Paint = .Pattern {
+        image: surf,
+        repeat: rep,
+        filter: filt,
+        transform: mat,
+    }
+    cv.fill_rect(x, y, w, h, pat)
+}
+
+/// Paints an HTML `<img>` element into its content box `(dst_x, dst_y, dst_w, dst_h)`, honoring CSS `object-fit`.
+priv fn paint_img_element(
+    mut t: Tab,
+    mut cv: marrow_raster.Canvas,
+    base_url: str,
+    raw_src: str,
+    st: CompStyle,
+    dst_x: f64, dst_y: f64, dst_w: f64, dst_h: f64,
+) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    if raw_src.is_empty() || dst_w <= 0.0 || dst_h <= 0.0 { return false }
+    let .Some(res_url) = resolve_image_url(base_url, raw_src) else { return false }
+    let .Some((fmt, nw_u, nh_u)) = paint_img_meta(t.vm.page, res_url) else { return false }
+    let nw: f64 = nw_u.to_f64()
+    let nh: f64 = nh_u.to_f64()
+    if nw <= 0.0 || nh <= 0.0 { return false }
+
+    // Compute rendered rect `(rx, ry, rw, rh)` per CSS `object-fit` (with default `object-position: 50% 50%`).
+    let rx: f64 = dst_x
+    let ry: f64 = dst_y
+    let rw: f64 = dst_w
+    let rh: f64 = dst_h
+    match st.object_fit {
+        OF_CONTAIN => {
+            let s: f64 = std.num.min(dst_w / nw, dst_h / nh)
+            rw = nw * s; rh = nh * s
+            rx = dst_x + (dst_w - rw) * 0.5
+            ry = dst_y + (dst_h - rh) * 0.5
+        },
+        OF_COVER => {
+            let s: f64 = std.num.max(dst_w / nw, dst_h / nh)
+            rw = nw * s; rh = nh * s
+            rx = dst_x + (dst_w - rw) * 0.5
+            ry = dst_y + (dst_h - rh) * 0.5
+        },
+        OF_NONE => {
+            rw = nw; rh = nh
+            rx = dst_x + (dst_w - rw) * 0.5
+            ry = dst_y + (dst_h - rh) * 0.5
+        },
+        OF_SCALE_DOWN => {
+            let s: f64 = std.num.min(1.0, std.num.min(dst_w / nw, dst_h / nh))
+            rw = nw * s; rh = nh * s
+            rx = dst_x + (dst_w - rw) * 0.5
+            ry = dst_y + (dst_h - rh) * 0.5
+        },
+        _ => {},
+    }
+
+    let svg_tw: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(rw.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nw_u }
+    let svg_th: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(rh.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nh_u }
+    let .Some(surf) = paint_decode_image(mut t, res_url, svg_tw, svg_th, st.color) else { return false }
+    let sw_f: f64 = surf.width.to_f64()
+    let sh_f: f64 = surf.height.to_f64()
+    let filt: marrow_raster.FilterMode = if (rw - sw_f).abs() < 0.01 && (rh - sh_f).abs() < 0.01 { .Nearest } else { .Bilinear }
+
+    let need_clip: bool = st.object_fit == OF_COVER || st.object_fit == OF_NONE
+    if need_clip {
+        cv.save()
+        let cp: marrow_raster.Path = marrow_raster.Path.new()
+        cp.rect(dst_x, dst_y, dst_w, dst_h)
+        cv.clip_path(cp, .NonZero)
+    }
+    cv.draw_image(surf, 0.0, 0.0, sw_f, sh_f, rx, ry, rw, rh, filt)
+    if need_clip { cv.restore() }
+    true
+}
+
 /// Paints a live Tier-2 `Tab` into a bounded offscreen `marrow_raster.Canvas` and encodes RFC 2083 PNG.
 /// When `clip_w > 0 && clip_h > 0`, captures the exact requested clip rect `(clip_x, clip_y, clip_w, clip_h)`.
 /// When `full_page == true` and no clip is set, extends height to cover scrollable content (capped to 4096px).
@@ -118,8 +316,10 @@ pub fn paint_page_png(
     clip_w: f64,
     clip_h: f64,
     full_page: bool,
-) -> PagePaintResult fails { marrow_raster.RasterError } {
+) -> PagePaintResult needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
     let t0: i64 = 0
+    // Catch any dynamically inserted `<img>` / `background-image` before computing layout & painting.
+    t.ensure_images_loaded()
     t.vm.page.ensure_layout_with_runs()
     let .Some(cache) = t.vm.page.layout else {
         let s: marrow_raster.Surface = marrow_raster.Surface.new(1, 1)?
@@ -156,6 +356,7 @@ pub fn paint_page_png(
     if (t.vm.page.canvas_flags & CANVAS_WEBGL) != 0 {
         push_unique_str(mut unsupported, "webgl")
     }
+    let base_url: str = t.base_url()
 
     // Collect rendered element IDs sorted by CSS paint order (and z-index for positioned stacking)
     let elems: Vec<u32> = []
@@ -163,14 +364,16 @@ pub fn paint_page_png(
     for i in 0u64..n_nodes {
         if i >= cache.boxes.len() || i >= cache.styles.len() { break }
         let id: u32 = i.to_u32()
-        if t.vm.page.dom.at(id).kind != ELEMENT { continue }
+        let nd: view Node = t.vm.page.dom.at(id)
+        if nd.kind != ELEMENT { continue }
+        // SVG child primitives are painted by their root `<svg>`, never as HTML boxes.
+        if nd.ns == NS_SVG && nd.name != "svg" { continue }
         let b: BoxGeo = cache.boxes[i]
         if !b.rendered || !b.visible { continue }
-        let tag: str = t.vm.page.dom.at(id).name
-        if tag == "video" { push_unique_str(mut unsupported, "video") }
-        else if tag == "svg" { push_unique_str(mut unsupported, "svg") }
-        else if tag == "img" && t.vm.page.dom.has_attr(id, "src") { push_unique_str(mut unsupported, "external_img") }
-        else if tag == "iframe" { push_unique_str(mut unsupported, "iframe_compositing") }
+        if nd.ns == NS_HTML {
+            if nd.name == "video" { push_unique_str(mut unsupported, "video") }
+            else if nd.name == "iframe" { push_unique_str(mut unsupported, "iframe_compositing") }
+        }
         elems.push(id)
     }
     // Include generated `::before` and `::after` pseudo-element boxes in the same paint-order list.
@@ -213,7 +416,7 @@ pub fn paint_page_png(
         rect_idxs[j] = cur
     }
 
-    // 1. Paint element backgrounds, borders, extra rects (inline fragments & column rules), form controls, and live `<canvas>`
+    // 1. Paint element backgrounds, background-images, borders, extra rects (inline fragments & column rules), `<img>`, inline `<svg>`, and live `<canvas>`
     let ei: u64 = 0
     let ri: u64 = 0
     let out_wf: f64 = out_w.to_f64()
@@ -248,15 +451,21 @@ pub fn paint_page_png(
         cv.reset_transform()
 
         let is_dom_node: bool = id.to_u64() < n_nodes
+        let tag: str = if is_dom_node { t.vm.page.dom.at(id).name.clone() } else { "" }
+        let ns: u8 = if is_dom_node { t.vm.page.dom.at(id).ns } else { NS_HTML }
+
         // Background color
         if rgba_a(st.bg_color) > 0 {
             cv.fill_rect(x, y, w, h, marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(st.bg_color)))
-        } else if is_dom_node {
-            let tag: str = t.vm.page.dom.at(id).name
-            if tag == "button" || tag == "input" || tag == "select" || tag == "textarea" {
-                let bg: marrow_raster.Rgba = if tag == "button" { marrow_raster.Rgba.rgb(239, 239, 239) } else { marrow_raster.Rgba.rgb(255, 255, 255) }
-                cv.fill_rect(x, y, w, h, marrow_raster.Paint.solid(bg))
-            }
+        } else if is_dom_node && ns == NS_HTML && (tag == "button" || tag == "input" || tag == "select" || tag == "textarea") {
+            let bg: marrow_raster.Rgba = if tag == "button" { marrow_raster.Rgba.rgb(239, 239, 239) } else { marrow_raster.Rgba.rgb(255, 255, 255) }
+            cv.fill_rect(x, y, w, h, marrow_raster.Paint.solid(bg))
+        }
+
+        // CSS `background-image: url(...)` (Stage-2 lazy decode + transient Surface drop!)
+        if st.bg_image_id > 0 {
+            let bg_raw: str = bg_image_url(cache.bg_images, st.bg_image_id)
+            paint_background_image(mut t, mut cv, base_url, bg_raw, st, b, x, y, w, h)
         }
 
         // Borders (top, right, bottom, left)
@@ -274,15 +483,23 @@ pub fn paint_page_png(
             cv.fill_rect(x + w - b.border_right, y, b.border_right, h, marrow_raster.Paint.solid(border_col))
         }
 
-        // Live `<canvas>` RGBA surface blit!
-        if is_dom_node && t.vm.page.dom.at(id).name == "canvas" {
+        let dst_x: f64 = x + b.border_left + b.pad_left
+        let dst_y: f64 = y + b.border_top + b.pad_top
+        let dst_w: f64 = std.num.max(w - b.border_left - b.border_right - b.pad_left - b.pad_right, 0.0)
+        let dst_h: f64 = std.num.max(h - b.border_top - b.border_bottom - b.pad_top - b.pad_bottom, 0.0)
+
+        if is_dom_node && ns == NS_HTML && tag == "img" {
+            if t.vm.page.dom.attr(id, "src") is .Some(raw_src) {
+                let _ = paint_img_element(mut t, mut cv, base_url, raw_src, st, dst_x, dst_y, dst_w, dst_h)
+            }
+        } else if is_dom_node && ns == NS_SVG && tag == "svg" {
+            if dst_w > 0.0 && dst_h > 0.0 {
+                paint_inline_svg(t.vm.page.dom, id, mut cv, dst_x, dst_y, dst_w, dst_h, st.color, b.eff_opacity)
+            }
+        } else if is_dom_node && ns == NS_HTML && tag == "canvas" {
             if paint_find_canvas_surface(t.vm.page, id) is .Some(surf) {
                 let cw_f: f64 = surf.width.to_f64()
                 let ch_f: f64 = surf.height.to_f64()
-                let dst_x: f64 = x + b.border_left + b.pad_left
-                let dst_y: f64 = y + b.border_top + b.pad_top
-                let dst_w: f64 = std.num.max(w - b.border_left - b.border_right - b.pad_left - b.pad_right, 0.0)
-                let dst_h: f64 = std.num.max(h - b.border_top - b.border_bottom - b.pad_top - b.pad_bottom, 0.0)
                 if dst_w > 0.0 && dst_h > 0.0 {
                     let filt: marrow_raster.FilterMode = if (dst_w - cw_f).abs() < 0.01 && (dst_h - ch_f).abs() < 0.01 { .Nearest } else { .Bilinear }
                     cv.draw_image(surf, 0.0, 0.0, cw_f, ch_f, dst_x, dst_y, dst_w, dst_h, filt)

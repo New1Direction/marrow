@@ -263,4 +263,10 @@ int32_t  mw_wasm_exec_step(uint64_t exec,
                            uint8_t *err_out, size_t err_cap);
 void     mw_wasm_exec_free(uint64_t exec);
 int64_t  mw_wasm_live_objects(void);
+
+/* Bounded C11 image header probe & RGBA8 decoder (native/img.c: PNG, JPEG, WebP, GIF). */
+int32_t  mw_img_probe(const uint8_t *data, size_t len, uint32_t *out_meta, size_t meta_cap);
+int32_t  mw_img_decode(const uint8_t *data, size_t len,
+                       uint8_t *rgba_out, size_t rgba_cap,
+                       uint32_t *out_meta, size_t meta_cap);
 #endif
