@@ -286,6 +286,14 @@ document.getElementById('buy').addEventListener('click', () => {
   btn.textContent = 'Done';
 });
 </script></body></html>`,
+  '/link_space_paint.html': `<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face { font-family: 'NotoTestSans'; src: url('/fonts/NotoSans-Regular.ttf'); }
+body { margin: 0; padding: 12px; background: #ffffff; font-family: 'NotoTestSans', sans-serif; font-size: 20px; line-height: 28px; }
+</style></head><body>
+  <div><a id="lnk-u" href="https://example.com">LinkText</a></div>
+  <div><a id="lnk-n" href="https://example.com" style="text-decoration:none">LinkText</a></div>
+  <div id="sp-row"><span id="sp-h">here</span> tail</div>
+</body></html>`,
 };
 
 function startFixtureServer() {
@@ -523,6 +531,58 @@ const CASES = [
       };
     },
   },
+  {
+    id: 'page_paint_link_underline_and_inline_space',
+    page: '/link_space_paint.html',
+    customLinkSpace: async (cdp, sessionId) => {
+      await evalJs(cdp, sessionId, `(async () => { await document.fonts.load("20px 'NotoTestSans'"); await document.fonts.ready; })()`);
+      const geo = await evalJs(cdp, sessionId, `(() => {
+        const ru = document.getElementById('lnk-u').getBoundingClientRect();
+        const rn = document.getElementById('lnk-n').getBoundingClientRect();
+        const rh = document.getElementById('sp-h').getBoundingClientRect();
+        const rg = document.createRange();
+        const tn = document.getElementById('sp-row').childNodes[1];
+        rg.setStart(tn, 1); rg.setEnd(tn, 5);
+        const rt = rg.getBoundingClientRect();
+        return {
+          u: { l: ru.left, t: ru.top, w: ru.width, h: ru.height },
+          n: { l: rn.left, t: rn.top, w: rn.width, h: rn.height },
+          h: { l: rh.left, r: rh.right, t: rh.top, h: rh.height },
+          t: { l: rt.left, r: rt.right, t: rt.top, h: rt.height },
+        };
+      })()`);
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      const img = decodePng(Buffer.from(shot.data, 'base64'));
+      const countBlue = (x0, y0, x1, y1) => {
+        let cnt = 0;
+        for (let y = Math.max(0, Math.floor(y0)); y < Math.min(img.height, Math.ceil(y1)); y++) {
+          for (let x = Math.max(0, Math.floor(x0)); x < Math.min(img.width, Math.ceil(x1)); x++) {
+            const o = (y * img.width + x) * 4;
+            if (img.rgba[o + 2] > 180 && img.rgba[o] < 80 && img.rgba[o + 1] < 80) cnt++;
+          }
+        }
+        return cnt;
+      };
+      // Count blue pixels in upper glyph band vs bottom underline band (last 5px of line box)
+      const uGlyphBlue = countBlue(geo.u.l, geo.u.t, geo.u.l + geo.u.w, geo.u.t + geo.u.h - 5);
+      const uUnderBlue = countBlue(geo.u.l, geo.u.t + geo.u.h - 5, geo.u.l + geo.u.w, geo.u.t + geo.u.h + 2);
+      const nGlyphBlue = countBlue(geo.n.l, geo.n.t, geo.n.l + geo.n.w, geo.n.t + geo.n.h - 5);
+      const nUnderBlue = countBlue(geo.n.l, geo.n.t + geo.n.h - 5, geo.n.l + geo.n.w, geo.n.t + geo.n.h + 2);
+      // Verify at least 2 blank white columns between "here" and "tail"
+      let gapBlankCols = 0;
+      const gx0 = Math.floor(geo.h.r);
+      const gx1 = Math.ceil(geo.t.l);
+      for (let x = gx0; x < gx1; x++) {
+        let ink = 0;
+        for (let y = Math.floor(geo.h.t); y < Math.ceil(geo.h.t + geo.h.h); y++) {
+          const o = (y * img.width + x) * 4;
+          if (img.rgba[o] < 240 || img.rgba[o + 1] < 240 || img.rgba[o + 2] < 240) ink++;
+        }
+        if (ink === 0) gapBlankCols++;
+      }
+      return { uGlyphBlue, uUnderBlue, nGlyphBlue, nUnderBlue, gapBlankCols, gapPx: Math.round((geo.t.l - geo.h.r) * 10) / 10 };
+    },
+  },
 ];
 
 const { srv, baseUrl } = await startFixtureServer();
@@ -542,7 +602,17 @@ try {
     const ct = await openTab(chrome.cdp, url, 320, 240);
     let ok = false, detail = {}, err = null;
     try {
-      if (tc.customRun) {
+      if (tc.customLinkSpace) {
+        const mVal = await tc.customLinkSpace(marrow.cdp, mt.sessionId);
+        const cVal = await tc.customLinkSpace(chrome.cdp, ct.sessionId);
+        ok = mVal.uGlyphBlue > 40 && cVal.uGlyphBlue > 40
+          && mVal.uUnderBlue >= 30 && cVal.uUnderBlue >= 30
+          && mVal.nGlyphBlue > 40 && cVal.nGlyphBlue > 40
+          && mVal.nUnderBlue === 0 && cVal.nUnderBlue === 0
+          && mVal.gapBlankCols >= 2 && cVal.gapBlankCols >= 2
+          && Math.abs(mVal.gapPx - cVal.gapPx) <= 1.5;
+        detail = { marrow: mVal, chromium: cVal };
+      } else if (tc.customRun) {
         const mRes = await tc.customRun(marrow.cdp, mt.sessionId, 'marrow');
         const cRes = await tc.customRun(chrome.cdp, ct.sessionId, 'chrome');
         const diffBefore = compareImages(mRes.beforeImg, cRes.beforeImg, 24, join(diffDir, `${tc.id}_before_diff.png`));
