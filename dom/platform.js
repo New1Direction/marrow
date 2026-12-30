@@ -1139,29 +1139,93 @@ const scheduler = {
 };
 
 // ---- User Timing L3, Navigation Timing, Resource Timing & PerformanceObserver ----
-class PerformanceEntry { constructor(n, t, s, d) { this.name = String(n); this.entryType = String(t); this.startTime = Number(s); this.duration = Number(d); } toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; } }
-class PerformanceMark extends PerformanceEntry { constructor(n, o = {}) { super(n, 'mark', o && o.startTime !== undefined ? Number(o.startTime) : $.now() - $.started(), 0); this.detail = o && o.detail !== undefined ? structuredClone(o.detail) : null; } }
-class PerformanceMeasure extends PerformanceEntry { constructor(n, s, d, det = null) { super(n, 'measure', s, d); this.detail = det; } }
+class PerformanceEntry {
+  constructor(n, t, s, d) { def(this, { _n: String(n), _t: String(t), _s: Number(s), _d: Number(d) }); }
+  get name() { return this._n; }
+  get entryType() { return this._t; }
+  get startTime() { return this._s; }
+  get duration() { return this._d; }
+  toJSON() { return { name: this._n, entryType: this._t, startTime: this._s, duration: this._d }; }
+  get [Symbol.toStringTag]() { return 'PerformanceEntry'; }
+}
+class PerformanceMark extends PerformanceEntry {
+  constructor(n, o = {}) { super(n, 'mark', o && o.startTime !== undefined ? Number(o.startTime) : $.now() - $.started(), 0); def(this, { _det: o && o.detail !== undefined ? structuredClone(o.detail) : null }); }
+  get detail() { return this._det; }
+  get [Symbol.toStringTag]() { return 'PerformanceMark'; }
+}
+class PerformanceMeasure extends PerformanceEntry {
+  constructor(n, s, d, det = null) { super(n, 'measure', s, d); def(this, { _det: det }); }
+  get detail() { return this._det; }
+  get [Symbol.toStringTag]() { return 'PerformanceMeasure'; }
+}
 class PerformanceResourceTiming extends PerformanceEntry {
   constructor(name, initType, start, dur, xfer, status) {
     super(name, 'resource', start, dur);
-    this.initiatorType = initType || 'fetch';
-    this.nextHopProtocol = 'h2'; this.deliveryType = ''; this.serverTiming = [];
-    this.workerStart = 0; this.redirectStart = 0; this.redirectEnd = 0;
-    this.fetchStart = start; this.domainLookupStart = start; this.domainLookupEnd = start;
-    this.connectStart = start; this.connectEnd = start; this.secureConnectionStart = start;
-    this.requestStart = start; this.responseStart = start + dur; this.responseEnd = start + dur;
-    this.transferSize = xfer || 0; this.encodedBodySize = xfer || 0; this.decodedBodySize = xfer || 0;
-    this.responseStatus = status || 0;
+    const st = Number(start), du = Number(dur), xf = Number(xfer) || 0, rs = Number(status) || 0;
+    def(this, {
+      _it: String(initType || 'fetch'), _nhp: 'h2', _dt: '', _st: [],
+      _ws: 0, _rs: 0, _re: 0, _fs: st, _dls: st, _dle: st,
+      _cs: st, _ce: st, _scs: st, _rqs: st, _rps: st + du, _rpe: st + du,
+      _ts: xf, _ebs: xf, _dbs: xf, _rst: rs
+    });
   }
+  get initiatorType() { return this._it; }
+  get nextHopProtocol() { return this._nhp; }
+  get deliveryType() { return this._dt; }
+  get serverTiming() { return this._st; }
+  get workerStart() { return this._ws; }
+  get redirectStart() { return this._rs; }
+  get redirectEnd() { return this._re; }
+  get fetchStart() { return this._fs; }
+  get domainLookupStart() { return this._dls; }
+  get domainLookupEnd() { return this._dle; }
+  get connectStart() { return this._cs; }
+  get connectEnd() { return this._ce; }
+  get secureConnectionStart() { return this._scs; }
+  get requestStart() { return this._rqs; }
+  get responseStart() { return this._rps; }
+  get responseEnd() { return this._rpe; }
+  get transferSize() { return this._ts; }
+  get encodedBodySize() { return this._ebs; }
+  get decodedBodySize() { return this._dbs; }
+  get responseStatus() { return this._rst; }
+  toJSON() {
+    return {
+      name: this._n, entryType: this._t, startTime: this._s, duration: this._d,
+      initiatorType: this._it, nextHopProtocol: this._nhp, deliveryType: this._dt, serverTiming: this._st,
+      workerStart: this._ws, redirectStart: this._rs, redirectEnd: this._re, fetchStart: this._fs,
+      domainLookupStart: this._dls, domainLookupEnd: this._dle, connectStart: this._cs, connectEnd: this._ce,
+      secureConnectionStart: this._scs, requestStart: this._rqs, responseStart: this._rps, responseEnd: this._rpe,
+      transferSize: this._ts, encodedBodySize: this._ebs, decodedBodySize: this._dbs, responseStatus: this._rst
+    };
+  }
+  get [Symbol.toStringTag]() { return 'PerformanceResourceTiming'; }
 }
 class PerformanceNavigationTiming extends PerformanceResourceTiming {
   constructor(url, domInter, loadEnd, xfer) {
     super(url, 'navigation', 0, loadEnd, xfer, 200);
-    this.entryType = 'navigation'; this.type = 'navigate';
-    this.domInteractive = domInter; this.domContentLoadedEventStart = domInter; this.domContentLoadedEventEnd = domInter;
-    this.domComplete = loadEnd; this.loadEventStart = loadEnd; this.loadEventEnd = loadEnd;
+    const di = Number(domInter) || 0, le = Number(loadEnd) || 0;
+    def(this, { _t: 'navigation', _nt: 'navigate', _di: di, _dcls: di, _dcle: di, _dc: le, _les: le, _lee: le, _ues: 0, _uee: 0, _rc: 0 });
   }
+  get type() { return this._nt; }
+  get redirectCount() { return this._rc; }
+  get unloadEventStart() { return this._ues; }
+  get unloadEventEnd() { return this._uee; }
+  get domInteractive() { return this._di; }
+  get domContentLoadedEventStart() { return this._dcls; }
+  get domContentLoadedEventEnd() { return this._dcle; }
+  get domComplete() { return this._dc; }
+  get loadEventStart() { return this._les; }
+  get loadEventEnd() { return this._lee; }
+  toJSON() {
+    return {
+      ...super.toJSON(), type: this._nt, redirectCount: this._rc,
+      unloadEventStart: this._ues, unloadEventEnd: this._uee,
+      domInteractive: this._di, domContentLoadedEventStart: this._dcls, domContentLoadedEventEnd: this._dcle,
+      domComplete: this._dc, loadEventStart: this._les, loadEventEnd: this._lee
+    };
+  }
+  get [Symbol.toStringTag]() { return 'PerformanceNavigationTiming'; }
 }
 let perfEntries = null, perfObservers = null;
 const notifyPerfObs = entry => { if (!perfObservers || perfObservers.size === 0) return; for (const ob of perfObservers) ob._push(entry); };
@@ -1217,7 +1281,16 @@ class PerformanceObserverEntryList {
   get [Symbol.toStringTag]() { return 'PerformanceObserverEntryList'; }
 }
 class PerformanceEventTiming extends PerformanceEntry {
-  constructor(n = '', s = 0, d = 0) { super(n, 'event', s, d); this.processingStart = s; this.processingEnd = s + d; this.cancelable = false; this.target = null; this.interactionId = 0; }
+  constructor(n = '', s = 0, d = 0) {
+    super(n, 'event', s, d);
+    const st = Number(s) || 0, du = Number(d) || 0;
+    def(this, { _ps: st, _pe: st + du, _canc: false, _tgt: null, _iid: 0 });
+  }
+  get processingStart() { return this._ps; }
+  get processingEnd() { return this._pe; }
+  get cancelable() { return this._canc; }
+  get target() { return this._tgt; }
+  get interactionId() { return this._iid; }
   get [Symbol.toStringTag]() { return 'PerformanceEventTiming'; }
 }
 const makePerfList = list => new PerformanceObserverEntryList(list);
@@ -1555,6 +1628,9 @@ class PerformanceObserver {
   disconnect() { this._types.clear(); this._q.length = 0; if (perfObservers) perfObservers.delete(this); }
   takeRecords() { const q = this._q.slice(); this._q.length = 0; return q; }
 }
+
+const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of Object.getOwnPropertyNames(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = Object.getOwnPropertyDescriptor(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(p, k, d); } } } };
+wEnum(StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, ElementInternals, CustomStateSet, URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream, ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, FontFace, FontFaceSet, TaskController, TaskSignal, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceEventTiming, PerformanceObserver, PerformanceObserverEntryList, DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix, Highlight, HighlightRegistry, SubtleCrypto);
 
 return {
   ceDefine, ceGet, ceGetName, ceWhenDefined, ceUpgrade, ceNew, ceWatch, ceAttr, ceUpgradeOne, ceConnect, ceDisconnect, ceUpgradeTree, ceAdopt,
