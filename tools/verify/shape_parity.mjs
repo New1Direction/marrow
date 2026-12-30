@@ -223,6 +223,10 @@ body { margin: 0; font-family: 'NotoTestSans', sans-serif; font-size: 16px; line
   <center style="width:400px"><span id="cen-sp">Centered text</span><div id="cen-blk" style="width:120px;height:20px">Box</div></center>
   <div align="center" style="width:400px"><span id="aln-sp">Align center</span></div>
   <div align="center" style="width:400px;text-align:left"><span id="aln-ovr">Left override</span></div>
+  <center style="width:500px"><table id="hn-tbl" style="width:300px;border-collapse:collapse;border-spacing:0"><tr><td id="hn-td" style="width:220px;padding:0"><span id="hn-sp">Show HN: Headline</span></td><th id="hn-th" style="width:80px;padding:0;font-weight:400"><span id="hn-th-sp">Pts</span></th></tr></table></center>
+  <div align="center" style="width:500px"><table id="aln-tbl" style="width:300px;border-collapse:collapse;border-spacing:0"><tr><td id="aln-td" style="width:300px;padding:0"><span id="aln-td-sp">Aligned Table Cell</span></td></tr></table></div>
+  <div style="width:500px;text-align:center"><table id="css-tbl" style="width:300px;border-collapse:collapse;border-spacing:0"><tr><td id="css-td" style="width:300px;padding:0"><span id="css-td-sp">CSS Center Cell</span></td></tr></table></div>
+  <center style="width:500px"><table id="ovr-tbl" style="width:300px;text-align:right;border-collapse:collapse;border-spacing:0"><tr><td id="ovr-td" style="width:300px;padding:0"><span id="ovr-td-sp">Right Override</span></td></tr></table></center>
   <table style="width:400px;border-collapse:collapse;border-spacing:0"><tr><th id="th-el" style="width:200px;padding:0;font-family:'NotoTestSans',sans-serif;font-weight:400"><span id="th-sp">Header</span></th><td id="td-el" style="width:200px;padding:0"><span id="td-sp">Cell</span></td></tr></table>
   <table style="width:400px;border-collapse:collapse;border-spacing:0"><tr><th id="th-bold">BoldHead</th></tr></table>
   <div><button id="btn-el" style="width:200px;height:44px;font-family:'NotoTestSans',sans-serif;font-size:16px;line-height:24px;padding:2px 6px;border:1px solid #767676;box-sizing:border-box"><span id="btn-sp">Submit</span></button></div>
@@ -669,6 +673,19 @@ const CASES = [
         cenBlk: rectOf('cen-blk'),
         alnSp: rectOf('aln-sp'),
         alnOvr: rectOf('aln-ovr'),
+        hnTbl: rectOf('hn-tbl'),
+        hnSp: rectOf('hn-sp'),
+        hnThSp: rectOf('hn-th-sp'),
+        hnTdTa: getComputedStyle(document.getElementById('hn-td')).textAlign,
+        alnTbl: rectOf('aln-tbl'),
+        alnTdSp: rectOf('aln-td-sp'),
+        alnTdTa: getComputedStyle(document.getElementById('aln-td')).textAlign,
+        cssTbl: rectOf('css-tbl'),
+        cssTdSp: rectOf('css-td-sp'),
+        cssTdTa: getComputedStyle(document.getElementById('css-td')).textAlign,
+        ovrTbl: rectOf('ovr-tbl'),
+        ovrTdSp: rectOf('ovr-td-sp'),
+        ovrTdTa: getComputedStyle(document.getElementById('ovr-td')).textAlign,
         thSp: rectOf('th-sp'),
         tdSp: rectOf('td-sp'),
         thBoldWeight: getComputedStyle(document.getElementById('th-bold')).fontWeight,
@@ -682,13 +699,21 @@ const CASES = [
       };
     })()`,
     compare: (m, c) => {
-      const boxKeys = ['stA', 'stTailWord', 'ssA', 'ssB', 'sdTailWord', 'cenSp', 'cenBlk', 'alnSp', 'alnOvr', 'thSp', 'tdSp', 'btnSp'];
+      const boxKeys = [
+        'stA', 'stTailWord', 'ssA', 'ssB', 'sdTailWord', 'cenSp', 'cenBlk', 'alnSp', 'alnOvr',
+        'hnTbl', 'hnSp', 'hnThSp', 'alnTbl', 'alnTdSp', 'cssTbl', 'cssTdSp', 'ovrTbl', 'ovrTdSp',
+        'thSp', 'tdSp', 'btnSp',
+      ];
       for (const k of boxKeys) {
         if (Math.abs(m[k].l - c[k].l) > 2.0 || Math.abs(m[k].r - c[k].r) > 2.0) return false;
       }
       // Explicitly ensure "tail" starts strictly after "here" with a space gap (> 2px)
       if (m.stTailWord.l <= m.stA.r + 2.0) return false;
+      // Tables inside <center> / align="center" are centered as blocks, while their <td> text resets to start.
+      if (m.hnTbl.l < 90 || m.hnSp.l > m.hnTbl.l + 4) return false;
+      if (m.alnTbl.l < 90 || m.alnTdSp.l > m.alnTbl.l + 4) return false;
       return m.thBoldWeight === c.thBoldWeight
+        && m.hnTdTa === c.hnTdTa && m.alnTdTa === c.alnTdTa && m.cssTdTa === c.cssTdTa && m.ovrTdTa === c.ovrTdTa
         && m.aDefColor === c.aDefColor && m.aDefDecor === c.aDefDecor
         && m.aNoHrefColor === c.aNoHrefColor && m.aNoHrefDecor === c.aNoHrefDecor
         && m.aPlainColor === c.aPlainColor && m.aPlainDecor === c.aPlainDecor;
