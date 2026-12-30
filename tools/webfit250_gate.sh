@@ -65,8 +65,32 @@ const padComment = Array.from({ length: 80 }, (_, i) => `// inline-worker-paddin
 let noCorsOptionsCount = 0, noCorsGetCount = 0;
 const bigTernary = Array.from({ length: 600 }, (_, i) => `c===${i}?"v${i}"`).join(':') + ':"other"';
 
+let payOrigin = '', evilOrigin = '';
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
+  if (urlPath === '/xorigin-port') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html><html><body>
+      <iframe id="pay" src="${payOrigin}/pay"></iframe>
+      <iframe id="evil" src="${evilOrigin}/evil"></iframe>
+      <script>
+        const portMsgs = [], winMsgs = [];
+        const ch = new MessageChannel();
+        ch.port1.onmessage = ev => { portMsgs.push(ev.data); };
+        window.addEventListener('message', ev => {
+          winMsgs.push({ origin: ev.origin, data: ev.data, portsLen: (ev.ports || []).length });
+          if (ev.origin === '${evilOrigin}' && ev.data === 'evil-done') {
+            ch.port1.postMessage({ ping: 'after-evil' });
+          }
+        });
+        window.__startXportTest = () => {
+          document.getElementById('pay').contentWindow.postMessage('init-pay', '${payOrigin}', [ch.port2]);
+          document.getElementById('evil').contentWindow.postMessage('attack', '${evilOrigin}');
+          return true;
+        };
+        window.__xportState = () => JSON.stringify({ portMsgs, winMsgs, payOrigin: '${payOrigin}', evilOrigin: '${evilOrigin}' });
+      </script></body></html>`);
+  }
   if (urlPath === '/nocors-ping') {
     if (req.method === 'OPTIONS') { noCorsOptionsCount++; res.writeHead(204); return res.end(); }
     noCorsGetCount++;
@@ -640,6 +664,36 @@ function runCli(sock, args, timeoutMs = 15000) {
 }
 
 (async () => {
+  // Cross-origin paySrv and evilSrv for MessagePort spoofing & port-table hijack negative tests.
+  const paySrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body><script>
+      window.addEventListener('message', ev => {
+        if (ev.data === 'init-pay' && ev.ports && ev.ports[0]) {
+          const rp = ev.ports[0];
+          rp.onmessage = e => { rp.postMessage({ from: 'PAY_REAL', echo: e.data && e.data.ping }); };
+          rp.postMessage({ from: 'PAY_INIT' });
+        }
+      });
+    </script></body></html>`);
+  });
+  const evilSrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body><script>
+      window.addEventListener('message', ev => {
+        if (ev.data === 'attack') {
+          window.parent.postMessage({ __pm_p: '0:1', d: { from: 'EVIL_SPOOFED_PORT', amount: 999999 } }, '*');
+          window.parent.postMessage({ __pm_x: 1, d: 'hijack', p: ['0:1'] }, '*');
+          window.parent.postMessage('evil-done', '*');
+        }
+      });
+    </script></body></html>`);
+  });
+  await new Promise(r => paySrv.listen(0, '127.0.0.1', r));
+  await new Promise(r => evilSrv.listen(0, '127.0.0.1', r));
+  payOrigin = `http://127.0.0.1:${paySrv.address().port}`;
+  evilOrigin = `http://127.0.0.1:${evilSrv.address().port}`;
+
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const port = server.address().port;
   const base = `http://127.0.0.1:${port}`;
@@ -774,17 +828,37 @@ function runCli(sock, args, timeoutMs = 15000) {
     oH2.code === 0 && evH2.json?.value === '80' && h2Errs.length === 0 && h2Sessions <= 2,
     `count=${evH2.json?.value} sessions=${h2Sessions} errs=${JSON.stringify(h2Errs)}`);
 
-  // Suite G: Memory release & clean reopen across evict cycles
+  // Suite G: Cross-origin MessagePort spoofing & port-table hijacking negative security control
+  await runCli(sock, ['evict', 'p1'], 5000);
+  const oXp = await runCli(sock, ['open', 'p1', `${base}/xorigin-port`, '--tier', '2'], 15000);
+  await runCli(sock, ['act', 'p1', 'eval', 'window.__startXportTest()'], 5000);
+  await runCli(sock, ['wait', 'p1', '--idle'], 10000);
+  const conXp = await runCli(sock, ['console', 'p1'], 5000);
+  const xpErrs = ((conXp.json && conXp.json.lines) || []).filter(l => /Uncaught|TypeError|ReferenceError|SyntaxError|DOMException|stopped/i.test(l));
+  const evXp = await runCli(sock, ['act', 'p1', 'eval', 'window.__xportState()'], 5000);
+  const XP = JSON.parse(evXp.json.value);
+  const evilPortSpoof = XP.winMsgs.find(m => m.origin === XP.evilOrigin && m.data && m.data.__pm_p === '0:1' && m.portsLen === 0);
+  const evilXwrapSpoof = XP.winMsgs.find(m => m.origin === XP.evilOrigin && m.data && m.data.__pm_x === 1 && m.portsLen === 0);
+  const portHasEvil = XP.portMsgs.some(m => m && (m.from === 'EVIL_SPOOFED_PORT' || m === 'hijack'));
+  const payInitOk = XP.portMsgs.some(m => m && m.from === 'PAY_INIT');
+  const payAfterEvilOk = XP.portMsgs.some(m => m && m.from === 'PAY_REAL' && m.echo === 'after-evil');
+  check('40. Cross-origin MessagePort blocks __pm_p spoofing & __pm_x port hijack while preserving trusted channel',
+    oXp.code === 0 && xpErrs.length === 0 && !portHasEvil && !!evilPortSpoof && !!evilXwrapSpoof && payInitOk && payAfterEvilOk,
+    JSON.stringify({ xpErrs, portMsgs: XP.portMsgs, winMsgs: XP.winMsgs }));
+
+  // Suite H: Memory release & clean reopen across evict cycles
   await runCli(sock, ['evict', 'p1'], 5000);
   await runCli(sock, ['evict', 'p2'], 5000);
   const oRe = await runCli(sock, ['open', 'p1', `${base}/data.json`, '--tier', '2'], 10000);
-  check('40. Clean evict memory reclamation & reopen with 0 daemon crash', oRe.code === 0 && !daemonExited);
+  check('41. Clean evict memory reclamation & reopen with 0 daemon crash', oRe.code === 0 && !daemonExited);
 
   daemon.kill('SIGTERM');
   await new Promise(r => setTimeout(r, 200));
   try { daemon.kill('SIGKILL'); } catch {}
   fs.closeSync(logFd);
   server.close();
+  paySrv.close();
+  evilSrv.close();
   h2Server.close();
 
   console.log(`\nwebfit250_gate: ${pass}/${pass + fail} passed`);

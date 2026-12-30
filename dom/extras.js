@@ -821,13 +821,17 @@ const bindCrossPorts = (ports, targetFid) => {
   if (!xportMap) xportMap = new Map();
   const ids = [], myFid = activeFrameWin ? activeFrameWin._fid : $.frame(1);
   for (const mp of ports) {
+    if (mp._closed) continue;
     const pid = `${myFid}:${nextXportId++}`;
+    const key = `${targetFid}\0${pid}`;
     const peer = mp._peer;
     if (peer) {
-      xportMap.set(pid, peer);
+      xportMap.set(key, peer);
       def(peer, { _rfid: targetFid, _rpid: pid });
+      def(mp, { _peer: null, _closed: true });
     } else {
-      xportMap.set(pid, mp);
+      xportMap.set(key, mp);
+      def(mp, { _rfid: targetFid, _rpid: pid });
     }
     ids.push(pid);
   }
@@ -838,9 +842,12 @@ const makeRecvPorts = (pids, remoteFid) => {
   if (!xportMap) xportMap = new Map();
   const out = [];
   for (const pid of pids) {
+    if (typeof pid !== 'string' || !pid) continue;
+    const key = `${remoteFid}\0${pid}`;
+    if (xportMap.has(key)) continue;
     const rp = new MessagePort();
     def(rp, { _rfid: remoteFid, _rpid: pid });
-    xportMap.set(pid, rp);
+    xportMap.set(key, rp);
     out.push(rp);
   }
   return out;
@@ -855,9 +862,7 @@ const getCrossProxy = (fid, isParent) => {
       const to = checkTargetOrigin(o);
       const fromId = activeFrameWin ? activeFrameWin._fid : $.frame(1);
       const ports = extractPorts(o, transfer);
-      const payload = ports.length
-        ? JSON.stringify({ __pm_x: 1, d: pmWrap(d, new Set()), p: bindCrossPorts(ports, fid) })
-        : pmEncode(d);
+      const payload = JSON.stringify({ __pm_x: 1, d: pmWrap(d, new Set()), p: bindCrossPorts(ports, fid) });
       $.frame(6, fromId, fid, to, payload);
     },
     focus() {}, blur() {}, close() {}
@@ -1081,9 +1086,9 @@ const frameReady = (fid, state) => {
 const onPostMessage = (fromFrame, senderOrigin, payloadJson, toFrame) => {
   let raw = null;
   try { raw = JSON.parse(payloadJson); } catch {}
-  if (raw && typeof raw === 'object' && raw.__pm_p) {
-    const mp = xportMap && xportMap.get(raw.__pm_p);
-    if (!mp || mp._closed) return;
+  if (raw && typeof raw === 'object' && Object.prototype.hasOwnProperty.call(raw, '__pm_p') && typeof raw.__pm_p === 'string' && raw.__pm_p) {
+    const mp = xportMap && xportMap.get(`${fromFrame}\0${raw.__pm_p}`);
+    if (!mp || mp._closed || mp._rfid !== fromFrame) return;
     const data = pmUnwrap(raw.d), ports = makeRecvPorts(raw.p, fromFrame);
     if (mp._started || mp.onmessage) {
       mp._started = true;
@@ -1092,7 +1097,7 @@ const onPostMessage = (fromFrame, senderOrigin, payloadJson, toFrame) => {
     return;
   }
   let data, ports = [];
-  if (raw && typeof raw === 'object' && raw.__pm_x === 1) {
+  if (raw && typeof raw === 'object' && Object.prototype.hasOwnProperty.call(raw, '__pm_x') && raw.__pm_x === 1) {
     data = pmUnwrap(raw.d);
     ports = makeRecvPorts(raw.p, fromFrame);
   } else {
@@ -1321,7 +1326,10 @@ class MessagePort extends EventTarget {
     const q = this._q.splice(0);
     for (const item of q) setTimeout(() => { if (!this._closed) fire(this, new MessageEvent('message', { data: item.data, ports: item.ports || [] })); }, 0);
   }
-  close() { this._closed = true; this._q.length = 0; }
+  close() {
+    this._closed = true; this._q.length = 0;
+    if (xportMap && this._rpid && this._rfid !== undefined) xportMap.delete(`${this._rfid}\0${this._rpid}`);
+  }
   postMessage(data, transfer) {
     if (this._closed) return;
     const ports = extractPorts(null, transfer);
