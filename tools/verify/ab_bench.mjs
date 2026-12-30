@@ -12,7 +12,7 @@
 // - Full-precision paired log-ratios (positive = worse), order-balanced block-bootstrap 95% limits,
 //   A/A-locked resolution bounds capped strictly at default ceilings (1% tp/PSS, 2% p50/p95/CPU, 3% p99/startup).
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync,
 } from 'node:fs';
@@ -98,17 +98,36 @@ libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
 tb = MachTimebase()
 libsys.mach_timebase_info(ctypes.byref(tb))
 scale_ms = (tb.numer / tb.denom) / 1e6
+path_buf = ctypes.create_string_buffer(4096)
+child_buf = (ctypes.c_int * 2048)()
 
-mode = sys.argv[1]
-pids = [int(x) for x in sys.argv[2:]]
-if mode == "pidpath":
-    buf = ctypes.create_string_buffer(4096)
-    out = {}
-    for pid in pids:
-        n = libproc.proc_pidpath(pid, buf, len(buf))
-        out[str(pid)] = buf.value.decode("utf-8", "replace") if n > 0 else None
-    print(json.dumps(out))
-else:
+def collect_tree(roots):
+    seen = set()
+    stack = [p for p in roots if p > 0]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        nbytes = libproc.proc_listchildpids(pid, child_buf, ctypes.sizeof(child_buf))
+        if nbytes > 0:
+            cnt = min(nbytes // 4, 2048)
+            for i in range(cnt):
+                cp = int(child_buf[i])
+                if cp > 0 and cp not in seen:
+                    stack.append(cp)
+    return sorted(seen)
+
+def handle_req(req):
+    mode = req.get("mode", "tree")
+    roots = [int(x) for x in req.get("pids", [])]
+    if mode == "pidpath":
+        out = {}
+        for pid in roots:
+            n = libproc.proc_pidpath(pid, path_buf, len(path_buf))
+            out[str(pid)] = path_buf.value.decode("utf-8", "replace") if n > 0 else None
+        return out
+    pids = collect_tree(roots)
     phys = 0
     res = 0
     user_ms = 0.0
@@ -125,15 +144,64 @@ else:
             ok += 1
         else:
             missed += 1
-    print(json.dumps({
+    return {
+        "pids": pids,
         "phys_bytes": phys,
         "res_bytes": res,
         "user_ms": user_ms,
         "sys_ms": sys_ms,
         "ok": ok,
         "missed": missed,
-    }))
+    }
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        resp = handle_req(json.loads(line))
+    except Exception as e:
+        resp = {"error": str(e), "ok": 0, "missed": 1, "pids": []}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
 `;
+
+let darwinWorker = null;
+function getDarwinWorker() {
+  if (darwinWorker && darwinWorker.proc.exitCode === null) return darwinWorker;
+  const proc = spawn('python3', ['-u', '-c', DARWIN_PROC_PROBE_PY], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  proc.unref();
+  let buf = '';
+  const pending = [];
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const cb = pending.shift();
+      if (cb) {
+        try { cb.resolve(JSON.parse(line)); } catch (e) { cb.reject(e); }
+      }
+    }
+  });
+  proc.on('exit', () => {
+    while (pending.length) pending.shift().reject(new Error('darwin rusage worker exited'));
+    darwinWorker = null;
+  });
+  process.once('exit', () => { try { proc.kill('SIGKILL'); } catch {} });
+  darwinWorker = {
+    proc,
+    query: (req) => new Promise((resolveReq, rejectReq) => {
+      pending.push({ resolve: resolveReq, reject: rejectReq });
+      proc.stdin.write(JSON.stringify(req) + '\n');
+    }),
+  };
+  return darwinWorker;
+}
 
 function sysctlSafe(key) {
   try { return execFileSync('sysctl', ['-n', key], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
@@ -176,33 +244,15 @@ function captureHostTelemetry() {
   };
 }
 
-function probeDarwinRusage(pids) {
-  if (!pids.length) return { ok: 0, missed: 0, phys_bytes: 0, res_bytes: 0, user_ms: 0, sys_ms: 0 };
-  try {
-    const out = execFileSync('python3', ['-c', DARWIN_PROC_PROBE_PY, 'rusage', ...pids.map(String)], {
-      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return JSON.parse(out.trim());
-  } catch {
-    return { ok: 0, missed: pids.length, phys_bytes: 0, res_bytes: 0, user_ms: 0, sys_ms: 0 };
-  }
-}
-
-/**
- * Full-precision process-tree memory sampler.
- * Linux reports pss_mib (smaps_rollup) with phys_footprint_mib=null.
- * Darwin reports phys_footprint_mib (proc_pid_rusage RUSAGE_INFO_V4) with pss_mib=null.
- * Never substitutes one for the other; missing counters remain null ("unknown"), NEVER 0.
- */
-function sampleTreeMemStrict(rootPids) {
-  const pids = [...collectTreePids(rootPids)];
+async function sampleTreeMemStrict(rootPids) {
   if (IS_DARWIN) {
-    const r = probeDarwinRusage(pids);
+    const r = await getDarwinWorker().query({ mode: 'tree', pids: rootPids });
+    const pids = r.pids || [];
     return {
       pids,
       processes: pids.length,
-      okCount: r.ok,
-      missedCount: r.missed,
+      okCount: r.ok || 0,
+      missedCount: r.missed || 0,
       pss_mib: null,
       phys_footprint_mib: r.ok > 0 ? r.phys_bytes / (1024 * 1024) : null,
       rss_mib: r.ok > 0 ? r.res_bytes / (1024 * 1024) : null,
@@ -210,6 +260,7 @@ function sampleTreeMemStrict(rootPids) {
       threads: null,
     };
   }
+  const pids = [...collectTreePids(rootPids)];
   let pssKib = 0;
   let rssKib = 0;
   let okCount = 0;
@@ -267,20 +318,20 @@ function sampleTreeMemStrict(rootPids) {
  * Linux uses /proc/<pid>/stat; Darwin uses proc_pid_rusage(RUSAGE_INFO_V4) user+sys time.
  * Returns null if counters cannot be read (NEVER coerces missing counters to 0!).
  */
-function sampleTreeCpuStrict(rootPids) {
-  const pids = [...collectTreePids(rootPids)];
+async function sampleTreeCpuStrict(rootPids) {
   if (IS_DARWIN) {
-    const r = probeDarwinRusage(pids);
-    if (r.ok === 0) return { ok: false, missedCount: r.missed, total_ms: null, user_ms: null, sys_ms: null };
+    const r = await getDarwinWorker().query({ mode: 'tree', pids: rootPids });
+    if (!r.ok) return { ok: false, missedCount: r.missed || 0, total_ms: null, user_ms: null, sys_ms: null };
     return {
       ok: true,
       okCount: r.ok,
-      missedCount: r.missed,
+      missedCount: r.missed || 0,
       user_ms: r.user_ms,
       sys_ms: r.sys_ms,
       total_ms: r.user_ms + r.sys_ms,
     };
   }
+  const pids = [...collectTreePids(rootPids)];
   const hz = getClkTck();
   let userTicks = 0;
   let sysTicks = 0;
@@ -317,14 +368,11 @@ function sampleTreeCpuStrict(rootPids) {
   };
 }
 
-function verifyChildIdentities(handle, expectedMarrowReal, expectedMarrowdReal) {
+async function verifyChildIdentities(handle, expectedMarrowReal, expectedMarrowdReal) {
   const verified = [];
   let darwinMap = null;
   if (IS_DARWIN) {
-    const out = execFileSync('python3', ['-c', DARWIN_PROC_PROBE_PY, 'pidpath', ...handle.rootPids.map(String)], {
-      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    darwinMap = JSON.parse(out.trim());
+    darwinMap = await getDarwinWorker().query({ mode: 'pidpath', pids: handle.rootPids });
   }
   for (let i = 0; i < handle.rootPids.length; i++) {
     const pid = handle.rootPids[i];
@@ -371,10 +419,10 @@ async function runFreshTrial({
 
   const handle = await launchEngine(mode, concurrency, bins);
   try {
-    const childIdentity = verifyChildIdentities(handle, expectedMarrowReal, expectedMarrowdReal);
+    const childIdentity = await verifyChildIdentities(handle, expectedMarrowReal, expectedMarrowdReal);
     const startupMs = handle.bootMs;
-    const idleMem = sampleTreeMemStrict([handle.rootPids[0]]);
-    const initialTreePids = new Set(collectTreePids(handle.rootPids));
+    const idleMem = await sampleTreeMemStrict([handle.rootPids[0]]);
+    const initialTreePids = new Set((await sampleTreeMemStrict(handle.rootPids)).pids);
 
     // 2-wave unmeasured warmup (stabilizes CPU clocks & JIT; errors still tracked!)
     const warmupErrors = [];
@@ -388,10 +436,10 @@ async function runFreshTrial({
       }));
     }
 
-    const preBatchMem = sampleTreeMemStrict(handle.rootPids);
-    const cpuBefore = sampleTreeCpuStrict(handle.rootPids);
+    const preBatchMem = await sampleTreeMemStrict(handle.rootPids);
+    const cpuBefore = await sampleTreeCpuStrict(handle.rootPids);
 
-    // Start matched in-workload cadence-sampled PSS/RSS series
+    // Start matched in-workload cadence-sampled PSS/phys_footprint/RSS series (non-overlapping async loop)
     const inWorkloadSamples = [];
     const seenPids = new Set(initialTreePids);
     let samplesAttempted = 0;
@@ -399,10 +447,13 @@ async function runFreshTrial({
     let missedSamples = 0;
     let minProcs = Infinity;
     let maxProcs = 0;
+    let samplingActive = true;
+    let sampleTimer = null;
+    let sampleInFlight = Promise.resolve();
 
-    const takeSample = () => {
+    const takeSample = async () => {
       samplesAttempted++;
-      const m = sampleTreeMemStrict(handle.rootPids);
+      const m = await sampleTreeMemStrict(handle.rootPids);
       for (const pid of m.pids) seenPids.add(pid);
       if (m.processes < minProcs) minProcs = m.processes;
       if (m.processes > maxProcs) maxProcs = m.processes;
@@ -429,8 +480,16 @@ async function runFreshTrial({
       }
     };
 
-    takeSample();
-    const timer = setInterval(takeSample, cadenceMs);
+    const scheduleNextSample = () => {
+      if (!samplingActive) return;
+      sampleTimer = setTimeout(() => {
+        if (!samplingActive) return;
+        sampleInFlight = takeSample().finally(scheduleNextSample);
+      }, cadenceMs);
+    };
+
+    await takeSample();
+    scheduleNextSample();
 
     const tStart = performance.now();
     const perAgent = await Promise.all(handle.agents.map(async (a, i) => {
@@ -451,11 +510,13 @@ async function runFreshTrial({
     }));
     const elapsedMs = performance.now() - tStart;
 
-    takeSample();
-    clearInterval(timer);
+    samplingActive = false;
+    if (sampleTimer) clearTimeout(sampleTimer);
+    await sampleInFlight;
+    await takeSample();
 
-    const cpuAfter = sampleTreeCpuStrict(handle.rootPids);
-    const postBatchMem = sampleTreeMemStrict(handle.rootPids);
+    const cpuAfter = await sampleTreeCpuStrict(handle.rootPids);
+    const postBatchMem = await sampleTreeMemStrict(handle.rootPids);
 
     const flat = perAgent.flat();
     const valid = flat.filter(r => !r.error);
