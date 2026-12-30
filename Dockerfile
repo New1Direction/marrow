@@ -124,7 +124,8 @@ RUN set -eu; \
     fi
 
 # Fetch pinned official Blood packages before copying application sources.
-COPY package.blood package.lock ./
+COPY workspace.blood package.blood package.lock ./
+COPY libs libs/
 RUN blood pkg fetch
 
 # Copy Marrow sources and compile stripped CLI + daemon binaries for $TARGETARCH.

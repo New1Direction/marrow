@@ -94,6 +94,42 @@ function buildCleanFixtureBundle(dir) {
         expectedCaseIds: ['dom2_01', 'dom2_02'],
         executedCaseIds: ['dom2_01', 'dom2_02'],
       },
+      {
+        suite: 'lib1_marrow_intl',
+        total: 2,
+        matched: 2,
+        inventoried: 0,
+        mismatched: 0,
+        expectedCaseIds: ['s3_toronto_dst', 's3_fr_ca_usd'],
+        executedCaseIds: ['s3_toronto_dst', 's3_fr_ca_usd'],
+      },
+      {
+        suite: 'lib2_marrow_encoding',
+        total: 2,
+        matched: 2,
+        inventoried: 0,
+        mismatched: 0,
+        expectedCaseIds: ['p6_chunked_decoding', 'all_whatwg_labels_and_replacement'],
+        executedCaseIds: ['p6_chunked_decoding', 'all_whatwg_labels_and_replacement'],
+      },
+      {
+        suite: 'lib3_marrow_shape',
+        total: 2,
+        matched: 2,
+        inventoried: 0,
+        mismatched: 0,
+        expectedCaseIds: ['measure_latin_kern_liga', 'measure_arabic_joining_marks'],
+        executedCaseIds: ['measure_latin_kern_liga', 'measure_arabic_joining_marks'],
+      },
+      {
+        suite: 'lib4_marrow_raster',
+        total: 2,
+        matched: 2,
+        inventoried: 0,
+        mismatched: 0,
+        expectedCaseIds: ['p7_canvas_3x3_exact_pixels', 'page_paint_cdp_screenshot_and_verified_click'],
+        executedCaseIds: ['p7_canvas_3x3_exact_pixels', 'page_paint_cdp_screenshot_and_verified_click'],
+      },
     ],
     test262Shards: {
       expectedShardIds: ['shard-0', 'shard-1', 'shard-2', 'shard-3'],
@@ -269,6 +305,42 @@ const TAMPER_SPECS = [
         upperCi: 0.068,
         lockedBound: 0.01,
       };
+    },
+  },
+  {
+    id: 'T16_broken_lib1_intl_parity',
+    expectedCode: 'parity_mismatch',
+    mutate: (b) => {
+      const s = b.paritySuites.find(x => x.suite === 'lib1_marrow_intl');
+      s.matched = 1;
+      s.mismatched = 1;
+    },
+  },
+  {
+    id: 'T17_broken_lib2_encoding_missing_case',
+    expectedCode: 'duplicate_or_missing_case',
+    mutate: (b) => {
+      const s = b.paritySuites.find(x => x.suite === 'lib2_marrow_encoding');
+      s.executedCaseIds = ['p6_chunked_decoding'];
+      s.matched = 1;
+    },
+  },
+  {
+    id: 'T18_broken_lib3_shape_parity',
+    expectedCode: 'parity_mismatch',
+    mutate: (b) => {
+      const s = b.paritySuites.find(x => x.suite === 'lib3_marrow_shape');
+      s.matched = 1;
+      s.mismatched = 1;
+    },
+  },
+  {
+    id: 'T19_broken_lib4_raster_parity',
+    expectedCode: 'parity_mismatch',
+    mutate: (b) => {
+      const s = b.paritySuites.find(x => x.suite === 'lib4_marrow_raster');
+      s.matched = 1;
+      s.mismatched = 1;
     },
   },
 ];

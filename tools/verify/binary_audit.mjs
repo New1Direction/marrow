@@ -152,6 +152,30 @@ function measureStrippedSize(binPath) {
   }
 }
 
+function readDynamicLibs(binPath) {
+  if (process.platform === 'darwin') {
+    const r = runCmd('otool', ['-L', binPath]);
+    if (!r.ok) return { available: false, libs: [] };
+    const libs = r.out.split('\n').slice(1).map(l => l.trim().split(/\s+/)[0]).filter(Boolean);
+    return { available: true, libs };
+  }
+  const r = runCmd('readelf', ['-d', binPath]);
+  if (!r.ok) return { available: false, libs: [] };
+  const libs = [];
+  for (const line of r.out.split('\n')) {
+    const m = line.match(/\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]/);
+    if (m) libs.push(m[1]);
+  }
+  return { available: true, libs };
+}
+
+function checkPureLibraryLinks(binPath) {
+  const dl = readDynamicLibs(binPath);
+  const forbiddenLibRx = /(libicu|coretext|harfbuzz|freetype|libskia|skia|chromium|blink|webkit|pango|cairo)/i;
+  const forbiddenLibs = (dl.libs || []).filter(l => forbiddenLibRx.test(l));
+  return { available: dl.available, libs: dl.libs, forbiddenLibs, pure: forbiddenLibs.length === 0 };
+}
+
 function scanForbiddenStrings(binPath) {
   // Scan raw binary bytes for forbidden verifier/personal-path substrings without printing binary output.
   const buf = readFileSync(binPath);
@@ -271,6 +295,7 @@ function compareBinaryPair(name, basePath, candPath) {
   const cNotes = readNotes(candPath);
   const bForb = scanForbiddenStrings(basePath);
   const cForb = scanForbiddenStrings(candPath);
+  const cPurity = checkPureLibraryLinks(candPath);
 
   const sectionDiffs = {};
   if (bSec.available && cSec.available) {
@@ -332,7 +357,8 @@ function compareBinaryPair(name, basePath, candPath) {
     },
     forbiddenStringHits: cForb,
     newForbiddenStringHits: newForbiddenHits,
-    zeroVerifierLeakage: verifySourceLeaks.length === 0 && Object.keys(newForbiddenHits).length === 0,
+    dynamicLinkPurity: cPurity,
+    zeroVerifierLeakage: verifySourceLeaks.length === 0 && Object.keys(newForbiddenHits).length === 0 && cPurity.pure,
   };
 }
 

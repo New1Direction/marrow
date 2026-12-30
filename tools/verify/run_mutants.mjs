@@ -218,6 +218,82 @@ export const MUTANT_CATALOG = [
     expectedParitySig: /st4_04_checkpoint_restore|st4_05_checkpoint_fork|mismatch/i,
   },
   {
+    id: 'M11_intl_wrong_dst_offset',
+    family: 'lib1_marrow_intl',
+    kind: 'mutant',
+    file: 'libs/marrow-intl/src/timezone.blood',
+    symbol: 'IntlStore.timezone_offset_at',
+    needsEmbed: false,
+    description: 'Return 0s UTC offset instead of tz.offset_at(secs).offset_secs in marrow-intl',
+    patch: (src) => {
+      const target = '        offset_secs: zi.offset_secs,';
+      const replacement = '        offset_secs: 0i32,';
+      if (!src.includes(target)) throw new Error('M11 target not found in libs/marrow-intl/src/timezone.blood');
+      return src.replace(target, replacement);
+    },
+    bloodTest: { target: 'marrow_intl', cwd: 'libs/marrow-intl' },
+    expectedBloodSig: /assert failed|FAIL|assertion_failed/i,
+    parityCmd: (bin, chromium, out) => ['tools/verify/intl_parity.mjs', '--marrowd', bin, '--chromium', chromium, '--out', out],
+    expectedParitySig: /s3_toronto_dst|dst_half_hour|FAIL/i,
+  },
+  {
+    id: 'M12_encoding_wrong_label_alias',
+    family: 'lib2_marrow_encoding',
+    kind: 'mutant',
+    file: 'libs/marrow-encoding/src/labels.blood',
+    symbol: 'lookup_label',
+    needsEmbed: false,
+    description: 'Misroute shift_jis label to UTF-8 in marrow-encoding lookup_label',
+    patch: (src) => {
+      const target = '    match_lower_label(norm)';
+      const replacement = '    if norm == "shift_jis" { return .Some(.Utf8) }\n    match_lower_label(norm)';
+      if (!src.includes(target)) throw new Error('M12 target not found in libs/marrow-encoding/src/labels.blood');
+      return src.replace(target, replacement);
+    },
+    bloodTest: { target: 'marrow_encoding', cwd: 'libs/marrow-encoding' },
+    expectedBloodSig: /assert failed|FAIL|assertion_failed/i,
+    parityCmd: (bin, chromium, out) => ['tools/verify/encoding_parity.mjs', '--marrowd', bin, '--chromium', chromium, '--out', out],
+    expectedParitySig: /p6_chunked_decoding|all_whatwg_labels|DIFF/i,
+  },
+  {
+    id: 'M13_shape_wrong_advance_width',
+    family: 'lib3_marrow_shape',
+    kind: 'mutant',
+    file: 'libs/marrow-shape/src/layout.blood',
+    symbol: 'shape_text',
+    needsEmbed: false,
+    description: 'Halve size_px passed into shape_char_slice inside marrow-shape shape_text',
+    patch: (src) => {
+      const target = 'mut st, use_fonts[it.3.to_u64()], it.3, chars, it.0, it.1, it.2, brun.level, size_px, features,';
+      const replacement = 'mut st, use_fonts[it.3.to_u64()], it.3, chars, it.0, it.1, it.2, brun.level, size_px * 0.5, features,';
+      if (!src.includes(target)) throw new Error('M13 target not found in libs/marrow-shape/src/layout.blood');
+      return src.replaceAll(target, replacement);
+    },
+    bloodTest: { target: 'marrow_shape', cwd: 'libs/marrow-shape' },
+    expectedBloodSig: /assert failed|FAIL|assertion_failed/i,
+    parityCmd: (bin, chromium, out) => ['tools/verify/shape_parity.mjs', '--marrowd', bin, '--chromium', chromium, '--out', out],
+    expectedParitySig: /measure_latin_kern_liga|FAIL/i,
+  },
+  {
+    id: 'M14_raster_broken_fill_rect',
+    family: 'lib4_marrow_raster',
+    kind: 'mutant',
+    file: 'libs/marrow-raster/src/raster.blood',
+    symbol: 'Canvas.fill_rect',
+    needsEmbed: false,
+    description: 'Turn Canvas.fill_rect into a no-op in marrow-raster',
+    patch: (src) => {
+      const target = 'pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, paint: Paint) {\n    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return }';
+      const replacement = 'pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, paint: Paint) {\n    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return }\n    return';
+      if (!src.includes(target)) throw new Error('M14 target not found in libs/marrow-raster/src/raster.blood');
+      return src.replace(target, replacement);
+    },
+    bloodTest: { target: 'marrow_raster', cwd: 'libs/marrow-raster' },
+    expectedBloodSig: /assert failed|FAIL|assertion_failed/i,
+    parityCmd: (bin, chromium, out) => ['tools/verify/raster_parity.mjs', '--marrowd', bin, '--chromium', chromium, '--out', out],
+    expectedParitySig: /p7_canvas_3x3_exact_pixels|FAIL/i,
+  },
+  {
     id: 'C01_semantics_preserving_control',
     family: 'family1_js_ic',
     kind: 'control',
@@ -259,8 +335,8 @@ function copyTreeForMutant(dest) {
   mkdirSync(dest, { recursive: true });
   // Copy all tracked project directories/files excluding build/ and .git/ and .blood/ (fresh store per copy, reusing native/vendor!)
   const items = [
-    'package.blood', 'package.lock', 'main.blood',
-    'cli', 'daemon', 'dom', 'js', 'native', 'net', 'vault', 'tools', 'bench', 'assets',
+    'workspace.blood', 'package.blood', 'package.lock', 'main.blood',
+    'libs', 'cli', 'daemon', 'dom', 'js', 'native', 'net', 'vault', 'tools', 'bench', 'assets',
   ];
   for (const name of items) {
     const src = resolve(REPO_ROOT, name);
@@ -328,11 +404,14 @@ function runOneMutant(spec, opts) {
     const binSha = sha256File(binPath);
 
     // 2. Run targeted Blood `pkg/verify` suite inside mutated copy (BLOOD_NO_VERDICT_CACHE=1)
-    const btArgs = ['test', spec.bloodTest.target, '-k', spec.bloodTest.filter];
+    const btCwd = spec.bloodTest.cwd ? resolve(workDir, spec.bloodTest.cwd) : workDir;
+    const btArgs = spec.bloodTest.filter
+      ? ['test', spec.bloodTest.target, '-k', spec.bloodTest.filter]
+      : ['test'];
     const bt = runCmd(
       'blood',
       btArgs,
-      workDir,
+      btCwd,
       { ...process.env, BLOOD_NO_VERDICT_CACHE: '1' },
       180000
     );

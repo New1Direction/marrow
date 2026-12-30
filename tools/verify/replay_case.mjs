@@ -305,6 +305,58 @@ async function replayShrunkWitnessFile(filePath, marrowdBin, chromiumBin, outPat
   }
 }
 
+function replayFourLibCase(caseId, marrowdBin, chromiumBin, outPath) {
+  let script = null;
+  let innerCase = caseId;
+  let suiteLabel = '';
+  if (caseId.startsWith('intl:')) { script = 'tools/verify/intl_parity.mjs'; innerCase = caseId.slice(5); suiteLabel = 'lib1_marrow_intl'; }
+  else if (caseId.startsWith('encoding:')) { script = 'tools/verify/encoding_parity.mjs'; innerCase = caseId.slice(9); suiteLabel = 'lib2_marrow_encoding'; }
+  else if (caseId.startsWith('shape:')) { script = 'tools/verify/shape_parity.mjs'; innerCase = caseId.slice(6); suiteLabel = 'lib3_marrow_shape'; }
+  else if (caseId.startsWith('raster:')) { script = 'tools/verify/raster_parity.mjs'; innerCase = caseId.slice(7); suiteLabel = 'lib4_marrow_raster'; }
+  else if (/^(s3_|dst_|multilingual_|plurals_|relative_|word_sentence_|collator_|errors_|emulated_|ssr_react_|concurrent_profile_)/.test(caseId)) {
+    script = 'tools/verify/intl_parity.mjs'; suiteLabel = 'lib1_marrow_intl';
+  } else if (/^(p6_|all_whatwg_|legacy_cjk_|big5_|fatal_and_bom_|textencoder_|textdecoder_|html_meta_|http_content_|bom_precedence_|external_script_|form_accept_|fetch_response_|xhr_charset_|blob_and_filereader|concurrent_isolation)/.test(caseId)) {
+    script = 'tools/verify/encoding_parity.mjs'; suiteLabel = 'lib2_marrow_encoding';
+  } else if (/^(measure_|layout_multiline_|range_get_client_rects_|hit_testing_|invalid_font_)/.test(caseId)) {
+    script = 'tools/verify/shape_parity.mjs'; suiteLabel = 'lib3_marrow_shape';
+  } else if (/^(p7_|canvas_|page_paint_)/.test(caseId)) {
+    script = 'tools/verify/raster_parity.mjs'; suiteLabel = 'lib4_marrow_raster';
+  } else return false;
+
+  const tmp = mkdtempSync(`${tmpdir()}/marrow-replay-4lib-`);
+  const tmpOut = resolve(tmp, 'fourlib.json');
+  try {
+    const args = [resolve(script), '--marrowd', marrowdBin, '--chromium', chromiumBin, '--case', innerCase, '--out', tmpOut];
+    const r = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 120000 });
+    if (!existsSync(tmpOut)) {
+      console.error(`FAIL: ${suiteLabel} runner failed before writing output: ${r.stderr || r.stdout}`);
+      process.exit(1);
+    }
+    const doc = JSON.parse(readFileSync(tmpOut, 'utf8'));
+    const pass = r.status === 0 && (doc.failed ?? 0) === 0;
+    const report = {
+      schemaVersion: 'marrow.verify.replay.v1',
+      kind: 'four_lib_parity_case',
+      suite: suiteLabel,
+      caseId: innerCase,
+      pass,
+      verdict: pass ? 'PASS' : 'FAIL',
+      raw: doc,
+    };
+    writeReport(outPath, report);
+    console.log(JSON.stringify({
+      caseId: innerCase,
+      suite: suiteLabel,
+      verdict: report.verdict,
+      passed: doc.passed ?? doc.matched ?? 0,
+      failed: doc.failed ?? 0,
+    }, null, 2));
+    process.exit(pass ? 0 : 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function replayFamilyCase(caseId, marrowBin, marrowdBin, chromiumBin, outPath) {
   let script = null;
   let needsMarrowCli = false;
@@ -435,7 +487,11 @@ async function main() {
     return;
   }
 
-  console.error(`BLOCKED: Unrecognized case identifier '${cid}'. Supported: s00_a00..s48_a29, mh_01_.., pqa_probe, ic_*, dom2_*, ev3_*, st4_*, ep5_*, bt1_*, or path to *.repro.json`);
+  if (replayFourLibCase(cid, opts.marrowd, opts.chromium, opts.out)) {
+    return;
+  }
+
+  console.error(`BLOCKED: Unrecognized case identifier '${cid}'. Supported: s00_a00..s48_a29, mh_01_.., pqa_probe, ic_*, dom2_*, ev3_*, st4_*, ep5_*, intl:<id>, encoding:<id>, shape:<id>, raster:<id>, bt1_*, or path to *.repro.json`);
   process.exit(3);
 }
 

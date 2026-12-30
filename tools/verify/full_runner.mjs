@@ -351,7 +351,7 @@ function main() {
     // Clean-vs-incremental determinism check on candidate marrow & marrowd
     const cleanBuildDir = mkdtempSync(resolve(bundleDir, 'clean-repro-'));
     const cleanChk = runSub('flock', [opts.lock, 'bash', '-lc',
-      `cd "${repo}" && BLOOD_CPU=generic blood build marrow.main -o "${cleanBuildDir}/marrow" && BLOOD_CPU=generic blood build marrow.daemon.main -o "${cleanBuildDir}/marrowd"`], {
+      `cd "${repo}" && BLOOD_CPU=generic blood build marrow.main --opt=s -o "${cleanBuildDir}/marrow" && BLOOD_CPU=generic blood build marrow.daemon.main --opt=s -o "${cleanBuildDir}/marrowd"`], {
       env: buildEnv, logFile: resolve(logsDir, 'clean_vs_inc_build.log'),
     });
     trackArtifact(resolve(logsDir, 'clean_vs_inc_build.log'));
@@ -448,6 +448,30 @@ function main() {
         out: resolve(bundleDir, 'extra_paths_parity.json'),
         args: [resolve(repo, 'tools/verify/extra_paths_parity.mjs'), '--marrow', candMarrow, '--marrowd', candMarrowd, '--chromium', opts.chromium, '--out', resolve(bundleDir, 'extra_paths_parity.json')],
       },
+      {
+        id: 'lib1_marrow_intl',
+        kind: 'fourlib',
+        out: resolve(bundleDir, 'intl_parity.json'),
+        args: [resolve(repo, 'tools/verify/intl_parity.mjs'), '--marrowd', candMarrowd, '--chromium', opts.chromium, '--out', resolve(bundleDir, 'intl_parity.json')],
+      },
+      {
+        id: 'lib2_marrow_encoding',
+        kind: 'fourlib',
+        out: resolve(bundleDir, 'encoding_parity.json'),
+        args: [resolve(repo, 'tools/verify/encoding_parity.mjs'), '--marrowd', candMarrowd, '--chromium', opts.chromium, '--out', resolve(bundleDir, 'encoding_parity.json')],
+      },
+      {
+        id: 'lib3_marrow_shape',
+        kind: 'fourlib',
+        out: resolve(bundleDir, 'shape_parity.json'),
+        args: [resolve(repo, 'tools/verify/shape_parity.mjs'), '--marrowd', candMarrowd, '--chromium', opts.chromium, '--out', resolve(bundleDir, 'shape_parity.json')],
+      },
+      {
+        id: 'lib4_marrow_raster',
+        kind: 'fourlib',
+        out: resolve(bundleDir, 'raster_parity.json'),
+        args: [resolve(repo, 'tools/verify/raster_parity.mjs'), '--marrowd', candMarrowd, '--chromium', opts.chromium, '--diff-dir', resolve(bundleDir, 'raster_diffs'), '--out', resolve(bundleDir, 'raster_parity.json')],
+      },
     ];
 
     const paritySuites = [];
@@ -485,6 +509,28 @@ function main() {
             executedCaseIds: ids.slice(0, canonCount),
             multiHistoryMatched: `${mhMatch}/${mhTotal}`,
             callbackMatched: `${cbMatch}/${canonCount}`,
+          });
+        } else if (pd.kind === 'fourlib') {
+          let ids = [];
+          let matched = 0;
+          let mismatched = 0;
+          if (Array.isArray(doc.cases)) {
+            ids = doc.cases.map(c => c.id);
+            matched = doc.cases.filter(c => c.pass === true || c.match === true).length;
+            mismatched = doc.cases.length - matched;
+          } else if (doc.results?.marrow && typeof doc.results.marrow === 'object') {
+            ids = Object.keys(doc.results.marrow);
+            matched = doc.passed ?? 0;
+            mismatched = doc.failed ?? 0;
+          }
+          paritySuites.push({
+            suite: pd.id,
+            total: ids.length,
+            matched,
+            inventoried: 0,
+            mismatched: mismatched + (r.ok ? 0 : (mismatched === 0 ? 1 : 0)),
+            expectedCaseIds: ids,
+            executedCaseIds: ids,
           });
         } else {
           if (!primaryMarrowEngineMeta && doc.engines?.marrow_tier2) primaryMarrowEngineMeta = doc.engines.marrow_tier2;
