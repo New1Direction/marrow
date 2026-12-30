@@ -203,6 +203,10 @@ pub struct Page {
     pub effects: EffectLog
     /// Normalized MIME type of the committed document response (e.g. `text/html`, `application/pdf`).
     pub content_type: str = "text/html"
+    /// Resolved WHATWG canonical character encoding name of the main document (e.g. `"UTF-8"`, `"Shift_JIS"`).
+    pub charset: str = "UTF-8"
+    /// Parallel resolved charsets for same-origin `sub_doms` (empty when no iframes -> 0 heap).
+    pub sub_charsets: Vec<str> = []
     /// Canvas/WebGL usage signals recorded during Tier-2 script execution.
     pub canvas_flags: u8 = 0
     /// Bounded vector draw commands per `<canvas>` (empty when unused -> 0 heap allocs).
@@ -233,6 +237,8 @@ pub struct Page {
     pub last_validation_errors: Vec<ValidationErrorRecord> = []
     /// Lazily-created `marrow_intl` store used only by `PageHost` (tests/CLI); stays empty in `marrowd`.
     pub intl: Vec<marrow_intl.IntlStore> = []
+    /// Lazily-created `marrow_encoding` index cache used only by `PageHost` (tests/CLI); stays empty in `marrowd`.
+    pub enc: Vec<marrow_encoding.IndexCache> = []
 }
 
 pub fn Page.is_long_timer(p: Page, id: u64) -> bool {
@@ -327,6 +333,22 @@ pub layer PageHost(boot: BootSnap): marrow.js.Host needs { marrow.net.Sys, marro
             let st: marrow_intl.IntlStore = vm.page.intl.pop() ?? marrow_intl.IntlStore.new()
             let res = try dom_intl_op(mut vm, mut st, args)
             vm.page.intl.push(move st)
+            return match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        if id == N_DOM_ENC_OP {
+            let ec: marrow_encoding.IndexCache = vm.page.enc.pop() ?? marrow_encoding.IndexCache.new()
+            let res = try dom_enc_op(mut vm, mut ec, args)
+            vm.page.enc.push(move ec)
+            return match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        if id == N_DOM_DEC_BYTES {
+            let ec: marrow_encoding.IndexCache = vm.page.enc.pop() ?? marrow_encoding.IndexCache.new()
+            let src: marrow.js.Val = vm.arg(args, 0)
+            let st: marrow.js.Val = vm.arg(args, 1)
+            let enc_id: u32 = num_at(vm, args, 2).to_u32()
+            let flags: u32 = num_at(vm, args, 3).to_u32()
+            let res = try dom_dec_bytes_op(mut vm, mut ec, src, st, enc_id, flags)
+            vm.page.enc.push(move ec)
             return match res { .Ok(v) => v, .Err(e) => fail e }
         }
         dom_native(mut vm, id, this_val, args)?
@@ -427,6 +449,7 @@ pub layer SwarmPageHost(
     asset_fast_misses: Shared<std.sync.Atomic<u64>>,
     asset_fast_bypassed: Shared<std.sync.Atomic<u64>>,
     swarm_intl: Shared<Mutex<Vec<marrow_intl.IntlStore>>>,
+    swarm_enc: Shared<Mutex<Vec<marrow_encoding.IndexCache>>>,
 ): marrow.js.Host needs { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     fn boot(mut vm: marrow.js.Vm) -> Option<u32> { if boot.unit.protos.is_empty() { .None } else { .Some(vm.load(boot.unit, "marrow:prelude", "")) } }
     fn boot_snap(cap: u64, fuel: u64) -> Option<(marrow.js.Vm, marrow.js.Val)> {
@@ -437,6 +460,24 @@ pub layer SwarmPageHost(
             let res = swarm_intl.with_mutex { mut slot => {
                 if slot.is_empty() { slot.push(marrow_intl.IntlStore.new()) }
                 try dom_intl_op(mut vm, mut slot[0], args)
+            } }
+            return match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        if id == N_DOM_ENC_OP {
+            let res = swarm_enc.with_mutex { mut slot => {
+                if slot.is_empty() { slot.push(marrow_encoding.IndexCache.new()) }
+                try dom_enc_op(mut vm, mut slot[0], args)
+            } }
+            return match res { .Ok(v) => v, .Err(e) => fail e }
+        }
+        if id == N_DOM_DEC_BYTES {
+            let src: marrow.js.Val = vm.arg(args, 0)
+            let st: marrow.js.Val = vm.arg(args, 1)
+            let enc_id: u32 = num_at(vm, args, 2).to_u32()
+            let flags: u32 = num_at(vm, args, 3).to_u32()
+            let res = swarm_enc.with_mutex { mut slot => {
+                if slot.is_empty() { slot.push(marrow_encoding.IndexCache.new()) }
+                try dom_dec_bytes_op(mut vm, mut slot[0], src, st, enc_id, flags)
             } }
             return match res { .Ok(v) => v, .Err(e) => fail e }
         }
@@ -453,7 +494,7 @@ pub layer SwarmPageHost(
     }
     fn cancelled() -> bool { marrow.net.Sys.lane_cancelled() != 0 }
     fn wasm_call(mut vm: marrow.js.Vm, id: u32, this_val: marrow.js.Val, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
-        provide { SwarmPageHost(boot, swarm_state, swarm_units, swarm_flags, asset_fast_misses, asset_fast_bypassed, swarm_intl) } { vm.wasm_native_impl(id, this_val, args)? }
+        provide { SwarmPageHost(boot, swarm_state, swarm_units, swarm_flags, asset_fast_misses, asset_fast_bypassed, swarm_intl, swarm_enc) } { vm.wasm_native_impl(id, this_val, args)? }
     }
     fn wasm_sweep(mut vm: marrow.js.Vm) { vm.sweep_wasm_impl() }
     fn wasm_close(mut vm: marrow.js.Vm) { vm.close_wasm_impl() }
@@ -846,162 +887,6 @@ priv fn buf_bytes_copy(vm: marrow.js.Vm, v: marrow.js.Val) -> Option<Vec<u8>> {
         return .Some(vm.h.buffers.items[bd].bytes.slice(tv_off, tv_off + byte_len))
     }
     .None
-}
-
-const CP1252: [u16; 32] = [
-    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
-    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
-]
-
-/// Decodes raw bytes per WHATWG Encoding Standard: 0 utf-8, 1 windows-1252, 2 utf-16le, 3 utf-16be.
-/// Returns `.None` on fatal decoding error.
-priv fn decode_bytes(data: Vec<u8>, enc: u32, fatal: bool, strip_bom: bool, stream: bool) -> Option<(Vec<u16>, Vec<u8>, bool)> {
-    let units: Vec<u16> = []
-    let pending: Vec<u8> = []
-    let bom_done: bool = !strip_bom
-    if enc == 1 {
-        for b in data { units.push(if b >= 0x80 && b <= 0x9F { CP1252[(b - 0x80).to_u64()] } else { b.to_u16() }) }
-        return .Some((units, pending, true))
-    }
-    if enc == 2 || enc == 3 {
-        let le: bool = enc == 2
-        let i: u64 = 0
-        let hi_sur: u32 = 0
-        while i + 1 < data.len() {
-            let u: u16 = if le { data[i].to_u16() | (data[i + 1].to_u16() << 8) } else { (data[i].to_u16() << 8) | data[i + 1].to_u16() }
-            i += 2
-            if hi_sur != 0 {
-                if u >= 0xDC00 && u <= 0xDFFF {
-                    units.push(hi_sur.to_u16())
-                    units.push(u)
-                    hi_sur = 0
-                    continue
-                }
-                if fatal { return .None }
-                units.push(0xFFFD)
-                hi_sur = 0
-            }
-            if u >= 0xD800 && u <= 0xDBFF {
-                bom_done = true
-                hi_sur = u.to_u32()
-            } else if u >= 0xDC00 && u <= 0xDFFF {
-                if fatal { return .None }
-                bom_done = true
-                units.push(0xFFFD)
-            } else if !bom_done && u == 0xFEFF {
-                bom_done = true
-            } else {
-                bom_done = true
-                units.push(u)
-            }
-        }
-        if hi_sur != 0 {
-            if stream {
-                if le {
-                    pending.push((hi_sur & 255).to_u8())
-                    pending.push((hi_sur >> 8).to_u8())
-                } else {
-                    pending.push((hi_sur >> 8).to_u8())
-                    pending.push((hi_sur & 255).to_u8())
-                }
-            } else {
-                if fatal { return .None }
-                units.push(0xFFFD)
-            }
-        }
-        if i < data.len() {
-            if stream { pending.push(data[i]) } else {
-                if fatal { return .None }
-                units.push(0xFFFD)
-            }
-        }
-        return .Some((units, pending, bom_done))
-    }
-    // UTF-8 WHATWG state machine.
-    let cp: u32 = 0
-    let needed: u32 = 0
-    let seen: u32 = 0
-    let lower: u8 = 0x80
-    let upper: u8 = 0xBF
-    let seq_start: u64 = 0
-    let i: u64 = 0
-    while i < data.len() {
-        let b: u8 = data[i]
-        if needed == 0 {
-            if b < 0x80 {
-                bom_done = true
-                units.push(b.to_u16())
-                i += 1
-            } else if b >= 0xC2 && b <= 0xDF {
-                seq_start = i
-                needed = 1
-                cp = (b & 0x1F).to_u32()
-                lower = 0x80
-                upper = 0xBF
-                i += 1
-            } else if b >= 0xE0 && b <= 0xEF {
-                seq_start = i
-                needed = 2
-                cp = (b & 0x0F).to_u32()
-                lower = if b == 0xE0 { 0xA0 } else { 0x80 }
-                upper = if b == 0xED { 0x9F } else { 0xBF }
-                i += 1
-            } else if b >= 0xF0 && b <= 0xF4 {
-                seq_start = i
-                needed = 3
-                cp = (b & 0x07).to_u32()
-                lower = if b == 0xF0 { 0x90 } else { 0x80 }
-                upper = if b == 0xF4 { 0x8F } else { 0xBF }
-                i += 1
-            } else {
-                if fatal { return .None }
-                bom_done = true
-                units.push(0xFFFD)
-                i += 1
-            }
-        } else {
-            if b < lower || b > upper {
-                if fatal { return .None }
-                bom_done = true
-                units.push(0xFFFD)
-                cp = 0
-                needed = 0
-                seen = 0
-                lower = 0x80
-                upper = 0xBF
-            } else {
-                lower = 0x80
-                upper = 0xBF
-                cp = (cp << 6) | (b & 0x3F).to_u32()
-                seen += 1
-                i += 1
-                if seen == needed {
-                    let out_cp: u32 = cp
-                    cp = 0
-                    needed = 0
-                    seen = 0
-                    if !bom_done && out_cp == 0xFEFF {
-                        bom_done = true
-                    } else {
-                        bom_done = true
-                        marrow.js.push_unit(mut units, out_cp)
-                    }
-                }
-            }
-        }
-    }
-    if needed > 0 {
-        if stream {
-            for k in seq_start..data.len() { pending.push(data[k]) }
-        } else {
-            if fatal { return .None }
-            bom_done = true
-            units.push(0xFFFD)
-        }
-    }
-    .Some((units, pending, bom_done))
 }
 
 == Dom
@@ -1688,7 +1573,12 @@ randBuf/1:
     }
     marrow.js.Val.int(0)
 utf8Buf/2:
-    let bytes: Vec<u8> = std.bytes.of_str(text_at(mut vm, args, 0))
+    let s_val: marrow.js.Val = vm.arg(args, 0)
+    let bytes: Vec<u8> = if s_val.is_str() {
+        marrow_encoding.encode_utf8_from_utf16(vm.h.units_of(s_val.id()))
+    } else {
+        marrow_encoding.encode_utf8(text_at(mut vm, args, 0))
+    }
     make_ab(mut vm, move bytes, proto_at(vm, args, 1))?
 utf8Into/2:
     let s_val: marrow.js.Val = vm.arg(args, 0)
@@ -1701,67 +1591,10 @@ utf8Into/2:
     let bd: u64 = vm.h.objs[vm.h.views.items[vd].buf.to_u64()].data.to_u64()
     if vm.h.buffers.items[bd].detached { dst_len = 0 }
     let units: Vec<u16> = if s_val.is_str() { vm.h.units_of(s_val.id()) } else { [] }
-    let i: u64 = 0
-    let written: u64 = 0
-    while i < units.len() {
-        let u: u32 = units[i].to_u32()
-        let cp: u32 = u
-        let step: u64 = 1
-        if u >= 0xD800 && u <= 0xDBFF {
-            if i + 1 < units.len() && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF {
-                cp = 0x10000 + ((u - 0xD800) << 10) + (units[i + 1].to_u32() - 0xDC00)
-                step = 2
-            } else {
-                cp = 0xFFFD
-            }
-        } else if u >= 0xDC00 && u <= 0xDFFF {
-            cp = 0xFFFD
-        }
-        let need: u64 = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
-        if written + need > dst_len { break }
-        let at: u64 = dst_off + written
-        if need == 1 {
-            vm.h.buffers.items[bd].bytes[at] = cp.to_u8()
-        } else if need == 2 {
-            vm.h.buffers.items[bd].bytes[at] = (0xC0 | (cp >> 6)).to_u8()
-            vm.h.buffers.items[bd].bytes[at + 1] = (0x80 | (cp & 0x3F)).to_u8()
-        } else if need == 3 {
-            vm.h.buffers.items[bd].bytes[at] = (0xE0 | (cp >> 12)).to_u8()
-            vm.h.buffers.items[bd].bytes[at + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
-            vm.h.buffers.items[bd].bytes[at + 2] = (0x80 | (cp & 0x3F)).to_u8()
-        } else {
-            vm.h.buffers.items[bd].bytes[at] = (0xF0 | (cp >> 18)).to_u8()
-            vm.h.buffers.items[bd].bytes[at + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8()
-            vm.h.buffers.items[bd].bytes[at + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
-            vm.h.buffers.items[bd].bytes[at + 3] = (0x80 | (cp & 0x3F)).to_u8()
-        }
-        written += need
-        i += step
-    }
-    vm.new_array([marrow.js.Val.size(i), marrow.js.Val.size(written)])
+    let r: marrow_encoding.EncodeIntoResult = marrow_encoding.encode_utf8_into_from_utf16(units, mut vm.h.buffers.items[bd].bytes, dst_off, dst_len)
+    vm.new_array([marrow.js.Val.size(r.read), marrow.js.Val.size(r.written)])
 decBytes/4:
-    let src: marrow.js.Val = vm.arg(args, 0)
-    let pend: marrow.js.Val = vm.arg(args, 1)
-    let enc: u32 = num_at(vm, args, 2).to_u32()
-    let flags: u32 = num_at(vm, args, 3).to_u32()
-    let data: Vec<u8> = []
-    if pend.is_obj() {
-        for x in vm.h.objs[pend.id().to_u64()].elems { if x.is_num() { data.push(x.f().to_u8()) } }
-    }
-    if !src.is_undef() {
-        let .Some(chunk) = buf_bytes_copy(vm, src) else { fail vm.type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'") }
-        vm.need(data.len() * 2 + chunk.len() * 2 + 64)?
-        data.append_copy(chunk)
-    }
-    let .Some((units, next_pend, bom_done)) = decode_bytes(data, enc, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0) else {
-        return marrow.js.NULL
-    }
-    let s: marrow.js.Val = marrow.js.Val.str_id(vm.h.str_units(units))
-    vm.roots.push(s)
-    let p_vals: Vec<marrow.js.Val> = []
-    for b in next_pend { p_vals.push(marrow.js.Val.int(b.to_i64())) }
-    let p_arr: marrow.js.Val = vm.new_array(p_vals)
-    vm.new_array([s, p_arr, marrow.js.Val.of_bool(bom_done)])
+    fail vm.abort("handled by host layer")
 uuid/0:
     let b: Vec<u8> = Vec.filled(16, 0)
     if marrow.net.Sys.det_mode() != 0 { marrow.net.Sys.det_random_bytes(mut b) } else { let _ = marrow.vault.Sys.random(mut b) }
@@ -2214,6 +2047,8 @@ topLayer/3:
         _ => marrow.js.UNDEF,
     }
 intlOp/5:
+    fail vm.abort("handled by host layer")
+encOp/5:
     fail vm.abort("handled by host layer")
 plat/9=10300:
     // Single multiplexed Phase-8 platform builtin to keep BootSnap tiny:

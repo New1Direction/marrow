@@ -313,16 +313,44 @@ class ReadableStream {
   get [Symbol.toStringTag]() { return 'ReadableStream'; }
 }
 class WritableStream {
-  constructor(sink = {}) { def(this, { _sink: sink || {}, _locked: false, _closed: false }); if (this._sink.start) this._sink.start({ error() {} }); }
+  constructor(sink = {}) {
+    let cOk, cNo;
+    const closedP = new Promise((ok, no) => { cOk = ok; cNo = no; });
+    closedP.catch(() => {});
+    def(this, { _sink: sink || {}, _locked: false, _st: 'writable', _err: undefined, _cP: closedP, _cOk: cOk, _cNo: cNo });
+    if (this._sink.start) this._sink.start({ error: e => this._fail(e) });
+  }
+  _fail(e) { if (this._st !== 'writable') return; this._st = 'errored'; this._err = e; this._cNo(e); }
   get locked() { return this._locked; }
   getWriter() {
     if (this._locked) throw new TypeError('WritableStream is locked');
     this._locked = true; const s = this;
     return {
-      ready: Promise.resolve(),
-      write(c) { return Promise.resolve(s._sink.write ? s._sink.write(c, { error() {} }) : undefined); },
-      close() { s._closed = true; return Promise.resolve(s._sink.close ? s._sink.close() : undefined); },
-      abort(r) { s._closed = true; return Promise.resolve(s._sink.abort ? s._sink.abort(r) : undefined); },
+      get ready() { return s._st === 'errored' ? Promise.reject(s._err) : Promise.resolve(); },
+      get closed() { return s._cP; },
+      write(c) {
+        if (s._st === 'errored') return Promise.reject(s._err);
+        if (s._st === 'closed') return Promise.reject(new TypeError('WritableStream is closed'));
+        try {
+          const r = s._sink.write ? s._sink.write(c, { error: e => s._fail(e) }) : undefined;
+          return Promise.resolve(r).catch(e => { s._fail(e); throw e; });
+        } catch (e) { s._fail(e); return Promise.reject(e); }
+      },
+      close() {
+        if (s._st === 'errored') return Promise.reject(s._err);
+        if (s._st === 'closed') return Promise.resolve();
+        try {
+          const r = s._sink.close ? s._sink.close() : undefined;
+          return Promise.resolve(r).then(() => { s._st = 'closed'; s._cOk(undefined); }, e => { s._fail(e); throw e; });
+        } catch (e) { s._fail(e); return Promise.reject(e); }
+      },
+      abort(r) {
+        if (s._st === 'closed') return Promise.resolve();
+        try {
+          const p = s._sink.abort ? s._sink.abort(r) : undefined;
+          return Promise.resolve(p).then(() => { s._fail(r); }, e => { s._fail(e); throw e; });
+        } catch (e) { s._fail(e); return Promise.reject(e); }
+      },
       releaseLock() { s._locked = false; }
     };
   }
@@ -335,8 +363,21 @@ class TransformStream {
     let ctrl;
     this.readable = new ReadableStream({ start(c) { ctrl = c; } });
     this.writable = new WritableStream({
-      write(chunk) { if (tr && tr.transform) return tr.transform(chunk, ctrl); ctrl.enqueue(chunk); },
-      close() { const r = tr && tr.flush ? tr.flush(ctrl) : undefined; return Promise.resolve(r).then(() => ctrl.close()); },
+      write(chunk) {
+        try {
+          if (tr && tr.transform) {
+            const r = tr.transform(chunk, ctrl);
+            return Promise.resolve(r).catch(e => { ctrl.error(e); throw e; });
+          }
+          ctrl.enqueue(chunk);
+        } catch (e) { ctrl.error(e); throw e; }
+      },
+      close() {
+        try {
+          const r = tr && tr.flush ? tr.flush(ctrl) : undefined;
+          return Promise.resolve(r).then(() => ctrl.close(), e => { ctrl.error(e); throw e; });
+        } catch (e) { ctrl.error(e); throw e; }
+      },
       abort(e) { ctrl.error(e); }
     });
   }
@@ -1383,14 +1424,17 @@ const sendForm = (f, b) => {
   const fd = new FormData(f, b);
   const url = new URL((b && b.getAttribute('formaction')) ? new URL(b.getAttribute('formaction'), doc.baseURI).href : f.action), method = ((b && b.getAttribute('formmethod')) || f.method).toLowerCase();
   if (method === 'dialog') { const d = f.closest('dialog'); if (d) d.close(b ? b.value : undefined); return; }
-  const pairs = []; for (const [k, v] of fd) pairs.push([k, v instanceof Blob ? (v.name || 'blob') : v]);
+  const pairs = [], flatPairs = []; for (const [k, v] of fd) { const sv = v instanceof Blob ? (v.name || 'blob') : v; pairs.push([k, sv]); flatPairs.push(k, sv); }
   const goTo = (u, m, body, ct) => {
     if (di > 0) navSubDoc(di, u, m, body, ct);
     else $.navigate(u, false, m, body, ct, true);
   };
-  if (method === 'get') { url.search = new URLSearchParams(pairs).toString(); goTo(url.href, 'GET', '', ''); return; }
+  const acceptCs = f.getAttribute('accept-charset') || '';
+  const docCs = doc.characterSet || 'UTF-8';
+  const encodeForm = () => (acceptCs || (docCs && docCs !== 'UTF-8')) ? $.encOp(3, flatPairs, acceptCs, docCs) : new URLSearchParams(pairs).toString();
+  if (method === 'get') { const q = encodeForm(); url.search = q ? '?' + q : ''; goTo(url.href, 'GET', '', ''); return; }
   if (f.enctype === 'multipart/form-data') { const m = multipart(fd); goTo(url.href, 'POST', $.abIs(m.body) ? new TextDecoder().decode(m.body) : m.body, m.type); return; }
-  goTo(url.href, 'POST', new URLSearchParams(pairs).toString(), 'application/x-www-form-urlencoded');
+  goTo(url.href, 'POST', encodeForm(), 'application/x-www-form-urlencoded');
 };
 class XMLHttpRequestEventTarget extends EventTarget {}
 handlers(XMLHttpRequestEventTarget.prototype, ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
@@ -1398,7 +1442,7 @@ class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {
   get [Symbol.toStringTag]() { return 'XMLHttpRequestUpload'; }
 }
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
-  constructor() { super(); def(this, { _h: new Headers(), _r: null, _raw: null, _id: 0, _rs: 0, _st: 0, _stt: '', _rt: '', _rtype: '', _rurl: '', _to: 0, _wc: false, _up: new XMLHttpRequestUpload() }); }
+  constructor() { super(); def(this, { _h: new Headers(), _r: null, _raw: null, _om: '', _id: 0, _rs: 0, _st: 0, _stt: '', _rt: '', _rtype: '', _rurl: '', _to: 0, _wc: false, _up: new XMLHttpRequestUpload() }); }
   get readyState() { return this._rs; }
   get status() { return this._st; }
   get statusText() { return this._stt; }
@@ -1408,9 +1452,11 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   get timeout() { return this._to; } set timeout(v) { this._to = Number(v) || 0; }
   get withCredentials() { return this._wc; } set withCredentials(v) { this._wc = !!v; }
   get upload() { return this._up; }
-  open(m, u) { def(this, { _q: { m: String(m).toUpperCase(), u: new _URL(u, document.baseURI).href } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); } overrideMimeType() {} _s(n) { this._rs = n; fire(this, new Event('readystatechange')); }
+  open(m, u) { def(this, { _q: { m: String(m).toUpperCase(), u: new _URL(u, document.baseURI).href } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); }
+  overrideMimeType(m) { if (this._rs === 3 || this._rs === 4) throw new DOMException("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MIME type cannot be overridden when the state is LOADING or DONE.", 'InvalidStateError'); this._om = String(m); }
+  _s(n) { this._rs = n; fire(this, new Event('readystatechange')); }
   send(b) { const o = { method: this._q.m, headers: this._h, credentials: this._wc ? 'include' : 'same-origin' }; if (b !== undefined && b !== null && !/^(GET|HEAD)$/.test(o.method)) o.body = b; const end = t => { fire(this, new ProgressEvent(t)); fire(this, new ProgressEvent('loadend')); }; fire(this, new ProgressEvent('loadstart'));
-    def(this, { _id: start(new Request(this._q.u, o), x => { if (this._to) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this._st = x.status; this._stt = x.text || ''; this._rurl = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); this._rt = x.body; this._s(3); this._s(4); end('load'); }) }); if (this._to) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this._to) }); }
+    def(this, { _id: start(new Request(this._q.u, o), x => { if (this._to) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this._st = x.status; this._stt = x.text || ''; this._rurl = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); const rct = this.getResponseHeader('content-type') || ''; this._rt = (x.raw || this._om) ? $.encOp(4, x.raw || x.body, this._om, rct) : x.body; this._s(3); this._s(4); end('load'); }) }); if (this._to) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this._to) }); }
   abort() { if (this._id && calls.delete(this._id)) { $.abort(this._id); this._s(4); fire(this, new ProgressEvent('abort')); fire(this, new ProgressEvent('loadend')); } this._rs = 0; }
   get response() { return this._rtype === 'json' ? (() => { try { return JSON.parse(this._rt); } catch { return null; } })() : this._rtype === 'arraybuffer' ? (this._raw ? this._raw.slice(0) : $.utf8Buf(this._rt, ArrayBuffer.prototype)) : this._rtype === 'blob' ? new Blob([this._raw || this._rt]) : this._rt; } get responseXML() { return null; }
   getResponseHeader(k) { k = String(k).toLowerCase(); const l = this._r || [], v = []; for (let i = 0; i < l.length; i += 2) if (l[i] === k) v.push(l[i + 1]); return v.length ? v.join(', ') : null; } getAllResponseHeaders() { const l = this._r || []; let s = ''; for (let i = 0; i < l.length; i += 2) s += `${l[i]}: ${l[i + 1]}\r\n`; return s; }
@@ -2417,7 +2463,7 @@ class FileReader extends EventTarget {
       const u8 = new W.Uint8Array(ab);
       let out;
       if (mode === 0) out = ab;
-      else if (mode === 1) out = new W.TextDecoder(enc || 'utf-8').decode(u8);
+      else if (mode === 1) out = $.encOp(5, ab, enc !== undefined && enc !== null ? String(enc) : '', b.type || '');
       else if (mode === 2) {
         let s = ''; for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
         out = `data:${b.type || 'application/octet-stream'};base64,${W.btoa(s)}`;

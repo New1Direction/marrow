@@ -1,0 +1,201 @@
+/// Thin Marrow JS/DOM-to-`marrow_encoding` bridge.
+///
+/// Marshals JS values and raw response byte vectors to the pure-Blood `marrow_encoding`
+/// WHATWG Encoding Standard engine. Zero encoding tables or state machines live in JS.
+namespace marrow.dom
+
+/// Decodes an HTTP document response (HTML/XML or text/*) per WHATWG HTML §13.2.3 & Encoding §6.1.
+/// Returns `(decoded_text, canonical_charset_name)`.
+pub fn dom_decode_doc(bytes: Vec<u8>, content_type: str, html_like: bool) -> (str, str) {
+    let cache: marrow_encoding.IndexCache = marrow_encoding.IndexCache.new()
+    if html_like {
+        let (txt, enc) = marrow_encoding.decode_html_document(mut cache, bytes, content_type)
+        return (txt, enc.name())
+    }
+    let fallback: marrow_encoding.Encoding = marrow_encoding.parse_content_type_charset(content_type) ?? .Utf8
+    let (txt, enc) = marrow_encoding.decode_with_bom_sniff(mut cache, bytes, fallback)
+    (txt, enc.name())
+}
+
+/// Decodes an external classic `<script>` response per WHATWG HTML §4.12.1.1:
+/// BOM > HTTP Content-Type charset > `<script charset>` attribute > document encoding.
+pub fn dom_decode_script(bytes: Vec<u8>, content_type: str, attr_charset: str, doc_charset: str) -> str {
+    let cache: marrow_encoding.IndexCache = marrow_encoding.IndexCache.new()
+    let fallback: marrow_encoding.Encoding = marrow_encoding.lookup_label(doc_charset) ?? .Utf8
+    marrow_encoding.decode_script_bytes(mut cache, bytes, content_type, attr_charset, fallback)
+}
+
+/// Decodes an ES module script strictly via WHATWG UTF-8 decode (strips UTF-8 BOM only).
+pub fn dom_decode_module(bytes: Vec<u8>) -> str {
+    marrow_encoding.decode_utf8_with_bom(bytes)
+}
+
+/// Returns true when raw bytes should be passed alongside text to JS for Fetch/XHR
+/// (BOM present, non-UTF-8 HTTP Content-Type charset, or non-UTF-8 byte sequences).
+/// Normal valid UTF-8 responses with no BOM return false so the zero-copy fast path is preserved.
+pub fn dom_has_raw_encoding_hint(bytes: Vec<u8>, content_type: str) -> bool {
+    if marrow_encoding.bom_sniff(bytes) is .Some(_) { return true }
+    if marrow_encoding.parse_content_type_charset(content_type) is .Some(enc) {
+        if enc.id() != marrow_encoding.Encoding.Utf8.id() { return true }
+    }
+    !std.bytes.is_valid_utf8(bytes)
+}
+
+/// Streaming `TextDecoder.prototype.decode` bridge backed by `marrow_encoding.Decoder`.
+/// `args`: `(src, state_arr_or_null, enc_id, flags)` where:
+///   flags bit 0 = fatal, bit 1 = ignoreBOM, bit 2 = stream.
+/// Returns `[decoded_str, [w0, w1, w2, w3]]` or `null` on fatal error.
+pub fn dom_dec_bytes_op(
+    mut vm: marrow.js.Vm,
+    mut cache: marrow_encoding.IndexCache,
+    src: marrow.js.Val,
+    state_val: marrow.js.Val,
+    enc_id: u32,
+    flags: u32,
+) -> marrow.js.Val fails { marrow.js.Throw } {
+    let .Some(enc) = marrow_encoding.Encoding.from_id(enc_id.to_u8()) else {
+        return marrow.js.NULL
+    }
+    let fatal: bool = (flags & 1) != 0
+    let ignore_bom: bool = (flags & 2) != 0
+    let stream: bool = (flags & 4) != 0
+
+    let data: Vec<u8> = []
+    if !src.is_undef() {
+        let .Some(chunk) = buf_bytes_copy(vm, src) else {
+            fail vm.type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'")
+        }
+        vm.need(chunk.len() * 2 + 64)?
+        data = chunk
+    }
+
+    let dec: marrow_encoding.Decoder = if state_val.is_obj() {
+        let el: Vec<marrow.js.Val> = vm.h.objs[state_val.id().to_u64()].elems
+        if el.len() >= 4 {
+            let w0: u32 = if el[0].is_num() { el[0].f().to_u32() } else { 0 }
+            let w1: u32 = if el[1].is_num() { el[1].f().to_u32() } else { 0 }
+            let w2: u32 = if el[2].is_num() { el[2].f().to_u32() } else { 0 }
+            let w3: u32 = if el[3].is_num() { el[3].f().to_u32() } else { 0 }
+            marrow_encoding.Decoder.unpack_state(enc.clone(), fatal, ignore_bom, w0, w1, w2, w3)
+        } else {
+            marrow_encoding.Decoder.new(enc.clone(), fatal, ignore_bom)
+        }
+    } else {
+        marrow_encoding.Decoder.new(enc.clone(), fatal, ignore_bom)
+    }
+
+    let units: Vec<u16> = Vec.with_capacity(data.len())
+    let ok: bool = true
+    let _ = dec.decode_to_utf16(mut cache, data, !stream, mut units) catch { _ => { ok = false; false } }
+    if !ok { return marrow.js.NULL }
+
+    let s: marrow.js.Val = marrow.js.Val.str_id(vm.h.str_units(units))
+    vm.roots.push(s)
+    if stream {
+        let (w0, w1, w2, w3) = dec.pack_state()
+        let st_arr: marrow.js.Val = vm.new_array([
+            marrow.js.Val.num(w0.to_f64()),
+            marrow.js.Val.num(w1.to_f64()),
+            marrow.js.Val.num(w2.to_f64()),
+            marrow.js.Val.num(w3.to_f64()),
+        ])
+        return vm.new_array([s, st_arr])
+    }
+    vm.new_array([s, marrow.js.NULL])
+}
+
+/// Multiplexed `$.encOp(op, a1, a2, a3, a4)` bridge for WHATWG encoding operations.
+pub fn dom_enc_op(mut vm: marrow.js.Vm, mut cache: marrow_encoding.IndexCache, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let op: u32 = num_at(vm, args, 0).to_u32()
+    match op {
+        // op 0: lookup TextDecoder label -> [enc_id, dom_name] or null (rejects replacement)
+        0 => {
+            let label: str = text_at(mut vm, args, 1)
+            let .Some(enc) = marrow_encoding.lookup_text_decoder_label(label) else {
+                return marrow.js.NULL
+            }
+            let dn: marrow.js.Val = vm.h.str(enc.dom_name())
+            vm.new_array([marrow.js.Val.int(enc.id().to_i64()), dn])
+        },
+        // op 1: decode bytes (same as N_DOM_DEC_BYTES)
+        1 => {
+            let src: marrow.js.Val = vm.arg(args, 1)
+            let st: marrow.js.Val = vm.arg(args, 2)
+            let enc_id: u32 = num_at(vm, args, 3).to_u32()
+            let flags: u32 = num_at(vm, args, 4).to_u32()
+            dom_dec_bytes_op(mut vm, mut cache, src, st, enc_id, flags)?
+        },
+        // op 2: document.characterSet for doc_idx
+        2 => {
+            let di: u32 = num_at(vm, args, 1).to_u32()
+            if di == 0 {
+                let cs: str = if vm.page.charset.is_empty() { "UTF-8" } else { vm.page.charset.clone() }
+                return vm.h.str(cs)
+            }
+            let idx: u64 = (di - 1).to_u64()
+            let cs: str = if idx < vm.page.sub_charsets.len() && !vm.page.sub_charsets[idx].is_empty() {
+                vm.page.sub_charsets[idx].clone()
+            } else { "UTF-8" }
+            vm.h.str(cs)
+        },
+        // op 3: HTML form application/x-www-form-urlencoded serialization
+        // args: (3, flat_pairs_arr, accept_charset, doc_charset)
+        3 => {
+            let arr_v: marrow.js.Val = vm.arg(args, 1)
+            let accept_cs: str = text_at(mut vm, args, 2)
+            let doc_cs: str = text_at(mut vm, args, 3)
+            let doc_enc: marrow_encoding.Encoding = marrow_encoding.lookup_label(doc_cs) ?? .Utf8
+            let form_enc: marrow_encoding.Encoding = marrow_encoding.resolve_form_encoding(accept_cs, doc_enc)
+            let pairs: Vec<(str, str)> = []
+            if arr_v.is_obj() {
+                let elems: Vec<marrow.js.Val> = vm.h.objs[arr_v.id().to_u64()].elems.clone()
+                let i: u64 = 0
+                while i + 1 < elems.len() {
+                    let k: str = vm.show(elems[i])
+                    let v: str = vm.show(elems[i + 1])
+                    pairs.push((k, v))
+                    i += 2
+                }
+            }
+            let encoded: Vec<u8> = marrow_encoding.form_urlencode(mut cache, pairs, form_enc)
+            vm.h.str(std.text.from_utf8_lossy(encoded))
+        },
+        // op 4: XMLHttpRequest responseText decoding (BOM > overrideMimeType > resp Content-Type > UTF-8)
+        // args: (4, raw_ab_or_str, override_mime, resp_ct)
+        4 => {
+            let body_v: marrow.js.Val = vm.arg(args, 1)
+            let override_mime: str = text_at(mut vm, args, 2)
+            let resp_ct: str = text_at(mut vm, args, 3)
+            let bytes: Vec<u8> = if body_v.is_str() {
+                marrow_encoding.encode_utf8_from_utf16(vm.h.units_of(body_v.id()))
+            } else {
+                buf_bytes_copy(vm, body_v) ?? []
+            }
+            let fallback: marrow_encoding.Encoding = if !override_mime.is_empty() {
+                marrow_encoding.parse_content_type_charset(override_mime)
+                    ?? (marrow_encoding.parse_content_type_charset(resp_ct) ?? .Utf8)
+            } else {
+                marrow_encoding.parse_content_type_charset(resp_ct) ?? .Utf8
+            }
+            let (decoded, _enc) = marrow_encoding.decode_with_bom_sniff(mut cache, bytes, fallback)
+            vm.h.str(decoded)
+        },
+        // op 5: FileReader.readAsText decoding (BOM > label > blob.type charset > UTF-8)
+        // args: (5, raw_ab, label, blob_type)
+        5 => {
+            let body_v: marrow.js.Val = vm.arg(args, 1)
+            let label: str = text_at(mut vm, args, 2)
+            let blob_type: str = text_at(mut vm, args, 3)
+            let bytes: Vec<u8> = buf_bytes_copy(vm, body_v) ?? []
+            let fallback: marrow_encoding.Encoding = if !label.is_empty() {
+                marrow_encoding.lookup_label(label)
+                    ?? (marrow_encoding.parse_content_type_charset(blob_type) ?? .Utf8)
+            } else {
+                marrow_encoding.parse_content_type_charset(blob_type) ?? .Utf8
+            }
+            let (decoded, _enc) = marrow_encoding.decode_with_bom_sniff(mut cache, bytes, fallback)
+            vm.h.str(decoded)
+        },
+        _ => marrow.js.UNDEF,
+    }
+}
