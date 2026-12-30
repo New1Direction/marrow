@@ -125,7 +125,17 @@ Marrow's internationalization, text encoding, OpenType shaping, and 2D software 
 | [`marrow-shape`](libs/marrow-shape/README.md) (`marrow-shape-v0.1.0`) | OpenType/TrueType parser, UAX #9 BiDi, GSUB/GPOS shaping (Latin, Arabic, Hebrew, Devanagari, Thai, CJK, emoji ZWJ), line layout, hit-testing, `FontFace`/`@font-face` + daemon-shared `SwarmFontCache` | **16/16** exact (`0.00 px`) vs HarfBuzz `15.2.0` · **10/10** macOS Chrome 159 parity · **7/10** Linux Chrome 161 (FreeType integer-hinting delta) |
 | [`marrow-raster`](libs/marrow-raster/README.md) (`marrow-raster-v0.1.0`) | Pure-Blood CPU 2D Canvas/OffscreenCanvas rasterizer (paths, winding, strokes, gradients, Porter-Duff/CSS blend modes, glyph outlines, RFC 2083 PNG) & `marrow screenshot --native` / CDP `Page.captureScreenshot` | **7/7** Chrome 159 & Chrome 161 pixel parity · **61/90** WPT `html/canvas/element/` files (`94/123` subtests, `0` crashes/timeouts) |
 
-On a combined multilingual interactive workload (Shift_JIS stream + `Intl` + multi-script Noto shaping + Canvas 2D + `1280×800` PNG screenshot + verified click, `20/20`), Marrow Tier 2 runs at **`36.7 tasks/s` / `43.4 MiB`** on Apple M4 (`28.2 ms` cold vs Chrome 159 `101.9 ms` / `24.4/s` / `147.4 MiB`) and **`29.7 tasks/s` / `37.0 MiB` PSS** on Linux ARM64 (vs Chrome 161 `101.3 ms` / `20.1/s` / `219.1 MiB`), while keeping stripped Linux `marrowd` at **`9.94 MiB`** (`<10 MiB`) and idle PSS at **`15.29 MiB`**.
+On a combined multilingual interactive workload (Shift_JIS stream + `Intl` + multi-script Noto shaping + Canvas 2D + `1280×800` PNG screenshot + verified click, `20/20`, each engine launched in a **fresh isolated process** with an empty font cache):
+- **Apple M4** ([`bench/compare/four_libs_m4_results.json`](bench/compare/four_libs_m4_results.json)): Marrow Tier 2 runs at **`31.4 ms` cold first use** (`27.6 ms` daemon startup), **`35.6 tasks/s` warm (`27.9 ms` p50)**, and **`36.5 MiB` `phys_footprint`** vs Chrome 159 **`95.3 ms` cold** (`232.8 ms` startup), **`29.8 tasks/s` warm (`33.3 ms` p50)**, and **`147.5 MiB`** (`3.0×` faster cold start, `4.0×` less RAM; Chrome wins CPU time at `20.8 ms/task` vs Marrow's single-threaded software rasterizer `27.2 ms/task`).
+- **Linux ARM64** ([`bench/compare/four_libs_linux_results.json`](bench/compare/four_libs_linux_results.json)): Marrow Tier 2 runs at **`38.2 ms` cold first use** (`32.8 ms` daemon startup), **`30.7 tasks/s` warm (`32.4 ms` p50)**, and **`27.9 MiB` PSS** vs Chrome 161 **`87.1 ms` cold** (`308.7 ms` startup), **`21.1 tasks/s` warm (`48.7 ms` p50)**, and **`219.4 MiB` PSS** (`2.3×` faster cold start, `7.9×` less RAM; Chrome wins CPU time at `26.0 ms/task` vs `32.0 ms/task`), while keeping stripped Linux ARM64 `marrowd` at **`9.94 MiB`** (`<10 MiB`) and idle PSS at **`15.28 MiB`**.
+
+Each library README includes a tested `package.blood` Git install snippet (`blood pkg lock && blood pkg fetch && blood run`).
+
+<p align="center">
+  <img src="assets/marrow-vs-chrome-multilingual.png" alt="Side-by-side rendering of identical Arabic, Hindi, Emoji ZWJ, Japanese Shift_JIS, Intl, and Canvas 2D page in Marrow Tier 2 vs Google Chrome 159" width="100%" />
+</p>
+
+*Real `Page.captureScreenshot` output on identical HTML/CSS/JS and OFL 1.1 Noto fonts (unretouched — Arabic RTL block right-alignment matches Chrome; remaining visible Tier-2 painting gaps are explicit CSS `border-color` and the `fr-CA` `"à"` date/time connector).*
 
 ---
 
@@ -207,7 +217,7 @@ Warm recipes and saved `search` flows were seeded on **different targets** (`SQL
 | **Real Public Websites** | **246 / 250** opened · **20 / 20** operated | `0` crashes, `173 / 221` (`78.3%`) zero-error 2xx (`86.8%` Top 100) in [`web_audit.md`](docs/web_audit.md); `20/20` (`73/73` steps) live search/form/navigation operating workflows in [`web_operate.md`](docs/web_operate.md) |
 | **Live `claude-sonnet-5-6` Hard Suite** | **30 / 30 (100%)** | 20 hostile SPA/Toolsmith + 10 live public sites, `0` tool errors, `$0.0229 / task` ([`RELIABILITY_EVAL_REPORT.md`](eval/agent-eval/RELIABILITY_EVAL_REPORT.md)) |
 | **JavaScript (`Test262`)** | **100% of tested core/ES2025 · 74.8% `intl402`** | Core `34,250 / 34,250` (**`3,665` unsupported skipped**) · Expanded ES2025 `35,844 / 35,844` (**`2,071` unsupported skipped**, see `UNSUPPORTED` in [`bench/test262.blood`](bench/test262.blood)) · `intl402` `882 / 1,179` passed (`297` failed, **`2,256` unsupported skipped**) |
-| **HTML, Chromium Parity & CI** | **100% html5lib · 348 + 31 tests** | `3,549 / 3,549` html5lib · `1,470 / 1,470` live Chromium DOM parity via Blood `pkg/verify` · `49 / 49` macOS Chrome 159 four-library parity (`46 / 49` Linux Chrome 161) · `348/348` root tests + `31/31` standalone library tests + 16 engine gates running on every push in GitHub CI |
+| **HTML, Chromium Parity & CI** | **100% html5lib · 349 + 31 tests** | `3,549 / 3,549` html5lib · `1,470 / 1,470` live Chromium DOM parity via Blood `pkg/verify` · `49 / 49` macOS Chrome 159 four-library parity (`46 / 49` Linux Chrome 161) · `349/349` root tests + `31/31` standalone library tests + 16 engine gates running on every push in GitHub CI |
 
 More reports: [`docs/benchmarks.md`](docs/benchmarks.md) · 15-task protocol-matched MCP/CDP ([`COMPARE_REPORT.md`](eval/agent-eval/COMPARE_REPORT.md)) · 40-task offline trace bundle ([`EVAL_REPORT.md`](eval/agent-eval/EVAL_REPORT.md)).
 

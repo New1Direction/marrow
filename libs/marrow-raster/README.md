@@ -19,6 +19,36 @@ Pure-Blood (`caps: []`, zero FFI, zero native dependencies) deterministic CPU 2D
 - TrueType quadratic glyph outline rasterization (consumes plain contour point structs compatible with `marrow_shape.GlyphOutline`)
 - Bounded `get_image_data` / `put_image_data` pixel read/write and RFC 2083 PNG encoding (`encode_png`)
 
+## Install
+
+Add `marrow_raster` to your project's `package.blood` (Blood `0.0.25+`):
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "my_app.main"
+    caps: [.Stdio]
+    deps: [
+        Dep {
+            name: "marrow_raster",
+            source: .Git {
+                url: "https://github.com/New1Direction/marrow.git",
+                tag: "marrow-raster-v0.1.0",
+                path: "libs/marrow-raster",
+            },
+            caps: [],
+        }
+    ]
+}
+```
+
+Then lock, fetch, and run:
+
+```sh
+blood pkg lock && blood pkg fetch && blood run
+```
+
 ## Usage
 
 ```blood
