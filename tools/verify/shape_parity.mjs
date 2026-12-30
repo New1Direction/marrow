@@ -211,6 +211,31 @@ body { margin: 0; font-family: 'NotoTestSans', sans-serif; font-size: 16px; line
   <div class="blk rtl ta-c"><span id="rtl-br-c">قصير<br>سطر ثان أطول بكثير</span></div>
   <div class="blk rtl ta-s"><span id="rtl-br-s">قصير<br>سطر ثان أطول بكثير</span></div>
 </body></html>`,
+  '/rendering_defaults.html': `<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face { font-family: 'NotoTestSans'; src: url('/fonts/NotoSans-Regular.ttf') format('truetype'); }
+@font-face { font-family: 'NotoTestBold'; src: url('/fonts/NotoSans-Bold.ttf') format('truetype'); font-weight: 700; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: 'NotoTestSans', sans-serif; font-size: 16px; line-height: 24px; }
+</style></head><body>
+  <div id="sp-tail" style="width:400px"><span id="st-a">here</span> tail</div>
+  <div id="sp-sibs" style="width:400px"><span id="ss-a">here</span> <span id="ss-b">tail</span></div>
+  <div id="sp-dup" style="width:400px"><span id="sd-a">here </span> tail</div>
+  <center style="width:400px"><span id="cen-sp">Centered text</span><div id="cen-blk" style="width:120px;height:20px">Box</div></center>
+  <div align="center" style="width:400px"><span id="aln-sp">Align center</span></div>
+  <div align="center" style="width:400px;text-align:left"><span id="aln-ovr">Left override</span></div>
+  <center style="width:500px"><table id="hn-tbl" style="width:300px;border-collapse:collapse;border-spacing:0"><tr><td id="hn-td" style="width:220px;padding:0"><span id="hn-sp">Show HN: Headline</span></td><th id="hn-th" style="width:80px;padding:0;font-weight:400"><span id="hn-th-sp">Pts</span></th></tr></table></center>
+  <div align="center" style="width:500px"><table id="aln-tbl" style="width:300px;border-collapse:collapse;border-spacing:0"><tr><td id="aln-td" style="width:300px;padding:0"><span id="aln-td-sp">Aligned Table Cell</span></td></tr></table></div>
+  <div style="width:500px;text-align:center"><table id="css-tbl" style="width:300px;border-collapse:collapse;border-spacing:0"><tr><td id="css-td" style="width:300px;padding:0"><span id="css-td-sp">CSS Center Cell</span></td></tr></table></div>
+  <center style="width:500px"><table id="ovr-tbl" style="width:300px;text-align:right;border-collapse:collapse;border-spacing:0"><tr><td id="ovr-td" style="width:300px;padding:0"><span id="ovr-td-sp">Right Override</span></td></tr></table></center>
+  <table style="width:400px;border-collapse:collapse;border-spacing:0"><tr><th id="th-el" style="width:200px;padding:0;font-family:'NotoTestSans',sans-serif;font-weight:400"><span id="th-sp">Header</span></th><td id="td-el" style="width:200px;padding:0"><span id="td-sp">Cell</span></td></tr></table>
+  <table style="width:400px;border-collapse:collapse;border-spacing:0"><tr><th id="th-bold">BoldHead</th></tr></table>
+  <div><button id="btn-el" style="width:200px;height:44px;font-family:'NotoTestSans',sans-serif;font-size:16px;line-height:24px;padding:2px 6px;border:1px solid #767676;box-sizing:border-box"><span id="btn-sp">Submit</span></button></div>
+  <div>
+    <a id="a-def" href="https://example.com">Default Link</a>
+    <a id="a-nohref">Anchor</a>
+    <a id="a-plain" href="https://example.com" style="color:rgb(0, 128, 0);text-decoration:none">Plain</a>
+  </div>
+</body></html>`,
 };
 
 function startFixtureServer() {
@@ -619,6 +644,79 @@ const CASES = [
       }
       return m.cs.s === c.cs.s && m.cs.l === c.cs.l && m.cs.c === c.cs.c && m.cs.r === c.cs.r && m.cs.e === c.cs.e
         && m.hitC === 's-lc' && m.hitR === 's-rs' && m.hitA1 === 'br-in-a';
+    },
+  },
+  {
+    id: 'rendering_inline_space_center_and_links_parity',
+    page: '/rendering_defaults.html',
+    expr: `(async () => {
+      await document.fonts.ready;
+      const rectOf = (id) => {
+        const r = document.getElementById(id).getBoundingClientRect();
+        return { l: Math.round(r.left * 10) / 10, r: Math.round(r.right * 10) / 10, w: Math.round(r.width * 10) / 10 };
+      };
+      const rangeOf = (tn, s, e) => {
+        const rg = document.createRange();
+        rg.setStart(tn, s); rg.setEnd(tn, e);
+        const rr = rg.getBoundingClientRect();
+        return { l: Math.round(rr.left * 10) / 10, r: Math.round(rr.right * 10) / 10, w: Math.round(rr.width * 10) / 10 };
+      };
+      const spTail = document.getElementById('sp-tail');
+      const spDup = document.getElementById('sp-dup');
+      return {
+        stA: rectOf('st-a'),
+        stTailWord: rangeOf(spTail.childNodes[1], 1, 5), // "tail" after leading space
+        ssA: rectOf('ss-a'),
+        ssB: rectOf('ss-b'),
+        sdTailWord: rangeOf(spDup.childNodes[1], 1, 5),  // collapsed single space
+        cenSp: rectOf('cen-sp'),
+        cenBlk: rectOf('cen-blk'),
+        alnSp: rectOf('aln-sp'),
+        alnOvr: rectOf('aln-ovr'),
+        hnTbl: rectOf('hn-tbl'),
+        hnSp: rectOf('hn-sp'),
+        hnThSp: rectOf('hn-th-sp'),
+        hnTdTa: getComputedStyle(document.getElementById('hn-td')).textAlign,
+        alnTbl: rectOf('aln-tbl'),
+        alnTdSp: rectOf('aln-td-sp'),
+        alnTdTa: getComputedStyle(document.getElementById('aln-td')).textAlign,
+        cssTbl: rectOf('css-tbl'),
+        cssTdSp: rectOf('css-td-sp'),
+        cssTdTa: getComputedStyle(document.getElementById('css-td')).textAlign,
+        ovrTbl: rectOf('ovr-tbl'),
+        ovrTdSp: rectOf('ovr-td-sp'),
+        ovrTdTa: getComputedStyle(document.getElementById('ovr-td')).textAlign,
+        thSp: rectOf('th-sp'),
+        tdSp: rectOf('td-sp'),
+        thBoldWeight: getComputedStyle(document.getElementById('th-bold')).fontWeight,
+        btnSp: rectOf('btn-sp'),
+        aDefColor: getComputedStyle(document.getElementById('a-def')).color,
+        aDefDecor: getComputedStyle(document.getElementById('a-def')).textDecorationLine,
+        aNoHrefColor: getComputedStyle(document.getElementById('a-nohref')).color,
+        aNoHrefDecor: getComputedStyle(document.getElementById('a-nohref')).textDecorationLine,
+        aPlainColor: getComputedStyle(document.getElementById('a-plain')).color,
+        aPlainDecor: getComputedStyle(document.getElementById('a-plain')).textDecorationLine,
+      };
+    })()`,
+    compare: (m, c) => {
+      const boxKeys = [
+        'stA', 'stTailWord', 'ssA', 'ssB', 'sdTailWord', 'cenSp', 'cenBlk', 'alnSp', 'alnOvr',
+        'hnTbl', 'hnSp', 'hnThSp', 'alnTbl', 'alnTdSp', 'cssTbl', 'cssTdSp', 'ovrTbl', 'ovrTdSp',
+        'thSp', 'tdSp', 'btnSp',
+      ];
+      for (const k of boxKeys) {
+        if (Math.abs(m[k].l - c[k].l) > 2.0 || Math.abs(m[k].r - c[k].r) > 2.0) return false;
+      }
+      // Explicitly ensure "tail" starts strictly after "here" with a space gap (> 2px)
+      if (m.stTailWord.l <= m.stA.r + 2.0) return false;
+      // Tables inside <center> / align="center" are centered as blocks, while their <td> text resets to start.
+      if (m.hnTbl.l < 90 || m.hnSp.l > m.hnTbl.l + 4) return false;
+      if (m.alnTbl.l < 90 || m.alnTdSp.l > m.alnTbl.l + 4) return false;
+      return m.thBoldWeight === c.thBoldWeight
+        && m.hnTdTa === c.hnTdTa && m.alnTdTa === c.alnTdTa && m.cssTdTa === c.cssTdTa && m.ovrTdTa === c.ovrTdTa
+        && m.aDefColor === c.aDefColor && m.aDefDecor === c.aDefDecor
+        && m.aNoHrefColor === c.aNoHrefColor && m.aNoHrefDecor === c.aNoHrefDecor
+        && m.aPlainColor === c.aPlainColor && m.aPlainDecor === c.aPlainDecor;
     },
   },
 ];
