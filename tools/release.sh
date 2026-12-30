@@ -139,7 +139,10 @@ fi
 RAW_OS="$(uname -s)"
 case "$RAW_OS" in
   Linux) OS="linux" ;;
-  Darwin) OS="darwin" ;;
+  Darwin)
+    OS="darwin"
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+    ;;
   *)
     echo "release.sh: unsupported operating system: $RAW_OS" >&2
     exit 1

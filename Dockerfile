@@ -10,13 +10,13 @@
 #   docker build -t marrow:local .
 #   docker build --target prebuilt --build-arg BIN_DIR=build -t marrow:prebuilt .
 #   docker buildx build --platform linux/amd64,linux/arm64 --target prebuilt \
-#     --build-arg BIN_DIR=dist/docker-bin -t ghcr.io/new1direction/marrow:v0.5.0 .
+#     --build-arg BIN_DIR=dist/docker-bin -t ghcr.io/new1direction/marrow:v0.6.0 .
 
 ARG BLOOD_VERSION=0.0.25
 ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
 ARG BLOOD_SHA256_ARM64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
 ARG BLOOD_CPU=generic
-ARG MARROW_VERSION=0.5.0
+ARG MARROW_VERSION=0.6.0
 ARG MARROW_REVISION=unknown
 
 # ---------------------------------------------------------------------------
