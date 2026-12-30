@@ -1,81 +1,113 @@
 /// Deterministic pure-Blood RFC 2083 PNG encoder (`encode_png`) for `marrow_raster`.
-/// Encodes 8-bit straight RGBA (`IHDR` color type 6) with Sub scanline filtering,
-/// zlib DEFLATE (`std.compress.deflate.deflate_zlib`), and IEEE 802.3 CRC-32.
+/// Encodes 8-bit straight RGBA (`IHDR` color type 6) with SIMD-accelerated Sub or None
+/// scanline filtering, fast RFC 1950/1951 zlib DEFLATE (`std.compress.deflate`),
+/// and hardware-accelerated / table-driven IEEE 802.3 CRC-32 (`std.hash.crc32`).
 namespace marrow_raster
 
-priv fn push_be32(mut out: Vec<u8>, v: u32) {
-    out.push(((v >> 24) & 0xFF).to_u8())
-    out.push(((v >> 16) & 0xFF).to_u8())
-    out.push(((v >> 8) & 0xFF).to_u8())
-    out.push((v & 0xFF).to_u8())
+priv const PNG_SIG: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+priv const TAG_IHDR: [u8; 4] = [0x49u8, 0x48u8, 0x44u8, 0x52u8]
+priv const TAG_TEXT: [u8; 4] = [0x74u8, 0x45u8, 0x58u8, 0x74u8]
+priv const TAG_SRGB: [u8; 4] = [0x73u8, 0x52u8, 0x47u8, 0x42u8]
+priv const TAG_IDAT: [u8; 4] = [0x49u8, 0x44u8, 0x41u8, 0x54u8]
+priv const TAG_IEND: [u8; 4] = [0x49u8, 0x45u8, 0x4Eu8, 0x44u8]
+// Fixed RFC 1950/1951 fast compression level: deterministic, tight on UI/blank/gradient
+// scanlines with automatic stored-block fallback on incompressible high-entropy data.
+priv const PNG_ZLIB_LEVEL: u8 = 1u8
+
+priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc_start: u64 = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc: u32 = std.hash.crc32(out.view_range(crc_start, out.len()))
+    out.push_u32_be(crc)
 }
 
-priv fn crc32_ieee(chunk_type: [u8; 4], data: Vec<u8>) -> u32 {
-    let crc: u32 = 0xFFFF_FFFF
-    for b in chunk_type {
-        crc = crc ^ b.to_u32()
-        for _bit in 0..8 {
-            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB8_8320 }
-            else { crc = crc >> 1 }
-        }
-    }
-    for b in data {
-        crc = crc ^ b.to_u32()
-        for _bit in 0..8 {
-            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB8_8320 }
-            else { crc = crc >> 1 }
-        }
-    }
-    crc ^ 0xFFFF_FFFF
-}
+@overflow(wrap)
+priv fn build_scanlines(s: Surface, use_sub_filter: bool) -> Vec<u8> {
+    let w: u64 = s.width.to_u64()
+    let h: u64 = s.height.to_u64()
+    if w == 0u64 || h == 0u64 { return [] }
+    let row_bytes: u64 = w * 4u64
+    let stride: u64 = 1u64 + row_bytes
+    let total: u64 = h * stride
+    let pix: [u8] = s.pixels
+    if pix.len() < h * row_bytes { return [] }
 
-priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8; 4], data: Vec<u8>) {
-    push_be32(mut out, data.len().to_u32())
-    for b in tag { out.push(b) }
-    for b in data { out.push(b) }
-    push_be32(mut out, crc32_ieee(tag, data))
+    if !use_sub_filter {
+        let raw: Vec<u8> = Vec.with_capacity(total)
+        let _ = raw.write_spare_u8(total, { mut wr =>
+            for y in 0u64..h {
+                wr.push(0u8)
+                let base: u64 = y * row_bytes
+                wr.push_bytes(pix[base..(base + row_bytes)])
+            }
+        })
+        return raw
+    }
+
+    let raw: Vec<u8> = Vec.zeroed_u8(total)
+    let dst_s: [u8] = raw.items.slice_mut(0u64, total)
+    for y in 0u64..h {
+        let dst: u64 = y * stride
+        let src: u64 = y * row_bytes
+        dst_s[dst] = 1u8
+        dst_s[dst + 1u64] = pix[src]
+        dst_s[dst + 2u64] = pix[src + 1u64]
+        dst_s[dst + 3u64] = pix[src + 2u64]
+        dst_s[dst + 4u64] = pix[src + 3u64]
+        let i: u64 = 4u64
+        while i + 16u64 <= row_bytes {
+            let cur: simd<u8, 16> = std.simd.u8x16.load(pix, src + i)
+            let prev: simd<u8, 16> = std.simd.u8x16.load(pix, src + i - 4u64)
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_sub(cur, prev), mut dst_s, dst + 1u64 + i)
+            i += 16u64
+        }
+        while i < row_bytes {
+            dst_s[dst + 1u64 + i] = pix[src + i] - pix[src + i - 4u64]
+            i += 1u64
+        }
+    }
+    raw
 }
 
 /// Encodes `Surface` (straight 8-bit sRGB RGBA) as a deterministic RFC 2083 PNG byte vector
 /// with an optional `tEXt` metadata payload (or sRGB chunk when `text_chunk` is empty)
 /// and selectable Sub (`use_sub_filter = true`) or None (`false`) scanline filtering.
 pub fn encode_png_with_text(s: Surface, text_chunk: Vec<u8>, use_sub_filter: bool) -> Vec<u8> {
-    let w: u64 = s.width.to_u64()
-    let h: u64 = s.height.to_u64()
-    let row_bytes: u64 = w * 4u64
-    let raw: Vec<u8> = Vec.with_capacity(h * (1u64 + row_bytes))
-    for y in 0u64..h {
-        let row_base: u64 = y * row_bytes
-        if use_sub_filter {
-            raw.push(1u8)
-            for i in 0u64..row_bytes {
-                let cur: u8 = s.pixels[row_base + i]
-                let left: u8 = if i >= 4 { s.pixels[row_base + i - 4] } else { 0u8 }
-                raw.push(((cur.to_u32() + 256u32 - left.to_u32()) & 0xFF).to_u8())
-            }
-        } else {
-            raw.push(0u8)
-            for i in 0u64..row_bytes {
-                raw.push(s.pixels[row_base + i])
-            }
-        }
-    }
-    let idat: Vec<u8> = std.compress.deflate.deflate_zlib(raw)
-    let out: Vec<u8> = Vec.with_capacity(96 + text_chunk.len() + idat.len())
-    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
-    for b in sig { out.push(b) }
-    let ihdr: Vec<u8> = Vec.with_capacity(13)
-    push_be32(mut ihdr, s.width)
-    push_be32(mut ihdr, s.height)
-    ihdr.push(8u8); ihdr.push(6u8); ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
-    push_png_chunk(mut out, [0x49, 0x48, 0x44, 0x52], ihdr)
+    let raw: Vec<u8> = build_scanlines(s, use_sub_filter)
+    let idat_est: u64 = std.num.clamp(raw.len() / 8u64 + 256u64, 256u64, 65536u64)
+    let out: Vec<u8> = Vec.with_capacity(96u64 + text_chunk.len() + idat_est)
+    out.push_bytes(PNG_SIG)
+
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    ihdr.push_u32_be(s.width)
+    ihdr.push_u32_be(s.height)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_png_chunk(mut out, TAG_IHDR, ihdr)
+
     if !text_chunk.is_empty() {
-        push_png_chunk(mut out, [0x74, 0x45, 0x58, 0x74], text_chunk)
+        push_png_chunk(mut out, TAG_TEXT, text_chunk)
     } else {
-        push_png_chunk(mut out, [0x73, 0x52, 0x47, 0x42], [0u8])
+        push_png_chunk(mut out, TAG_SRGB, [0u8])
     }
-    push_png_chunk(mut out, [0x49, 0x44, 0x41, 0x54], idat)
-    push_png_chunk(mut out, [0x49, 0x45, 0x4E, 0x44], [])
+
+    // Stream zlib IDAT directly into `out` to avoid an extra allocation and byte-by-byte copy.
+    let idat_len_pos: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_bytes(TAG_IDAT)
+    let idat_data_pos: u64 = out.len()
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw, PNG_ZLIB_LEVEL, mut out)
+    let idat_len: u64 = out.len() - idat_data_pos
+    out.put_u32_be(idat_len_pos, idat_len.to_u32())
+    let idat_crc: u32 = std.hash.crc32(out.view_range(idat_len_pos + 4u64, out.len()))
+    out.push_u32_be(idat_crc)
+
+    push_png_chunk(mut out, TAG_IEND, [])
     out
 }
 
