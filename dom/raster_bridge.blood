@@ -1,0 +1,515 @@
+/// Thin Marrow Tier-2 Canvas 2D & OffscreenCanvas bridge to pure-Blood `marrow_raster` and `marrow_shape`.
+///
+/// Allocates pixel buffers LAZILY on first pixel draw/readback/export (`Page.canvas_surfaces == []`
+/// on every non-canvas page -> 0 bytes overhead). Enforces `marrow_raster`'s 64 MiB surface cap
+/// before allocation. Text drawing consumes the exact same `marrow_shape` shaped runs & TrueType
+/// glyph outlines as `measureText()` and CSS layout.
+namespace marrow.dom
+
+pub const MAX_CANVAS_SURFACES: u64 = 32
+
+pub struct CanvasSurfaceEntry {
+    pub key: u32
+    pub canvas: marrow_raster.Canvas
+}
+
+pub fn clone_canvas_surfaces(src: Vec<CanvasSurfaceEntry>) -> Vec<CanvasSurfaceEntry> {
+    if src.is_empty() { return [] }
+    let out: Vec<CanvasSurfaceEntry> = Vec.with_capacity(src.len())
+    for e in src {
+        out.push(CanvasSurfaceEntry { key: e.key, canvas: e.canvas.clone() })
+    }
+    out
+}
+
+priv fn parse_composite_op(s: str) -> marrow_raster.CompositeOp {
+    match marrow.vault.ascii_lower(s.trim()) {
+        "copy" => .Copy,
+        "source-in" => .SourceIn,
+        "source-out" => .SourceOut,
+        "source-atop" => .SourceAtop,
+        "destination-over" => .DestinationOver,
+        "destination-in" => .DestinationIn,
+        "destination-out" => .DestinationOut,
+        "destination-atop" => .DestinationAtop,
+        "lighter" => .Lighter,
+        "xor" => .Xor,
+        "clear" => .Clear,
+        _ => .SourceOver,
+    }
+}
+
+priv fn parse_line_cap(s: str) -> marrow_raster.LineCap {
+    match marrow.vault.ascii_lower(s.trim()) {
+        "round" => .Round,
+        "square" => .Square,
+        _ => .Butt,
+    }
+}
+
+priv fn parse_line_join(s: str) -> marrow_raster.LineJoin {
+    match marrow.vault.ascii_lower(s.trim()) {
+        "round" => .Round,
+        "bevel" => .Bevel,
+        _ => .Miter,
+    }
+}
+
+priv fn parse_rgba_css(s: str) -> marrow_raster.Rgba {
+    let packed: u32 = parse_css_color(marrow.vault.ascii_lower(s.trim()), 0x000000FF) ?? 0x000000FF
+    marrow_raster.Rgba.from_u32(packed)
+}
+
+priv fn val_str_pure(mut vm: marrow.js.Vm, v: marrow.js.Val) -> str {
+    if v.is_str() { return vm.show(v) }
+    ""
+}
+
+/// Converts a JS `styleSpec` (either a CSS color string or an array `[type, p0..p5, off0, col0, ...]`)
+/// into a `marrow_raster.Paint`.
+priv fn val_to_paint(mut vm: marrow.js.Vm, v: marrow.js.Val) -> marrow_raster.Paint {
+    if v.is_obj() {
+        let el: Vec<marrow.js.Val> = vm.h.objs[v.id().to_u64()].elems.clone()
+        if el.len() >= 7 && el[0].is_num() {
+            let kind: u32 = el[0].f().to_u32()
+            let p0: f64 = if el[1].is_num() { el[1].f() } else { 0.0 }
+            let p1: f64 = if el[2].is_num() { el[2].f() } else { 0.0 }
+            let p2: f64 = if el[3].is_num() { el[3].f() } else { 0.0 }
+            let p3: f64 = if el[4].is_num() { el[4].f() } else { 0.0 }
+            let p4: f64 = if el[5].is_num() { el[5].f() } else { 0.0 }
+            let p5: f64 = if el[6].is_num() { el[6].f() } else { 0.0 }
+            let stops: Vec<marrow_raster.GradientStop> = []
+            let i: u64 = 7
+            while i + 1 < el.len() {
+                let off: f64 = if el[i].is_num() { el[i].f() } else { 0.0 }
+                let col_s: str = val_str_pure(mut vm, el[i + 1])
+                stops.push(marrow_raster.GradientStop { offset: off, color: parse_rgba_css(col_s) })
+                i += 2
+            }
+            // Sort stops by offset
+            for a in 1u64..stops.len() {
+                let cur: marrow_raster.GradientStop = stops[a]
+                let b: u64 = a
+                while b > 0 && stops[b - 1].offset > cur.offset {
+                    stops[b] = stops[b - 1]
+                    b -= 1
+                }
+                stops[b] = cur
+            }
+            if kind == 1 {
+                return .LinearGradient { x0: p0, y0: p1, x1: p2, y1: p3, stops, transform: marrow_raster.Affine2D.identity() }
+            }
+            if kind == 2 {
+                return .RadialGradient { x0: p0, y0: p1, r0: p2, x1: p3, y1: p4, r1: p5, stops, transform: marrow_raster.Affine2D.identity() }
+            }
+            if kind == 3 {
+                return .ConicGradient { cx: p1, cy: p2, start_angle: p0, stops, transform: marrow_raster.Affine2D.identity() }
+            }
+        }
+    }
+    let cs: str = val_str_pure(mut vm, v)
+    marrow_raster.Paint.solid(parse_rgba_css(cs))
+}
+
+priv fn val_to_affine(vm: marrow.js.Vm, v: marrow.js.Val) -> marrow_raster.Affine2D {
+    if !v.is_obj() { return marrow_raster.Affine2D.identity() }
+    let el: view Vec<marrow.js.Val> = vm.h.objs[v.id().to_u64()].elems
+    if el.len() < 6 { return marrow_raster.Affine2D.identity() }
+    let a: f64 = if el[0].is_num() { el[0].f() } else { 1.0 }
+    let b: f64 = if el[1].is_num() { el[1].f() } else { 0.0 }
+    let c: f64 = if el[2].is_num() { el[2].f() } else { 0.0 }
+    let d: f64 = if el[3].is_num() { el[3].f() } else { 1.0 }
+    let e: f64 = if el[4].is_num() { el[4].f() } else { 0.0 }
+    let f: f64 = if el[5].is_num() { el[5].f() } else { 0.0 }
+    marrow_raster.Affine2D { a, b, c, d, e, f }
+}
+
+priv fn val_to_stroke(mut vm: marrow.js.Vm, v: marrow.js.Val) -> marrow_raster.StrokeStyle {
+    let st: marrow_raster.StrokeStyle = marrow_raster.StrokeStyle {}
+    if !v.is_obj() { return st }
+    let el: Vec<marrow.js.Val> = vm.h.objs[v.id().to_u64()].elems.clone()
+    if el.len() >= 1 && el[0].is_num() { st.width = el[0].f() }
+    if el.len() >= 2 { st.cap = parse_line_cap(val_str_pure(mut vm, el[1])) }
+    if el.len() >= 3 { st.join = parse_line_join(val_str_pure(mut vm, el[2])) }
+    if el.len() >= 4 && el[3].is_num() { st.miter_limit = el[3].f() }
+    if el.len() >= 5 && el[4].is_num() { st.dash_offset = el[4].f() }
+    for i in 5u64..el.len() {
+        if el[i].is_num() { st.dash.push(el[i].f()) }
+    }
+    st
+}
+
+/// Decodes a flat numeric JS path array `[op, args..., op, args...]` into a `marrow_raster.Path`.
+/// Ops: 1=MoveTo(x,y), 2=LineTo(x,y), 3=QuadTo(cx,cy,x,y), 4=CubicTo(c1x,c1y,c2x,c2y,x,y),
+///      5=Close, 6=Rect(x,y,w,h), 7=Arc(cx,cy,r,a0,a1,ccw), 8=Ellipse(cx,cy,rx,ry,rot,a0,a1,ccw), 9=RoundRect(x,y,w,h,r).
+priv fn val_to_path(vm: marrow.js.Vm, v: marrow.js.Val) -> marrow_raster.Path {
+    let p: marrow_raster.Path = marrow_raster.Path.new()
+    if !v.is_obj() { return p }
+    let el: view Vec<marrow.js.Val> = vm.h.objs[v.id().to_u64()].elems
+    let n: u64 = el.len()
+    let i: u64 = 0
+    while i < n {
+        let op: u32 = if el[i].is_num() { el[i].f().to_u32() } else { 0 }
+        i += 1
+        if op == 1 && i + 2 <= n {
+            p.move_to(el[i].f(), el[i + 1].f()); i += 2
+        } else if op == 2 && i + 2 <= n {
+            p.line_to(el[i].f(), el[i + 1].f()); i += 2
+        } else if op == 3 && i + 4 <= n {
+            p.quad_to(el[i].f(), el[i + 1].f(), el[i + 2].f(), el[i + 3].f()); i += 4
+        } else if op == 4 && i + 6 <= n {
+            p.cubic_to(el[i].f(), el[i + 1].f(), el[i + 2].f(), el[i + 3].f(), el[i + 4].f(), el[i + 5].f()); i += 6
+        } else if op == 5 {
+            p.close()
+        } else if op == 6 && i + 4 <= n {
+            p.rect(el[i].f(), el[i + 1].f(), el[i + 2].f(), el[i + 3].f()); i += 4
+        } else if op == 7 && i + 6 <= n {
+            p.arc(el[i].f(), el[i + 1].f(), el[i + 2].f(), el[i + 3].f(), el[i + 4].f(), el[i + 5].f() != 0.0); i += 6
+        } else if op == 8 && i + 8 <= n {
+            p.ellipse(el[i].f(), el[i + 1].f(), el[i + 2].f(), el[i + 3].f(), el[i + 4].f(), el[i + 5].f(), el[i + 6].f(), el[i + 7].f() != 0.0); i += 8
+        } else if op == 9 && i + 5 <= n {
+            p.round_rect(el[i].f(), el[i + 1].f(), el[i + 2].f(), el[i + 3].f(), el[i + 4].f()); i += 5
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Finds or lazily creates a bounded `marrow_raster.Canvas` entry for `(key, w, h)` on `vm.page`.
+priv fn ensure_canvas_surface(mut vm: marrow.js.Vm, key: u32, w: u32, h: u32) -> Option<u64> fails { marrow.js.Throw } {
+    if w == 0 || h == 0 { return .None }
+    for i in 0u64..vm.page.canvas_surfaces.len() {
+        if vm.page.canvas_surfaces[i].key == key {
+            if vm.page.canvas_surfaces[i].canvas.surface.width == w && vm.page.canvas_surfaces[i].canvas.surface.height == h {
+                return .Some(i)
+            }
+            let fresh: marrow_raster.Canvas = marrow_raster.Canvas.new(w, h) catch { e => {
+                fail vm.type_error("Canvas surface limit: ${e.message}")
+            } }
+            vm.page.canvas_surfaces[i].canvas = fresh
+            return .Some(i)
+        }
+    }
+    if vm.page.canvas_surfaces.len() >= MAX_CANVAS_SURFACES {
+        fail vm.type_error("Maximum active canvas surface count (${MAX_CANVAS_SURFACES}) exceeded")
+    }
+    let cv: marrow_raster.Canvas = marrow_raster.Canvas.new(w, h) catch { e => {
+        fail vm.type_error("Canvas surface limit: ${e.message}")
+    } }
+    vm.page.canvas_surfaces.push(CanvasSurfaceEntry { key, canvas: cv })
+    .Some(vm.page.canvas_surfaces.len() - 1)
+}
+
+/// `$.plat(440, key, w, h)` -> resets/resizes/drops a canvas surface entry.
+@inline(never)
+pub fn canvas_reset_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let w: u32 = num_at(vm, args, 2).to_u32()
+    let h: u32 = num_at(vm, args, 3).to_u32()
+    for i in 0u64..vm.page.canvas_surfaces.len() {
+        if vm.page.canvas_surfaces[i].key == key {
+            if w == 0 || h == 0 {
+                let _ = try vm.page.canvas_surfaces.remove(i)
+            } else {
+                let fresh: marrow_raster.Canvas = marrow_raster.Canvas.new(w, h) catch { _ => return marrow.js.UNDEF }
+                vm.page.canvas_surfaces[i].canvas = fresh
+            }
+            return marrow.js.UNDEF
+        }
+    }
+    marrow.js.UNDEF
+}
+
+/// `$.plat(441, key, cw, ch, op, x, y, w, h, styleSpec, alpha, compStr, matArr, strokeArr)`
+/// op: 1=fillRect, 2=strokeRect, 3=clearRect.
+@inline(never)
+pub fn canvas_rect_op_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let cw: u32 = num_at(vm, args, 2).to_u32()
+    let ch: u32 = num_at(vm, args, 3).to_u32()
+    let op: u32 = num_at(vm, args, 4).to_u32()
+    let x: f64 = num_at(vm, args, 5)
+    let y: f64 = num_at(vm, args, 6)
+    let w: f64 = num_at(vm, args, 7)
+    let h: f64 = num_at(vm, args, 8)
+    let style_v: marrow.js.Val = vm.arg(args, 9)
+    let alpha: f64 = num_at(vm, args, 10)
+    let comp_s: str = text_at(mut vm, args, 11)
+    let mat: marrow_raster.Affine2D = val_to_affine(vm, vm.arg(args, 12))
+    let stroke_st: marrow_raster.StrokeStyle = if op == 2 { val_to_stroke(mut vm, vm.arg(args, 13)) } else { marrow_raster.StrokeStyle {} }
+    let paint: marrow_raster.Paint = if op == 3 { marrow_raster.Paint.solid(marrow_raster.Rgba.transparent()) } else { val_to_paint(mut vm, style_v) }
+    let .Some(idx) = ensure_canvas_surface(mut vm, key, cw, ch)? else { return marrow.js.UNDEF }
+
+    vm.page.canvas_surfaces[idx].canvas.set_transform(mat)
+    vm.page.canvas_surfaces[idx].canvas.set_alpha(alpha)
+    vm.page.canvas_surfaces[idx].canvas.set_composite(parse_composite_op(comp_s))
+    if op == 1 {
+        vm.page.canvas_surfaces[idx].canvas.fill_rect(x, y, w, h, paint)
+    } else if op == 2 {
+        vm.page.canvas_surfaces[idx].canvas.stroke_rect(x, y, w, h, stroke_st, paint)
+    } else if op == 3 {
+        vm.page.canvas_surfaces[idx].canvas.clear_rect(x, y, w, h)
+    }
+    marrow.js.UNDEF
+}
+
+/// `$.plat(442, key, cw, ch, op, pathArr, ruleStr, styleSpec, alpha, compStr, matArr, strokeArr)`
+/// op: 1=fill, 2=stroke, 3=clip, 4=save, 5=restore.
+@inline(never)
+pub fn canvas_path_op_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let cw: u32 = num_at(vm, args, 2).to_u32()
+    let ch: u32 = num_at(vm, args, 3).to_u32()
+    let op: u32 = num_at(vm, args, 4).to_u32()
+    let .Some(idx) = ensure_canvas_surface(mut vm, key, cw, ch)? else { return marrow.js.UNDEF }
+
+    if op == 4 {
+        vm.page.canvas_surfaces[idx].canvas.save()
+        return marrow.js.UNDEF
+    }
+    if op == 5 {
+        vm.page.canvas_surfaces[idx].canvas.restore()
+        return marrow.js.UNDEF
+    }
+    let path: marrow_raster.Path = val_to_path(vm, vm.arg(args, 5))
+    let rule_s: str = marrow.vault.ascii_lower(text_at(mut vm, args, 6).trim())
+    let rule: marrow_raster.FillRule = if rule_s == "evenodd" { .EvenOdd } else { .NonZero }
+    let mat: marrow_raster.Affine2D = val_to_affine(vm, vm.arg(args, 10))
+    vm.page.canvas_surfaces[idx].canvas.set_transform(mat)
+
+    if op == 3 {
+        vm.page.canvas_surfaces[idx].canvas.clip_path(path, rule)
+        return marrow.js.UNDEF
+    }
+    let paint: marrow_raster.Paint = val_to_paint(mut vm, vm.arg(args, 7))
+    let alpha: f64 = num_at(vm, args, 8)
+    let comp_s: str = text_at(mut vm, args, 9)
+    vm.page.canvas_surfaces[idx].canvas.set_alpha(alpha)
+    vm.page.canvas_surfaces[idx].canvas.set_composite(parse_composite_op(comp_s))
+    if op == 1 {
+        vm.page.canvas_surfaces[idx].canvas.fill_path(path, rule, paint)
+    } else if op == 2 {
+        let stroke_st: marrow_raster.StrokeStyle = val_to_stroke(mut vm, vm.arg(args, 11))
+        vm.page.canvas_surfaces[idx].canvas.stroke_path(path, stroke_st, paint)
+    }
+    marrow.js.UNDEF
+}
+
+/// Helper converting a `marrow_shape.GlyphOutline` into plain `Vec<marrow_raster.GlyphContourData>`.
+pub fn shape_outline_to_raster_contours(ol: marrow_shape.GlyphOutline) -> Vec<marrow_raster.GlyphContourData> {
+    let cs: Vec<marrow_raster.GlyphContourData> = Vec.with_capacity(ol.contours.len())
+    for cont in ol.contours {
+        let pts: Vec<marrow_raster.GlyphPoint> = Vec.with_capacity(cont.points.len())
+        for pt in cont.points {
+            pts.push(marrow_raster.GlyphPoint { x: pt.x, y: pt.y, on_curve: pt.on_curve })
+        }
+        cs.push(marrow_raster.GlyphContourData { points: pts })
+    }
+    cs
+}
+
+/// `$.plat(443, key, cw, ch, isStroke, text, x, y, fontStr, alignStr, baseStr, dirStr, styleSpec, alpha, compStr, matArr, strokeArr)`
+/// Shapes text using `marrow_shape` (`vm.page.fonts`) and rasterizes TrueType outlines onto the Canvas 2D surface!
+@inline(never)
+pub fn canvas_text_op_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let cw: u32 = num_at(vm, args, 2).to_u32()
+    let ch: u32 = num_at(vm, args, 3).to_u32()
+    let is_stroke: bool = num_at(vm, args, 4) != 0.0
+    let text: str = text_at(mut vm, args, 5)
+    if text.is_empty() { return marrow.js.UNDEF }
+    let x: f64 = num_at(vm, args, 6)
+    let y: f64 = num_at(vm, args, 7)
+    let font_str: str = text_at(mut vm, args, 8)
+    let align_s: str = marrow.vault.ascii_lower(text_at(mut vm, args, 9).trim())
+    let base_s: str = marrow.vault.ascii_lower(text_at(mut vm, args, 10).trim())
+    let dir_s: str = marrow.vault.ascii_lower(text_at(mut vm, args, 11).trim())
+    let paint: marrow_raster.Paint = val_to_paint(mut vm, vm.arg(args, 12))
+    let alpha: f64 = num_at(vm, args, 13)
+    let comp_s: str = text_at(mut vm, args, 14)
+    let mat: marrow_raster.Affine2D = val_to_affine(vm, vm.arg(args, 15))
+    let stroke_st: marrow_raster.StrokeStyle = if is_stroke { val_to_stroke(mut vm, vm.arg(args, 16)) } else { marrow_raster.StrokeStyle {} }
+    let .Some(idx) = ensure_canvas_surface(mut vm, key, cw, ch)? else { return marrow.js.UNDEF }
+
+    let spec: CanvasFontSpec = parse_canvas_font(font_str)
+    let dir: marrow_shape.Direction = if dir_s == "rtl" { .Rtl } else if dir_s == "ltr" { .Ltr } else { .Auto }
+    vm.page.ensure_shape_store()
+    let st: marrow_shape.ShapeStore = vm.page.shape_store[0].clone()
+    let chain: Vec<marrow_shape.Font> = resolve_font_chain(mut st, vm.page.fonts, spec.family_raw, if spec.bold { 700 } else { 400 }, spec.italic)
+    let runs: Vec<marrow_shape.ShapedRun> = marrow_shape.shape_text(mut st, chain, text, spec.size_px, dir, [])
+    vm.page.shape_store[0] = st
+
+    let total_w: f64 = 0.0
+    let max_asc: f64 = 0.0
+    let max_desc: f64 = 0.0
+    for r in runs {
+        total_w += r.width
+        if r.ascent > max_asc { max_asc = r.ascent }
+        if r.descent > max_desc { max_desc = r.descent }
+    }
+    let pen_x: f64 = match align_s {
+        "center" => x - total_w * 0.5,
+        "right" | "end" => x - total_w,
+        _ => x,
+    }
+    let base_y: f64 = match base_s {
+        "top" => y + max_asc,
+        "hanging" => y + max_asc * 0.8,
+        "middle" => y + (max_asc - max_desc) * 0.5,
+        "bottom" | "ideographic" => y - max_desc,
+        _ => y,
+    }
+
+    vm.page.canvas_surfaces[idx].canvas.set_transform(mat)
+    vm.page.canvas_surfaces[idx].canvas.set_alpha(alpha)
+    vm.page.canvas_surfaces[idx].canvas.set_composite(parse_composite_op(comp_s))
+    for r in runs {
+        let fi: u64 = if r.font_idx.to_u64() < chain.len() { r.font_idx.to_u64() } else { 0 }
+        let upem: f64 = chain[fi].metrics.units_per_em.to_f64()
+        let scale: f64 = if upem > 0.0 { spec.size_px / upem } else { spec.size_px / 1000.0 }
+        for g in r.glyphs {
+            if chain[fi].glyph_outline(g.gid) is .Some(ol) {
+                let cs: Vec<marrow_raster.GlyphContourData> = shape_outline_to_raster_contours(ol)
+                let p: marrow_raster.Path = marrow_raster.path_from_glyph_contours(cs, pen_x + g.x_offset, base_y - g.y_offset, scale)
+                if is_stroke {
+                    vm.page.canvas_surfaces[idx].canvas.stroke_path(p, stroke_st.clone(), paint.clone())
+                } else {
+                    vm.page.canvas_surfaces[idx].canvas.fill_path(p, .NonZero, paint.clone())
+                }
+            }
+            pen_x += g.x_advance
+        }
+    }
+    marrow.js.UNDEF
+}
+
+/// `$.plat(444, key, cw, ch, sx, sy, sw, sh, abProto)` -> returns `ArrayBuffer` with exact RGBA bytes!
+@inline(never)
+pub fn canvas_get_image_data_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let sx: i32 = num_at(vm, args, 4).to_i32()
+    let sy: i32 = num_at(vm, args, 5).to_i32()
+    let sw: u32 = num_at(vm, args, 6).to_u32()
+    let sh: u32 = num_at(vm, args, 7).to_u32()
+    let proto: u32 = proto_at(vm, args, 8)
+    let want_bytes: u64 = marrow_raster.validate_surface_dims(sw, sh) catch { e => {
+        fail vm.type_error("getImageData: ${e.message}")
+    } }
+    vm.need(want_bytes)?
+    // If no pixels were ever drawn to this canvas, return clean transparent-black buffer without allocating a persistent Surface!
+    for i in 0u64..vm.page.canvas_surfaces.len() {
+        if vm.page.canvas_surfaces[i].key == key {
+            let sub: marrow_raster.Surface = vm.page.canvas_surfaces[i].canvas.surface.get_image_data(sx, sy, sw, sh) catch { e => {
+                fail vm.type_error("getImageData: ${e.message}")
+            } }
+            return make_ab(mut vm, move sub.pixels, proto)?
+        }
+    }
+    let blank: Vec<u8> = Vec.filled(want_bytes, 0u8)
+    make_ab(mut vm, move blank, proto)?
+}
+
+/// `$.plat(445, key, cw, ch, bufSrc, sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)` -> writes straight RGBA pixels!
+@inline(never)
+pub fn canvas_put_image_data_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let cw: u32 = num_at(vm, args, 2).to_u32()
+    let ch: u32 = num_at(vm, args, 3).to_u32()
+    let .Some(raw) = buf_bytes_copy(vm, vm.arg(args, 4)) else {
+        fail vm.type_error("putImageData: invalid pixel buffer")
+    }
+    let sw: u32 = num_at(vm, args, 5).to_u32()
+    let sh: u32 = num_at(vm, args, 6).to_u32()
+    let dx: i32 = num_at(vm, args, 7).to_i32()
+    let dy: i32 = num_at(vm, args, 8).to_i32()
+    let d_x: i32 = num_at(vm, args, 9).to_i32()
+    let d_y: i32 = num_at(vm, args, 10).to_i32()
+    let d_w: i32 = num_at(vm, args, 11).to_i32()
+    let d_h: i32 = num_at(vm, args, 12).to_i32()
+    let src: marrow_raster.Surface = marrow_raster.Surface.from_pixels(sw, sh, raw) catch { e => {
+        fail vm.type_error("putImageData: ${e.message}")
+    } }
+    let .Some(idx) = ensure_canvas_surface(mut vm, key, cw, ch)? else { return marrow.js.UNDEF }
+    vm.page.canvas_surfaces[idx].canvas.surface.put_image_data(src, dx, dy, d_x, d_y, d_w, d_h)
+    marrow.js.UNDEF
+}
+
+/// `$.plat(446, dstKey, dstW, dstH, srcKey, srcW, srcH, sx, sy, sw, sh, dx, dy, dw, dh, smooth, alpha, compStr, matArr)`
+@inline(never)
+pub fn canvas_draw_image_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let dst_key: u32 = num_at(vm, args, 1).to_u32()
+    let dst_w: u32 = num_at(vm, args, 2).to_u32()
+    let dst_h: u32 = num_at(vm, args, 3).to_u32()
+    let src_key: u32 = num_at(vm, args, 4).to_u32()
+    let src_w: u32 = num_at(vm, args, 5).to_u32()
+    let src_h: u32 = num_at(vm, args, 6).to_u32()
+    let sx: f64 = num_at(vm, args, 7)
+    let sy: f64 = num_at(vm, args, 8)
+    let sw: f64 = num_at(vm, args, 9)
+    let sh: f64 = num_at(vm, args, 10)
+    let dx: f64 = num_at(vm, args, 11)
+    let dy: f64 = num_at(vm, args, 12)
+    let dw: f64 = num_at(vm, args, 13)
+    let dh: f64 = num_at(vm, args, 14)
+    let smooth: bool = num_at(vm, args, 15) != 0.0
+    let alpha: f64 = num_at(vm, args, 16)
+    let comp_s: str = text_at(mut vm, args, 17)
+    let mat: marrow_raster.Affine2D = val_to_affine(vm, vm.arg(args, 18))
+
+    // Clone source surface (supports drawing a canvas onto itself cleanly!)
+    let src_opt: Option<marrow_raster.Surface> = .None
+    for i in 0u64..vm.page.canvas_surfaces.len() {
+        if vm.page.canvas_surfaces[i].key == src_key {
+            src_opt = .Some(vm.page.canvas_surfaces[i].canvas.surface.clone())
+            break
+        }
+    }
+    let src_surf: marrow_raster.Surface = match src_opt {
+        .Some(s) => s,
+        .None => marrow_raster.Surface.new(src_w, src_h) catch { _ => return marrow.js.UNDEF },
+    }
+    let .Some(didx) = ensure_canvas_surface(mut vm, dst_key, dst_w, dst_h)? else { return marrow.js.UNDEF }
+    vm.page.canvas_surfaces[didx].canvas.set_transform(mat)
+    vm.page.canvas_surfaces[didx].canvas.set_alpha(alpha)
+    vm.page.canvas_surfaces[didx].canvas.set_composite(parse_composite_op(comp_s))
+    vm.page.canvas_surfaces[didx].canvas.draw_image(
+        src_surf, sx, sy, sw, sh, dx, dy, dw, dh,
+        if smooth { .Bilinear } else { .Nearest },
+    )
+    marrow.js.UNDEF
+}
+
+/// `$.plat(447, key, cw, ch, wantDataUrl, abProto)` -> exports live canvas RGBA pixels as RFC 2083 PNG!
+@inline(never)
+pub fn canvas_export_png_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let key: u32 = num_at(vm, args, 1).to_u32()
+    let cw: u32 = num_at(vm, args, 2).to_u32()
+    let ch: u32 = num_at(vm, args, 3).to_u32()
+    let want_url: bool = num_at(vm, args, 4) != 0.0
+    let proto: u32 = proto_at(vm, args, 5)
+    if cw == 0 || ch == 0 {
+        return if want_url { vm.h.str("data:,") } else { make_ab(mut vm, [], proto)? }
+    }
+    let png_bytes: Vec<u8> = []
+    let found: bool = false
+    for i in 0u64..vm.page.canvas_surfaces.len() {
+        if vm.page.canvas_surfaces[i].key == key {
+            png_bytes = marrow_raster.encode_png(vm.page.canvas_surfaces[i].canvas.surface)
+            found = true
+            break
+        }
+    }
+    if !found {
+        let blank: marrow_raster.Surface = marrow_raster.Surface.new(cw, ch) catch { e => {
+            fail vm.type_error("toDataURL: ${e.message}")
+        } }
+        png_bytes = marrow_raster.encode_png(blank)
+    }
+    if want_url {
+        let b64: str = marrow.net.base64(png_bytes)
+        return vm.h.str("data:image/png;base64,${b64}")
+    }
+    vm.need(png_bytes.len())?
+    make_ab(mut vm, move png_bytes, proto)?
+}

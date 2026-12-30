@@ -211,6 +211,8 @@ pub struct Page {
     pub canvas_flags: u8 = 0
     /// Bounded vector draw commands per `<canvas>` (empty when unused -> 0 heap allocs).
     pub canvas_scenes: Vec<CanvasScene> = []
+    /// Lazy offscreen RGBA surfaces for Canvas 2D & OffscreenCanvas (empty at rest -> 0 heap allocs).
+    pub canvas_surfaces: Vec<CanvasSurfaceEntry> = []
     /// Lazy native Custom Elements v1 store (empty when unused -> 0 heap allocs).
     pub custom_elems: Vec<CustomElemStore> = []
     /// Lazy native CSSOM Constructable Stylesheets store (empty when unused -> 0 heap allocs).
@@ -2069,6 +2071,7 @@ plat/9=10300:
     //   421:      Bounded Canvas 2D draw command recording (`canvas_record_native`)
     //   424..429: Pure-Blood `marrow_shape` FontFace registry, resolved family, Range rects & caret hit-testing
     //   430:      WebCrypto SHA-256 digest via BoringSSL (`marrow.vault.Sys.sha256`)
+    //   440..447: Pure-Blood `marrow_raster` Canvas 2D / OffscreenCanvas pixel surfaces, readback & PNG export
     let raw_op: u32 = num_at(vm, args, 0).to_u32()
     if raw_op < 100 {
         ce_native(mut vm, args)?
@@ -2137,6 +2140,22 @@ plat/9=10300:
         range_client_rects_native(mut vm, args)?
     } else if raw_op == 429 {
         caret_from_point_native(mut vm, args)?
+    } else if raw_op == 440 {
+        canvas_reset_native(mut vm, args)?
+    } else if raw_op == 441 {
+        canvas_rect_op_native(mut vm, args)?
+    } else if raw_op == 442 {
+        canvas_path_op_native(mut vm, args)?
+    } else if raw_op == 443 {
+        canvas_text_op_native(mut vm, args)?
+    } else if raw_op == 444 {
+        canvas_get_image_data_native(mut vm, args)?
+    } else if raw_op == 445 {
+        canvas_put_image_data_native(mut vm, args)?
+    } else if raw_op == 446 {
+        canvas_draw_image_native(mut vm, args)?
+    } else if raw_op == 447 {
+        canvas_export_png_native(mut vm, args)?
     } else if raw_op == 430 {
         let alg: u32 = num_at(vm, args, 1).to_u32()
         let src: marrow.js.Val = vm.arg(args, 2)

@@ -809,11 +809,18 @@ class TextMetrics {
   get [Symbol.toStringTag]() { return 'TextMetrics'; }
 }
 class CanvasGradient {
-  constructor() { def(this, { _stops: [] }); }
+  constructor(type = 1, p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0) {
+    def(this, { _type: type, _p: [p0, p1, p2, p3, p4, p5], _stops: [] });
+  }
   addColorStop(offset, color) {
     const o = Number(offset);
     if (!Number.isFinite(o) || o < 0 || o > 1) throw new DOMException('The provided offset is outside the range [0, 1].', 'IndexSizeError');
     this._stops.push([o, String(color)]);
+  }
+  _pack() {
+    const out = [this._type, ...this._p];
+    for (let i = 0; i < this._stops.length; i++) { out.push(this._stops[i][0], this._stops[i][1]); }
+    return out;
   }
   get [Symbol.toStringTag]() { return 'CanvasGradient'; }
 }
@@ -822,10 +829,30 @@ class CanvasPattern {
   get [Symbol.toStringTag]() { return 'CanvasPattern'; }
 }
 class Path2D {
-  constructor(p) { void p; }
-  addPath() {} closePath() {} moveTo() {} lineTo() {} bezierCurveTo() {} quadraticCurveTo() {} arc() {} arcTo() {} ellipse() {} rect() {} roundRect() {}
+  constructor(p) { def(this, { _ops: p instanceof Path2D ? p._ops.slice() : [] }); }
+  addPath(p) { if (p instanceof Path2D) for (let i = 0; i < p._ops.length; i++) this._ops.push(p._ops[i]); }
+  closePath() { this._ops.push(5); }
+  moveTo(x, y) { this._ops.push(1, Number(x), Number(y)); }
+  lineTo(x, y) { this._ops.push(2, Number(x), Number(y)); }
+  quadraticCurveTo(cx, cy, x, y) { this._ops.push(3, Number(cx), Number(cy), Number(x), Number(y)); }
+  bezierCurveTo(c1x, c1y, c2x, c2y, x, y) { this._ops.push(4, Number(c1x), Number(c1y), Number(c2x), Number(c2y), Number(x), Number(y)); }
+  arc(x, y, r, a0, a1, ccw) { this._ops.push(7, Number(x), Number(y), Number(r), Number(a0), Number(a1), ccw ? 1 : 0); }
+  arcTo(x1, y1, x2, y2) { this._ops.push(3, Number(x1), Number(y1), Number(x2), Number(y2)); }
+  ellipse(x, y, rx, ry, rot, a0, a1, ccw) { this._ops.push(8, Number(x), Number(y), Number(rx), Number(ry), Number(rot) || 0, Number(a0), Number(a1), ccw ? 1 : 0); }
+  rect(x, y, w, h) { this._ops.push(6, Number(x), Number(y), Number(w), Number(h)); }
+  roundRect(x, y, w, h, radii) {
+    const r = Array.isArray(radii) ? Number(radii[0] || 0) : Number(radii || 0);
+    this._ops.push(9, Number(x), Number(y), Number(w), Number(h), Number.isFinite(r) ? r : 0);
+  }
   get [Symbol.toStringTag]() { return 'Path2D'; }
 }
+let nextOffscreenKey = 0x80000001;
+const canvasKeyOf = (cv) => {
+  if (!cv) return 0;
+  if (typeof cv[ID] === 'number') return cv[ID];
+  if (!cv._okey) def(cv, { _okey: nextOffscreenKey++ });
+  return cv._okey;
+};
 const defaultC2dState = () => ({
   fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, globalCompositeOperation: 'source-over',
   lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDashOffset: 0, dash: [],
@@ -842,6 +869,8 @@ class CanvasRenderingContext2D {
       _st: defaultC2dState(),
       _stack: [],
       _path: [],
+      _ops: [],
+      _hasPix: false,
       _attrs: {
         alpha: !(opts && opts.alpha === false),
         desynchronized: !!(opts && opts.desynchronized),
@@ -852,14 +881,40 @@ class CanvasRenderingContext2D {
   }
   get canvas() { return this._cv; }
   getContextAttributes() { return { ...this._attrs }; }
+  _key() { return canvasKeyOf(this._cv); }
+  _dims() { return [Math.max(0, Math.trunc(Number(this._cv && this._cv.width) || 0)), Math.max(0, Math.trunc(Number(this._cv && this._cv.height) || 0))]; }
+  _style(v) { return v instanceof CanvasGradient ? v._pack() : (typeof v === 'string' ? v : '#000000'); }
+  _strokeSpec() { return [this._st.lineWidth, this._st.lineCap, this._st.lineJoin, this._st.miterLimit, this._st.lineDashOffset, ...this._st.dash]; }
   save() {
     if (this._stack.length < 256) {
       const s = this._st;
       this._stack.push({ ...s, dash: s.dash.slice(), mat: s.mat.slice() });
+      if (this._hasPix) {
+        const [cw, ch] = this._dims();
+        $.plat(442, this._key(), cw, ch, 4);
+      }
     }
   }
-  restore() { if (this._stack.length > 0) this._st = this._stack.pop(); }
-  reset() { this._st = defaultC2dState(); this._stack.length = 0; }
+  restore() {
+    if (this._stack.length > 0) {
+      this._st = this._stack.pop();
+      if (this._hasPix) {
+        const [cw, ch] = this._dims();
+        $.plat(442, this._key(), cw, ch, 5);
+      }
+    }
+  }
+  reset() {
+    this._st = defaultC2dState();
+    this._stack.length = 0;
+    this._path.length = 0;
+    this._ops.length = 0;
+    if (this._hasPix) {
+      const [cw, ch] = this._dims();
+      $.plat(440, this._key(), cw, ch);
+      this._hasPix = false;
+    }
+  }
   _mul(a, b, c, d, e, f) {
     const m = this._st.mat;
     const m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5];
@@ -888,9 +943,7 @@ class CanvasRenderingContext2D {
     if (n.every(Number.isFinite)) this._st.mat = n;
   }
   resetTransform() { this._st.mat = [1, 0, 0, 1, 0, 0]; }
-  getTransform() {
-    return new DOMMatrix(this._st.mat);
-  }
+  getTransform() { return new DOMMatrix(this._st.mat); }
   setLineDash(segs) {
     if (!segs || typeof segs[Symbol.iterator] !== 'function') return;
     const arr = [];
@@ -909,50 +962,116 @@ class CanvasRenderingContext2D {
     }
   }
   clearRect(x, y, w, h) {
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0) {
+      this._hasPix = true;
+      $.plat(441, this._key(), cw, ch, 3, Number(x), Number(y), Number(w), Number(h), 'rgba(0,0,0,0)', 1, 'clear', this._st.mat, null);
+    }
     const [px, py] = this._pt(Number(x), Number(y));
     const m = this._st.mat;
     this._rec(3, px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3]), 'rgba(0,0,0,0)', 0, '');
   }
   fillRect(x, y, w, h) {
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0) {
+      this._hasPix = true;
+      $.plat(441, this._key(), cw, ch, 1, Number(x), Number(y), Number(w), Number(h), this._style(this._st.fillStyle), this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat, null);
+    }
     const [px, py] = this._pt(Number(x), Number(y));
     const m = this._st.mat;
     this._rec(1, px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3]), this._st.fillStyle, 0, '');
   }
   strokeRect(x, y, w, h) {
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0) {
+      this._hasPix = true;
+      $.plat(441, this._key(), cw, ch, 2, Number(x), Number(y), Number(w), Number(h), this._style(this._st.strokeStyle), this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat, this._strokeSpec());
+    }
     const [px, py] = this._pt(Number(x), Number(y));
     const m = this._st.mat;
     this._rec(2, px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3]), this._st.strokeStyle, this._st.lineWidth, '');
   }
-  beginPath() { this._path.length = 0; }
-  closePath() { if (this._path.length > 0) this._path.push(['Z']); }
-  moveTo(x, y) { if (this._path.length < 128) this._path.push(['M', ...this._pt(Number(x), Number(y))]); }
-  lineTo(x, y) { if (this._path.length < 128) this._path.push(['L', ...this._pt(Number(x), Number(y))]); }
-  bezierCurveTo(a, b, c, d, x, y) { void a; void b; void c; void d; this.lineTo(x, y); }
-  quadraticCurveTo(a, b, x, y) { void a; void b; this.lineTo(x, y); }
-  arc(x, y, r) {
-    if (this._path.length < 128) {
-      const [px, py] = this._pt(Number(x), Number(y));
-      const m = this._st.mat;
-      this._path.push(['C', px, py, Number(r) * Math.hypot(m[0], m[1])]);
-    }
+  beginPath() { this._path.length = 0; this._ops.length = 0; }
+  closePath() { if (this._path.length > 0) this._path.push(['Z']); this._ops.push(5); }
+  moveTo(x, y) {
+    const nx = Number(x), ny = Number(y);
+    if (this._path.length < 128) this._path.push(['M', ...this._pt(nx, ny)]);
+    this._ops.push(1, nx, ny);
   }
-  arcTo(a, b, x, y) { void a; void b; this.lineTo(x, y); }
-  ellipse(x, y, rx) { this.arc(x, y, rx); }
+  lineTo(x, y) {
+    const nx = Number(x), ny = Number(y);
+    if (this._path.length < 128) this._path.push(['L', ...this._pt(nx, ny)]);
+    this._ops.push(2, nx, ny);
+  }
+  quadraticCurveTo(cx, cy, x, y) {
+    const nx = Number(x), ny = Number(y);
+    if (this._path.length < 128) this._path.push(['L', ...this._pt(nx, ny)]);
+    this._ops.push(3, Number(cx), Number(cy), nx, ny);
+  }
+  bezierCurveTo(c1x, c1y, c2x, c2y, x, y) {
+    const nx = Number(x), ny = Number(y);
+    if (this._path.length < 128) this._path.push(['L', ...this._pt(nx, ny)]);
+    this._ops.push(4, Number(c1x), Number(c1y), Number(c2x), Number(c2y), nx, ny);
+  }
+  arc(x, y, r, a0 = 0, a1 = Math.PI * 2, ccw = false) {
+    const nx = Number(x), ny = Number(y), nr = Number(r);
+    if (this._path.length < 128) {
+      const [px, py] = this._pt(nx, ny);
+      const m = this._st.mat;
+      this._path.push(['C', px, py, nr * Math.hypot(m[0], m[1])]);
+    }
+    this._ops.push(7, nx, ny, nr, Number(a0), Number(a1), ccw ? 1 : 0);
+  }
+  arcTo(x1, y1, x2, y2) { this.quadraticCurveTo(x1, y1, x2, y2); }
+  ellipse(x, y, rx, ry, rot = 0, a0 = 0, a1 = Math.PI * 2, ccw = false) {
+    const nx = Number(x), ny = Number(y), nrx = Number(rx), nry = Number(ry);
+    if (this._path.length < 128) {
+      const [px, py] = this._pt(nx, ny);
+      const m = this._st.mat;
+      this._path.push(['C', px, py, nrx * Math.hypot(m[0], m[1])]);
+    }
+    this._ops.push(8, nx, ny, nrx, nry, Number(rot) || 0, Number(a0), Number(a1), ccw ? 1 : 0);
+  }
   rect(x, y, w, h) {
+    const nx = Number(x), ny = Number(y), nw = Number(w), nh = Number(h);
     if (this._path.length < 128) {
-      const [px, py] = this._pt(Number(x), Number(y));
+      const [px, py] = this._pt(nx, ny);
       const m = this._st.mat;
-      this._path.push(['R', px, py, Number(w) * Math.hypot(m[0], m[1]), Number(h) * Math.hypot(m[2], m[3])]);
+      this._path.push(['R', px, py, nw * Math.hypot(m[0], m[1]), nh * Math.hypot(m[2], m[3])]);
     }
+    this._ops.push(6, nx, ny, nw, nh);
   }
-  roundRect(x, y, w, h) { this.rect(x, y, w, h); }
-  fill() {
+  roundRect(x, y, w, h, radii) {
+    const nx = Number(x), ny = Number(y), nw = Number(w), nh = Number(h);
+    const r = Array.isArray(radii) ? Number(radii[0] || 0) : Number(radii || 0);
+    if (this._path.length < 128) {
+      const [px, py] = this._pt(nx, ny);
+      const m = this._st.mat;
+      this._path.push(['R', px, py, nw * Math.hypot(m[0], m[1]), nh * Math.hypot(m[2], m[3])]);
+    }
+    this._ops.push(9, nx, ny, nw, nh, Number.isFinite(r) ? r : 0);
+  }
+  fill(a, b) {
+    let ops = this._ops, rule = 'nonzero';
+    if (a instanceof Path2D) { ops = a._ops; if (typeof b === 'string') rule = b; }
+    else if (typeof a === 'string') { rule = a; }
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0 && ops.length > 0) {
+      this._hasPix = true;
+      $.plat(442, this._key(), cw, ch, 1, ops, rule, this._style(this._st.fillStyle), this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat, null);
+    }
     for (const seg of this._path) {
       if (seg[0] === 'R') this._rec(1, seg[1], seg[2], seg[3], seg[4], this._st.fillStyle, 0, '');
       else if (seg[0] === 'C') this._rec(6, seg[1], seg[2], seg[3], 0, this._st.fillStyle, 0, '');
     }
   }
-  stroke() {
+  stroke(a) {
+    const ops = (a instanceof Path2D) ? a._ops : this._ops;
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0 && ops.length > 0) {
+      this._hasPix = true;
+      $.plat(442, this._key(), cw, ch, 2, ops, 'nonzero', this._style(this._st.strokeStyle), this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat, this._strokeSpec());
+    }
     let lx = 0, ly = 0, sx = 0, sy = 0, has = false;
     for (const seg of this._path) {
       if (seg[0] === 'M') { lx = sx = seg[1]; ly = sy = seg[2]; has = true; }
@@ -968,37 +1087,87 @@ class CanvasRenderingContext2D {
       }
     }
   }
-  clip() {} drawFocusIfNeeded() {}
+  clip(a, b) {
+    let ops = this._ops, rule = 'nonzero';
+    if (a instanceof Path2D) { ops = a._ops; if (typeof b === 'string') rule = b; }
+    else if (typeof a === 'string') { rule = a; }
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0 && ops.length > 0) {
+      this._hasPix = true;
+      $.plat(442, this._key(), cw, ch, 3, ops, rule, '#000000', 1, 'source-over', this._st.mat, null);
+    }
+  }
+  drawFocusIfNeeded() {}
   isPointInPath() { return false; } isPointInStroke() { return false; }
   fillText(text, x, y) {
+    const s = String(text);
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0 && s.length > 0) {
+      this._hasPix = true;
+      $.plat(443, this._key(), cw, ch, 0, s, Number(x), Number(y), this._st.font, this._st.textAlign, this._st.textBaseline, this._st.direction || 'inherit', this._style(this._st.fillStyle), this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat, null);
+    }
     const [px, py] = this._pt(Number(x), Number(y));
     const fm = /(\d+(?:\.\d+)?)px/i.exec(this._st.font);
     const fpx = fm ? Number(fm[1]) : 12;
-    this._rec(4, px, py, 0, 0, this._st.fillStyle, fpx, String(text));
+    this._rec(4, px, py, 0, 0, this._st.fillStyle, fpx, s);
   }
   strokeText(text, x, y) {
+    const s = String(text);
+    const [cw, ch] = this._dims();
+    if (cw > 0 && ch > 0 && s.length > 0) {
+      this._hasPix = true;
+      $.plat(443, this._key(), cw, ch, 1, s, Number(x), Number(y), this._st.font, this._st.textAlign, this._st.textBaseline, this._st.direction || 'inherit', this._style(this._st.strokeStyle), this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat, this._strokeSpec());
+    }
     const [px, py] = this._pt(Number(x), Number(y));
     const fm = /(\d+(?:\.\d+)?)px/i.exec(this._st.font);
     const fpx = fm ? Number(fm[1]) : 12;
-    this._rec(4, px, py, 0, 0, this._st.strokeStyle, fpx, String(text));
+    this._rec(4, px, py, 0, 0, this._st.strokeStyle, fpx, s);
   }
   measureText(text) { return new TextMetrics(CANVAS_TOK, $.plat(420, this._st.font, String(text), this._st.direction || 'inherit')); }
-  drawImage() {}
-  createLinearGradient() { return new CanvasGradient(); }
-  createRadialGradient() { return new CanvasGradient(); }
-  createConicGradient() { return new CanvasGradient(); }
+  drawImage(img, a, b, c, d, e, f, g, h) {
+    if (!img) return;
+    const sw0 = Math.max(0, Math.trunc(Number(img.width) || 0));
+    const sh0 = Math.max(0, Math.trunc(Number(img.height) || 0));
+    const [cw, ch] = this._dims();
+    if (cw <= 0 || ch <= 0 || sw0 <= 0 || sh0 <= 0) return;
+    let sx = 0, sy = 0, sw = sw0, sh = sh0, dx = 0, dy = 0, dw = sw0, dh = sh0;
+    if (arguments.length === 3) { dx = Number(a); dy = Number(b); }
+    else if (arguments.length === 5) { dx = Number(a); dy = Number(b); dw = Number(c); dh = Number(d); }
+    else if (arguments.length >= 9) { sx = Number(a); sy = Number(b); sw = Number(c); sh = Number(d); dx = Number(e); dy = Number(f); dw = Number(g); dh = Number(h); }
+    const sk = canvasKeyOf(img);
+    if (sk) {
+      this._hasPix = true;
+      $.plat(446, this._key(), cw, ch, sk, sw0, sh0, sx, sy, sw, sh, dx, dy, dw, dh, this._st.imageSmoothingEnabled ? 1 : 0, this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat);
+    }
+  }
+  createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient(1, Number(x0), Number(y0), Number(x1), Number(y1), 0, 0); }
+  createRadialGradient(x0, y0, r0, x1, y1, r1) { return new CanvasGradient(2, Number(x0), Number(y0), Number(r0), Number(x1), Number(y1), Number(r1)); }
+  createConicGradient(startAngle, x, y) { return new CanvasGradient(3, Number(startAngle), Number(x), Number(y), 0, 0, 0); }
   createPattern() { return new CanvasPattern(); }
   createImageData(w, h) {
     if (w instanceof ImageData) return new ImageData(w.width, w.height);
     return new ImageData(Math.abs(Math.trunc(Number(w))), Math.abs(Math.trunc(Number(h))));
   }
   getImageData(sx, sy, sw, sh) {
-    void sx; void sy;
-    const w = Math.abs(Math.trunc(Number(sw))), h = Math.abs(Math.trunc(Number(sh)));
-    return new ImageData(w, h);
+    let x = Math.trunc(Number(sx)), y = Math.trunc(Number(sy));
+    let w = Math.trunc(Number(sw)), h = Math.trunc(Number(sh));
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      throw new DOMException('The source width or height is zero or invalid.', 'IndexSizeError');
+    }
+    const [cw, ch] = this._dims();
+    const ab = $.plat(444, this._key(), cw, ch, x, y, w, h, ArrayBuffer.prototype);
+    return new ImageData(new W.Uint8ClampedArray(ab), w, h);
   }
-  putImageData(imgData) {
+  putImageData(imgData, dx = 0, dy = 0, dirtyX = 0, dirtyY = 0, dirtyW, dirtyH) {
     if (!(imgData instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
+    const [cw, ch] = this._dims();
+    if (cw <= 0 || ch <= 0) return;
+    const dw = dirtyW === undefined ? imgData.width : Math.trunc(Number(dirtyW));
+    const dh = dirtyH === undefined ? imgData.height : Math.trunc(Number(dirtyH));
+    this._hasPix = true;
+    $.plat(445, this._key(), cw, ch, imgData.data, imgData.width, imgData.height, Math.trunc(Number(dx) || 0), Math.trunc(Number(dy) || 0), Math.trunc(Number(dirtyX) || 0), Math.trunc(Number(dirtyY) || 0), dw, dh);
   }
   get [Symbol.toStringTag]() { return 'CanvasRenderingContext2D'; }
 }
@@ -1039,7 +1208,9 @@ class OffscreenCanvas extends EventTarget {
   }
   convertToBlob(opts = {}) {
     const mime = (opts && opts.type) || 'image/png';
-    return Promise.resolve(new Blob([], { type: mime }));
+    if (this._w <= 0 || this._h <= 0) return Promise.resolve(new Blob([], { type: mime }));
+    const ab = $.plat(447, canvasKeyOf(this), this._w, this._h, 0, ArrayBuffer.prototype);
+    return Promise.resolve(new Blob([new W.Uint8Array(ab)], { type: mime }));
   }
   transferToImageBitmap() { return { width: this._w, height: this._h, close() {} }; }
   get [Symbol.toStringTag]() { return 'OffscreenCanvas'; }

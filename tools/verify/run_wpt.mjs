@@ -6,7 +6,7 @@
 import http from 'node:http';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -20,7 +20,7 @@ const getArg = (flag, def = '') => {
   const i = args.indexOf(flag);
   return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
 };
-const wptRoot = resolve(getArg('--wpt', '/Users/clubpenguin/.marrow-four-libs/corpora/wpt'));
+const wptRoot = resolve(getArg('--wpt', process.env.MARROW_WPT_DIR || join(homedir(), '.marrow-four-libs/corpora/wpt')));
 const marrowdBin = resolve(getArg('--marrowd', resolve(repoDir, 'build/marrowd')));
 const outPath = getArg('--out', '');
 const timeoutMs = Number(getArg('--timeout', '8000'));
@@ -36,8 +36,8 @@ const { getFreePort, spawnTracked, killTree } = await import(resolve(repoDir, 'b
 const sha256File = p => createHash('sha256').update(readFileSync(p)).digest('hex');
 
 const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
+  '.html': 'text/html',
+  '.htm': 'text/html',
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',

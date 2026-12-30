@@ -10,8 +10,8 @@
 import http from 'node:http';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +28,7 @@ const marrowdBin = resolve(getArg('--marrowd', resolve(repoDir, 'build/marrowd')
 const chromiumBin = resolve(getArg('--chromium', process.platform === 'darwin'
   ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
   : '/usr/local/bin/chrome-headless-shell'));
-const fontsDir = resolve(getArg('--fonts', '/Users/clubpenguin/.marrow-four-libs/fonts'));
+const fontsDir = resolve(getArg('--fonts', process.env.MARROW_FONTS_DIR || join(homedir(), '.marrow-four-libs/fonts')));
 const outPath = getArg('--out', '');
 const onlyCase = getArg('--case', '');
 

@@ -835,14 +835,31 @@ const HTMLCanvasElement = tag('HTMLCanvasElement', class extends HTMLElement {
     if (kind.toLowerCase() === '2d') return this._c2d || (def(this, { _c2d: getPlat().makeCtx2d(this, opts) }), this._c2d);
     return null;
   }
-  toDataURL() { return (this.width > 0 && this.height > 0) ? BLANK_PNG : 'data:,'; }
-  toBlob(cb, type) { if (typeof cb === 'function') setTimeout(() => cb(new Blob([], { type: String(type || 'image/png') })), 0); }
+  toDataURL() {
+    const w = this.width, h = this.height;
+    if (w <= 0 || h <= 0) return 'data:,';
+    return $.plat(447, this[ID], w, h, 1, ArrayBuffer.prototype);
+  }
+  toBlob(cb, type) {
+    if (typeof cb !== 'function') return;
+    const w = this.width, h = this.height;
+    const mime = String(type || 'image/png');
+    if (w <= 0 || h <= 0) { setTimeout(() => cb(null), 0); return; }
+    const ab = $.plat(447, this[ID], w, h, 0, ArrayBuffer.prototype);
+    setTimeout(() => cb(new Blob([new Uint8Array(ab)], { type: mime })), 0);
+  }
   addEventListener(type, fn, o) {
     if (/^(click|dblclick|contextmenu|mouse|pointer|touch|wheel|key)/.test(String(type))) $.canvasSignal(this[ID], 2, String(type));
     return super.addEventListener(type, fn, o);
   }
 }, 'canvas');
-reflect(HTMLCanvasElement, [], [], [['width', 300], ['height', 150]]);
+for (const [prop, defv] of [['width', 300], ['height', 150]]) {
+  Object.defineProperty(HTMLCanvasElement.prototype, prop, {
+    configurable: true, enumerable: true,
+    get() { const a = $.attr(this[ID], prop); if (a === null) return defv; const n = parseInt(a, 10); return Number.isFinite(n) && n >= 0 ? n : defv; },
+    set(v) { const n = Math.max(0, Math.trunc(Number(v) || 0)); $.setAttr(this[ID], prop, String(n)); if (this._c2d) this._c2d.reset(); }
+  });
+}
 const HTMLDialogElement = tag('HTMLDialogElement', class extends HTMLElement {
   get returnValue() { return this._rv ?? ''; }
   set returnValue(v) { def(this, { _rv: String(v) }); }
