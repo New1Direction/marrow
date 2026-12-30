@@ -425,7 +425,7 @@ async function benchWorkloadOnEngine(eng, srv, wl, iters) {
 
   // Cold first-use (navigate + execute + optional screenshot)
   const tc0 = performance.now();
-  await eng.cdp.send('Page.navigate', { url: `${srv.baseUrl}${wl.path}` }, sessionId);
+  await eng.cdp.navigate(`${srv.baseUrl}${wl.path}`, sessionId);
   const firstRes = await evalExpr(eng.cdp, sessionId, wl.expr);
   let shotBytes = 0;
   if (wl.screenshot) {
@@ -444,7 +444,7 @@ async function benchWorkloadOnEngine(eng, srv, wl, iters) {
     const ti0 = performance.now();
     if (wl.id === 'combined_multilingual_react') {
       // Reload fresh DOM per iteration so verified click resets cleanly
-      await eng.cdp.send('Page.navigate', { url: `${srv.baseUrl}${wl.path}` }, sessionId);
+      await eng.cdp.navigate(`${srv.baseUrl}${wl.path}`, sessionId);
     }
     const r = await evalExpr(eng.cdp, sessionId, wl.expr);
     if (wl.screenshot) {
@@ -491,7 +491,7 @@ async function measurePerTabGrowth(eng, srv, wl, counts = [1, 10, 50]) {
         const { sessionId } = await eng.cdp.send('Target.attachToTarget', { targetId, flatten: true });
         await eng.cdp.send('Page.enable', {}, sessionId);
         await eng.cdp.send('Runtime.enable', {}, sessionId);
-        await eng.cdp.send('Page.navigate', { url: `${srv.baseUrl}${wl.path}` }, sessionId);
+        await eng.cdp.navigate(`${srv.baseUrl}${wl.path}`, sessionId);
         const r = await evalExpr(eng.cdp, sessionId, wl.expr);
         if (!r?.verified) throw new Error(`Tab growth verify failed on ${wl.id}`);
         ctxIds.push(browserContextId);
