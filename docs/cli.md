@@ -1,6 +1,6 @@
 # Marrow CLI, Daemon, MCP & RPC Reference
 
-Complete command-line, daemon, progressive 31-tool MCP, and JSON-RPC surface for Marrow `v0.6.0`.
+Complete command-line, daemon, progressive 31-tool MCP, and JSON-RPC surface for Marrow `v0.6.1`.
 
 All `marrow` commands emit JSON on stdout (exit `0`). Errors emit structured JSON on stderr (exit `1` for runtime errors, `2` for usage errors).
 
@@ -20,7 +20,7 @@ marrow [--socket PATH | --remote HOST:PORT [--tls-ca FILE] [--tls-client-cert FI
 | `--tls-client-cert FILE` | `MARROW_TLS_CLIENT_CERT` | Client certificate for optional mTLS |
 | `--tls-client-key FILE` | `MARROW_TLS_CLIENT_KEY` | Client private key for optional mTLS |
 | `--auth-token-file FILE` | `MARROW_AUTH_TOKEN_FILE` / `MARROW_AUTH_TOKEN` | Bearer token (`>= 24` chars) for `--remote` RPC |
-| `--version` / `-V` | — | Print `marrow 0.6.0` |
+| `--version` / `-V` | — | Print `marrow 0.6.1` |
 | `--help` / `-h` | — | Print CLI usage |
 
 ---

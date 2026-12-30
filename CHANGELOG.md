@@ -2,6 +2,19 @@
 
 All notable changes to Marrow are documented in this file. Versions follow semantic versioning and correspond to annotated git tags on `main`.
 
+## `v0.6.1` — 2026-12-30
+
+### Security
+- **Single-Use HTTP `approval_token` Enforcement (`dom/tab.blood`, `daemon/worker.blood`, PR #8):** Fixed a policy bypass in `v0.6.0` where a single HTTP `approval_token` allowed an `act eval` loop or a single `click` handler issuing multiple `fetch`/XHR/navigation requests to execute every matching POST instead of at most one. All three HTTP `require_approval` checks now enforce `!t.guard[0].approval_consumed` and immediately drop consumed tokens from `hub.policy` after batch steps, popup opens, and job completion. Added regression tests in `tools/judge/guardian.js` covering a 5-POST `act eval` loop (expected: `1` POST + `-32017`) and a single `click` firing 3 POSTs (expected: `1` POST + `-32017`), plus replay rejection.
+
+### Rendering & Layout Parity (`dom/layout.blood`, `dom/paint.blood`, PR #6)
+- **Inter-Inline Whitespace Preservation:** Preserved collapsed inter-element spaces (`<span>here</span> tail` and `<span>here</span> <span>tail</span>`) across layout, measurement, and UTF-16 `Range.getClientRects` offsets (`0.0 px` vs Chrome 159).
+- **HTML Default Centering & Table Reset:** Added Chrome-matching default centering for `<center>`, `align="center"`, `<th>` (bold + centered), `<button>`, and submit/button/reset `<input>` labels, and reset inherited `<center>` / `align="center"` (`-webkit-center`) alignment back to `start` on `<table>` so centered page tables (such as Hacker News) do not center cell text while preserving author CSS `text-align` inheritance.
+- **Default Link Styling:** Gave `<a href>` default `#0000ee` color and pixel-snapped underline in Tier-2 native paint and `getComputedStyle`.
+
+### Release Pipeline (`.github/workflows/release.yml`)
+- **Non-Blocking macOS Attachment:** Decoupled Linux release and multi-arch GHCR container publishing (`ghcr.io/new1direction/marrow:latest`) from hosted macOS runner availability; `release` and `docker` now publish as soon as Linux builds pass, and `attach-macos` merges and uploads `marrow-<tag>-darwin-arm64.tar.gz` + updated `SHA256SUMS` whenever a macOS build completes (or via local fallback).
+
 ## `v0.6.0` — 2026-12-30
 
 ### Four Standalone Pure-Blood Engine Libraries (`libs/`, Zero Runtime FFI)
