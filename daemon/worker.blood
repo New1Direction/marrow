@@ -499,7 +499,7 @@ pub fn net_text(e: marrow.net.NetError) -> str {
 pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
     let WalArg { vault, hub, cfg } = move arg
     loop {
-        let (creates, target_creates, lease_creates, default_opens, imports, cp_deletes, cp_writes, idem_writes, tool_writes, tool_deletes, items, stopping) = hub.wal.with_mutex { mut w => {
+        let (creates, target_creates, lease_creates, default_opens, imports, cp_deletes, cp_writes, idem_writes, tool_writes, tool_deletes, flow_writes, flow_deletes, items, stopping) = hub.wal.with_mutex { mut w => {
             let c: Vec<CreateReq> = std.mem.take(mut w.creates)
             let tc: Vec<CreateTargetReq> = std.mem.take(mut w.target_creates)
             let lc: Vec<LeaseCreateReq> = std.mem.take(mut w.lease_creates)
@@ -510,10 +510,12 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             let iw: Vec<WalIdemWrite> = std.mem.take(mut w.idem_writes)
             let tw: Vec<WalToolWrite> = std.mem.take(mut w.tool_writes)
             let td: Vec<WalToolDelete> = std.mem.take(mut w.tool_deletes)
+            let fw: Vec<WalFlowWrite> = std.mem.take(mut w.flow_writes)
+            let fd: Vec<WalFlowDelete> = std.mem.take(mut w.flow_deletes)
             let it: Vec<WalItem> = std.mem.take(mut w.items)
-            (c, tc, lc, dops, im, cd, cw, iw, tw, td, it, w.stopping)
+            (c, tc, lc, dops, im, cd, cw, iw, tw, td, fw, fd, it, w.stopping)
         } }
-        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && default_opens.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && tool_writes.is_empty() && tool_deletes.is_empty() && items.is_empty() {
+        if creates.is_empty() && target_creates.is_empty() && lease_creates.is_empty() && default_opens.is_empty() && imports.is_empty() && cp_deletes.is_empty() && cp_writes.is_empty() && idem_writes.is_empty() && tool_writes.is_empty() && tool_deletes.is_empty() && flow_writes.is_empty() && flow_deletes.is_empty() && items.is_empty() {
             if stopping { break }
             let ev: Vec<u8> = [1]
             let _ = marrow.net.Sys.poll([cfg.wal_wake], mut ev, 1000)
@@ -779,7 +781,9 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
             let prev: u64 = max_tool_del_seq.lookup(td.tool_id) ?? 0
             if td.seq > prev { max_tool_del_seq.insert(td.tool_id.clone(), td.seq) }
         }
-        let write_count: u64 = cp_writes.len() + idem_writes.len() + tool_writes.len() + tool_deletes.len()
+        for fw in flow_writes { if fw.seq > max_seq { max_seq = fw.seq } }
+        for fd in flow_deletes { if fd.seq > max_seq { max_seq = fd.seq } }
+        let write_count: u64 = cp_writes.len() + idem_writes.len() + tool_writes.len() + tool_deletes.len() + flow_writes.len() + flow_deletes.len()
         for i in 0..items.len() {
             if items[i].seq > max_seq { max_seq = items[i].seq }
             if items[i].write is .Some(w) {
@@ -791,6 +795,8 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
         let commit_ok: bool = true
         let tool_del_results: Vec<bool> = []
         let tool_del_err: str = ""
+        let flow_del_results: Vec<bool> = []
+        let flow_del_err: str = ""
         if write_count > 0 {
             let ok: bool = true
             vault.begin() catch { _ => ok = false }
@@ -839,9 +845,16 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                     let del_seq: u64 = max_tool_del_seq.lookup(tw.entry.tool_id) ?? 0
                     let latest_wr: u64 = max_tool_wr_seq.lookup(tw.entry.tool_id) ?? 0
                     if tw.seq < del_seq || tw.seq < latest_wr { continue }
+                    if tw.stats_only {
+                        let alive: bool = hub.swarm.state.with_mutex { mut sw => sw.tools.get(tw.entry.tool_id).is_some() }
+                        if !alive { continue }
+                    }
                     vault.tool_put_sealed(tw.entry, tw.updated_ms, tw.seq) catch { _ => { ok = false } }
                     if !ok { break }
                 }
+            }
+            if ok && (!flow_writes.is_empty() || !flow_deletes.is_empty()) {
+                ok = wal_apply_flow_txn(hub, vault, flow_writes, flow_deletes, mut flow_del_results, mut flow_del_err)
             }
             if ok {
                 vault.commit() catch { _ => {
@@ -871,6 +884,9 @@ pub fn wal_writer(move arg: WalArg) needs { marrow.net.Sys, marrow.vault.Sys } {
                 let msg: str = if !tool_del_err.is_empty() { tool_del_err.clone() } else { "tool deletion persistence failed" }
                 replies.push((req.conn, error_text(req.id, Failure { code: -32001, message: msg }, false)))
             }
+        }
+        if !flow_deletes.is_empty() {
+            wal_emit_flow_delete_replies(hub, cfg, flow_deletes, flow_del_results, flow_del_err, commit_ok, mut replies)
         }
         for item in move items {
             let had_write: bool = item.write.is_some() || !item.err_reply.is_empty()
@@ -2922,6 +2938,12 @@ priv fn Lane.start_job(mut lane: Lane, move job: Job, last_url: str, hub: Hub, c
         return
     }
 
+    // Saved Workflow Recipes (`flow.create`, `flow.test`, `flow.run`).
+    if job.method == "flow.create" || job.method == "flow.test" || job.method == "flow.run" {
+        wf_handle_flow_job(mut lane, move job, move s, hub, cfg)
+        return
+    }
+
     // Portable encrypted export of a currently mounted profile: packages freshest in-memory state
     // and flushes dirty tab state durably via `complete_job` before replying.
     if job.method == "profile.export" {
@@ -3716,6 +3738,12 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
         let res: Result<str, Failure> = execute_session_freeze(hub, cfg, prof, job.params, t0)
         lane.slots.insert(pid, s)
         lane.complete_job(job, res, hub, cfg)
+        return
+    }
+
+    // Saved Workflow Recipes (`flow.create`, `flow.test`, `flow.run`).
+    if job.method == "flow.create" || job.method == "flow.test" || job.method == "flow.run" {
+        wf_handle_flow_job(mut lane, move job, move s, hub, cfg)
         return
     }
 

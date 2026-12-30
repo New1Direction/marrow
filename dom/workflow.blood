@@ -1,0 +1,1311 @@
+/// Marrow Saved Workflow Executor, Verifier & Secret Scrubber (`login`, `search`, `checkout`).
+///
+/// Executes declarative `WorkflowRecipe` steps on Marrow's native Tier-2 `Tab` using semantic
+/// locators, `safe_ref`, occlusion checks, HTML5 validation diagnostics, and deterministic
+/// quiescence (`Tab.quiesce`).
+///
+/// NON-NEGOTIABLE SECURITY & CORRECTNESS INVARIANTS:
+/// 1. ZERO stored or echoed secrets: `secret_env` values are supplied ONLY in transient runtime
+///    memory (`opts.secrets`), NEVER logged, traced, persisted, or returned. Every output, error,
+///    preview, and extracted payload passes through `dom/redact.blood` + exact runtime secret
+///    scrubbing!
+/// 2. Strict origin pinning + egress firewall + SSRF + metadata SSRF:
+///    - Pins `Tab.cow_origin_scope` to `[recipe.origin]` across every navigation, redirect hop,
+///      form submit, fetch, XHR, WS, and SSE!
+///    - Runs `Client.check_metadata_ssrf` + `Tab` `CapabilityPolicy` + `SessionPolicy` + `check_ssrf`
+///      BEFORE every network byte.
+/// 3. Mandatory `checkout` approval safety gate:
+///    - `kind == "checkout"` without `approved: true` (or any flow with `dry_run: true`) executes
+///      in an isolated `NetPolicy.ReadOnly` `fork_live` clone with `dry_run = true`, returning
+///      `RequiresApproval { preview, idempotency_key }` with `0` server checkout mutations and
+///      `0` live tab / vault changes.
+///    - With `approved: true`, strictly requires a non-empty `idempotency_key`.
+/// 4. Mandatory wrong-page / stale-flow verification:
+///    - Every completed run MUST satisfy `recipe.verify` (`url_contains`, `text_contains`,
+///      `selector_exists`, `cookie_exists`, `min_results`) AND query-relevance for `search` flows!
+namespace marrow.dom
+
+pub struct WorkflowExecOpts {
+    pub params: Map<str, str> = Map.new()
+    pub secrets: Map<str, str> = Map.new()
+    pub approved: bool = false
+    pub dry_run: bool = false
+    pub idempotency_key: str = ""
+    pub verify_mode: bool = false
+}
+
+pub struct WorkflowExtracted {
+    pub mode: str = ""
+    pub selector: str = ""
+    pub count: u64 = 0
+    pub data_json: str = "null"
+    pub plain_text: str = ""
+    pub secrets_redacted: u64 = 0
+}
+
+pub enum WorkflowOutcome {
+    Passed {
+        url: str
+        title: str
+        steps_completed: u64
+        total_steps: u64
+        extracted: WorkflowExtracted
+        elapsed_us: u64
+        secrets_redacted: u64
+        approved: bool
+        idempotency_key: str
+    }
+    RequiresApproval {
+        url: str
+        title: str
+        guarded_step: u64
+        steps_completed: u64
+        total_steps: u64
+        idempotency_key: str
+        preview_json: str
+        elapsed_us: u64
+        secrets_redacted: u64
+    }
+    Preview {
+        url: str
+        title: str
+        steps_completed: u64
+        total_steps: u64
+        preview_json: str
+        elapsed_us: u64
+        secrets_redacted: u64
+    }
+    Failed {
+        /// Strictly one of `"verification_failed" | "wrong_page" | "step_failed" | "cross_origin_redirect"`
+        reason: str
+        failed_step: i64
+        detail: str
+        url: str
+        title: str
+        steps_completed: u64
+        total_steps: u64
+        diagnostics_json: str
+        elapsed_us: u64
+        secrets_redacted: u64
+    }
+    PolicyBlocked {
+        rule: str
+        method: str
+        url: str
+        detail: str
+    }
+    Invalid(str)
+}
+
+// ---- Runtime Secret Scrubber (Layered over `dom/redact.blood`) ----
+
+priv fn collect_secret_values(secrets: Map<str, str>) -> Vec<str> {
+    let vals: Vec<str> = []
+    for k in secrets.keys_view() {
+        if secrets.lookup(k) is .Some(v) {
+            if v.len() >= 3 && !vals.contains(v) {
+                vals.push(v)
+            }
+        }
+    }
+    // Sort longest first so substring secrets cannot partially bypass scrubbing.
+    vals.sort_by { a, b => b.len().cmp(a.len()) }
+    vals
+}
+
+/// Scrubs both high-confidence token patterns (`dom/redact.blood`) AND every exact runtime
+/// secret value supplied by the caller for this workflow execution.
+pub fn scrub_workflow_text(raw: str, secret_vals: Vec<str>) -> (str, u64) {
+    if raw.is_empty() { return ("", 0) }
+    let (s0, n0) = redact_text_strict(raw)
+    let out: str = s0
+    let total: u64 = n0
+    for sv in secret_vals {
+        if sv.len() < 3 { continue }
+        if out.contains(sv) {
+            let parts: Vec<str> = out.split(sv)
+            if parts.len() > 1 {
+                total += parts.len() - 1
+                out = std.text.join(parts, REDACTED_SECRET)
+            }
+        }
+    }
+    (out, total)
+}
+
+/// Scrubs a JSON payload string using `redact_snapshot_payload` PLUS exact runtime secret values.
+pub fn scrub_workflow_json(raw: str, secret_vals: Vec<str>) -> (str, u64) {
+    if raw.is_empty() { return ("", 0) }
+    let (s0, n0) = redact_snapshot_payload(raw)
+    let out: str = s0
+    let total: u64 = n0
+    for sv in secret_vals {
+        if sv.len() < 3 { continue }
+        if out.contains(sv) {
+            let parts: Vec<str> = out.split(sv)
+            if parts.len() > 1 {
+                total += parts.len() - 1
+                out = std.text.join(parts, REDACTED_SECRET)
+            }
+        }
+        let esc_q: str = ""
+        json_str(mut esc_q, sv)
+        if esc_q.len() >= 5 {
+            let esc_inner: str = esc_q[1..esc_q.len() - 1].clone()
+            if esc_inner != sv && out.contains(esc_inner) {
+                let parts: Vec<str> = out.split(esc_inner)
+                if parts.len() > 1 {
+                    total += parts.len() - 1
+                    out = std.text.join(parts, REDACTED_SECRET)
+                }
+            }
+        }
+    }
+    (out, total)
+}
+
+priv fn wf_q(s: str, secret_vals: Vec<str>, mut red_total: u64) -> str {
+    let (clean, n) = scrub_workflow_text(s, secret_vals)
+    red_total += n
+    let out: str = ""
+    json_str(mut out, clean)
+    out
+}
+
+// ---- Template Substitution & Safe URL Resolution ----
+
+priv fn wf_is_unreserved(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+priv fn wf_hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+/// RFC 3986 percent-encoding for workflow URL path segments and query parameters.
+pub fn wf_url_encode(raw: str) -> str {
+    let b: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 16)
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if wf_is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(wf_hex_nibble(c >> 4))
+            out.push_byte(wf_hex_nibble(c & 15))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Expands `{param}` placeholders in plain text (never secrets).
+pub fn expand_workflow_text(tpl: str, params: Map<str, str>) -> Result<str, str> {
+    if !tpl.contains("{") { return .Ok(tpl.clone()) }
+    let b: [u8] = tpl
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 32)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            let j: u64 = i + 1
+            while j < b.len() && b[j] != '}' { j += 1 }
+            if j >= b.len() { return .Err("unclosed placeholder in template") }
+            let key: str = tpl[i + 1..j].clone()
+            let .Some(val) = params.lookup(key) else {
+                return .Err("missing required parameter '$key'")
+            }
+            out.push_str(val)
+            i = j + 1
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Resolves an `open` step's `path_template` against `pinned_origin` and `params`,
+/// percent-encoding query/path values, rejecting traversal or cross-origin escapes fail-closed.
+pub fn resolve_workflow_open_url(pinned_origin: str, path_template: str, params: Map<str, str>) -> Result<str, str> {
+    marrow.vault.validate_canonical_http_origin(pinned_origin)?
+    let tpl: str = path_template.trim().clone()
+    let q_pos: u64 = tpl.find("?") ?? tpl.len()
+    let b: [u8] = tpl
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 64)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '{' {
+            let j: u64 = i + 1
+            while j < b.len() && b[j] != '}' { j += 1 }
+            if j >= b.len() { return .Err("unclosed placeholder in open path_template") }
+            let key: str = tpl[i + 1..j].clone()
+            let .Some(val) = params.lookup(key) else {
+                return .Err("missing required parameter '$key'")
+            }
+            let in_query: bool = i > q_pos
+            if !in_query {
+                // Path-segment parameters must never smuggle traversal, slashes, or userinfo!
+                if val.contains("..") || val.contains("/") || val.contains("\\") || val.contains("@")
+                    || val.contains("?") || val.contains("#") {
+                    return .Err("unsafe characters in path parameter '$key'")
+                }
+            }
+            out.push_str(wf_url_encode(val))
+            i = j + 1
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    let expanded: str = std.bytes.Bytes.into_str_lossy(move out)
+    if expanded.is_empty() || expanded.contains("..") || expanded.contains("\\") || expanded.contains("#") {
+        return .Err("resolved open URL contains forbidden traversal or fragment")
+    }
+    let full: str = if expanded.starts_with("/") {
+        if expanded.starts_with("//") { return .Err("protocol-relative open URL forbidden") }
+        "$pinned_origin$expanded"
+    } else if expanded.starts_with("http://") || expanded.starts_with("https://") {
+        expanded
+    } else {
+        return .Err("open URL must be same-origin http(s) or start with '/'")
+    }
+    let .Some(u) = (try std.url.parse(full)).ok() else {
+        return .Err("resolved open URL is invalid")
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        return .Err("open URL scheme must be http or https")
+    }
+    if !u.userinfo.is_empty() {
+        return .Err("open URL must not contain userinfo")
+    }
+    if marrow.vault.is_cloud_metadata_host(u.host) {
+        return .Err("open URL targets forbidden cloud metadata host")
+    }
+    let got_orig: str = marrow.net.canonical_origin(full)
+    if got_orig != pinned_origin {
+        return .Err("cross-origin open URL '$got_orig' rejected (pinned to '$pinned_origin')")
+    }
+    .Ok(full)
+}
+
+// ---- Structured Extractors ----
+
+priv fn count_json_array_or_rows(raw_json: str, mode: str) -> u64 {
+    let .Some(root) = (try std.json.decode_value_bytes(std.bytes.of_str(raw_json), 256)).ok() else {
+        return 0
+    }
+    if mode == "tables" {
+        if root.get_view("tables") is .Some(tv) {
+            let total: u64 = 0
+            let ti: u64 = 0
+            while tv.at_view(ti) is .Some(tbl) {
+                if tbl.get_view("rows") is .Some(rv) {
+                    let ri: u64 = 0
+                    while rv.at_view(ri).is_some() { ri += 1 }
+                    total += ri
+                }
+                ti += 1
+            }
+            return total
+        }
+        return 0
+    }
+    if mode == "markdown" {
+        if root.get_view("markdown") is .Some(mv) {
+            let ms: str = mv.as_str() ?? ""
+            return if ms.trim().is_empty() { 0 } else { 1 }
+        }
+        return 0
+    }
+    if root.get_view("nodes") is .Some(nv) {
+        let i: u64 = 0
+        while nv.at_view(i).is_some() { i += 1 }
+        return i
+    }
+    if root.get_view("elements") is .Some(ev) {
+        let i: u64 = 0
+        while ev.at_view(i).is_some() { i += 1 }
+        return i
+    }
+    1
+}
+
+priv fn run_workflow_extract(mut tab: Tab, step: marrow.vault.WorkflowStep, secret_vals: Vec<str>) -> Result<WorkflowExtracted, str> {
+    let mode: str = step.extract_mode.clone()
+    match mode {
+        "snapshot" | "markdown" | "tables" => {
+            let fmt: u8 = match mode {
+                "markdown" => FMT_MARKDOWN,
+                "tables" => FMT_TABLES,
+                _ => FMT_A11Y,
+            }
+            let raw: str = tab.snapshot_opts(SnapOpts {
+                format: fmt,
+                main_only: mode == "markdown",
+                sanitize: true,
+            })
+            let (clean, red_n) = scrub_workflow_json(raw, secret_vals)
+            let cnt: u64 = count_json_array_or_rows(clean, mode)
+            let (vis_clean, _) = scrub_workflow_text(tab.visible_text(), secret_vals)
+            .Ok(WorkflowExtracted {
+                mode,
+                selector: step.selector.clone(),
+                count: cnt,
+                data_json: clean,
+                plain_text: vis_clean,
+                secrets_redacted: red_n,
+            })
+        },
+        "selector" => {
+            let sel_raw: str = if !step.selector.trim().is_empty() { step.selector.trim().clone() } else { step.target.trim().clone() }
+            if sel_raw.is_empty() { return .Err("extract selector is empty") }
+            let nodes: Vec<u32> = []
+            if is_semantic_locator(sel_raw) {
+                match try tab.target_in(sel_raw) {
+                    .Ok((fid, nid)) => {
+                        if fid == 0 && tab.vm.page.dom.visible(nid) { nodes.push(nid) }
+                    },
+                    .Err(_) => {},
+                }
+            } else {
+                let s: Selector = Selector.parse(sel_raw) catch { _ => return .Err("invalid extract selector '$sel_raw'") }
+                let hits: Vec<u32> = s.select(tab.vm.page.dom, 0, 100)
+                for h in hits {
+                    if tab.vm.page.dom.visible(h) { nodes.push(h) }
+                }
+            }
+            let item_rows: Vec<str> = []
+            let text_parts: Vec<str> = []
+            let red_total: u64 = 0
+            for nid in nodes {
+                let tag: str = tab.vm.page.dom.at(nid).name.clone()
+                let raw_t: str = tab.vm.page.dom.text_of(nid).trim().clone()
+                let (clean_t, rn) = scrub_workflow_text(raw_t, secret_vals)
+                red_total += rn
+                if !clean_t.is_empty() { text_parts.push(clean_t.clone()) }
+                let href_s: str = tab.vm.page.dom.attr(nid, "href") ?? ""
+                let row: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+                row.push_str("{\"tag\":")
+                push_json_str(mut row, tag)
+                row.push_str(",\"text\":")
+                push_json_cut(mut row, clean_t, 512)
+                if !href_s.is_empty() {
+                    let (chref0, rn2) = sanitize_api_url(href_s)
+                    let (chref, rn3) = scrub_workflow_text(chref0, secret_vals)
+                    red_total += rn2 + rn3
+                    row.push_str(",\"href\":")
+                    push_json_cut(mut row, chref, 512)
+                }
+                row.push_byte('}')
+                item_rows.push(std.bytes.Bytes.into_str_lossy(move row))
+            }
+            let arr_json: str = "[${std.text.join(item_rows, ",")}]"
+            let out_json: str = "{\"mode\":\"selector\",\"selector\":${wf_q(sel_raw, secret_vals, mut red_total)},\"count\":${nodes.len()},\"items\":$arr_json}"
+            .Ok(WorkflowExtracted {
+                mode: "selector",
+                selector: sel_raw,
+                count: nodes.len(),
+                data_json: out_json,
+                plain_text: std.text.join(text_parts, "\n"),
+                secrets_redacted: red_total,
+            })
+        },
+        _ => .Err("unsupported extract mode '$mode'"),
+    }
+}
+
+// ---- Mandatory Post-Flow Verification & Search Query Relevance ----
+
+priv fn origin_has_cookie(tab: Tab, origin: str, cookie_name: str) -> bool needs { marrow.net.Sys } {
+    let .Some(u) = (try std.url.parse(origin)).ok() else { return false }
+    let host_low: str = marrow.vault.ascii_lower(u.host.replace("[", "").replace("]", ""))
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    for c in tab.vm.page.jar.cookies {
+        if c.name != cookie_name { continue }
+        if c.expires is .Some(exp) {
+            if exp <= now_s { continue }
+        }
+        let dom_low: str = marrow.vault.ascii_lower(c.domain)
+        if dom_low == host_low || (!c.host_only && host_low.ends_with(".$dom_low")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wf_extract_query_tokens(q: str) -> Vec<str> {
+    let low: str = marrow.vault.ascii_lower(q.trim())
+    let b: [u8] = low
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && !((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= '0' && b[i] <= '9')) { i += 1 }
+        let start: u64 = i
+        while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= '0' && b[i] <= '9')) { i += 1 }
+        if i - start >= 3 {
+            let tok: str = low[start..i].clone()
+            if tok != "the" && tok != "and" && tok != "for" && tok != "with" && !out.contains(tok) {
+                out.push(tok)
+            }
+        }
+    }
+    if out.is_empty() && !low.is_empty() { out.push(low) }
+    out
+}
+
+/// Evaluates all mandatory declarative `verify` assertions AND search query relevance on `tab`.
+/// Returns `.Ok(())` ONLY when every assertion passes; otherwise `.Err((reason, detail))`.
+pub fn verify_workflow_state(
+    mut tab: Tab,
+    recipe: marrow.vault.WorkflowRecipe,
+    params: Map<str, str>,
+    extracted: WorkflowExtracted,
+) -> Result<(), (str, str)> needs { marrow.net.Sys } {
+    let cur_url: str = tab.vm.page.url.clone()
+    let cur_orig: str = marrow.net.canonical_origin(cur_url)
+    if cur_url.is_empty() || cur_url == "about:blank" || cur_orig != recipe.origin {
+        return .Err(("wrong_page", "final page origin '$cur_orig' does not match pinned origin '${recipe.origin}'"))
+    }
+    if tab.status >= 400 {
+        return .Err(("wrong_page", "final page returned HTTP error status ${tab.status}"))
+    }
+
+    let v: marrow.vault.WorkflowVerify = recipe.verify
+    if !v.url_contains.is_empty() {
+        let want: str = match expand_workflow_text(v.url_contains, params) {
+            .Ok(s) => s,
+            .Err(m) => return .Err(("verification_failed", m)),
+        }
+        let enc_pct: str = wf_url_encode(want)
+        let enc_plus: str = want.replace(" ", "+")
+        let url_ok: bool = cur_url.contains(want) || cur_url.contains(enc_pct) || cur_url.contains(enc_plus)
+        if !url_ok {
+            return .Err(("wrong_page", "final URL '${scrub_nav_url(cur_url)}' does not contain expected '$want'"))
+        }
+    }
+
+    if !v.cookie_exists.is_empty() {
+        if !origin_has_cookie(tab, recipe.origin, v.cookie_exists) {
+            return .Err(("verification_failed", "expected session cookie '${v.cookie_exists}' not present on '${recipe.origin}'"))
+        }
+    }
+
+    let selector_match_count: u64 = 0
+    if v.min_results > 0 && !extracted.mode.is_empty() && extracted.count < v.min_results {
+        return .Err(("verification_failed", "extracted result count (${extracted.count}) is below required min_results (${v.min_results})"))
+    }
+    if !v.selector_exists.is_empty() {
+        let sel: str = v.selector_exists.trim().clone()
+        if is_semantic_locator(sel) {
+            match try tab.target_in(sel) {
+                .Ok((fid, nid)) => {
+                    if fid == 0 && !tab.vm.page.dom.visible(nid) {
+                        return .Err(("verification_failed", "verify.selector_exists '$sel' matched hidden element"))
+                    }
+                    selector_match_count = 1
+                },
+                .Err(_) => {
+                    return .Err(("verification_failed", "verify.selector_exists '$sel' did not match any visible element"))
+                },
+            }
+        } else {
+            let parsed: Selector = Selector.parse(sel) catch { _ =>
+                return .Err(("verification_failed", "invalid verify.selector_exists '$sel'"))
+            }
+            let hits: Vec<u32> = parsed.select(tab.vm.page.dom, 0, 100)
+            let vis_n: u64 = 0
+            for h in hits {
+                if tab.vm.page.dom.visible(h) { vis_n += 1 }
+            }
+            if vis_n == 0 {
+                return .Err(("verification_failed", "verify.selector_exists '$sel' did not match any visible element"))
+            }
+            selector_match_count = vis_n
+        }
+    }
+
+    let vis_text: str = tab.visible_text()
+    let vis_low: str = marrow.vault.ascii_lower(vis_text)
+    let ext_low: str = marrow.vault.ascii_lower(extracted.plain_text)
+
+    if !v.text_contains.is_empty() {
+        let want_t: str = match expand_workflow_text(v.text_contains, params) {
+            .Ok(s) => s,
+            .Err(m) => return .Err(("verification_failed", m)),
+        }
+        let want_low: str = marrow.vault.ascii_lower(want_t)
+        if !vis_low.contains(want_low) && !ext_low.contains(want_low) {
+            return .Err(("verification_failed", "page text does not contain expected '$want_t'"))
+        }
+    }
+
+    if v.min_results > 0 {
+        let got_n: u64 = if !extracted.mode.is_empty() { extracted.count } else { selector_match_count }
+        if got_n < v.min_results {
+            return .Err(("verification_failed", "extracted result count ($got_n) is below required min_results (${v.min_results})"))
+        }
+    }
+
+    // Search-specific query/page relevance check: prevents false passes when a site returns
+    // an unrelated page or unrelated items that do not match the caller's `{query}`!
+    if recipe.kind == "search" {
+        if params.lookup("query") is .Some(q) {
+            let q_trim: str = q.trim().clone()
+            if !q_trim.is_empty() {
+                let tokens: Vec<str> = wf_extract_query_tokens(q_trim)
+                let haystack: str = if !ext_low.is_empty() { ext_low } else { vis_low }
+                let hit_any: bool = false
+                for tok in tokens {
+                    if haystack.contains(tok) {
+                        hit_any = true
+                        break
+                    }
+                }
+                if !hit_any {
+                    return .Err(("wrong_page", "search results do not match requested query '$q_trim'"))
+                }
+            }
+        }
+    }
+
+    .Ok(())
+}
+
+// ---- Policy & Preview Helpers ----
+
+priv fn wf_mint_idempotency_key() -> str needs { marrow.vault.Sys } {
+    let raw: Vec<u8> = Vec.filled(8, 0)
+    let _ = marrow.vault.Sys.random(mut raw)
+    let hex: Vec<u8> = Vec.with_capacity(16)
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    "wf_idem_${std.text.from_utf8_lossy(hex)}"
+}
+
+priv fn wf_copy_guard_for_dry_run(src: Tab, mut clone: Tab) {
+    if src.guard.is_empty() {
+        clone.arm_policy(.None, true)
+        return
+    }
+    let pol_opt: Option<TabPolicy> = match src.guard[0].policy {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let fw_opt: Option<marrow.net.CapabilityPolicy> = match src.guard[0].firewall {
+        .Some(fw) => .Some(fw.clone_full()),
+        .None => .None,
+    }
+    clone.arm_policy(pol_opt, true)
+    clone.arm_firewall(fw_opt)
+}
+
+priv fn wf_copy_fw_blocks_back(mut src: Tab, mut clone: Tab) {
+    let blocks: Vec<FwBlockRecord> = clone.take_fw_blocks()
+    if blocks.is_empty() || src.guard.is_empty() { return }
+    for b in move blocks {
+        if src.guard[0].fw_blocks.len() < 64 {
+            src.guard[0].fw_blocks.push(move b)
+        }
+    }
+}
+
+priv fn wf_format_intercepted_reqs(tab: Tab, secret_vals: Vec<str>, mut red_total: u64) -> str {
+    if tab.guard.is_empty() || tab.guard[0].dry_run_intercepted.is_empty() { return "[]" }
+    let rows: Vec<str> = []
+    for ir in tab.guard[0].dry_run_intercepted {
+        let m_q: str = wf_q(ir.method, secret_vals, mut red_total)
+        let u_q: str = wf_q(ir.url, secret_vals, mut red_total)
+        let r_q: str = wf_q(ir.reason, secret_vals, mut red_total)
+        rows.push("{\"method\":$m_q,\"url\":$u_q,\"blocked\":${ir.blocked},\"reason\":$r_q}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn wf_build_preview_json(
+    tab: Tab,
+    guarded_step: u64,
+    target: str,
+    target_role: str,
+    target_name: str,
+    secret_vals: Vec<str>,
+    mut red_total: u64,
+) -> str {
+    let url_q: str = wf_q(scrub_nav_url(tab.vm.page.url), secret_vals, mut red_total)
+    let title_q: str = wf_q(tab.page_title(), secret_vals, mut red_total)
+    let tgt_q: str = wf_q(target, secret_vals, mut red_total)
+    let role_q: str = wf_q(target_role, secret_vals, mut red_total)
+    let name_q: str = wf_q(target_name, secret_vals, mut red_total)
+    let pend_url: str = if !tab.guard.is_empty() { tab.guard[0].dry_run_target_url.clone() } else { "" }
+    let pend_q: str = wf_q(pend_url, secret_vals, mut red_total)
+    let intercepted: str = wf_format_intercepted_reqs(tab, secret_vals, mut red_total)
+    let vis_raw: str = tab.visible_text().trim().clone()
+    let vis_cut: str = if vis_raw.len() > 600 { vis_raw[0..vis_raw.floor_char_boundary(600)].clone() } else { vis_raw }
+    let vis_q: str = wf_q(vis_cut, secret_vals, mut red_total)
+    "{\"url\":$url_q,\"title\":$title_q,\"guarded_step\":$guarded_step,\"target\":$tgt_q,\"target_role\":$role_q,\"target_name\":$name_q,\"pending_target_url\":$pend_q,\"intercepted_requests\":$intercepted,\"server_mutations\":0,\"visible_summary\":$vis_q}"
+}
+
+priv fn wf_map_tab_err(
+    tab: Tab,
+    e: TabError,
+    step_idx: u64,
+    steps_completed: u64,
+    total_steps: u64,
+    t0: u64,
+    secret_vals: Vec<str>,
+    pinned_origin: str,
+) -> WorkflowOutcome {
+    let elapsed: u64 = (std.perf.now_ns() - t0) / 1000
+    let red_total: u64 = 0
+    match e {
+        .PolicyBlocked(rule, method, url, detail) => .PolicyBlocked { rule: rule.clone(), method: method.clone(), url: url.clone(), detail: detail.clone() },
+        .ApprovalRequired(rule, method, url) => .PolicyBlocked {
+            rule: "approval_required:$rule",
+            method: method.clone(),
+            url: url.clone(),
+            detail: "blocked by session approval policy",
+        },
+        .Net(.PolicyBlocked(rule, method, url)) => .PolicyBlocked {
+            rule: rule.clone(),
+            method: method.clone(),
+            url: url.clone(),
+            detail: "blocked by SSRF / egress firewall policy",
+        },
+        .SpeculativeBlocked(pol, _m, u) => {
+            if pol == "origin_scope" {
+                let (su, rn) = scrub_workflow_text(scrub_origin_path(u), secret_vals)
+                red_total += rn
+                let (cu, rn2) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+                let (ct, rn3) = scrub_workflow_text(tab.page_title(), secret_vals)
+                red_total += rn2 + rn3
+                return .Failed {
+                    reason: "cross_origin_redirect",
+                    failed_step: step_idx.to_i64(),
+                    detail: "step $step_idx attempted cross-origin navigation to '$su' outside pinned origin '$pinned_origin'",
+                    url: cu,
+                    title: ct,
+                    steps_completed,
+                    total_steps,
+                    diagnostics_json: "null",
+                    elapsed_us: elapsed,
+                    secrets_redacted: red_total,
+                }
+            }
+            .PolicyBlocked {
+                rule: pol.clone(),
+                method: _m.clone(),
+                url: scrub_origin_path(u),
+                detail: "blocked by speculative network policy",
+            }
+        },
+        _ => {
+            let raw_msg: str = match e {
+                .SelectorUnmatched(s) => "target not found: $s",
+                .StaleRef(s) => "stale ref: $s",
+                .NotInteractable(s) => "target not interactable: $s",
+                .BadAction(s) => "invalid action: $s",
+                .Script(s) => "page script error: $s",
+                .Net(ne) => "network error: ${ne}",
+                _ => "step execution failed",
+            }
+            let (clean_msg, rn) = scrub_workflow_text(raw_msg, secret_vals)
+            let (cu, rn2) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+            let (ct, rn3) = scrub_workflow_text(tab.page_title(), secret_vals)
+            red_total += rn + rn2 + rn3
+            .Failed {
+                reason: "step_failed",
+                failed_step: step_idx.to_i64(),
+                detail: clean_msg,
+                url: cu,
+                title: ct,
+                steps_completed,
+                total_steps,
+                diagnostics_json: "null",
+                elapsed_us: elapsed,
+                secrets_redacted: red_total,
+            }
+        },
+    }
+}
+
+priv fn wf_step_fail(
+    tab: Tab, reason: str, step_idx: u64, detail: str, diag_json: str,
+    steps_completed: u64, total_steps: u64, t0: u64, secret_vals: Vec<str>, red_total: u64,
+) -> WorkflowOutcome {
+    let (cd, rn0) = scrub_workflow_text(detail, secret_vals)
+    let (cu, rn1) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+    let (ct, rn2) = scrub_workflow_text(tab.page_title(), secret_vals)
+    let (cdiag, rn3) = if diag_json.is_empty() || diag_json == "null" {
+        ("null", 0u64)
+    } else {
+        scrub_workflow_json(diag_json, secret_vals)
+    }
+    .Failed {
+        reason: reason.clone(),
+        failed_step: step_idx.to_i64(),
+        detail: cd,
+        url: cu,
+        title: ct,
+        steps_completed,
+        total_steps,
+        diagnostics_json: cdiag,
+        elapsed_us: (std.perf.now_ns() - t0) / 1000,
+        secrets_redacted: red_total + rn0 + rn1 + rn2 + rn3,
+    }
+}
+
+priv fn wf_format_val_errs(val_errs: Vec<ValidationErrorInfo>) -> str {
+    let vrows: Vec<str> = []
+    for ve in val_errs {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+        ve.write_json(mut b)
+        vrows.push(std.bytes.Bytes.into_str_lossy(move b))
+    }
+    "{\"validation_errors\":[${std.text.join(vrows, ",")}]}"
+}
+
+priv fn wf_exec_open(
+    mut tab: Tab, recipe: marrow.vault.WorkflowRecipe, step: marrow.vault.WorkflowStep,
+    opts: WorkflowExecOpts, idx: u64, timeout_ms: i64, steps_completed: u64, total_steps: u64,
+    t0: u64, secret_vals: Vec<str>, red_total: u64,
+) -> Option<WorkflowOutcome> needs { marrow.js.Host, marrow.net.Sys } {
+    let full_url: str = match resolve_workflow_open_url(recipe.origin, step.path_template, opts.params) {
+        .Ok(u) => u,
+        .Err(m) => return .Some(wf_step_fail(tab, "step_failed", idx, m, "null", steps_completed, total_steps, t0, secret_vals, red_total)),
+    }
+    let probe_req: marrow.net.Request = marrow.net.Request { method: "GET", url: full_url.clone(), headers: [], body: [] }
+    let meta_chk: Result<(), marrow.net.NetError> = try tab.client.check_metadata_ssrf(probe_req, tab.who.proxy)
+    if meta_chk is .Err(.PolicyBlocked(rule, pm, pu)) {
+        return .Some(.PolicyBlocked { rule, method: pm, url: scrub_origin_path(pu), detail: "cloud metadata SSRF blocked" })
+    }
+    let open_res: Result<(), TabError> = try tab.open(full_url)
+    if open_res is .Err(e) {
+        return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin))
+    }
+    if tab.guard_violation() is .Some(v) {
+        return .Some(.PolicyBlocked { rule: v.rule, method: v.method, url: scrub_origin_path(v.url), detail: v.detail })
+    }
+    if tab.status == 0 || tab.status >= 400 {
+        return .Some(wf_step_fail(tab, "wrong_page", idx, "open step returned HTTP ${tab.status}", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+    }
+    if marrow.net.canonical_origin(tab.vm.page.url) != recipe.origin {
+        return .Some(wf_step_fail(tab, "cross_origin_redirect", idx, "open step landed outside pinned origin '${recipe.origin}'", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+    }
+    if step.wait_settled { let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS) }
+    .None
+}
+
+priv fn wf_exec_type(
+    mut tab: Tab, recipe: marrow.vault.WorkflowRecipe, step: marrow.vault.WorkflowStep,
+    opts: WorkflowExecOpts, idx: u64, timeout_ms: i64, steps_completed: u64, total_steps: u64,
+    t0: u64, secret_vals: Vec<str>, red_total: u64,
+) -> Option<WorkflowOutcome> needs { marrow.js.Host, marrow.net.Sys } {
+    let typed_val: str = ""
+    if !step.secret_env.is_empty() {
+        let .Some(sv) = opts.secrets.lookup(step.secret_env) else {
+            return .Some(wf_step_fail(tab, "step_failed", idx, "missing runtime secret '${step.secret_env}' (pass via --secret-env ${step.secret_env}=ENV)", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+        }
+        typed_val = sv
+    } else if !step.value_param.is_empty() {
+        let .Some(pv) = opts.params.lookup(step.value_param) else {
+            return .Some(wf_step_fail(tab, "step_failed", idx, "missing required parameter '${step.value_param}' (pass via --param ${step.value_param}=VALUE)", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+        }
+        typed_val = pv
+    } else {
+        typed_val = step.literal_value.clone()
+    }
+    let act_res: Result<Option<OcclusionInfo>, TabError> = try tab.act_checked("type", step.target, typed_val, step.check_occlusion)
+    tab.last_typed_secret = false
+    match act_res {
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+        .Ok(.Some(occ)) => return .Some(wf_step_fail(tab, "step_failed", idx, "type target '${step.target}' is occluded by overlay", "{\"occluded_by\":${occ.to_json()}}", steps_completed, total_steps, t0, secret_vals, red_total)),
+        .Ok(.None) => {},
+    }
+    if step.settled || step.wait_settled { let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS) }
+    .None
+}
+
+priv fn wf_exec_select(
+    mut tab: Tab, recipe: marrow.vault.WorkflowRecipe, step: marrow.vault.WorkflowStep,
+    opts: WorkflowExecOpts, idx: u64, timeout_ms: i64, steps_completed: u64, total_steps: u64,
+    t0: u64, secret_vals: Vec<str>, red_total: u64,
+) -> Option<WorkflowOutcome> needs { marrow.js.Host, marrow.net.Sys } {
+    let sel_val: str = if !step.value_param.is_empty() {
+        let .Some(pv) = opts.params.lookup(step.value_param) else {
+            return .Some(wf_step_fail(tab, "step_failed", idx, "missing required parameter '${step.value_param}'", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+        }
+        pv
+    } else {
+        step.literal_value.clone()
+    }
+    let act_res: Result<Option<OcclusionInfo>, TabError> = try tab.act_checked("select", step.target, sel_val, step.check_occlusion)
+    match act_res {
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+        .Ok(.Some(occ)) => return .Some(wf_step_fail(tab, "step_failed", idx, "select target '${step.target}' is occluded by overlay", "{\"occluded_by\":${occ.to_json()}}", steps_completed, total_steps, t0, secret_vals, red_total)),
+        .Ok(.None) => {},
+    }
+    if step.settled || step.wait_settled { let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS) }
+    .None
+}
+
+priv fn wf_exec_click(
+    mut tab: Tab, recipe: marrow.vault.WorkflowRecipe, step: marrow.vault.WorkflowStep,
+    idx: u64, timeout_ms: i64, steps_completed: u64, total_steps: u64,
+    t0: u64, secret_vals: Vec<str>, red_total: u64,
+) -> Option<WorkflowOutcome> needs { marrow.js.Host, marrow.net.Sys } {
+    let target_id: u32 = match try tab.target_in(step.target) {
+        .Ok((_, nid)) => nid,
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+    }
+    let before_val_seq: u64 = tab.vm.page.validation_seq
+    let act_res: Result<Option<OcclusionInfo>, TabError> = try tab.act_checked("click", step.target, "", step.check_occlusion)
+    match act_res {
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+        .Ok(.Some(occ)) => return .Some(wf_step_fail(tab, "step_failed", idx, "click target '${step.target}' is occluded by overlay", "{\"occluded_by\":${occ.to_json()}}", steps_completed, total_steps, t0, secret_vals, red_total)),
+        .Ok(.None) => {},
+    }
+    let val_errs: Vec<ValidationErrorInfo> = tab.collect_validation_errors(target_id, before_val_seq)
+    if !val_errs.is_empty() {
+        return .Some(wf_step_fail(tab, "step_failed", idx, "HTML5 form validation failed on click step $idx", wf_format_val_errs(val_errs), steps_completed, total_steps, t0, secret_vals, red_total))
+    }
+    if step.settled || step.wait_settled { let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS) }
+    if tab.guard_violation() is .Some(v) {
+        return .Some(.PolicyBlocked { rule: v.rule, method: v.method, url: scrub_origin_path(v.url), detail: v.detail })
+    }
+    if !tab.vm.page.url.is_empty() && tab.vm.page.url != "about:blank"
+        && marrow.net.canonical_origin(tab.vm.page.url) != recipe.origin {
+        return .Some(wf_step_fail(tab, "cross_origin_redirect", idx, "click step $idx navigated outside pinned origin '${recipe.origin}'", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+    }
+    .None
+}
+
+priv fn wf_exec_submit_guarded(
+    mut tab: Tab, recipe: marrow.vault.WorkflowRecipe, step: marrow.vault.WorkflowStep,
+    opts: WorkflowExecOpts, is_dry_clone: bool, idx: u64, timeout_ms: i64, steps_completed: u64,
+    total_steps: u64, t0: u64, secret_vals: Vec<str>, mut red_total: u64,
+) -> Option<WorkflowOutcome> needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+    // Defense-in-depth fail-closed guard: NEVER fire `act_checked` on a live tab unless approved!
+    if !is_dry_clone && (!opts.approved || opts.dry_run || opts.verify_mode) {
+        return .Some(.Invalid("submit_guarded cannot execute on live tab without explicit approval"))
+    }
+    let (fid, target_id) = match try tab.target_in(step.target) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+    }
+    if fid == 0 {
+        if !tab.vm.page.dom.visible(target_id) || tab.vm.page.dom.is_inert(target_id) || tab.vm.page.dom.is_disabled(target_id) {
+            return .Some(wf_step_fail(tab, "step_failed", idx, "submit_guarded target '${step.target}' is hidden, inert, or disabled", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+        }
+    }
+    let (t_role, t_name) = (try tab.target_action_info(step.target)).ok() ?? ("button", step.target.clone())
+    let act_kind: str = if fid == 0 && tab.vm.page.dom.is(target_id, "form") { "submit" } else { "click" }
+    let before_val_seq: u64 = tab.vm.page.validation_seq
+    let act_res: Result<Option<OcclusionInfo>, TabError> = try tab.act_checked(act_kind, step.target, "", step.check_occlusion)
+    match act_res {
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+        .Ok(.Some(occ)) => return .Some(wf_step_fail(tab, "step_failed", idx, "submit_guarded target '${step.target}' is occluded by overlay", "{\"occluded_by\":${occ.to_json()}}", steps_completed, total_steps, t0, secret_vals, red_total)),
+        .Ok(.None) => {},
+    }
+    let val_errs: Vec<ValidationErrorInfo> = tab.collect_validation_errors(target_id, before_val_seq)
+    if !val_errs.is_empty() {
+        return .Some(wf_step_fail(tab, "step_failed", idx, "HTML5 form validation failed before submit_guarded", wf_format_val_errs(val_errs), steps_completed, total_steps, t0, secret_vals, red_total))
+    }
+    if is_dry_clone || !opts.approved || opts.dry_run {
+        let preview_json: str = wf_build_preview_json(tab, idx, step.target, t_role, t_name, secret_vals, mut red_total)
+        let ikey: str = if !opts.idempotency_key.trim().is_empty() { opts.idempotency_key.trim().clone() } else { wf_mint_idempotency_key() }
+        let (cu, rn1) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+        let (ct, rn2) = scrub_workflow_text(tab.page_title(), secret_vals)
+        red_total += rn1 + rn2
+        return .Some(.RequiresApproval {
+            url: cu, title: ct, guarded_step: idx, steps_completed, total_steps,
+            idempotency_key: ikey, preview_json, elapsed_us: (std.perf.now_ns() - t0) / 1000, secrets_redacted: red_total,
+        })
+    }
+    let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS)
+    if tab.guard_violation() is .Some(v) {
+        return .Some(.PolicyBlocked { rule: v.rule, method: v.method, url: scrub_origin_path(v.url), detail: v.detail })
+    }
+    if !tab.vm.page.url.is_empty() && tab.vm.page.url != "about:blank"
+        && marrow.net.canonical_origin(tab.vm.page.url) != recipe.origin {
+        return .Some(wf_step_fail(tab, "cross_origin_redirect", idx, "submit_guarded navigated outside pinned origin '${recipe.origin}'", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+    }
+    .None
+}
+
+priv fn wf_exec_wait(
+    mut tab: Tab, recipe: marrow.vault.WorkflowRecipe, step: marrow.vault.WorkflowStep,
+    opts: WorkflowExecOpts, idx: u64, timeout_ms: i64, steps_completed: u64, total_steps: u64,
+    t0: u64, secret_vals: Vec<str>, red_total: u64,
+) -> Option<WorkflowOutcome> needs { marrow.js.Host, marrow.net.Sys } {
+    let exp_text: str = match expand_workflow_text(step.wait_text, opts.params) {
+        .Ok(s) => s,
+        .Err(m) => return .Some(wf_step_fail(tab, "step_failed", idx, m, "null", steps_completed, total_steps, t0, secret_vals, red_total)),
+    }
+    let exp_url: str = match expand_workflow_text(step.wait_url, opts.params) {
+        .Ok(s) => s,
+        .Err(m) => return .Some(wf_step_fail(tab, "step_failed", idx, m, "null", steps_completed, total_steps, t0, secret_vals, red_total)),
+    }
+    if step.wait_selector.is_empty() && exp_text.is_empty() && exp_url.is_empty() {
+        let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS)
+        return .None
+    }
+    let spec: WaitSpec = WaitSpec { selector: step.wait_selector.clone(), text: exp_text, url: exp_url, idle: step.wait_settled, timeout_ms }
+    let wres: Result<WaitRun, TabError> = try tab.wait_for(spec)
+    match wres {
+        .Err(e) => return .Some(wf_map_tab_err(tab, e, idx, steps_completed, total_steps, t0, secret_vals, recipe.origin)),
+        .Ok(wrun) => {
+            if !wrun.ok {
+                return .Some(wf_step_fail(tab, "step_failed", idx, "wait condition timed out after ${timeout_ms}ms", "null", steps_completed, total_steps, t0, secret_vals, red_total))
+            }
+        },
+    }
+    if step.wait_settled { let _ = tab.quiesce(timeout_ms, QUIESCE_DEFAULT_QUIET_MS) }
+    .None
+}
+
+/// Core step loop executing `recipe` on `tab` (either live or isolated dry-run clone).
+priv fn wf_run_steps(
+    mut tab: Tab,
+    recipe: marrow.vault.WorkflowRecipe,
+    opts: WorkflowExecOpts,
+    secret_vals: Vec<str>,
+    is_dry_clone: bool,
+    t0: u64,
+) -> WorkflowOutcome needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+    let total_steps: u64 = recipe.steps.len()
+    let extracted: WorkflowExtracted = WorkflowExtracted {}
+    let red_total: u64 = 0
+    let steps_completed: u64 = 0
+
+    for idx in 0..total_steps {
+        let step: marrow.vault.WorkflowStep = recipe.steps[idx].clone_full()
+        let timeout_ms: i64 = std.num.clamp(if step.timeout_ms == 0 { 5000 } else { step.timeout_ms }, 100, 30_000).to_i64()
+        let stop: Option<WorkflowOutcome> = match step.op {
+            "open" => wf_exec_open(mut tab, recipe, step, opts, idx, timeout_ms, steps_completed, total_steps, t0, secret_vals, red_total),
+            "type" => wf_exec_type(mut tab, recipe, step, opts, idx, timeout_ms, steps_completed, total_steps, t0, secret_vals, red_total),
+            "select" => wf_exec_select(mut tab, recipe, step, opts, idx, timeout_ms, steps_completed, total_steps, t0, secret_vals, red_total),
+            "click" => wf_exec_click(mut tab, recipe, step, idx, timeout_ms, steps_completed, total_steps, t0, secret_vals, red_total),
+            "submit_guarded" => wf_exec_submit_guarded(mut tab, recipe, step, opts, is_dry_clone, idx, timeout_ms, steps_completed, total_steps, t0, secret_vals, mut red_total),
+            "wait" => wf_exec_wait(mut tab, recipe, step, opts, idx, timeout_ms, steps_completed, total_steps, t0, secret_vals, red_total),
+            "extract" => match run_workflow_extract(mut tab, step, secret_vals) {
+                .Ok(ext) => {
+                    red_total += ext.secrets_redacted
+                    extracted = ext
+                    .None
+                },
+                .Err(m) => .Some(wf_step_fail(tab, "step_failed", idx, m, "null", steps_completed, total_steps, t0, secret_vals, red_total)),
+            },
+            _ => .Some(.Invalid("unsupported step op '${step.op}'")),
+        }
+        if stop is .Some(out) { return out }
+        steps_completed += 1
+    }
+
+    if is_dry_clone {
+        let preview_json: str = wf_build_preview_json(tab, total_steps, "", "", "", secret_vals, mut red_total)
+        let (cu, rn1) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+        let (ct, rn2) = scrub_workflow_text(tab.page_title(), secret_vals)
+        return .Preview {
+            url: cu,
+            title: ct,
+            steps_completed,
+            total_steps,
+            preview_json,
+            elapsed_us: (std.perf.now_ns() - t0) / 1000,
+            secrets_redacted: red_total + rn1 + rn2,
+        }
+    }
+
+    // Mandatory post-flow verification (NEVER counts a wrong page as a pass!).
+    match verify_workflow_state(mut tab, recipe, opts.params, extracted) {
+        .Ok(_) => {
+            let (cu, rn1) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+            let (ct, rn2) = scrub_workflow_text(tab.page_title(), secret_vals)
+            .Passed {
+                url: cu,
+                title: ct,
+                steps_completed,
+                total_steps,
+                extracted,
+                elapsed_us: (std.perf.now_ns() - t0) / 1000,
+                secrets_redacted: red_total + rn1 + rn2,
+                approved: opts.approved,
+                idempotency_key: opts.idempotency_key.clone(),
+            }
+        },
+        .Err((reason, detail)) => {
+            let (cd, rn0) = scrub_workflow_text(detail, secret_vals)
+            let (cu, rn1) = scrub_workflow_text(scrub_nav_url(tab.vm.page.url), secret_vals)
+            let (ct, rn2) = scrub_workflow_text(tab.page_title(), secret_vals)
+            .Failed {
+                reason,
+                failed_step: -1,
+                detail: cd,
+                url: cu,
+                title: ct,
+                steps_completed,
+                total_steps,
+                diagnostics_json: "null",
+                elapsed_us: (std.perf.now_ns() - t0) / 1000,
+                secrets_redacted: red_total + rn0 + rn1 + rn2,
+            }
+        },
+    }
+}
+
+/// Executes a `WorkflowRecipe` on `tab` with strict origin pinning (`cow_origin_scope`),
+/// mandatory `checkout` approval safety gate, secret scrubbing, and post-flow verification.
+pub fn execute_workflow_on_tab(
+    mut tab: Tab,
+    recipe: marrow.vault.WorkflowRecipe,
+    opts: WorkflowExecOpts,
+) -> WorkflowOutcome needs { marrow.js.Host, marrow.net.Sys, marrow.vault.Sys } {
+    if marrow.vault.validate_workflow_recipe(recipe, false) is .Err(msg) {
+        return .Invalid(msg)
+    }
+    let has_guarded: bool = recipe.kind == "checkout" || marrow.vault.workflow_has_guarded_submit(recipe)
+    if opts.verify_mode && has_guarded && opts.approved {
+        return .Invalid("flow.create and flow.test always verify checkout flows safely in preview mode (0 server mutations); omit approved=true and use flow.run with approved=true + idempotency_key to execute")
+    }
+    if has_guarded && opts.approved && !opts.dry_run && opts.idempotency_key.trim().is_empty() {
+        return .Invalid("checkout workflow with approved=true requires a non-empty idempotency_key")
+    }
+    let t0: u64 = std.perf.now_ns()
+    let secret_vals: Vec<str> = collect_secret_values(opts.secrets)
+
+    // Respect any pre-existing CoW worker origin scope before pinning strictly to `recipe.origin`.
+    let prev_scope: Vec<str> = []
+    for s in tab.cow_origin_scope { prev_scope.push(s.clone()) }
+    if !prev_scope.is_empty() && !marrow.vault.origin_scope_allows(prev_scope, recipe.origin) {
+        return .PolicyBlocked {
+            rule: "origin_scope",
+            method: "GET",
+            url: recipe.origin.clone(),
+            detail: "profile origin_scope does not permit workflow origin",
+        }
+    }
+
+    let need_dry_clone: bool = opts.dry_run || (has_guarded && !opts.approved)
+    if need_dry_clone {
+        // Validate verify.selector_exists syntax upfront even in checkout preview so broken selectors never save.
+        if !recipe.verify.selector_exists.is_empty() && !is_semantic_locator(recipe.verify.selector_exists) {
+            if (try Selector.parse(recipe.verify.selector_exists)).is_err() {
+                return .Invalid("invalid verify.selector_exists '${recipe.verify.selector_exists}'")
+            }
+        }
+        let clone: Tab = tab.fork_live(0x8000_0000_0000_0000, true, NetPolicy.ReadOnly)
+        wf_copy_guard_for_dry_run(tab, mut clone)
+        clone.cow_origin_scope = [recipe.origin.clone()]
+        let out: WorkflowOutcome = wf_run_steps(mut clone, recipe, opts, secret_vals, true, t0)
+        wf_copy_fw_blocks_back(mut tab, mut clone)
+        clone.close()
+        return out
+    }
+
+    tab.cow_origin_scope = [recipe.origin.clone()]
+    let out: WorkflowOutcome = wf_run_steps(mut tab, recipe, opts, secret_vals, false, t0)
+    tab.cow_origin_scope = prev_scope
+    out
+}
+
+// ---- Redacted JSON Result Formatters ----
+
+pub fn format_workflow_passed_json(
+    recipe: marrow.vault.WorkflowRecipe,
+    url: str,
+    title: str,
+    steps_completed: u64,
+    total_steps: u64,
+    extracted: WorkflowExtracted,
+    elapsed_us: u64,
+    secrets_redacted: u64,
+    approved: bool,
+    idempotency_key: str,
+    created: bool,
+    saved_to_registry: bool,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"verified\":true,\"flow_failed\":false,\"flow_id\":")
+    push_json_str(mut out, recipe.id)
+    out.push_str(",\"flow_name\":")
+    push_json_str(mut out, recipe.name)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, recipe.kind)
+    out.push_str(",\"origin\":")
+    push_json_str(mut out, recipe.origin)
+    out.push_str(",\"url\":")
+    push_json_str(mut out, url)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"steps_completed\":")
+    out.push_u64(steps_completed)
+    out.push_str(",\"total_steps\":")
+    out.push_u64(total_steps)
+    if created { out.push_str(",\"created\":true") }
+    out.push_str(",\"saved_to_registry\":")
+    out.push_str(if saved_to_registry { "true" } else { "false" })
+    if recipe.kind == "checkout" {
+        out.push_str(",\"approved\":")
+        out.push_str(if approved { "true" } else { "false" })
+        out.push_str(",\"requires_approval\":false")
+        if !idempotency_key.is_empty() {
+            out.push_str(",\"idempotency_key\":")
+            push_json_str(mut out, idempotency_key)
+        }
+    }
+    if !extracted.mode.is_empty() {
+        out.push_str(",\"extracted\":")
+        out.push_str(extracted.data_json)
+        out.push_str(",\"result_count\":")
+        out.push_u64(extracted.count)
+    }
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str(",\"secrets_redacted\":")
+    out.push_u64(secrets_redacted)
+    out.push_str(",\"flow\":")
+    out.push_str(recipe.to_json())
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_workflow_requires_approval_json(
+    recipe: marrow.vault.WorkflowRecipe,
+    url: str,
+    title: str,
+    guarded_step: u64,
+    steps_completed: u64,
+    total_steps: u64,
+    idempotency_key: str,
+    preview_json: str,
+    elapsed_us: u64,
+    secrets_redacted: u64,
+    created: bool,
+    saved_to_registry: bool,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"requires_approval\":true,\"dry_run\":true,\"flow_failed\":false,\"flow_id\":")
+    push_json_str(mut out, recipe.id)
+    out.push_str(",\"flow_name\":")
+    push_json_str(mut out, recipe.name)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, recipe.kind)
+    out.push_str(",\"origin\":")
+    push_json_str(mut out, recipe.origin)
+    out.push_str(",\"url\":")
+    push_json_str(mut out, url)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"guarded_step\":")
+    out.push_u64(guarded_step)
+    out.push_str(",\"steps_completed\":")
+    out.push_u64(steps_completed)
+    out.push_str(",\"total_steps\":")
+    out.push_u64(total_steps)
+    out.push_str(",\"idempotency_key\":")
+    push_json_str(mut out, idempotency_key)
+    out.push_str(",\"preview\":")
+    out.push_str(preview_json)
+    if created { out.push_str(",\"created\":true") }
+    out.push_str(",\"saved_to_registry\":")
+    out.push_str(if saved_to_registry { "true" } else { "false" })
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str(",\"secrets_redacted\":")
+    out.push_u64(secrets_redacted)
+    out.push_str(",\"flow\":")
+    out.push_str(recipe.to_json())
+    out.push_str(",\"hint\":\"Re-run with --approve --idempotency-key <key> (or approved:true + idempotency_key) to execute the guarded submit step exactly once.\"}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_workflow_preview_json(
+    recipe: marrow.vault.WorkflowRecipe,
+    url: str,
+    title: str,
+    steps_completed: u64,
+    total_steps: u64,
+    preview_json: str,
+    elapsed_us: u64,
+    secrets_redacted: u64,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"dry_run\":true,\"requires_approval\":false,\"flow_failed\":false,\"flow_id\":")
+    push_json_str(mut out, recipe.id)
+    out.push_str(",\"flow_name\":")
+    push_json_str(mut out, recipe.name)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, recipe.kind)
+    out.push_str(",\"origin\":")
+    push_json_str(mut out, recipe.origin)
+    out.push_str(",\"url\":")
+    push_json_str(mut out, url)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"steps_completed\":")
+    out.push_u64(steps_completed)
+    out.push_str(",\"total_steps\":")
+    out.push_u64(total_steps)
+    out.push_str(",\"preview\":")
+    out.push_str(preview_json)
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str(",\"secrets_redacted\":")
+    out.push_u64(secrets_redacted)
+    out.push_str(",\"flow\":")
+    out.push_str(recipe.to_json())
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn format_workflow_failed_json(
+    recipe: marrow.vault.WorkflowRecipe,
+    reason: str,
+    failed_step: i64,
+    detail: str,
+    url: str,
+    title: str,
+    steps_completed: u64,
+    total_steps: u64,
+    diagnostics_json: str,
+    elapsed_us: u64,
+    secrets_redacted: u64,
+    saved_to_registry: bool,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":false,\"flow_failed\":true,\"verified\":false,\"reason\":")
+    push_json_str(mut out, reason)
+    out.push_str(",\"failed_step\":")
+    out.push_i64(failed_step)
+    out.push_str(",\"detail\":")
+    push_json_str(mut out, detail)
+    out.push_str(",\"flow_id\":")
+    push_json_str(mut out, recipe.id)
+    out.push_str(",\"flow_name\":")
+    push_json_str(mut out, recipe.name)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, recipe.kind)
+    out.push_str(",\"origin\":")
+    push_json_str(mut out, recipe.origin)
+    out.push_str(",\"url\":")
+    push_json_str(mut out, url)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, title)
+    out.push_str(",\"steps_completed\":")
+    out.push_u64(steps_completed)
+    out.push_str(",\"total_steps\":")
+    out.push_u64(total_steps)
+    out.push_str(",\"saved_to_registry\":")
+    out.push_str(if saved_to_registry { "true" } else { "false" })
+    if !diagnostics_json.is_empty() && diagnostics_json != "null" {
+        out.push_str(",\"diagnostics\":")
+        out.push_str(diagnostics_json)
+    }
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str(",\"secrets_redacted\":")
+    out.push_u64(secrets_redacted)
+    out.push_str(",\"flow\":")
+    out.push_str(recipe.to_json())
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
