@@ -1,5 +1,439 @@
-/// Block formatting context, box layout dispatch, and out-of-flow positioning.
+/// Block formatting context, float exclusion & clear, aspect-ratio sizing,
+/// multi-column layout, box layout dispatch, and out-of-flow positioning.
 namespace marrow.dom
+
+// ---- Float exclusion helpers (CSS 2.2 §9.5) ----
+
+priv fn establishes_bfc(d: Dom, id: u32, st: CompStyle, is_multicol: bool) -> bool {
+    if is_multicol || node_is(d, id, "html") { return true }
+    if st.float_side != FL_NONE { return true }
+    if st.position == P_ABSOLUTE || st.position == P_FIXED { return true }
+    if st.overflow_x != OV_VISIBLE || st.overflow_y != OV_VISIBLE { return true }
+    match st.display {
+        D_FLOW_ROOT | D_INLINE_BLOCK | D_FLEX | D_INLINE_FLEX | D_GRID | D_INLINE_GRID | D_TABLE | D_TABLE_CELL => true,
+        _ => false,
+    }
+}
+
+priv fn float_clear_y(floats: view Vec<FloatBox>, clear_side: u8, y: f64) -> f64 {
+    if clear_side == CL_NONE || floats.is_empty() { return y }
+    let out: f64 = y
+    for f in floats {
+        let matches: bool = clear_side == CL_BOTH
+            || (clear_side == CL_LEFT && f.side == FL_LEFT)
+            || (clear_side == CL_RIGHT && f.side == FL_RIGHT)
+        if matches && f.y + f.h > out {
+            out = f.y + f.h
+        }
+    }
+    out
+}
+
+/// Computes the available horizontal band `(avail_x, avail_w)` at vertical strip `[y, y + band_h)`
+/// inside `[cx, cx + cw]` after subtracting active left and right floats.
+priv fn float_available_band(floats: view Vec<FloatBox>, cx: f64, cw: f64, y: f64, band_h: f64) -> (f64, f64) {
+    if floats.is_empty() { return (cx, cw) }
+    let y1: f64 = y + std.num.max(band_h, 0.01)
+    let left_edge: f64 = cx
+    let right_edge: f64 = cx + cw
+    for f in floats {
+        if f.h <= 0.0 { continue }
+        if f.y < y1 - 0.001 && f.y + f.h > y + 0.001 {
+            if f.side == FL_LEFT {
+                if f.x + f.w > left_edge { left_edge = f.x + f.w }
+            } else if f.side == FL_RIGHT {
+                if f.x < right_edge { right_edge = f.x }
+            }
+        }
+    }
+    (left_edge, std.num.max(right_edge - left_edge, 0.0))
+}
+
+/// Returns the smallest float bottom edge strictly below `y` among floats overlapping `y`
+/// (or any float ending below `y`), so a non-fitting float or line can drop cleanly past it.
+priv fn float_next_y(floats: view Vec<FloatBox>, y: f64) -> Option<f64> {
+    let best: f64 = 1.0e18
+    let found: bool = false
+    for f in floats {
+        let bot: f64 = f.y + f.h
+        if f.y <= y + 0.001 && bot > y + 0.001 {
+            if bot < best { best = bot; found = true }
+        }
+    }
+    if found { return .Some(best) }
+    for f in floats {
+        let bot: f64 = f.y + f.h
+        if bot > y + 0.001 && bot < best { best = bot; found = true }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// Places a floated child (`float: left | right`) in the current BFC and records its margin box.
+@inline(never)
+priv fn place_float_child(
+    d: Dom,
+    mut ctx: LayoutCtx,
+    k: u32,
+    cx: f64,
+    cw: f64,
+    cur_y: f64,
+    line_x: f64,
+    line_h: f64,
+    ch: f64,
+    has_ch: bool,
+    child_op: u32,
+    abs_cb: u32,
+    mut pending: Vec<PendingPos>,
+    depth: u32,
+) -> (f64, f64) {
+    let ks: CompStyle = ctx.styles[k.to_u64()]
+    let ml: f64 = resolve_edge(ks.margin_left, cw)
+    let mr: f64 = resolve_edge(ks.margin_right, cw)
+    let mt: f64 = resolve_edge(ks.margin_top, cw)
+    let mb: f64 = resolve_edge(ks.margin_bottom, cw)
+    let pl: f64 = resolve_edge(ks.pad_left, cw)
+    let pr: f64 = resolve_edge(ks.pad_right, cw)
+    let extra_w: f64 = pl + pr + ks.border_left + ks.border_right
+
+    // Estimate float border-box width (shrink-to-fit when width is auto).
+    let est_bw: f64 = match resolve_len(ks.width, cw, true) {
+        .Some(sw) => border_box_from_spec(sw, extra_w, ks.box_sizing),
+        .None => std.num.min(measure_content_width(d, mut ctx, k, cw, 0), std.num.max(cw - ml - mr, extra_w)),
+    }
+    est_bw = clamp_box_dim(est_bw, ks.min_width, ks.max_width, cw, true, extra_w, ks.box_sizing)
+    let fw: f64 = ml + est_bw + mr
+
+    let fy: f64 = std.num.max(cur_y, ctx.max_float_y)
+    if ks.clear_side != CL_NONE {
+        fy = float_clear_y(ctx.floats, ks.clear_side, fy)
+    }
+    if line_x > 0.0 {
+        let (_ax0, aw0) = float_available_band(ctx.floats, cx, cw, fy, 1.0)
+        if line_x + fw > aw0 + 0.001 {
+            fy = std.num.max(fy, cur_y + std.num.max(line_h, 1.0))
+        }
+    }
+
+    // Find lowest `fy` where float fits horizontally alongside existing floats.
+    for _ in 0u32..256 {
+        let (ax, aw) = float_available_band(ctx.floats, cx, cw, fy, 1.0)
+        let no_blocking_floats: bool = ax <= cx + 0.001 && aw >= cw - 0.001
+        if fw <= aw + 0.001 || no_blocking_floats { break }
+        if float_next_y(ctx.floats, fy) is .Some(ny) {
+            fy = ny
+        } else {
+            break
+        }
+    }
+
+    let (ax, aw) = float_available_band(ctx.floats, cx, cw, fy, 1.0)
+    let bx: f64 = if ks.float_side == FL_RIGHT {
+        ax + aw - mr - est_bw
+    } else {
+        ax + ml
+    }
+
+    let prev_ar: bool = ctx.align_runs
+    ctx.align_runs = false
+    layout_box(d, mut ctx, k, bx, fy + mt, cw, ch, has_ch, .None, .None, true, child_op, abs_cb, mut pending, depth)
+    ctx.align_runs = prev_ar
+
+    let b: BoxGeo = ctx.boxes[k.to_u64()]
+    if ks.float_side == FL_RIGHT {
+        let want_bx: f64 = ax + aw - mr - b.width
+        if (want_bx - b.x).abs() > 0.01 {
+            translate_subtree(d, mut ctx, k, want_bx - b.x, 0.0, true)
+            b = ctx.boxes[k.to_u64()]
+        }
+    }
+    let fbox: FloatBox = FloatBox {
+        x: b.x - ml,
+        y: b.y - mt,
+        w: ml + b.width + mr,
+        h: mt + b.height + mb,
+        side: ks.float_side,
+    }
+    ctx.floats.push(fbox)
+    if fbox.y > ctx.max_float_y { ctx.max_float_y = fbox.y }
+    (fbox.x + fbox.w, fbox.y + fbox.h)
+}
+
+// ---- Multi-column layout (CSS Multicol §3–4) ----
+
+priv fn resolve_multicol(st: CompStyle, avail_w: f64) -> (u64, f64, f64) {
+    let ok_disp: bool = match st.display {
+        D_BLOCK | D_FLOW_ROOT | D_INLINE_BLOCK | D_LIST_ITEM | D_TABLE_CELL => true,
+        _ => false,
+    }
+    if !ok_disp || avail_w <= 0.0 { return (1, avail_w, 0.0) }
+    let has_cc: bool = st.col_count > 0
+    let cw_opt: Option<f64> = resolve_len(st.col_width, avail_w, true)
+    let cw_val: f64 = cw_opt ?? 0.0
+    let has_cw: bool = cw_opt.is_some() && cw_val > 0.0
+    if !has_cc && !has_cw { return (1, avail_w, 0.0) }
+    let gap: f64 = if st.col_gap.unit == Unit.Auto { st.font_size } else { std.num.max(resolve_edge(st.col_gap, avail_w), 0.0) }
+    let n: u64 = if has_cc && !has_cw {
+        st.col_count.to_u64()
+    } else if !has_cc && has_cw {
+        std.num.max(1u64, ((avail_w + gap) / (cw_val + gap)).floor().to_u64())
+    } else {
+        std.num.min(st.col_count.to_u64(), std.num.max(1u64, ((avail_w + gap) / (cw_val + gap)).floor().to_u64()))
+    }
+    if n <= 1 { return (1, avail_w, gap) }
+    let col_w: f64 = std.num.max((avail_w - (n - 1).to_f64() * gap) / n.to_f64(), 0.0)
+    (n, col_w, gap)
+}
+
+priv fn pack_multicol_blocks(
+    hs: view Vec<f64>,
+    gaps: view Vec<f64>,
+    mbs: view Vec<f64>,
+    limit_h: f64,
+) -> (u64, Vec<u64>, Vec<f64>, f64) {
+    let n: u64 = hs.len()
+    let cols: Vec<u64> = Vec.filled(n, 0)
+    let ys: Vec<f64> = Vec.filled(n, 0.0)
+    let cur_col: u64 = 0
+    let cur_h: f64 = 0.0
+    let last_mb: f64 = 0.0
+    let max_h: f64 = 0.0
+    for i in 0u64..n {
+        let g: f64 = if cur_h > 0.0 { gaps[i] } else { 0.0 }
+        let cand_end: f64 = cur_h + g + hs[i] + mbs[i]
+        if cur_h > 0.0 && cand_end > limit_h + 0.01 {
+            if cur_h + last_mb > max_h { max_h = cur_h + last_mb }
+            cur_col += 1
+            cur_h = 0.0
+            last_mb = 0.0
+            g = 0.0
+        }
+        cols[i] = cur_col
+        ys[i] = cur_h + g
+        cur_h = cur_h + g + hs[i]
+        last_mb = mbs[i]
+        if cur_h + last_mb > max_h { max_h = cur_h + last_mb }
+    }
+    (cur_col + 1, cols, ys, max_h)
+}
+
+@inline(never)
+priv fn layout_multicol_children(
+    d: Dom,
+    mut ctx: LayoutCtx,
+    parent: u32,
+    cx: f64,
+    cy: f64,
+    cw: f64,
+    ch: f64,
+    has_ch: bool,
+    n_cols: u64,
+    col_w: f64,
+    gap: f64,
+    paint_ord: u32,
+    child_op: u32,
+    abs_cb: u32,
+    mut pending: Vec<PendingPos>,
+    depth: u32,
+) -> (f64, f64, f64) {
+    let pst: CompStyle = ctx.styles[parent.to_u64()]
+    let run_start: u64 = ctx.text_runs.len()
+    let prun_start: u64 = ctx.pseudo_text_runs.len()
+    let rect_start: u64 = ctx.extra_rects.len()
+
+    let (strip_h, _sr, _sb) = layout_flow_children(d, mut ctx, parent, cx, cy, col_w, ch, has_ch, child_op, abs_cb, mut pending, depth)
+
+    let kids: Vec<u32> = []
+    collect_children(d, ctx, parent, mut kids, 0)
+    let blocks: Vec<u32> = []
+    for k in kids {
+        if node_kind(d, k) != ELEMENT { continue }
+        let ks: CompStyle = ctx.styles[k.to_u64()]
+        if ks.position == P_ABSOLUTE || ks.position == P_FIXED || ks.float_side != FL_NONE { continue }
+        if is_block_display(ks.display) && ctx.boxes[k.to_u64()].rendered {
+            blocks.push(k)
+        }
+    }
+
+    let used_cols: u64 = 1
+    let final_h: f64 = strip_h
+    let max_right: f64 = cx + cw
+    let max_bottom: f64 = cy
+
+    if blocks.len() >= 2 {
+        let nb: u64 = blocks.len()
+        let orig_y: Vec<f64> = Vec.filled(nb, 0.0)
+        let hs: Vec<f64> = Vec.filled(nb, 0.0)
+        let gaps: Vec<f64> = Vec.filled(nb, 0.0)
+        let mbs: Vec<f64> = Vec.filled(nb, 0.0)
+        let max_item_h: f64 = 0.0
+        let sum_h: f64 = 0.0
+        for i in 0u64..nb {
+            let b: BoxGeo = ctx.boxes[blocks[i].to_u64()]
+            orig_y[i] = b.y
+            hs[i] = b.height
+            mbs[i] = std.num.max(b.margin_bottom, 0.0)
+            if i == 0 {
+                gaps[i] = std.num.max(b.y - cy, 0.0)
+            } else {
+                let prev_b: BoxGeo = ctx.boxes[blocks[i - 1].to_u64()]
+                gaps[i] = std.num.max(b.y - (prev_b.y + prev_b.height), 0.0)
+            }
+            if hs[i] + mbs[i] > max_item_h { max_item_h = hs[i] + mbs[i] }
+            sum_h += hs[i] + gaps[i]
+        }
+        sum_h += mbs[nb - 1]
+
+        let target_h: f64 = if has_ch {
+            ch
+        } else {
+            let lo: f64 = max_item_h
+            let hi: f64 = std.num.max(sum_h, max_item_h)
+            for _ in 0u32..32 {
+                let mid: f64 = (lo + hi) * 0.5
+                let (needed, _c, _y, _mh) = pack_multicol_blocks(hs, gaps, mbs, mid)
+                if needed <= n_cols { hi = mid } else { lo = mid }
+            }
+            hi
+        }
+
+        let (uc, col_idx, col_y, mh) = pack_multicol_blocks(hs, gaps, mbs, target_h)
+        used_cols = uc
+        final_h = mh
+        for i in 0u64..nb {
+            let dx: f64 = col_idx[i].to_f64() * (col_w + gap)
+            let dy: f64 = (cy + col_y[i]) - orig_y[i]
+            translate_subtree(d, mut ctx, blocks[i], dx, dy, true)
+            let fb: BoxGeo = ctx.boxes[blocks[i].to_u64()]
+            max_right = std.num.max(max_right, fb.x + fb.width)
+            max_bottom = std.num.max(max_bottom, fb.y + fb.height)
+        }
+    } else {
+        // Slice visual text lines across `n_cols` balanced columns (handles pure inline text or single text block).
+        let line_ys: Vec<f64> = []
+        let line_hs: Vec<f64> = []
+        for ri in run_start..ctx.text_runs.len() {
+            let ty: f64 = ctx.text_runs[ri].y
+            let th: f64 = ctx.text_runs[ri].height
+            let found: bool = false
+            for li in 0u64..line_ys.len() {
+                if (line_ys[li] - ty).abs() <= 0.5 {
+                    if th > line_hs[li] { line_hs[li] = th }
+                    found = true
+                    break
+                }
+            }
+            if !found { line_ys.push(ty); line_hs.push(th) }
+        }
+        // Sort lines by y
+        for i in 1u64..line_ys.len() {
+            let cy_v: f64 = line_ys[i]
+            let ch_v: f64 = line_hs[i]
+            let j: u64 = i
+            while j > 0 && line_ys[j - 1] > cy_v {
+                line_ys[j] = line_ys[j - 1]
+                line_hs[j] = line_hs[j - 1]
+                j -= 1
+            }
+            line_ys[j] = cy_v
+            line_hs[j] = ch_v
+        }
+        if line_ys.len() >= 2 {
+            let nl: u64 = line_ys.len()
+            let zero_gaps: Vec<f64> = Vec.filled(nl, 0.0)
+            let max_lh: f64 = 0.0
+            let sum_lh: f64 = 0.0
+            for lh in line_hs {
+                if lh > max_lh { max_lh = lh }
+                sum_lh += lh
+            }
+            let target_h: f64 = if has_ch {
+                ch
+            } else {
+                let lo: f64 = max_lh
+                let hi: f64 = std.num.max(sum_lh, max_lh)
+                for _ in 0u32..32 {
+                    let mid: f64 = (lo + hi) * 0.5
+                    let (needed, _c, _y, _mh) = pack_multicol_blocks(line_hs, zero_gaps, zero_gaps, mid)
+                    if needed <= n_cols { hi = mid } else { lo = mid }
+                }
+                hi
+            }
+            let (uc, lcol, ly_new, mh) = pack_multicol_blocks(line_hs, zero_gaps, zero_gaps, target_h)
+            used_cols = uc
+            final_h = mh
+            for ri in run_start..ctx.text_runs.len() {
+                let ty: f64 = ctx.text_runs[ri].y
+                for li in 0u64..nl {
+                    if (line_ys[li] - ty).abs() <= 0.5 {
+                        let dx: f64 = lcol[li].to_f64() * (col_w + gap)
+                        let dy: f64 = (cy + ly_new[li]) - ty
+                        ctx.text_runs[ri].x += dx
+                        ctx.text_runs[ri].y += dy
+                        ctx.text_runs[ri].baseline_y += dy
+                        max_right = std.num.max(max_right, ctx.text_runs[ri].x + ctx.text_runs[ri].width)
+                        max_bottom = std.num.max(max_bottom, ctx.text_runs[ri].y + ctx.text_runs[ri].height)
+                        break
+                    }
+                }
+            }
+            for ri in prun_start..ctx.pseudo_text_runs.len() {
+                let ty: f64 = ctx.pseudo_text_runs[ri].y
+                for li in 0u64..nl {
+                    if (line_ys[li] - ty).abs() <= 0.5 {
+                        let dx: f64 = lcol[li].to_f64() * (col_w + gap)
+                        let dy: f64 = (cy + ly_new[li]) - ty
+                        ctx.pseudo_text_runs[ri].x += dx
+                        ctx.pseudo_text_runs[ri].y += dy
+                        ctx.pseudo_text_runs[ri].baseline_y += dy
+                        break
+                    }
+                }
+            }
+            for ei in rect_start..ctx.extra_rects.len() {
+                let ty: f64 = ctx.extra_rects[ei].line_y
+                for li in 0u64..nl {
+                    if (line_ys[li] - ty).abs() <= 0.5 {
+                        let dx: f64 = lcol[li].to_f64() * (col_w + gap)
+                        let dy: f64 = (cy + ly_new[li]) - ty
+                        ctx.extra_rects[ei].x += dx
+                        ctx.extra_rects[ei].y += dy
+                        ctx.extra_rects[ei].line_y += dy
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit column-rule vertical bars centered in each gap between adjacent populated columns.
+    if pst.col_rule_w > 0.0 && rgba_a(pst.col_rule_color) > 0 && used_cols >= 2 && pst.visibility == V_VISIBLE {
+        let rule_h: f64 = if has_ch { ch } else { final_h }
+        let draw_rules: u64 = std.num.min(used_cols - 1, n_cols - 1)
+        let zi: i32 = if pst.z_auto { 0 } else { pst.z_index }
+        for c in 0u64..draw_rules {
+            let rx: f64 = cx + (c + 1).to_f64() * col_w + c.to_f64() * gap + (gap - pst.col_rule_w) * 0.5
+            ctx.extra_rects.push(PaintRect {
+                owner_id: parent,
+                line_y: cy,
+                x: rx,
+                y: cy,
+                width: pst.col_rule_w,
+                height: rule_h,
+                bg_color: pst.col_rule_color,
+                border_top: 0.0, border_right: 0.0, border_bottom: 0.0, border_left: 0.0,
+                border_color: 0,
+                eff_opacity: pst.eff_opacity,
+                z_index: zi,
+                paint_order: paint_ord,
+            })
+        }
+    }
+
+    max_bottom = std.num.max(max_bottom, cy + final_h)
+    (final_h, max_right, max_bottom)
+}
+
+// ---- Core box layout dispatch ----
 
 /// Lays out a single element box at `(origin_x, origin_y)` within containing block `(cb_w, cb_h)`.
 /// `origin_x`/`origin_y` is the border-box top-left position (margins already applied by caller).
@@ -39,12 +473,28 @@ priv fn layout_box(
     let extra_w: f64 = pl + pr + bl + br
     let extra_h: f64 = pt + pb + bt + bb
 
-    // Determine border-box width.
+    // Determine explicit definite height first (needed for `aspect-ratio` width transfer when width is auto).
+    let def_h: Option<f64> = match forced_h {
+        .Some(fh) => .Some(clamp_box_dim(std.num.max(fh, extra_h), st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing)),
+        .None => match resolve_len(st.height, cb_h, cb_has_h) {
+            .Some(sh) => .Some(clamp_box_dim(border_box_from_spec(sh, extra_h, st.box_sizing), st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing)),
+            .None => .None,
+        },
+    }
+
+    // Determine border-box width (honoring `aspect-ratio` transfer from definite height when width is auto).
+    let has_def_w: bool = forced_w.is_some() || resolve_len(st.width, cb_w, true).is_some()
     let box_w: f64 = match forced_w {
         .Some(fw) => std.num.max(fw, extra_w),
         .None => match resolve_len(st.width, cb_w, true) {
             .Some(sw) => border_box_from_spec(sw, extra_w, st.box_sizing),
-            .None => if shrink_w {
+            .None => if st.aspect_ratio > 0.0 && def_h is .Some(dh) {
+                if st.box_sizing == BS_BORDER {
+                    dh * st.aspect_ratio
+                } else {
+                    std.num.max(dh - extra_h, 0.0) * st.aspect_ratio + extra_w
+                }
+            } else if shrink_w {
                 std.num.min(measure_content_width(d, mut ctx, id, cb_w, 0), std.num.max(cb_w - ml - mr, extra_w))
             } else {
                 std.num.max(cb_w - ml - mr, extra_w)
@@ -54,16 +504,19 @@ priv fn layout_box(
     box_w = clamp_box_dim(box_w, st.min_width, st.max_width, cb_w, true, extra_w, st.box_sizing)
     let content_w: f64 = std.num.max(box_w - extra_w, 0.0)
 
-    // Determine definite height (if any).
-    let def_h: Option<f64> = match forced_h {
-        .Some(fh) => .Some(clamp_box_dim(std.num.max(fh, extra_h), st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing)),
-        .None => match resolve_len(st.height, cb_h, cb_has_h) {
-            .Some(sh) => .Some(clamp_box_dim(border_box_from_spec(sh, extra_h, st.box_sizing), st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing)),
-            .None => .None,
-        },
-    }
-    let child_has_h: bool = def_h.is_some()
-    let child_cb_h: f64 = match def_h { .Some(h) => std.num.max(h - extra_h, 0.0), .None => 0.0 }
+    // CSS Box Sizing 4 §5.1: derive preferred height from definite/used width via `aspect-ratio` when height is auto.
+    let ratio_h: Option<f64> = if def_h.is_none() && st.aspect_ratio > 0.0 {
+        let raw_rh: f64 = if st.box_sizing == BS_BORDER {
+            box_w / st.aspect_ratio
+        } else {
+            content_w / st.aspect_ratio + extra_h
+        }
+        .Some(clamp_box_dim(raw_rh, st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing))
+    } else { .None }
+
+    let eff_def_h: Option<f64> = match def_h { .Some(h) => .Some(h), .None => ratio_h }
+    let child_has_h: bool = eff_def_h.is_some()
+    let child_cb_h: f64 = match eff_def_h { .Some(h) => std.num.max(h - extra_h, 0.0), .None => 0.0 }
 
     let content_x: f64 = origin_x + bl + pl
     let content_y: f64 = origin_y + bt + pt
@@ -75,15 +528,15 @@ priv fn layout_box(
     let own_pending: Vec<PendingPos> = []
 
     // Store preliminary box geometry so descendants can reference us if needed.
-    let eff_op: u32 = if st.position == P_FIXED || d.is(id, "html") || d.is(id, "body") { NIL } else { offset_parent }
+    let eff_op: u32 = if st.position == P_FIXED || node_is(d, id, "html") || node_is(d, id, "body") { NIL } else { offset_parent }
     let creates_sc: bool = (st.position != P_STATIC && !st.z_auto) || st.position == P_FIXED || st.position == P_STICKY || st.opacity < 1.0
     ctx.boxes[id.to_u64()] = BoxGeo {
-        x: origin_x, y: origin_y, width: box_w, height: def_h ?? extra_h,
+        x: origin_x, y: origin_y, width: box_w, height: eff_def_h ?? extra_h,
         pad_top: pt, pad_right: pr, pad_bottom: pb, pad_left: pl,
         border_top: bt, border_right: br, border_bottom: bb, border_left: bl,
         margin_top: mt, margin_right: mr, margin_bottom: mb, margin_left: ml,
         scroll_width: std.num.max(box_w - bl - br, 0.0),
-        scroll_height: std.num.max((def_h ?? extra_h) - bt - bb, 0.0),
+        scroll_height: std.num.max((eff_def_h ?? extra_h) - bt - bb, 0.0),
         offset_parent: eff_op,
         visible: st.visibility == V_VISIBLE,
         rendered: true,
@@ -94,6 +547,19 @@ priv fn layout_box(
         eff_opacity: st.eff_opacity,
         pointer_none: st.pointer_none,
         paint_order: paint_ord,
+        has_frag_rects: false,
+    }
+
+    // Check multi-column layout & BFC isolation.
+    let (mc_n, mc_col_w, mc_gap) = resolve_multicol(st, content_w)
+    let is_multicol: bool = mc_n > 1
+    let is_bfc: bool = establishes_bfc(d, id, st, is_multicol)
+    let saved_floats: Vec<FloatBox> = []
+    let saved_max_fy: f64 = 0.0
+    if is_bfc {
+        saved_floats = std.mem.replace(mut ctx.floats, [])
+        saved_max_fy = ctx.max_float_y
+        ctx.max_float_y = 0.0
     }
 
     // Lay out children according to formatting context.
@@ -104,7 +570,7 @@ priv fn layout_box(
     if control_intrinsic_size(d, id, st) is .Some((_iw, ih)) {
         auto_content_h = ih
         max_bottom = content_y + ih
-        if ctx.record_runs && d.is(id, "input") {
+        if ctx.record_runs && node_is(d, id, "input") {
             let t: str = marrow.vault.ascii_lower(d.attr(id, "type") ?? "text")
             if t == "submit" || t == "button" || t == "reset" {
                 let lbl: str = d.attr(id, "value") ?? (if t == "reset" { "Reset" } else if t == "submit" { "Submit" } else { "" })
@@ -115,7 +581,7 @@ priv fn layout_box(
                     let _ = flow_text_run(mut ctx, id, id, st, lbl, content_x, content_w, 0.0, content_y, 0.0)
                     ctx.inline_trail_sp = prev_sp
                     let am: u8 = resolve_text_align(st.text_align, st.dir_rtl)
-                    let eff_ch: f64 = match def_h { .Some(h) => std.num.max(h - extra_h, 0.0), .None => ih }
+                    let eff_ch: f64 = match eff_def_h { .Some(h) => std.num.max(h - extra_h, 0.0), .None => ih }
                     let max_r: f64 = content_x
                     let run_h: f64 = 0.0
                     for ri in r0..ctx.text_runs.len() {
@@ -143,9 +609,26 @@ priv fn layout_box(
         auto_content_h = gh
         max_right = std.num.max(max_right, mr_x)
         max_bottom = std.num.max(max_bottom, mb_y)
+    } else if st.display == D_TABLE {
+        let (th, used_tw, mr_x, mb_y) = layout_table(d, mut ctx, id, content_x, content_y, content_w, child_cb_h, child_has_h, has_def_w, child_op, child_abs_cb, mut own_pending, depth)
+        auto_content_h = th
+        if !has_def_w {
+            box_w = clamp_box_dim(used_tw + extra_w, st.min_width, st.max_width, cb_w, true, extra_w, st.box_sizing)
+            content_w = std.num.max(box_w - extra_w, 0.0)
+        } else if used_tw + extra_w > box_w {
+            box_w = used_tw + extra_w
+            content_w = used_tw
+        }
+        max_right = std.num.max(content_x + content_w, mr_x)
+        max_bottom = std.num.max(max_bottom, mb_y)
     } else if st.display == D_TABLE_ROW {
         let (rh, mr_x, mb_y) = layout_table_row(d, mut ctx, id, content_x, content_y, content_w, child_op, child_abs_cb, mut own_pending, depth)
         auto_content_h = rh
+        max_right = std.num.max(max_right, mr_x)
+        max_bottom = std.num.max(max_bottom, mb_y)
+    } else if is_multicol {
+        let (mh, mr_x, mb_y) = layout_multicol_children(d, mut ctx, id, content_x, content_y, content_w, child_cb_h, child_has_h, mc_n, mc_col_w, mc_gap, paint_ord, child_op, child_abs_cb, mut own_pending, depth)
+        auto_content_h = mh
         max_right = std.num.max(max_right, mr_x)
         max_bottom = std.num.max(max_bottom, mb_y)
     } else {
@@ -155,11 +638,31 @@ priv fn layout_box(
         max_bottom = std.num.max(max_bottom, mb_y)
     }
 
+    // CSS 2.2 §10.6.7: BFC containers expand auto height to contain all descendant floats!
+    if is_bfc {
+        for f in ctx.floats {
+            let fb: f64 = f.y + f.h
+            if fb > max_bottom { max_bottom = fb }
+            let rel_h: f64 = fb - content_y
+            if rel_h > auto_content_h { auto_content_h = rel_h }
+        }
+        ctx.floats = saved_floats
+        ctx.max_float_y = saved_max_fy
+    }
+
     let box_h: f64 = match def_h {
         .Some(h) => h,
-        .None => clamp_box_dim(auto_content_h + extra_h, st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing),
+        .None => match ratio_h {
+            .Some(rh) => {
+                let raw_h: f64 = if st.overflow_x == OV_VISIBLE && st.overflow_y == OV_VISIBLE {
+                    std.num.max(rh, auto_content_h + extra_h)
+                } else { rh }
+                clamp_box_dim(raw_h, st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing)
+            },
+            .None => clamp_box_dim(auto_content_h + extra_h, st.min_height, st.max_height, cb_h, cb_has_h, extra_h, st.box_sizing),
+        },
     }
-    if d.is(id, "button") && def_h.is_some() {
+    if node_is(d, id, "button") && eff_def_h.is_some() {
         let v_dy: f64 = (std.num.max(box_h - extra_h, 0.0) - auto_content_h) * 0.5
         if v_dy > 0.5 {
             for ti in 0u64..ctx.text_runs.len() {
@@ -229,7 +732,6 @@ priv fn layout_box(
     }
 }
 
-
 /// Block + anonymous inline flow layout for children of `parent`.
 priv fn layout_flow_children(
     d: Dom,
@@ -245,9 +747,27 @@ priv fn layout_flow_children(
     mut pending: Vec<PendingPos>,
     depth: u32,
 ) -> (f64, f64, f64) {
-    let kids: Vec<u32> = []
-    collect_children(d, ctx.styles, parent, mut kids, 0)
     let pst: CompStyle = ctx.styles[parent.to_u64()]
+    // Generated `::before` / `::after` block/inline-block pseudo-element with text `content`.
+    if is_pseudo(d, parent) {
+        let ptxt: str = collapse_text(pseudo_content(ctx, parent), pst.white_space_pre)
+        if ptxt.is_empty() { return (0.0, cx, cy) }
+        let align_mode: u8 = if cw > 0.0 { resolve_text_align(pst.text_align, pst.dir_rtl) } else { 0 }
+        let prev_sp: bool = ctx.inline_trail_sp
+        ctx.inline_trail_sp = false
+        let pr0: u64 = ctx.pseudo_text_runs.len()
+        let (nx, ny, nh, mr) = flow_text_run(mut ctx, NIL, parent, pst, ptxt, cx, cw, 0.0, cy, 0.0)
+        ctx.inline_trail_sp = prev_sp
+        if align_mode != 0 {
+            let empty_kids: Vec<u32> = []
+            align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, ctx.text_runs.len(), pr0, ctx.extra_rects.len(), empty_kids, 0, 0)
+        }
+        let end_y: f64 = if nx > 0.0 || nh > 0.0 { ny + nh } else { ny }
+        return (std.num.max(end_y - cy, 0.0), mr, end_y)
+    }
+
+    let kids: Vec<u32> = []
+    collect_children(d, ctx, parent, mut kids, 0)
     let cur_y: f64 = cy
     let line_x: f64 = 0.0
     let line_h: f64 = 0.0
@@ -261,13 +781,15 @@ priv fn layout_flow_children(
     ctx.align_runs = align_mode != 0
     ctx.inline_trail_sp = false
     let seg_run_start: u64 = ctx.text_runs.len()
+    let seg_prun_start: u64 = ctx.pseudo_text_runs.len()
+    let seg_rect_start: u64 = ctx.extra_rects.len()
     let seg_kid_start: u64 = 0
 
     for ki in 0u64..kids.len() {
         let k: u32 = kids[ki]
-        let kn: view Node = d.at(k)
-        if kn.kind == TEXT {
-            let txt: str = collapse_text(kn.text, pst.white_space_pre)
+        let kk: u8 = node_kind(d, k)
+        if kk == TEXT {
+            let txt: str = collapse_text(d.at(k).text, pst.white_space_pre)
             if txt.trim().is_empty() && line_x == 0.0 { continue }
             if have_prev_block {
                 cur_y += prev_mb
@@ -282,7 +804,7 @@ priv fn layout_flow_children(
             max_bottom = std.num.max(max_bottom, cur_y + line_h)
             continue
         }
-        if kn.kind != ELEMENT { continue }
+        if kk != ELEMENT { continue }
         let ks: CompStyle = ctx.styles[k.to_u64()]
         if ks.position == P_ABSOLUTE || ks.position == P_FIXED {
             let sx: f64 = cx + line_x
@@ -290,14 +812,26 @@ priv fn layout_flow_children(
             pending.push(PendingPos { id: k, cb: if ks.position == P_FIXED { NIL } else { abs_cb }, is_fixed: ks.position == P_FIXED, offset_parent: child_op, static_x: sx, static_y: sy })
             continue
         }
-        if d.is(k, "br") {
+        if ks.float_side != FL_NONE {
+            let f_base_y: f64 = cur_y + (if have_prev_block { prev_mb } else { 0.0 })
+            let (fr, fb) = place_float_child(d, mut ctx, k, cx, cw, f_base_y, line_x, line_h, ch, has_ch, child_op, abs_cb, mut pending, depth + 1)
+            max_right = std.num.max(max_right, fr)
+            max_bottom = std.num.max(max_bottom, fb)
+            continue
+        }
+        if node_is(d, k, "br") {
             if align_mode != 0 {
-                align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, seg_run_start, kids, seg_kid_start, ki)
+                align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, seg_run_start, seg_prun_start, seg_rect_start, kids, seg_kid_start, ki)
                 seg_run_start = ctx.text_runs.len()
+                seg_prun_start = ctx.pseudo_text_runs.len()
+                seg_rect_start = ctx.extra_rects.len()
                 seg_kid_start = ki + 1
             }
             let br_h: f64 = std.num.max(line_h, pst.line_height)
             cur_y += br_h
+            if ks.clear_side != CL_NONE {
+                cur_y = float_clear_y(ctx.floats, ks.clear_side, cur_y)
+            }
             line_x = 0.0
             line_h = 0.0
             ctx.inline_trail_sp = false
@@ -306,7 +840,7 @@ priv fn layout_flow_children(
         }
         if is_block_display(ks.display) {
             if align_mode != 0 {
-                align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, seg_run_start, kids, seg_kid_start, ki)
+                align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, seg_run_start, seg_prun_start, seg_rect_start, kids, seg_kid_start, ki)
             }
             // Flush open inline line before block child.
             if line_x > 0.0 || line_h > 0.0 {
@@ -327,29 +861,85 @@ priv fn layout_flow_children(
                 else { prev_mb + mt }
             } else { mt }
             let by: f64 = cur_y + step_y
-            // Compute block x with `margin: auto` horizontal centering.
+            // CSS 2.2 §9.5.2: `clear: left | right | both` pushes box top past active floats.
+            if ks.clear_side != CL_NONE {
+                let cleared_y: f64 = float_clear_y(ctx.floats, ks.clear_side, cur_y)
+                if cleared_y > by { by = cleared_y }
+            }
+
+            // Compute block x with `margin: auto` horizontal centering (and BFC float avoidance).
             let pl: f64 = resolve_edge(ks.pad_left, cw)
             let pr: f64 = resolve_edge(ks.pad_right, cw)
+            let pt: f64 = resolve_edge(ks.pad_top, cw)
+            let pb: f64 = resolve_edge(ks.pad_bottom, cw)
             let extra_w: f64 = pl + pr + ks.border_left + ks.border_right
-            let bx: f64 = cx + ml
-            if resolve_len(ks.width, cw, true) is .Some(sw) {
-                let bw: f64 = clamp_box_dim(border_box_from_spec(sw, extra_w, ks.box_sizing), ks.min_width, ks.max_width, cw, true, extra_w, ks.box_sizing)
-                let rem: f64 = std.num.max(cw - bw, 0.0)
+            let extra_h: f64 = pt + pb + ks.border_top + ks.border_bottom
+            let known_bw: Option<f64> = match resolve_len(ks.width, cw, true) {
+                .Some(sw) => .Some(clamp_box_dim(border_box_from_spec(sw, extra_w, ks.box_sizing), ks.min_width, ks.max_width, cw, true, extra_w, ks.box_sizing)),
+                .None => if ks.aspect_ratio > 0.0 {
+                    match resolve_len(ks.height, ch, has_ch) {
+                        .Some(sh) => {
+                            let dh: f64 = clamp_box_dim(border_box_from_spec(sh, extra_h, ks.box_sizing), ks.min_height, ks.max_height, ch, has_ch, extra_h, ks.box_sizing)
+                            let tw: f64 = if ks.box_sizing == BS_BORDER { dh * ks.aspect_ratio } else { std.num.max(dh - extra_h, 0.0) * ks.aspect_ratio + extra_w }
+                            .Some(clamp_box_dim(tw, ks.min_width, ks.max_width, cw, true, extra_w, ks.box_sizing))
+                        },
+                        .None => .None,
+                    }
+                } else { .None },
+            }
+
+            let slot_cx: f64 = cx
+            let slot_cw: f64 = cw
+            let (k_mcn, _, _) = resolve_multicol(ks, cw)
+            let k_is_bfc: bool = establishes_bfc(d, k, ks, k_mcn > 1)
+            if k_is_bfc && !ctx.floats.is_empty() {
+                for _ in 0u32..256 {
+                    let (ax, aw) = float_available_band(ctx.floats, cx, cw, by, 1.0)
+                    let no_f: bool = ax <= cx + 0.001 && aw >= cw - 0.001
+                    let need_w: f64 = match known_bw { .Some(bw) => bw + ml + mr, .None => 1.0 }
+                    if no_f || need_w <= aw + 0.001 {
+                        slot_cx = ax
+                        slot_cw = aw
+                        break
+                    }
+                    if float_next_y(ctx.floats, by) is .Some(ny) { by = ny } else { break }
+                }
+            }
+
+            let bx: f64 = slot_cx + ml
+            if known_bw is .Some(bw) {
+                let rem: f64 = std.num.max(slot_cw - bw, 0.0)
                 if ks.margin_left.unit == Unit.Auto && ks.margin_right.unit == Unit.Auto {
-                    bx = cx + rem * 0.5
+                    bx = slot_cx + rem * 0.5
                 } else if ks.margin_left.unit == Unit.Auto {
-                    bx = cx + std.num.max(cw - bw - mr, 0.0)
-                } else if pst.text_align == TA_WEBKIT_CENTER && cw > bw + ml + mr {
-                    bx = cx + ml + (cw - bw - ml - mr) * 0.5
+                    bx = slot_cx + std.num.max(slot_cw - bw - mr, 0.0)
+                } else if pst.text_align == TA_WEBKIT_CENTER && slot_cw > bw + ml + mr {
+                    bx = slot_cx + ml + (slot_cw - bw - ml - mr) * 0.5
                 }
             }
             ctx.align_runs = false
-            layout_box(d, mut ctx, k, bx, by, cw, ch, has_ch, .None, .None, false, child_op, abs_cb, mut pending, depth + 1)
+            layout_box(d, mut ctx, k, bx, by, slot_cw, ch, has_ch, .None, .None, false, child_op, abs_cb, mut pending, depth + 1)
             ctx.align_runs = align_mode != 0
+            // Center shrink-wrapped auto-width tables if `margin: auto` or `<center>`.
+            if known_bw.is_none() && ks.display == D_TABLE {
+                let bw: f64 = ctx.boxes[k.to_u64()].width
+                let want_bx: f64 = bx
+                if ks.margin_left.unit == Unit.Auto && ks.margin_right.unit == Unit.Auto {
+                    want_bx = slot_cx + std.num.max(slot_cw - bw, 0.0) * 0.5
+                } else if ks.margin_left.unit == Unit.Auto {
+                    want_bx = slot_cx + std.num.max(slot_cw - bw - mr, 0.0)
+                } else if pst.text_align == TA_WEBKIT_CENTER && slot_cw > bw + ml + mr {
+                    want_bx = slot_cx + ml + (slot_cw - bw - ml - mr) * 0.5
+                }
+                if (want_bx - bx).abs() > 0.01 {
+                    translate_subtree(d, mut ctx, k, want_bx - bx, 0.0, true)
+                    bx = want_bx
+                }
+            }
             if ks.margin_left.unit == Unit.Auto || ks.margin_right.unit == Unit.Auto {
                 let bw: f64 = ctx.boxes[k.to_u64()].width
-                let used_ml: f64 = bx - cx
-                let used_mr: f64 = if ks.margin_right.unit == Unit.Auto { std.num.max(cw - bw - used_ml, 0.0) } else { mr }
+                let used_ml: f64 = bx - slot_cx
+                let used_mr: f64 = if ks.margin_right.unit == Unit.Auto { std.num.max(slot_cw - bw - used_ml, 0.0) } else { mr }
                 ctx.boxes[k.to_u64()].margin_left = used_ml
                 ctx.boxes[k.to_u64()].margin_right = used_mr
             }
@@ -359,7 +949,12 @@ priv fn layout_flow_children(
             have_prev_block = true
             max_right = std.num.max(max_right, bx + b.width + mr)
             max_bottom = std.num.max(max_bottom, cur_y + mb)
-            if align_mode != 0 { seg_run_start = ctx.text_runs.len(); seg_kid_start = ki + 1 }
+            if align_mode != 0 {
+                seg_run_start = ctx.text_runs.len()
+                seg_prun_start = ctx.pseudo_text_runs.len()
+                seg_rect_start = ctx.extra_rects.len()
+                seg_kid_start = ki + 1
+            }
         } else if ks.display == D_INLINE {
             if have_prev_block {
                 cur_y += prev_mb
@@ -384,26 +979,39 @@ priv fn layout_flow_children(
             let mt: f64 = resolve_edge(ks.margin_top, cw)
             let mb: f64 = resolve_edge(ks.margin_bottom, cw)
             let est_w: f64 = measure_content_width(d, mut ctx, k, cw, 0)
-            if line_x > 0.0 && cw > 0.0 && line_x + ml + est_w + mr > cw {
-                cur_y += line_h
+            let (band_cx, band_cw) = if ctx.floats.is_empty() { (cx, cw) } else { float_available_band(ctx.floats, cx, cw, cur_y, std.num.max(line_h, pst.line_height)) }
+            if line_x > 0.0 && band_cw > 0.0 && line_x + ml + est_w + mr > band_cw + 0.001 {
+                cur_y += std.num.max(line_h, pst.line_height)
                 line_x = 0.0
                 line_h = 0.0
+                let (bc2, bw2) = if ctx.floats.is_empty() { (cx, cw) } else { float_available_band(ctx.floats, cx, cw, cur_y, pst.line_height) }
+                band_cx = bc2; band_cw = bw2
             }
-            let bx: f64 = cx + line_x + ml
+            if line_x == 0.0 && !ctx.floats.is_empty() && band_cw + 0.001 < cw && ml + est_w + mr > band_cw + 0.001 {
+                for _ in 0u32..128 {
+                    if float_next_y(ctx.floats, cur_y) is .Some(ny) {
+                        cur_y = ny
+                        let (bc2, bw2) = float_available_band(ctx.floats, cx, cw, cur_y, pst.line_height)
+                        band_cx = bc2; band_cw = bw2
+                        if ml + est_w + mr <= band_cw + 0.001 || band_cw >= cw - 0.001 { break }
+                    } else { break }
+                }
+            }
+            let bx: f64 = band_cx + line_x + ml
             let by: f64 = cur_y + mt
             ctx.align_runs = false
-            layout_box(d, mut ctx, k, bx, by, cw, ch, has_ch, .None, .None, true, child_op, abs_cb, mut pending, depth + 1)
+            layout_box(d, mut ctx, k, bx, by, band_cw, ch, has_ch, .None, .None, true, child_op, abs_cb, mut pending, depth + 1)
             ctx.align_runs = align_mode != 0
             ctx.inline_trail_sp = false
             let b: BoxGeo = ctx.boxes[k.to_u64()]
             line_x += ml + b.width + mr
             line_h = std.num.max(line_h, mt + b.height + mb)
-            max_right = std.num.max(max_right, cx + line_x)
+            max_right = std.num.max(max_right, band_cx + line_x)
             max_bottom = std.num.max(max_bottom, cur_y + line_h)
         }
     }
     if align_mode != 0 {
-        align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, seg_run_start, kids, seg_kid_start, kids.len())
+        align_inline_segment(d, mut ctx, parent, cx, cw, align_mode, seg_run_start, seg_prun_start, seg_rect_start, kids, seg_kid_start, kids.len())
     }
     ctx.align_runs = prev_align_runs
     ctx.inline_trail_sp = prev_trail_sp
@@ -415,7 +1023,6 @@ priv fn layout_flow_children(
     max_bottom = std.num.max(max_bottom, cur_y)
     (std.num.max(cur_y - cy, 0.0), max_right, max_bottom)
 }
-
 
 // ---- Out-of-flow positioned layout (`absolute` & `fixed`) ----
 
@@ -465,12 +1072,24 @@ priv fn layout_positioned(
     let t_opt: Option<f64> = resolve_len(st.top, cb_h, true)
     let b_opt: Option<f64> = resolve_len(st.bottom, cb_h, true)
 
+    // Vertical size first (so `aspect-ratio` can transfer definite height -> width if width is auto).
+    let h_opt: Option<f64> = match resolve_len(st.height, cb_h, true) {
+        .Some(sh) => .Some(clamp_box_dim(border_box_from_spec(sh, extra_h, st.box_sizing), st.min_height, st.max_height, cb_h, true, extra_h, st.box_sizing)),
+        .None => if t_opt.is_some() && b_opt.is_some() {
+            let stretch_h: f64 = std.num.max(cb_h - (t_opt ?? 0.0) - (b_opt ?? 0.0) - mt - mb, extra_h)
+            .Some(clamp_box_dim(stretch_h, st.min_height, st.max_height, cb_h, true, extra_h, st.box_sizing))
+        } else { .None },
+    }
+
     // Horizontal size & x.
     let w_opt: Option<f64> = match resolve_len(st.width, cb_w, true) {
         .Some(sw) => .Some(clamp_box_dim(border_box_from_spec(sw, extra_w, st.box_sizing), st.min_width, st.max_width, cb_w, true, extra_w, st.box_sizing)),
         .None => if l_opt.is_some() && r_opt.is_some() {
             let stretch_w: f64 = std.num.max(cb_w - (l_opt ?? 0.0) - (r_opt ?? 0.0) - ml - mr, extra_w)
             .Some(clamp_box_dim(stretch_w, st.min_width, st.max_width, cb_w, true, extra_w, st.box_sizing))
+        } else if st.aspect_ratio > 0.0 && h_opt is .Some(dh) {
+            let tw: f64 = if st.box_sizing == BS_BORDER { dh * st.aspect_ratio } else { std.num.max(dh - extra_h, 0.0) * st.aspect_ratio + extra_w }
+            .Some(clamp_box_dim(tw, st.min_width, st.max_width, cb_w, true, extra_w, st.box_sizing))
         } else { .None },
     }
     let resolved_w: f64 = w_opt ?? clamp_box_dim(measure_content_width(d, mut ctx, id, cb_w, 0), st.min_width, st.max_width, cb_w, true, extra_w, st.box_sizing)
@@ -483,15 +1102,6 @@ priv fn layout_positioned(
         cb_x + cb_w - rv - mr - resolved_w
     } else {
         static_x + ml
-    }
-
-    // Vertical size & y.
-    let h_opt: Option<f64> = match resolve_len(st.height, cb_h, true) {
-        .Some(sh) => .Some(clamp_box_dim(border_box_from_spec(sh, extra_h, st.box_sizing), st.min_height, st.max_height, cb_h, true, extra_h, st.box_sizing)),
-        .None => if t_opt.is_some() && b_opt.is_some() {
-            let stretch_h: f64 = std.num.max(cb_h - (t_opt ?? 0.0) - (b_opt ?? 0.0) - mt - mb, extra_h)
-            .Some(clamp_box_dim(stretch_h, st.min_height, st.max_height, cb_h, true, extra_h, st.box_sizing))
-        } else { .None },
     }
 
     let op: u32 = if is_fixed { NIL } else if cb_id != NIL { cb_id } else { offset_parent }
@@ -514,4 +1124,3 @@ priv fn layout_positioned(
         translate_subtree(d, mut ctx, id, 0.0, final_y - init_y, true)
     }
 }
-
