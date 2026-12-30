@@ -122,6 +122,15 @@ priv struct Flight {
     started_ms: i64 = 0
 }
 
+/// A pending stage-1 image fetch (header-probed on arrival; zero pixel allocation).
+priv struct ImgFlight {
+    net_id: u64
+    orig_url: str
+    req: marrow.net.Request
+    hops: u32
+    started_ms: i64
+}
+
 pub struct Tab {
     pub vm: marrow.js.Vm
     pub client: marrow.net.Client
@@ -192,6 +201,8 @@ pub struct Tab {
     /// Live cooperative Web Workers and in-flight worker requests (empty when unused -> zero idle overhead).
     pub workers: Vec<WorkerSlot>
     priv worker_flights: Vec<WorkerFlight>
+    /// Pending Stage-1 image subresource fetches (empty when unused -> zero idle overhead).
+    priv img_flights: Vec<ImgFlight> = []
     /// Per-tab unique id & `BroadcastChannel` cross-tab cursor/outbox (0-len Vec when unused).
     pub tab_uid: u64 = 0
     pub bc_cursor: u64 = 0
@@ -425,10 +436,17 @@ pub fn Tab.scan_blocked_imgs(mut t: Tab) {
         if t.vm.page.dom.is(n, "img") {
             if t.vm.page.dom.attr(n, "src") is .Some(raw_src) {
                 let s: str = raw_src.trim().clone()
-                if !s.is_empty() && !s.starts_with("data:") && !s.starts_with("blob:") {
+                let sl: str = marrow.vault.ascii_lower(s)
+                if !s.is_empty() && !sl.starts_with("data:") && !sl.starts_with("blob:") {
                     if (try std.url.resolve(base, s)).ok() is .Some(u) {
                         match fw.check_request("GET", u.text, page_origin, "img") {
-                            .Block { rule, .. } => t.record_fw_block("GET", u.text, rule, "img"),
+                            .Block { rule, .. } => {
+                                let dup: bool = false
+                                for b in t.guard[0].fw_blocks {
+                                    if b.method == "GET" && b.url == u.text && b.channel == "img" { dup = true; break }
+                                }
+                                if !dup { t.record_fw_block("GET", u.text, rule, "img") }
+                            },
                             _ => {},
                         }
                     }
@@ -437,6 +455,290 @@ pub fn Tab.scan_blocked_imgs(mut t: Tab) {
         }
         n = t.vm.page.dom.following(n, 0)
     }
+}
+
+priv fn Tab.is_img_flight(t: Tab, id: u64) -> bool {
+    for f in t.img_flights { if f.net_id == id { return true } }
+    false
+}
+
+priv fn Tab.record_img_broken(mut t: Tab, url: str) {
+    if find_page_image(t.vm.page.images, url) is .Some(idx) {
+        t.vm.page.images[idx].complete = true
+        t.vm.page.images[idx].broken = true
+        return
+    }
+    if t.vm.page.images.len() >= IMG_MAX_PER_PAGE { return }
+    t.vm.page.images.push(PageImage {
+        url: url.clone(), format: IMG_FMT_UNKNOWN,
+        natural_width: 0, natural_height: 0,
+        complete: true, broken: true, compressed: [],
+    })
+}
+
+priv fn Tab.collect_doc_image_urls(t: Tab) -> Vec<str> {
+    let urls: Vec<str> = []
+    let base: str = t.base_url()
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL && urls.len() < IMG_MAX_PER_PAGE {
+        if t.vm.page.dom.is(n, "img") {
+            if t.vm.page.dom.attr(n, "src") is .Some(raw_src) {
+                if resolve_image_url(base, raw_src) is .Some(u) {
+                    if !urls.contains(u) { urls.push(u) }
+                }
+            }
+        } else if t.vm.page.dom.is(n, "style") && !t.vm.page.dom.has_attr(n, "disabled") {
+            collect_css_bg_urls(t.vm.page.dom.text_of(n), base, mut urls)
+        }
+        if t.vm.page.dom.at(n).kind == ELEMENT && t.vm.page.dom.at(n).ns == NS_HTML {
+            if t.vm.page.dom.attr(n, "style") is .Some(sv) {
+                if sv.contains("url(") || sv.contains("URL(") || marrow.vault.ascii_lower(sv).contains("url(") {
+                    collect_css_bg_urls(sv, base, mut urls)
+                }
+            }
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
+    if !t.vm.page.cssom.is_empty() && urls.len() < IMG_MAX_PER_PAGE {
+        let vw: f64 = t.vm.page.viewport.0.to_f64()
+        let vh: f64 = t.vm.page.viewport.1.to_f64()
+        for css in cssom_adopted_css_texts(t.vm.page.cssom, 0, vw, vh) {
+            collect_css_bg_urls(css, base, mut urls)
+        }
+    }
+    urls
+}
+
+priv fn Tab.request_image_url(mut t: Tab, orig_url: str, cur_url: str, hops: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    if hops > 0 && !cur_url.starts_with("http://") && !cur_url.starts_with("https://") {
+        t.record_img_broken(orig_url)
+        return
+    }
+    if cur_url.len() >= 5 && marrow.vault.ascii_lower(cur_url[0..5]) == "data:" {
+        page_register_data_image(mut t.vm.page, "data:${cur_url[5..]}")
+        return
+    }
+    let chan: str = if hops > 0 { "redirect" } else { "img" }
+    if t.check_guard_subreq_chan("GET", cur_url, false, chan).is_some() {
+        t.record_img_broken(orig_url)
+        return
+    }
+    let req: marrow.net.Request = marrow.net.Request {
+        method: "GET",
+        url: cur_url.clone(),
+        headers: [("Accept", "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8")],
+        body: [],
+    }
+    if (try t.client.check_metadata_ssrf(req, t.who.proxy)).is_err() {
+        t.record_subreq_policy_block("block_metadata_ssrf", "GET", cur_url, "cloud metadata SSRF blocked")
+        t.record_img_broken(orig_url)
+        return
+    }
+    if !t.vm.page.url.is_empty() && t.vm.page.url != "about:blank" && !t.vm.page.url.starts_with("data:") {
+        let ref_v: str = if origin_of(t.vm.page.url) == origin_of(cur_url) { t.vm.page.url.clone() } else { "${origin_of(t.vm.page.url)}/" }
+        req.headers.push(("Referer", ref_v))
+    }
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    let same_site: bool = site_between(t.vm.page.url, cur_url)
+    let site: marrow.vault.Site = if same_site { .Same } else { .CrossResource }
+    t.apply_extra_headers(mut req)
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, site, false)
+    let net_id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+        }
+        t.record_img_broken(orig_url)
+        return
+    } }
+    t.img_flights.push(ImgFlight {
+        net_id, orig_url: orig_url.clone(), req, hops, started_ms: marrow.net.Sys.det_now_ms(),
+    })
+}
+
+/// Stage-1 image discovery & launch: probes `data:` URIs immediately and starts guarded fetches
+/// for HTML `<img src>` and CSS `background-image: url(...)` (NEVER SVG `<image>`/`<use>`!).
+pub fn Tab.scan_and_fetch_images(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    let urls: Vec<str> = t.collect_doc_image_urls()
+    for u in urls {
+        if find_page_image(t.vm.page.images, u).is_some() { continue }
+        let inflight: bool = false
+        for f in t.img_flights { if f.orig_url == u { inflight = true; break } }
+        if inflight { continue }
+        if t.vm.page.images.len() + t.img_flights.len() >= IMG_MAX_PER_PAGE { break }
+        t.request_image_url(u.clone(), u, 0)
+    }
+}
+
+/// Lands completed Stage-1 image fetches: follows guarded redirects, checks `5 MiB` compressed limit,
+/// runs header-only `probe_image_header` (rejecting pixel bombs BEFORE any allocation), and stores
+/// `PageImage` (zero duplicate bytes when backed by public `SharedAssetCache`).
+pub fn Tab.land_img_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.img_flights.is_empty() { return }
+    for id in t.client.ready() {
+        let .Some(i) = t.img_flights.find_index({ f => f.net_id == id }) else { continue }
+        let f: ImgFlight = t.img_flights.remove(i) catch { _ => continue }
+        let (r, from_cache) = t.client.take_ex(id) catch { e => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
+            t.record_img_broken(f.orig_url)
+            continue
+        } }
+        if !from_cache {
+            marrow.js.Host.net_rate_observe(f.req.url, r.status, marrow.net.header(r.headers, "retry-after"))
+        }
+        t.absorb_cookies(r, marrow.net.Sys.det_unix_ms() / 1000)
+        if marrow.net.redirect(r, f.req) is .Some(next) {
+            if f.hops >= 20 || (!next.url.starts_with("http://") && !next.url.starts_with("https://")) {
+                t.record_img_broken(f.orig_url)
+                continue
+            }
+            t.request_image_url(f.orig_url, next.url, f.hops + 1)
+            continue
+        }
+        if r.status < 200 || r.status >= 300 || r.body.len() > IMG_MAX_BYTES {
+            t.record_img_broken(f.orig_url)
+            continue
+        }
+        if marrow.net.header(r.headers, "content-length") is .Some(cl_s) {
+            if (try std.num.parse_u64(cl_s.trim())).ok() is .Some(cl_n) {
+                if cl_n > IMG_MAX_BYTES {
+                    t.record_img_broken(f.orig_url)
+                    continue
+                }
+            }
+        }
+        marrow.net.decompress(mut r) catch { _ => {
+            t.record_img_broken(f.orig_url)
+            continue
+        } }
+        if r.body.is_empty() || r.body.len() > IMG_MAX_BYTES {
+            t.record_img_broken(f.orig_url)
+            continue
+        }
+        let .Ok(hdr) = probe_image_header(r.body) else {
+            t.record_img_broken(f.orig_url)
+            continue
+        }
+        let is_cached: bool = false
+        if marrow.net.Sys.det_mode() == 0 && img_response_is_public_cacheable(f.req, r) {
+            if !from_cache && r.status == 200 {
+                marrow.js.Host.net_cache_store(f.req, r)
+            }
+            if f.orig_url == f.req.url {
+                let probe_req: marrow.net.Request = marrow.net.Request { method: "GET", url: f.orig_url.clone(), headers: [], body: [] }
+                is_cached = marrow.js.Host.net_cache_lookup(probe_req).is_some()
+            }
+        }
+        let stored_bytes: Vec<u8> = if is_cached { [] } else {
+            if page_images_bytes(t.vm.page.images) + r.body.len() > IMG_PAGE_MAX_BYTES {
+                t.record_img_broken(f.orig_url)
+                continue
+            }
+            r.body
+        }
+        if find_page_image(t.vm.page.images, f.orig_url) is .Some(ex) {
+            t.vm.page.images[ex] = PageImage {
+                url: f.orig_url.clone(), format: hdr.format,
+                natural_width: hdr.width, natural_height: hdr.height,
+                complete: true, broken: false, compressed: stored_bytes, cache_backed: is_cached,
+            }
+        } else if t.vm.page.images.len() < IMG_MAX_PER_PAGE {
+            t.vm.page.images.push(PageImage {
+                url: f.orig_url.clone(), format: hdr.format,
+                natural_width: hdr.width, natural_height: hdr.height,
+                complete: true, broken: false, compressed: stored_bytes, cache_backed: is_cached,
+            })
+        }
+        t.vm.page.img_epoch += 1
+        if t.vm.page.perf_resources.len() < 256 {
+            let now_ms: i64 = marrow.net.Sys.det_now_ms()
+            t.vm.page.perf_resources.push(PerfResource {
+                name: r.url.clone(), initiator_type: "img",
+                start_ms: std.num.max(f.started_ms - t.vm.page.started, 0).to_f64(),
+                duration_ms: std.num.max(now_ms - f.started_ms, 0).to_f64(),
+                transfer_size: if is_cached { 0 } else { t.vm.page.images[t.vm.page.images.len() - 1].compressed.len() },
+                status: r.status,
+            })
+        }
+    }
+}
+
+/// Ensures any newly inserted `<img>` or `background-image` URLs are loaded before painting.
+pub fn Tab.ensure_images_loaded(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    t.scan_and_fetch_images()
+    if t.img_flights.is_empty() { return }
+    let until: i64 = marrow.net.Sys.now_ms() + t.subresource_timeout()
+    while !t.img_flights.is_empty() && marrow.net.Sys.now_ms() < until {
+        let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 100)
+        t.pump_all(left)
+        t.land_img_flights()
+    }
+    if !t.img_flights.is_empty() {
+        for imf in move std.mem.take(mut t.img_flights) {
+            t.client.cancel(imf.net_id)
+            t.record_img_broken(imf.orig_url)
+        }
+    }
+}
+
+/// Re-checks firewall/SSRF/policy BEFORE pulling transient compressed bytes for a `cache_backed`
+/// public image from `SharedAssetCache` during Stage-2 screenshot painting.
+pub fn Tab.resolve_cached_img_bytes(mut t: Tab, url: str) -> Option<Vec<u8>> needs { marrow.js.Host, marrow.net.Sys } {
+    if !t.cow_origin_scope.is_empty() && !marrow.vault.origin_scope_allows(t.cow_origin_scope, url) {
+        return .None
+    }
+    let req: marrow.net.Request = marrow.net.Request { method: "GET", url: url.clone(), headers: [], body: [] }
+    if (try t.client.check_metadata_ssrf(req, t.who.proxy)).is_err() { return .None }
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            if fw.active {
+                if !(fw.check_request("GET", url, t.vm.page.origin(), "img") is .Allow) {
+                    return .None
+                }
+                t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+                if (try t.client.check_firewall(req, t.who.proxy, false)).is_err() { return .None }
+            }
+        }
+        if t.guard[0].policy is .Some(pol) {
+            if pol.check_http_block("GET", url, 0).is_some() { return .None }
+            if pol.match_http_approval("GET", url) is .Some(arule) {
+                let sig: str = http_approval_sig(arule, "GET", url)
+                if !(pol.approved_rule == arule && pol.approved_sig == sig) { return .None }
+            }
+            if pol.block_private_ips {
+                if (try t.client.check_ssrf(req, t.who.proxy, true, pol.allow_domains)).is_err() { return .None }
+            }
+        }
+    }
+    if marrow.js.Host.net_cache_lookup(req) is .Some(cached) {
+        let r: marrow.net.Response = cached
+        marrow.net.decompress(mut r) catch { _ => return .None }
+        if !r.body.is_empty() && r.body.len() <= IMG_MAX_BYTES {
+            return .Some(r.body)
+        }
+    }
+    // Cache entry was evicted from the bounded 16 MiB LRU since Stage 1: re-fetch once under full guards!
+    t.request_image_url(url.clone(), url.clone(), 0)
+    let until: i64 = marrow.net.Sys.now_ms() + t.subresource_timeout()
+    while !t.img_flights.is_empty() && marrow.net.Sys.now_ms() < until {
+        let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 100)
+        t.pump_all(left)
+        t.land_img_flights()
+    }
+    if find_page_image(t.vm.page.images, url) is .Some(idx) {
+        if !t.vm.page.images[idx].compressed.is_empty() {
+            return .Some(t.vm.page.images[idx].compressed.clone())
+        }
+        if t.vm.page.images[idx].cache_backed {
+            if marrow.js.Host.net_cache_lookup(req) is .Some(c2) {
+                let r2: marrow.net.Response = c2
+                marrow.net.decompress(mut r2) catch { _ => return .None }
+                return .Some(r2.body)
+            }
+        }
+    }
+    .None
 }
 
 pub fn Tab.is_dry_run(t: Tab) -> bool { !t.guard.is_empty() && t.guard[0].dry_run }
@@ -820,6 +1122,8 @@ pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     t.close_frames()
     t.close_workers()
     t.cancel_css_flights()
+    for imf in t.img_flights { t.client.cancel(imf.net_id) }
+    t.img_flights.clear()
     t.clear_api_observer()
     t.vm.close_wasm()
     t.client.close()
@@ -837,6 +1141,8 @@ pub fn Tab.cancel_inflight(mut t: Tab) needs { marrow.net.Sys } {
     for wf in t.worker_flights { t.client.cancel(wf.net_id) }
     t.worker_flights.clear()
     t.cancel_css_flights()
+    for imf in t.img_flights { t.client.cancel(imf.net_id) }
+    t.img_flights.clear()
     t.pending_mod_scripts.clear()
     t.vm.page.calls.clear()
     t.vm.page.scripts.clear()
@@ -1450,6 +1756,8 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     marrow.net.Sys.det_bind(t.profile_id)
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    for imf in t.img_flights { t.client.cancel(imf.net_id) }
+    t.img_flights.clear()
     t.close_streams()
     t.close_frames()
     t.close_workers()
@@ -1486,9 +1794,10 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     t.start_css_loads()
     t.finish_css_loads()
     let has_f: bool = has_iframes(t.vm.page.dom)
+    t.scan_and_fetch_images()
     if !scripted(t.vm.page.dom) && !t.cdp_active && t.init_scripts.is_empty() {
-        if has_f {
-            t.scan_iframes(false)
+        if has_f || !t.img_flights.is_empty() {
+            if has_f { t.scan_iframes(false) }
             t.refresh_tag()
             t.settle()
             return
@@ -1514,6 +1823,8 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     if t.vm.page.nav.is_some() { return }
     t.maybe_scan_dynamic_css()
     t.finish_css_loads()
+    t.scan_and_fetch_images()
+    t.land_img_flights()
     if has_f || !t.frames.is_empty() || !t.vm.page.frame_cmds.is_empty() {
         t.finish_deferred_iframes()
         t.land_frame_flights()
@@ -1965,6 +2276,10 @@ priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marr
         t.vm.log.push("Subresource timed out (${scrub_origin_path(wf.req.url)})")
     }
     t.cancel_stalled_css_flights()
+    for imf in move std.mem.take(mut t.img_flights) {
+        t.client.cancel(imf.net_id)
+        t.record_img_broken(imf.orig_url)
+    }
 }
 
 priv fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { marrow.js.Host } {
@@ -2275,7 +2590,7 @@ priv fn listed(value: str, name: str) -> bool {
 /// Handles every finished request. Script bodies go to `bodies`; fetches go to the page.
 priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
     for id in t.client.ready() {
-        if t.is_frame_flight(id) || t.is_worker_flight(id) || t.is_css_flight(id) { continue }
+        if t.is_frame_flight(id) || t.is_worker_flight(id) || t.is_css_flight(id) || t.is_img_flight(id) { continue }
         let .Some(i) = t.flights.find_index({ f => f.id == id }) else {
             t.client.cancel(id)
             continue
@@ -2810,6 +3125,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         t.land_frame_flights()
         if t.pump_frames() { continue }
         t.land_worker_flights()
+        t.land_img_flights()
         if t.pump_workers() { continue }
         let _ = t.land_css_flights()
         if t.pump_broadcast() { continue }
@@ -2818,12 +3134,12 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
             let (fb, _fn) = t.frame_work_status(now)
             let (wb, _wn) = t.worker_work_status(now)
-            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.css_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb { return }
+            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb { return }
             continue
         }
         let (f_busy, f_next) = t.frame_work_status(now)
         let (w_busy, w_next) = t.worker_work_status(now)
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() { quiet_since = now }
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() || !t.img_flights.is_empty() { quiet_since = now }
         let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
         if now - began > settle_budget {
             t.cancel_stalled_subresources()
@@ -2833,9 +3149,9 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - quiet_since <= t.limits.settle_ms)
         // Nothing in flight, and any timer is far off (or we have waited long enough): done.
-        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
         if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() { continue }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && t.css_flights.is_empty() && !stream_busy && next <= 500 {
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
             continue
         }
@@ -2844,6 +3160,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         t.land_frame_flights()
         t.land_worker_flights()
         let _ = t.land_css_flights()
+        t.land_img_flights()
         for k in bodies.keys_view().to_vec() {
             t.run_script(k, mut bodies)
         }
@@ -3453,6 +3770,8 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     marrow.net.Sys.det_bind(t.profile_id)
     for f in t.flights { t.client.cancel(f.id) }
     t.flights.clear()
+    for imf in t.img_flights { t.client.cancel(imf.net_id) }
+    t.img_flights.clear()
     t.close_streams()
     t.close_frames()
     t.close_workers()
@@ -3488,9 +3807,10 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     }
     t.start_css_loads()
     let has_f: bool = has_iframes(t.vm.page.dom)
+    t.scan_and_fetch_images()
     if !scripted(t.vm.page.dom) && !t.cdp_active && t.init_scripts.is_empty() {
         t.refresh_tag()
-        if has_f || !t.css_flights.is_empty() {
+        if has_f || !t.css_flights.is_empty() || !t.img_flights.is_empty() {
             if has_f { t.scan_iframes(false) }
             let now: i64 = marrow.net.Sys.det_now_ms()
             r.stage = 3
@@ -3665,6 +3985,8 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         t.refresh_tag()
         t.maybe_scan_dynamic_css()
+        t.scan_and_fetch_images()
+        t.land_img_flights()
         let now: i64 = marrow.net.Sys.det_now_ms()
         r.stage = 3
         r.began = now
@@ -3711,6 +4033,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         t.land_frame_flights()
         t.land_worker_flights()
         let _ = t.land_css_flights()
+        t.land_img_flights()
         for k in r.bodies.keys_view().to_vec() {
             t.run_script(k, mut r.bodies)
             if t.vm.page.nav.is_some() || t.halted || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
@@ -3741,7 +4064,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
             let (fb, _fn) = t.frame_work_status(now)
             let (wb, _wn) = t.worker_work_status(now)
-            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.css_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb {
+            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb {
                 r.stage = 0
                 continue
             }
@@ -3749,7 +4072,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         let (f_busy, f_next) = t.frame_work_status(now)
         let (w_busy, w_next) = t.worker_work_status(now)
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() { r.quiet_since = now }
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() || !t.img_flights.is_empty() { r.quiet_since = now }
         let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
         if now - r.began > settle_budget || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
             t.cancel_stalled_subresources()
@@ -3759,12 +4082,12 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
-        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
             r.stage = 0
             continue
         }
         if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || t.client.ready().len() > 0 || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() { continue }
-        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && t.css_flights.is_empty() && !stream_busy && next <= 500 {
+        if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
             continue
         }
@@ -4129,6 +4452,7 @@ pub fn Tab.quiesce_drain_io(mut t: Tab, mut bodies: Map<u32, str>) -> bool needs
     t.land_worker_flights()
     if t.land_css_flights() { did_work = true }
     t.maybe_scan_dynamic_css()
+    t.land_img_flights()
     if t.fetch_completions != before_fc { did_work = true }
     for k in bodies.keys_view().to_vec() {
         t.run_script(k, mut bodies)

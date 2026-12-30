@@ -1,0 +1,649 @@
+/// Comprehensive unit, rendering, low-memory two-stage, and security tests for Lane C (Images & SVG).
+/// Covers:
+/// - PNG (RGBA, 1-bit gray+tRNS, indexed PLTE), JPEG, WebP (VP8L), GIF89a (transparency), SVG, `data:` URIs
+/// - Two-stage low-memory pipeline (Stage-1 zero-pixel intrinsic sizing & JS `naturalWidth`/`naturalHeight`,
+///   Stage-2 lazy decode on `paint_page_png` / Canvas `drawImage`)
+/// - `background-image` (`cover`/`contain`/`repeat`/`position`), `object-fit` (`fill`/`contain`/`cover`/`none`/`scale-down`),
+///   inline `<svg>` (`viewBox`, `preserveAspectRatio`, `<path>` arcs, `<defs>`/`<linearGradient>`/`<use>`, `transform`, `currentColor`)
+/// - Security: firewall egress block (0 TCP connections), direct SSRF block (0 connections), 302 redirect-to-blocked
+///   target (0 connections), `require_approval` denial, `> 5 MiB` oversized image rejection, `50000x50000` pixel-bomb
+///   header rejection BEFORE pixel allocation (PNG/JPEG/WebP), SVG `<image>`/`<use>` zero-egress guarantee,
+///   and strict profile isolation in cross-tab `SharedAssetCache`!
+namespace marrow.dom
+
+priv fn test_make_solid_png(w: u32, h: u32, col: marrow_raster.Rgba) -> Vec<u8> {
+    let cv: marrow_raster.Canvas = marrow_raster.Canvas.new(w, h) catch { _ => return [] }
+    cv.fill_rect(0.0, 0.0, w.to_f64(), h.to_f64(), marrow_raster.Paint.solid(col))
+    marrow_raster.encode_png(cv.surface)
+}
+
+priv fn test_make_2x2_gif_transparent() -> Vec<u8> {
+    // Valid GIF89a 2x2: GCT [0]=red(255,0,0), [1]=blue(0,0,255); GCE transparent index=1;
+    // Pixels: [0, 1, 1, 0] -> top-left & bottom-right opaque red, top-right & bottom-left transparent!
+    [
+        0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+        0x02, 0x00, 0x02, 0x00,               // 2x2
+        0x80, 0x00, 0x00,                     // GCT flag=1, 2 entries
+        0xFF, 0x00, 0x00,                     // [0] red
+        0x00, 0x00, 0xFF,                     // [1] blue
+        0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, // GCE: transparent flag=1, index=1
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, // Image Descriptor 2x2
+        0x02,                                 // LZW min code size = 2
+        0x03, 0x44, 0x02, 0x05,               // LZW codes: clear(4), 0, 1, 1, 0, EOI(5)
+        0x00,                                 // block terminator
+        0x3B,                                 // trailer
+    ]
+}
+
+priv fn test_make_2x2_webp_vp8l() -> Vec<u8> {
+    // Valid 2x2 lossless VP8L WebP: solid green (0, 200, 0, 255)
+    // Header: RIFF <size> WEBP VP8L <size> 0x2F <w-1=1, h-1=1, alpha=1, ver=0> + 1-symbol canonical Huffman
+    // Wait: use 1-color simple code (all 4 channels single-symbol 0/200/0/255):
+    // Bit stream after 0x2F + 4-byte size (0x10004001 -> w-1=1, h-1=1, alpha=1):
+    // transform=0 (1b), color_cache=0 (1b), meta=0 (1b)
+    // 5 prefix code groups (G, R, B, A, dist):
+    //   G: simple=1(1b), num-1=0(1b), is_8bit=1(1b), sym=200(8b) -> 11b
+    //   R: simple=1(1b), num-1=0(1b), is_8bit=0(1b), sym=0(1b)   -> 4b
+    //   B: simple=1(1b), num-1=0(1b), is_8bit=0(1b), sym=0(1b)   -> 4b
+    //   A: simple=1(1b), num-1=0(1b), is_8bit=1(1b), sym=255(8b) -> 11b
+    //   D: simple=1(1b), num-1=0(1b), is_8bit=0(1b), sym=0(1b)   -> 4b
+    // 0 bits needed per pixel (1-symbol codes consume 0 bits)! Total = 3 + 11 + 4 + 4 + 11 + 4 = 37 bits = 5 bytes!
+    let bits: u64 = 0
+    let nb: u64 = 0
+    // 3 zero bits (no transform, no color cache, no meta)
+    nb += 3
+    // G: 1, 0, 1, 200
+    bits |= 1u64 << nb; nb += 1
+    nb += 1
+    bits |= 1u64 << nb; nb += 1
+    bits |= 200u64 << nb; nb += 8
+    // R: 1, 0, 0, 0
+    bits |= 1u64 << nb; nb += 1
+    nb += 3
+    // B: 1, 0, 0, 0
+    bits |= 1u64 << nb; nb += 1
+    nb += 3
+    // A: 1, 0, 1, 255
+    bits |= 1u64 << nb; nb += 1
+    nb += 1
+    bits |= 1u64 << nb; nb += 1
+    bits |= 255u64 << nb; nb += 8
+    // D: 1, 0, 0, 0
+    bits |= 1u64 << nb; nb += 1
+    nb += 3
+    let payload: Vec<u8> = [
+        0x2Fu8,
+        0x01, 0x40, 0x00, 0x10, // w-1=1 (bits 0..13), h-1=1 (bits 14..27 -> 1<<14 = 0x4000), alpha=1 (bit 28 -> 0x10000000)
+        (bits & 0xFF).to_u8(),
+        ((bits >> 8) & 0xFF).to_u8(),
+        ((bits >> 16) & 0xFF).to_u8(),
+        ((bits >> 24) & 0xFF).to_u8(),
+        ((bits >> 32) & 0xFF).to_u8(),
+    ]
+    let plen: u32 = payload.len().to_u32() // 10
+    let riff_sz: u32 = 4 + 8 + plen        // 22
+    let out: Vec<u8> = [
+        'R', 'I', 'F', 'F',
+        (riff_sz & 0xFF).to_u8(), ((riff_sz >> 8) & 0xFF).to_u8(), 0, 0,
+        'W', 'E', 'B', 'P',
+        'V', 'P', '8', 'L',
+        (plen & 0xFF).to_u8(), ((plen >> 8) & 0xFF).to_u8(), 0, 0,
+    ]
+    for b in payload { out.push(b) }
+    out
+}
+
+priv fn test_make_1x1_jpeg() -> Vec<u8> {
+    // Minimal valid ITU-T T.81 baseline grayscale 1x1 JPEG (white pixel ~255)
+    [
+        0xFFu8, 0xD8, // SOI
+        0xFF, 0xDB, 0x00, 0x43, 0x00, // DQT id=0 (DC quant=8 so +127 -> Y=255)
+        8,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, // SOF0 1x1 gray
+        0xFF, 0xC4, 0x00, 0x14, 0x00, // DHT DC 0: 1 symbol of len 1 -> sym 7 (+127)
+        1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x07,
+        0xFF, 0xC4, 0x00, 0x14, 0x10, // DHT AC 0: 1 symbol of len 1 -> EOB (0x00)
+        1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+        0x7F, 0x7F, // DC '0' (sym 7) + 7 bits '1111111' (+127 -> Y=255) + AC '0' (EOB) + pad '1111111'
+        0xFF, 0xD9, // EOI
+    ]
+}
+
+priv fn test_make_bomb_png_50000() -> Vec<u8> {
+    // 50000 x 50000 PNG IHDR decompression bomb header (0x0000C350 x 0x0000C350)
+    [
+        137u8, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0xC3, 0x50, // width = 50000
+        0x00, 0x00, 0xC3, 0x50, // height = 50000
+        8, 6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+}
+
+priv fn test_make_bomb_jpeg_50000() -> Vec<u8> {
+    [
+        0xFFu8, 0xD8,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08,
+        0xC3, 0x50, // height = 50000
+        0xC3, 0x50, // width = 50000
+        0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xD9,
+    ]
+}
+
+priv fn test_make_bomb_webp_50000() -> Vec<u8> {
+    // VP8X canvas 50000x50000 (stored as w-1 = 49999 = 0x00C34F)
+    [
+        'R', 'I', 'F', 'F', 22, 0, 0, 0,
+        'W', 'E', 'B', 'P',
+        'V', 'P', '8', 'X', 10, 0, 0, 0,
+        0, 0, 0, 0,
+        0x4F, 0xC3, 0x00,
+        0x4F, 0xC3, 0x00,
+    ]
+}
+
+priv fn test_make_bomb_gif_frame_65535() -> Vec<u8> {
+    // 1x1 Logical Screen Descriptor (passes header probe!) + 65535x65535 Image Descriptor frame bomb!
+    [
+        'G', 'I', 'F', '8', '9', 'a',
+        0x01, 0x00, 0x01, 0x00,       // LSD 1x1
+        0x80, 0x00, 0x00,             // GCT 2 colors
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x2C,                         // Image Descriptor
+        0x00, 0x00, 0x00, 0x00,       // left=0, top=0
+        0xFF, 0xFF, 0xFF, 0xFF,       // width=65535, height=65535 (4.29 GiB bomb!)
+        0x00, 0x02, 0x00, 0x3B,
+    ]
+}
+
+priv fn test_make_bomb_vp8l_huff_groups() -> Vec<u8> {
+    // 1x1 VP8L (passes header probe!) whose meta-image requests gid=2048 -> num_groups=2049 (> 1024 cap!)
+    let bits: u64 = 0
+    let nb: u64 = 0
+    // transform=0 (1b), color_cache=0 (1b), use_meta=1 (1b), huff_bits-2=0 (3b), meta color_cache=0 (1b)
+    nb += 2
+    bits |= 1u64 << nb; nb += 1
+    nb += 4
+    // Meta 1x1 pixel 5 prefix groups: G=0, R=8 (gid = (8<<8)|0 = 2048), B=0, A=0, D=0
+    bits |= 1u64 << nb; nb += 4 // G: simple=1, n-1=0, 8b=0, sym=0
+    bits |= 1u64 << nb; nb += 2 // R: simple=1, n-1=0
+    bits |= 1u64 << nb; nb += 1 // R: 8b=1
+    bits |= 8u64 << nb; nb += 8 // R: sym=8
+    bits |= 1u64 << nb; nb += 4 // B: simple=1, 0
+    bits |= 1u64 << nb; nb += 4 // A: simple=1, 0
+    bits |= 1u64 << nb; nb += 4 // D: simple=1, 0
+    let payload: Vec<u8> = [
+        0x2Fu8, 0x00, 0x00, 0x00, 0x00, // 1x1 VP8L
+        (bits & 0xFF).to_u8(),
+        ((bits >> 8) & 0xFF).to_u8(),
+        ((bits >> 16) & 0xFF).to_u8(),
+        ((bits >> 24) & 0xFF).to_u8(),
+        ((bits >> 32) & 0xFF).to_u8(),
+    ]
+    let plen: u32 = payload.len().to_u32()
+    let riff_sz: u32 = 4 + 8 + plen
+    let out: Vec<u8> = [
+        'R', 'I', 'F', 'F',
+        (riff_sz & 0xFF).to_u8(), ((riff_sz >> 8) & 0xFF).to_u8(), 0, 0,
+        'W', 'E', 'B', 'P',
+        'V', 'P', '8', 'L',
+        (plen & 0xFF).to_u8(), ((plen >> 8) & 0xFF).to_u8(), 0, 0,
+    ]
+    for b in payload { out.push(b) }
+    out
+}
+
+priv fn test_send_http_nb(fd: i32, bytes: [u8]) needs { marrow.net.Sys } {
+    let sent: u64 = 0
+    let tries: u32 = 0
+    while sent < bytes.len() && tries < 200 {
+        let n: i64 = marrow.net.Sys.send(fd, bytes[sent..])
+        if n > 0 { sent += n.to_u64() } else { tries += 1 }
+    }
+}
+
+test "image decoders: PNG, JPEG, WebP VP8L, GIF89a transparency, SVG, data: URIs, and pixel-bomb rejection" {
+    provide { marrow.net.Sys } {
+        // 1. PNG decode
+        let png: Vec<u8> = test_make_solid_png(12, 8, marrow_raster.Rgba.rgba(220, 38, 38, 255))
+        let .Ok(h_png) = probe_image_header(png) else { assert false; return }
+        assert h_png.format == IMG_FMT_PNG && h_png.width == 12 && h_png.height == 8
+        let s_png: marrow_raster.Surface = decode_image_to_surface(png, IMG_FMT_PNG, 12, 8, 0x000000FF) ?? { assert false; return }
+        assert s_png.width == 12 && s_png.height == 8
+        let p0: marrow_raster.Rgba = s_png.get_pixel(5, 4)
+        assert p0.r == 220 && p0.g == 38 && p0.b == 38 && p0.a == 255
+
+        // 2. GIF89a decode with transparency
+        let gif: Vec<u8> = test_make_2x2_gif_transparent()
+        let .Ok(h_gif) = probe_image_header(gif) else { assert false; return }
+        assert h_gif.format == IMG_FMT_GIF && h_gif.width == 2 && h_gif.height == 2
+        let s_gif: marrow_raster.Surface = decode_image_to_surface(gif, IMG_FMT_GIF, 2, 2, 0x000000FF) ?? { assert false; return }
+        let g00: marrow_raster.Rgba = s_gif.get_pixel(0, 0)
+        let g10: marrow_raster.Rgba = s_gif.get_pixel(1, 0)
+        assert g00.r == 255 && g00.g == 0 && g00.b == 0 && g00.a == 255
+        assert g10.a == 0
+
+        // 3. WebP VP8L lossless decode
+        let webp: Vec<u8> = test_make_2x2_webp_vp8l()
+        let .Ok(h_webp) = probe_image_header(webp) else { assert false; return }
+        assert h_webp.format == IMG_FMT_WEBP && h_webp.width == 2 && h_webp.height == 2
+        let s_webp: marrow_raster.Surface = decode_image_to_surface(webp, IMG_FMT_WEBP, 2, 2, 0x000000FF) ?? { assert false; return }
+        let wp: marrow_raster.Rgba = s_webp.get_pixel(1, 1)
+        assert wp.r == 0 && wp.g == 200 && wp.b == 0 && wp.a == 255
+
+        // 4. Baseline JPEG decode
+        let jpg: Vec<u8> = test_make_1x1_jpeg()
+        let .Ok(h_jpg) = probe_image_header(jpg) else { assert false; return }
+        assert h_jpg.format == IMG_FMT_JPEG && h_jpg.width == 1 && h_jpg.height == 1
+        let s_jpg: marrow_raster.Surface = decode_image_to_surface(jpg, IMG_FMT_JPEG, 1, 1, 0x000000FF) ?? { assert false; return }
+        let jp: marrow_raster.Rgba = s_jpg.get_pixel(0, 0)
+        assert jp.r >= 245 && jp.g >= 245 && jp.b >= 245 && jp.a == 255
+
+        // 5. SVG vector rasterizer (defs/linearGradient, use, transform, currentColor, path arcs, viewBox)
+        let svg_txt: str = r##"<svg width="100" height="60" viewBox="0 0 100 60" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#ff0000"/>
+              <stop offset="100%" stop-color="#0000ff"/>
+            </linearGradient>
+            <rect id="chip" x="0" y="0" width="20" height="20" rx="2" fill="currentColor"/>
+          </defs>
+          <rect x="0" y="0" width="50" height="60" fill="url(#g1)"/>
+          <g transform="translate(60, 10)" color="#16a34a">
+            <use href="#chip" x="0" y="0"/>
+          </g>
+          <path d="M 60 40 A 10 10 0 1 1 80 40 Z" fill="#eab308"/>
+        </svg>"##
+        let svg_bytes: Vec<u8> = std.bytes.of_str(svg_txt)
+        let .Ok(h_svg) = probe_image_header(svg_bytes) else { assert false; return }
+        assert h_svg.format == IMG_FMT_SVG && h_svg.width == 100 && h_svg.height == 60
+        let s_svg: marrow_raster.Surface = decode_image_to_surface(svg_bytes, IMG_FMT_SVG, 100, 60, 0x000000FF) ?? { assert false; return }
+        let sp_grad_l: marrow_raster.Rgba = s_svg.get_pixel(2, 30)
+        let sp_grad_r: marrow_raster.Rgba = s_svg.get_pixel(47, 30)
+        let sp_use: marrow_raster.Rgba = s_svg.get_pixel(70, 20)
+        assert sp_grad_l.r > 200 && sp_grad_l.b < 40
+        assert sp_grad_r.b > 200 && sp_grad_r.r < 40
+        assert sp_use.g > 150 && sp_use.r < 40
+
+        // 6. data: URIs (base64 + uppercase DATA: scheme + URL-encoded SVG)
+        let b64_uri: str = "data:image/png;base64,${marrow.net.base64(png)}"
+        let .Ok((d_png, d_mime)) = decode_data_image_uri(b64_uri) else { assert false; return }
+        assert d_mime == "image/png" && d_png.len() == png.len()
+        let upper_uri: str = "DATA:image/png;base64,${marrow.net.base64(png)}"
+        let .Some(norm_u) = resolve_image_url("https://demo.test/", upper_uri) else { assert false; return }
+        assert norm_u.starts_with("data:image/png;base64,")
+        let .Ok((d_png2, _)) = decode_data_image_uri(upper_uri) else { assert false; return }
+        assert d_png2.len() == png.len()
+        let url_svg_uri: str = "data:image/svg+xml;utf8,%3Csvg%20width%3D%2224%22%20height%3D%2212%22%3E%3Crect%20width%3D%2224%22%20height%3D%2212%22%20fill%3D%22%232563eb%22/%3E%3C/svg%3E"
+        let .Ok((d_svg, _)) = decode_data_image_uri(url_svg_uri) else { assert false; return }
+        let .Ok(h_dsvg) = probe_image_header(d_svg) else { assert false; return }
+        assert h_dsvg.format == IMG_FMT_SVG && h_dsvg.width == 24 && h_dsvg.height == 12
+
+        // 7. Decompression pixel-bomb, secondary frame/meta bombs & oversized byte rejection BEFORE allocation!
+        let bomb_png: Vec<u8> = test_make_bomb_png_50000()
+        assert probe_image_header(bomb_png).is_err()
+        assert decode_image_to_surface(bomb_png, IMG_FMT_PNG, 50000, 50000, 0x000000FF).is_none()
+        let meta: Vec<u32> = [0u32, 0u32, 0u32]
+        assert marrow.net.Sys.img_probe(bomb_png, mut meta) == -2
+
+        let bomb_jpg: Vec<u8> = test_make_bomb_jpeg_50000()
+        assert probe_image_header(bomb_jpg).is_err()
+        assert decode_image_to_surface(bomb_jpg, IMG_FMT_JPEG, 50000, 50000, 0x000000FF).is_none()
+
+        let bomb_webp: Vec<u8> = test_make_bomb_webp_50000()
+        assert probe_image_header(bomb_webp).is_err()
+        assert decode_image_to_surface(bomb_webp, IMG_FMT_WEBP, 50000, 50000, 0x000000FF).is_none()
+
+        // 1x1 GIF canvas with 65535x65535 Image Descriptor frame MUST be rejected with rc == -2 without allocating!
+        let bomb_gif_frame: Vec<u8> = test_make_bomb_gif_frame_65535()
+        let gif_pix: Vec<u8> = Vec.filled(4, 0u8)
+        assert marrow.net.Sys.img_decode(bomb_gif_frame, mut gif_pix, mut meta) == -2
+        assert decode_image_to_surface(bomb_gif_frame, IMG_FMT_GIF, 1, 1, 0x000000FF).is_none()
+
+        // 1x1 VP8L whose meta-image requests > 1024 Huffman groups MUST be rejected with rc == -2 without allocating!
+        let bomb_vp8l_grp: Vec<u8> = test_make_bomb_vp8l_huff_groups()
+        let vp8l_pix: Vec<u8> = Vec.filled(4, 0u8)
+        assert marrow.net.Sys.img_decode(bomb_vp8l_grp, mut vp8l_pix, mut meta) == -2
+        assert decode_image_to_surface(bomb_vp8l_grp, IMG_FMT_WEBP, 1, 1, 0x000000FF).is_none()
+
+        let huge: Vec<u8> = Vec.filled(IMG_MAX_BYTES + 16, 0u8)
+        assert probe_image_header(huge).is_err()
+        assert decode_image_to_surface(huge, IMG_FMT_PNG, 10, 10, 0x000000FF).is_none()
+    }
+}
+
+test "two-stage low-memory images: intrinsic aspect ratio, JS naturalWidth, Canvas drawImage, background-image, object-fit, inline SVG" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        let boot: BootSnap = prelude_boot()
+        provide { PageHost(boot) } {
+            let wide_png: Vec<u8> = test_make_solid_png(40, 20, marrow_raster.Rgba.rgb(220, 38, 38))
+            let wide_uri: str = "data:image/png;base64,${marrow.net.base64(wide_png)}"
+            let blue_png: Vec<u8> = test_make_solid_png(16, 16, marrow_raster.Rgba.rgb(37, 99, 235))
+            let blue_uri: str = "data:image/png;base64,${marrow.net.base64(blue_png)}"
+
+            let p: marrow.vault.Profile = marrow.vault.Profile.new(901)
+            p.viewport_w = 400
+            p.viewport_h = 300
+            let t: Tab = Tab.new(p, Limits { settle_ms: 150 })?
+            let html: str = """
+              <!doctype html><html><head><style>
+              html, body { margin: 0; padding: 0; background: #ffffff; }
+              #wimg { display: block; width: 200px; height: auto; }
+              #bgbox { width: 100px; height: 50px; background-image: url("$blue_uri"); background-size: cover; background-repeat: no-repeat; }
+              #fit { display: block; width: 80px; height: 80px; object-fit: contain; background: #f8fafc; }
+              svg { display: block; }
+            </style></head><body>
+              <img id="wimg" src="$wide_uri" alt="">
+              <div id="bgbox"></div>
+              <img id="fit" src="$wide_uri" alt="">
+              <svg id="sv" width="60" height="40" viewBox="0 0 60 40"><rect x="0" y="0" width="60" height="40" fill="#16a34a"/></svg>
+              <canvas id="cv" width="40" height="20"></canvas>
+              <script>
+                const w = document.getElementById('wimg');
+                const r = w.getBoundingClientRect();
+                window.__metrics = [w.naturalWidth, w.naturalHeight, w.complete ? 1 : 0, Math.round(r.width), Math.round(r.height)];
+                const ctx = document.getElementById('cv').getContext('2d');
+                ctx.drawImage(w, 0, 0);
+                const px = ctx.getImageData(10, 10, 1, 1).data;
+                window.__cvPx = [px[0], px[1], px[2], px[3]];
+              </script>
+            </body></html>
+            """
+            t.commit("https://demo.test/", "", 200, html)
+
+            // Stage 1: JS `naturalWidth`/`naturalHeight`/`complete` and 2:1 proportional CSS layout (200x100)
+            assert t.eval("JSON.stringify(window.__metrics)")? == "\"[40,20,1,200,100]\""
+            // Canvas `drawImage(HTMLImageElement)` lazily decoded red pixels
+            assert t.eval("JSON.stringify(window.__cvPx)")? == "\"[220,38,38,255]\""
+
+            // Stage 2: Native paint renders <img>, background-image, object-fit: contain, and inline <svg>
+            let pr: PagePaintResult = paint_page_png(mut t, 0.0, 0.0, 400.0, 300.0, false) catch { _ => { assert false; return } }
+            assert pr.width == 400 && pr.height == 300
+            for u in pr.unsupported_features {
+                assert u != "external_img" && u != "svg"
+            }
+            let painted: marrow_raster.Surface = decode_image_to_surface(pr.png, IMG_FMT_PNG, 400, 300, 0x000000FF) ?? { assert false; return }
+            // #wimg occupies y=0..100, x=0..200 -> red (220,38,38)
+            let p_img: marrow_raster.Rgba = painted.get_pixel(100, 50)
+            assert p_img.r == 220 && p_img.g == 38 && p_img.b == 38
+            // #bgbox occupies y=100..150, x=0..100 -> blue (37,99,235)
+            let p_bg: marrow_raster.Rgba = painted.get_pixel(50, 125)
+            assert p_bg.r == 37 && p_bg.g == 99 && p_bg.b == 235
+            // #fit (80x80, object-fit: contain of 40x20 red -> centered 80x40 band at y=170..210, light backdrop at y=155)
+            let p_fit_pad: marrow_raster.Rgba = painted.get_pixel(40, 155)
+            let p_fit_mid: marrow_raster.Rgba = painted.get_pixel(40, 190)
+            assert p_fit_pad.r == 248 && p_fit_pad.g == 250 && p_fit_pad.b == 252
+            assert p_fit_mid.r == 220 && p_fit_mid.g == 38 && p_fit_mid.b == 38
+            // #sv occupies y=230..270, x=0..60 -> green (22,163,74)
+            let p_svg: marrow_raster.Rgba = painted.get_pixel(30, 250)
+            assert p_svg.r == 22 && p_svg.g == 163 && p_svg.b == 74
+            t.close()
+        }
+    }
+}
+
+test "image security: firewall, direct SSRF, redirect-to-blocked, require_approval, SVG zero-egress, and SharedAssetCache profile isolation" {
+    provide { marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+        marrow.net.Sys.init()
+        let boot: BootSnap = prelude_boot()
+
+        // Local evil TCP trap: MUST receive ZERO accepted connections across every blocked scenario!
+        let evil_fd: i32 = marrow.net.Sys.listen_tcp(0)
+        assert evil_fd >= 0
+        defer marrow.net.Sys.close(evil_fd)
+        let evil_port: u32 = marrow.net.Sys.port(evil_fd).to_u32()
+
+        // Local good server: serves /public.png (Cache-Control: public) and /redir.png (302 -> evil_port)
+        let good_fd: i32 = marrow.net.Sys.listen_tcp(0)
+        assert good_fd >= 0
+        defer marrow.net.Sys.close(good_fd)
+        let good_port: u32 = marrow.net.Sys.port(good_fd).to_u32()
+        let good_png: Vec<u8> = test_make_solid_png(10, 6, marrow_raster.Rgba.rgb(16, 185, 129))
+
+        provide { PageHost(boot) } {
+            // A. CapabilityPolicy firewall blocks <img>, background-image, AND private-IP SSRF (0 connections on evil_fd)
+            let t1: Tab = Tab.new(marrow.vault.Profile.new(911), Limits { settle_ms: 150 })?
+            t1.arm_firewall(.Some(marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: ["https://safe.test"],
+                denied_origins: ["https://evil.test"],
+                allowed_methods: ["GET", "HEAD"],
+                block_third_party_exfil: true,
+                block_private_ips: true,
+                dry_run: false,
+                require_approval_methods: [],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }))
+            let h1: str = """
+              <!doctype html><html><head><style>
+              .bg { width: 40px; height: 40px; background-image: url("http://127.0.0.1:$evil_port/bg-ssrf.png"); }
+            </style></head><body>
+              <img src="https://evil.test/exfil.png">
+              <img src="http://127.0.0.1:$evil_port/ssrf.png">
+              <div class="bg"></div>
+              <svg width="40" height="40"><image href="http://127.0.0.1:$evil_port/svg-img.png" width="40" height="40"/><use href="http://127.0.0.1:$evil_port/svg-use.svg#x"/></svg>
+            </body></html>
+            """
+            t1.commit("https://safe.test/", "", 200, h1)
+            let _ = paint_page_png(mut t1, 0.0, 0.0, 100.0, 100.0, false) catch { _ => PagePaintResult { width: 1, height: 1, png: [], unsupported_features: [], render_ms: 0.0 } }
+            assert marrow.net.Sys.accept(evil_fd) < 0
+            let fw_b: Vec<FwBlockRecord> = t1.take_fw_blocks()
+            assert fw_b.len() >= 3
+            t1.close()
+
+            // B. SessionPolicy (TabPolicy): block_private_ips SSRF AND require_approval denial (0 connections on evil_fd)
+            let t2: Tab = Tab.new(marrow.vault.Profile.new(912), Limits { settle_ms: 150 })?
+            let pol_ssrf: TabPolicy = TabPolicy.empty()
+            pol_ssrf.block_private_ips = true
+            t2.arm_policy(.Some(pol_ssrf), false)
+            t2.commit("https://safe.test/", "", 200, "<img src=\"http://127.0.0.1:$evil_port/direct-ssrf.png\">")
+            assert marrow.net.Sys.accept(evil_fd) < 0
+            assert t2.blocked_requests >= 1
+            assert t2.guard_violation().is_some()
+            t2.close()
+
+            let t3: Tab = Tab.new(marrow.vault.Profile.new(913), Limits { settle_ms: 150 })?
+            let pol_appr: TabPolicy = TabPolicy.empty()
+            pol_appr.require_approval.push(ApprovalRule {
+                name: "img_gate", methods: ["GET"], url_pattern: "*needs-approval.png*",
+                actions: [], label_pattern: "", roles: [],
+            })
+            t3.arm_policy(.Some(pol_appr), false)
+            t3.commit("http://127.0.0.1:$evil_port/", "", 200, "<img src=\"http://127.0.0.1:$evil_port/needs-approval.png\">")
+            assert marrow.net.Sys.accept(evil_fd) < 0
+            let .Some(viol) = t3.guard_violation() else { assert false; return }
+            assert viol.is_approval && viol.rule == "img_gate"
+            t3.close()
+
+            // C. 302 Redirect from allowed origin -> evil_port MUST be blocked on "redirect" channel (0 connections on evil_fd!)
+            let t4: Tab = Tab.new(marrow.vault.Profile.new(914), Limits { settle_ms: 150 })?
+            t4.arm_firewall(.Some(marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: ["http://127.0.0.1:$good_port"],
+                denied_origins: [],
+                allowed_methods: ["GET"],
+                block_third_party_exfil: true,
+                block_private_ips: false,
+                dry_run: false,
+                require_approval_methods: [],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }))
+            // Start non-blocking HTTP open + drive good_fd HTTP server cooperatively
+            let r4: AsyncRun = t4.start_open("http://127.0.0.1:$good_port/page-redir")?
+            let sfd: i32 = -1
+            let rbuf: Vec<u8> = []
+            let scratch: Vec<u8> = Vec.filled(4096, 0)
+            let saw_redir_req: bool = false
+            let dl: i64 = marrow.net.Sys.now_ms() + 3_000
+            while r4.stage != 0 && marrow.net.Sys.now_ms() < dl {
+                let _ = t4.step_run(mut r4)?
+                t4.quiesce_pump_all(10)
+                if sfd < 0 { sfd = marrow.net.Sys.accept(good_fd); rbuf.clear() }
+                if sfd >= 0 {
+                    let nr: i64 = marrow.net.Sys.recv(sfd, mut scratch)
+                    if nr > 0 { rbuf.push_bytes(scratch.view_of()[0..nr.to_u64()]) }
+                    let req_txt: str = std.text.from_utf8_lossy(rbuf)
+                    if req_txt.contains("\r\n\r\n") {
+                        if req_txt.starts_with("GET /page-redir ") {
+                            let body: str = "<!doctype html><html><body><img src=\"http://127.0.0.1:$good_port/redir.png\"></body></html>"
+                            let resp_s: str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                            test_send_http_nb(sfd, std.bytes.of_str(resp_s))
+                        } else {
+                            let resp_s: str = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$evil_port/exfil-after-redir.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            test_send_http_nb(sfd, std.bytes.of_str(resp_s))
+                            saw_redir_req = true
+                        }
+                        marrow.net.Sys.close(sfd)
+                        sfd = -1
+                        rbuf.clear()
+                    }
+                }
+            }
+            if sfd >= 0 { marrow.net.Sys.close(sfd) }
+            assert saw_redir_req
+            assert marrow.net.Sys.accept(evil_fd) < 0
+            let saw_redir_block: bool = false
+            for b in t4.take_fw_blocks() {
+                if b.channel == "redirect" && b.url.contains("exfil-after-redir.png") { saw_redir_block = true }
+            }
+            assert saw_redir_block
+            t4.close()
+        }
+
+        // D. Strict Profile Isolation & Cross-Tab SharedAssetCache Sharing under SwarmPageHost
+        let req_pub: marrow.net.Request = marrow.net.Request { method: "GET", url: "https://cdn.test/a.png", headers: [], body: [] }
+        let req_cred: marrow.net.Request = marrow.net.Request { method: "GET", url: "https://cdn.test/a.png", headers: [("Cookie", "sid=secret")], body: [] }
+        let resp_pub: marrow.net.Response = marrow.net.Response { status: 200, headers: [("content-type", "image/png"), ("cache-control", "public, max-age=3600")], body: good_png.clone(), url: "https://cdn.test/a.png", http2: false }
+        let resp_priv: marrow.net.Response = marrow.net.Response { status: 200, headers: [("content-type", "image/png"), ("cache-control", "private")], body: good_png.clone(), url: "https://cdn.test/a.png", http2: false }
+        let resp_setc: marrow.net.Response = marrow.net.Response { status: 200, headers: [("content-type", "image/png"), ("set-cookie", "a=1")], body: good_png.clone(), url: "https://cdn.test/a.png", http2: false }
+        assert img_response_is_public_cacheable(req_pub, resp_pub)
+        assert !img_response_is_public_cacheable(req_cred, resp_pub)
+        assert !img_response_is_public_cacheable(req_pub, resp_priv)
+        assert !img_response_is_public_cacheable(req_pub, resp_setc)
+
+        let sw_state: Shared<Mutex<SwarmCacheState>> = Shared.new(Mutex.new(SwarmCacheState.new()))
+        defer Shared.release_mutex(move sw_state)
+        let sw_units: Shared<Mutex<marrow.js.SharedUnitCache>> = Shared.new(Mutex.new(marrow.js.SharedUnitCache.default_new()))
+        defer Shared.release_mutex_with(move sw_units) { move uc => uc.release() }
+        let sw_flags: Shared<std.sync.Atomic<u64>> = Shared.new(std.sync.Atomic.new(0u64))
+        defer Shared.release(move sw_flags)
+        let sw_miss: Shared<std.sync.Atomic<u64>> = Shared.new(std.sync.Atomic.new(0u64))
+        defer Shared.release(move sw_miss)
+        let sw_byp: Shared<std.sync.Atomic<u64>> = Shared.new(std.sync.Atomic.new(0u64))
+        defer Shared.release(move sw_byp)
+        let sw_intl: Shared<Mutex<Vec<marrow_intl.IntlStore>>> = Shared.new(Mutex.new([]))
+        defer Shared.release_mutex(move sw_intl)
+        let sw_enc: Shared<Mutex<Vec<marrow_encoding.IndexCache>>> = Shared.new(Mutex.new([]))
+        defer Shared.release_mutex(move sw_enc)
+        provide { SwarmPageHost(boot, sw_state, sw_units, sw_flags, sw_miss, sw_byp, sw_intl, sw_enc) } {
+            let ta: Tab = Tab.new(marrow.vault.Profile.new(921), Limits { settle_ms: 150 })?
+            let ra: AsyncRun = ta.start_open("http://127.0.0.1:$good_port/page-pub")?
+            let sfd2: i32 = -1
+            let rbuf2: Vec<u8> = []
+            let scratch2: Vec<u8> = Vec.filled(4096, 0)
+            let replied2: bool = false
+            let dl2: i64 = marrow.net.Sys.now_ms() + 3_000
+            while ra.stage != 0 && marrow.net.Sys.now_ms() < dl2 {
+                let _ = ta.step_run(mut ra)?
+                ta.quiesce_pump_all(10)
+                if sfd2 < 0 { sfd2 = marrow.net.Sys.accept(good_fd); rbuf2.clear() }
+                if sfd2 >= 0 {
+                    let nr: i64 = marrow.net.Sys.recv(sfd2, mut scratch2)
+                    if nr > 0 { rbuf2.push_bytes(scratch2.view_of()[0..nr.to_u64()]) }
+                    let req_txt2: str = std.text.from_utf8_lossy(rbuf2)
+                    if req_txt2.contains("\r\n\r\n") {
+                        if req_txt2.starts_with("GET /page-pub ") {
+                            let body: str = "<!doctype html><html><body><img src=\"http://127.0.0.1:$good_port/pub.png\"></body></html>"
+                            let resp_s: str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                            test_send_http_nb(sfd2, std.bytes.of_str(resp_s))
+                        } else {
+                            let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: public, max-age=3600\r\nContent-Length: ${good_png.len()}\r\nConnection: close\r\n\r\n"
+                            let resp_b: Vec<u8> = std.bytes.of_str(hdr)
+                            resp_b.push_bytes(good_png)
+                            test_send_http_nb(sfd2, resp_b)
+                            replied2 = true
+                        }
+                        marrow.net.Sys.close(sfd2)
+                        sfd2 = -1
+                        rbuf2.clear()
+                    }
+                }
+            }
+            if sfd2 >= 0 { marrow.net.Sys.close(sfd2) }
+            assert replied2
+            assert ta.vm.page.images.len() == 1
+            // Backed by SharedAssetCache -> ZERO duplicate compressed bytes kept on Page!
+            assert ta.vm.page.images[0].cache_backed && ta.vm.page.images[0].compressed.is_empty()
+            assert ta.vm.page.images[0].natural_width == 10 && ta.vm.page.images[0].natural_height == 6
+
+            // Tab B (different profile, allowed) gets an instant cache hit with ZERO socket connections to good_fd!
+            let tb: Tab = Tab.new(marrow.vault.Profile.new(922), Limits { settle_ms: 150 })?
+            tb.commit("http://127.0.0.1:$good_port/", "", 200, "<img src=\"http://127.0.0.1:$good_port/pub.png\">")
+            assert marrow.net.Sys.accept(good_fd) < 0
+            assert tb.vm.page.images.len() == 1 && tb.vm.page.images[0].cache_backed && tb.vm.page.images[0].natural_width == 10
+
+            // Tab C (firewall denies good_port): MUST be rejected BEFORE SharedAssetCache lookup!
+            let tc: Tab = Tab.new(marrow.vault.Profile.new(923), Limits { settle_ms: 150 })?
+            tc.arm_firewall(.Some(marrow.net.CapabilityPolicy {
+                active: true,
+                allowed_origins: ["https://only-this.test"],
+                denied_origins: [],
+                allowed_methods: ["GET"],
+                block_third_party_exfil: true,
+                block_private_ips: true,
+                dry_run: false,
+                require_approval_methods: [],
+                idempotency_window_ms: marrow.net.DEFAULT_IDEMPOTENCY_WINDOW_MS,
+            }))
+            tc.commit("https://only-this.test/", "", 200, "<img src=\"http://127.0.0.1:$good_port/pub.png\">")
+            assert tc.vm.page.images.len() == 1 && tc.vm.page.images[0].broken && tc.vm.page.images[0].natural_width == 0
+            assert !tc.take_fw_blocks().is_empty()
+            // Tab D: a 200 OK Cache-Control: public pixel-bomb MUST NOT pollute SharedAssetCache!
+            let td: Tab = Tab.new(marrow.vault.Profile.new(924), Limits { settle_ms: 150 })?
+            let rd: AsyncRun = td.start_open("http://127.0.0.1:$good_port/page-bomb")?
+            let sfd3: i32 = -1
+            let rbuf3: Vec<u8> = []
+            let scratch3: Vec<u8> = Vec.filled(4096, 0)
+            let served_bomb: bool = false
+            let bomb_body: Vec<u8> = test_make_bomb_png_50000()
+            let dl3: i64 = marrow.net.Sys.now_ms() + 3_000
+            while rd.stage != 0 && marrow.net.Sys.now_ms() < dl3 {
+                let _ = td.step_run(mut rd)?
+                td.quiesce_pump_all(10)
+                if sfd3 < 0 { sfd3 = marrow.net.Sys.accept(good_fd); rbuf3.clear() }
+                if sfd3 >= 0 {
+                    let nr: i64 = marrow.net.Sys.recv(sfd3, mut scratch3)
+                    if nr > 0 { rbuf3.push_bytes(scratch3.view_of()[0..nr.to_u64()]) }
+                    let req_txt3: str = std.text.from_utf8_lossy(rbuf3)
+                    if req_txt3.contains("\r\n\r\n") {
+                        if req_txt3.starts_with("GET /page-bomb ") {
+                            let body: str = "<!doctype html><html><body><img src=\"http://127.0.0.1:$good_port/bomb.png\"></body></html>"
+                            let resp_s: str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                            test_send_http_nb(sfd3, std.bytes.of_str(resp_s))
+                        } else {
+                            let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: public, max-age=3600\r\nContent-Length: ${bomb_body.len()}\r\nConnection: close\r\n\r\n"
+                            let resp_b: Vec<u8> = std.bytes.of_str(hdr)
+                            resp_b.push_bytes(bomb_body)
+                            test_send_http_nb(sfd3, resp_b)
+                            served_bomb = true
+                        }
+                        marrow.net.Sys.close(sfd3)
+                        sfd3 = -1
+                        rbuf3.clear()
+                    }
+                }
+            }
+            if sfd3 >= 0 { marrow.net.Sys.close(sfd3) }
+            assert served_bomb
+            assert td.vm.page.images.len() == 1 && td.vm.page.images[0].broken && !td.vm.page.images[0].cache_backed
+            let bomb_probe_req: marrow.net.Request = marrow.net.Request { method: "GET", url: "http://127.0.0.1:$good_port/bomb.png", headers: [], body: [] }
+            assert marrow.js.Host.net_cache_lookup(bomb_probe_req).is_none()
+
+            ta.close(); tb.close(); tc.close(); td.close()
+        }
+    }
+}

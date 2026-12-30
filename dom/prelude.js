@@ -639,8 +639,18 @@ const urlParts = C => { for (const k of ['protocol', 'host', 'hostname', 'port',
 const HTMLAnchorElement = tag('HTMLAnchorElement', class extends HTMLElement { toString() { return this.href; } get text() { return this.textContent; } get relList() { return new DOMTokenList(this, 'rel'); } }, 'a');
 reflect(HTMLAnchorElement, ['target', 'rel', 'download', 'hreflang', 'type', 'ping', 'referrerPolicy']); urls(HTMLAnchorElement, ['href']); urlParts(HTMLAnchorElement);
 reflect(tag('HTMLAreaElement', class extends HTMLElement {}, 'area'), ['alt', 'coords', 'shape', 'target']); urls(TAGS.area, ['href']);
-const HTMLImageElement = tag('HTMLImageElement', class extends HTMLElement { get complete() { return true; } get naturalWidth() { return 0; } get naturalHeight() { return 0; } get currentSrc() { return this.src; } decode() { return Promise.resolve(); } }, 'img');
-reflect(HTMLImageElement, ['alt', 'srcset', 'sizes', 'crossOrigin', 'loading', 'decoding', 'useMap'], ['isMap'], [['width', 0], ['height', 0]]); urls(HTMLImageElement, ['src']);
+const HTMLImageElement = tag('HTMLImageElement', class extends HTMLElement {
+  get complete() { const m = $.plat(448, this[ID]); return m ? m[2] !== 0 : true; }
+  get naturalWidth() { const m = $.plat(448, this[ID]); return m ? m[0] : 0; }
+  get naturalHeight() { const m = $.plat(448, this[ID]); return m ? m[1] : 0; }
+  get width() { if (this.hasAttribute('width')) return parseInt(this.getAttribute('width'), 10) || 0; const r = $.layoutRect(this[ID]); return r ? Math.round(r[2]) : this.naturalWidth; }
+  set width(v) { this.setAttribute('width', String(v)); }
+  get height() { if (this.hasAttribute('height')) return parseInt(this.getAttribute('height'), 10) || 0; const r = $.layoutRect(this[ID]); return r ? Math.round(r[3]) : this.naturalHeight; }
+  set height(v) { this.setAttribute('height', String(v)); }
+  get currentSrc() { return this.src; }
+  decode() { return Promise.resolve(); }
+}, 'img');
+reflect(HTMLImageElement, ['alt', 'srcset', 'sizes', 'crossOrigin', 'loading', 'decoding', 'useMap'], ['isMap'], []); urls(HTMLImageElement, ['src']);
 expose({ Image: function Image(w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; } });
 let FORM_DESC = { get() { const f = this.getAttribute('form'); return f ? (this.ownerDocument || document).getElementById(f) : this.closest('form'); }, configurable: true };
 const formControl = C => Object.defineProperty(C.prototype, 'form', FORM_DESC);

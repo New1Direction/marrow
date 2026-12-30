@@ -1126,18 +1126,24 @@ class CanvasRenderingContext2D {
   measureText(text) { return new TextMetrics(CANVAS_TOK, $.plat(420, this._st.font, String(text), this._st.direction || 'inherit')); }
   drawImage(img, a, b, c, d, e, f, g, h) {
     if (!img) return;
-    const sw0 = Math.max(0, Math.trunc(Number(img.width) || 0));
-    const sh0 = Math.max(0, Math.trunc(Number(img.height) || 0));
+    const isDomImg = img.localName === 'img' && typeof img[ID] === 'number';
+    const sw0 = Math.max(0, Math.trunc(Number(isDomImg ? (img.naturalWidth || img.width) : img.width) || 0));
+    const sh0 = Math.max(0, Math.trunc(Number(isDomImg ? (img.naturalHeight || img.height) : img.height) || 0));
     const [cw, ch] = this._dims();
     if (cw <= 0 || ch <= 0 || sw0 <= 0 || sh0 <= 0) return;
     let sx = 0, sy = 0, sw = sw0, sh = sh0, dx = 0, dy = 0, dw = sw0, dh = sh0;
     if (arguments.length === 3) { dx = Number(a); dy = Number(b); }
     else if (arguments.length === 5) { dx = Number(a); dy = Number(b); dw = Number(c); dh = Number(d); }
     else if (arguments.length >= 9) { sx = Number(a); sy = Number(b); sw = Number(c); sh = Number(d); dx = Number(e); dy = Number(f); dw = Number(g); dh = Number(h); }
-    const sk = canvasKeyOf(img);
-    if (sk) {
+    if (isDomImg) {
       this._hasPix = true;
-      $.plat(446, this._key(), cw, ch, sk, sw0, sh0, sx, sy, sw, sh, dx, dy, dw, dh, this._st.imageSmoothingEnabled ? 1 : 0, this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat);
+      $.plat(449, this._key(), cw, ch, img[ID], sx, sy, sw, sh, dx, dy, dw, dh, this._st.imageSmoothingEnabled ? 1 : 0, this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat);
+    } else {
+      const sk = canvasKeyOf(img);
+      if (sk) {
+        this._hasPix = true;
+        $.plat(446, this._key(), cw, ch, sk, sw0, sh0, sx, sy, sw, sh, dx, dy, dw, dh, this._st.imageSmoothingEnabled ? 1 : 0, this._st.globalAlpha, this._st.globalCompositeOperation, this._st.mat);
+      }
     }
   }
   createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient(1, Number(x0), Number(y0), Number(x1), Number(y1), 0, 0); }

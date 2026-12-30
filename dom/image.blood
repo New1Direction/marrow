@@ -1,0 +1,533 @@
+/// Two-Stage Low-Memory Image Pipeline for Marrow:
+///   - Stage 1 (Zero Pixel Allocation): header-only probing (PNG IHDR, JPEG SOF, WebP VP8/VP8L/VP8X,
+///     GIF LSD, SVG width/height/viewBox) for immediate layout intrinsic sizing & JS `naturalWidth`/`naturalHeight`.
+///   - Stage 2 (Lazy Pixel Decode): decodes compressed image bytes into a transient `marrow_raster.Surface`
+///     ONLY during screenshot painting or Canvas `drawImage`, and drops the decoded buffer immediately!
+///   - Strict Security & Bounds: max compressed bytes (`5 MiB`/image, `16 MiB`/page), max dimensions
+///     (`4096x4096` / `16,777,216` px) checked BEFORE any pixel allocation, bounded `data:` URI decoding,
+///     and strict profile isolation in the bounded cross-tab `SwarmImageCache`.
+namespace marrow.dom
+
+pub const IMG_FMT_UNKNOWN: u8 = 0
+pub const IMG_FMT_PNG: u8 = 1
+pub const IMG_FMT_JPEG: u8 = 2
+pub const IMG_FMT_WEBP: u8 = 3
+pub const IMG_FMT_GIF: u8 = 4
+pub const IMG_FMT_SVG: u8 = 5
+
+pub const IMG_MAX_BYTES: u64 = 5_242_880        // 5 MiB compressed per image
+pub const IMG_PAGE_MAX_BYTES: u64 = 16_777_216  // 16 MiB total compressed per page
+pub const IMG_MAX_DIM: u32 = 4096
+pub const IMG_MAX_PIXELS: u64 = 16_777_216      // 4096 * 4096
+pub const IMG_MAX_DATA_URI_LEN: u64 = 7_000_000
+pub const IMG_MAX_PER_PAGE: u64 = 128
+
+/// Stage-1 header metadata probed without allocating any RGBA pixel buffers.
+@derive(Copy, Eq)
+pub struct ImageHeader {
+    pub format: u8
+    pub width: u32
+    pub height: u32
+}
+
+/// One image resource attached to a `Page`. Holds ONLY compressed bytes (or `cache_backed = true`
+/// referencing the daemon-wide bounded `SharedAssetCache` for public uncredentialed images) and
+/// Stage-1 header dimensions — NEVER decoded RGBA pixel buffers!
+pub struct PageImage {
+    pub url: str
+    pub format: u8
+    pub natural_width: u32
+    pub natural_height: u32
+    pub complete: bool
+    pub broken: bool
+    pub compressed: Vec<u8>
+    pub cache_backed: bool = false
+}
+
+pub fn clone_page_images(src: Vec<PageImage>) -> Vec<PageImage> {
+    if src.is_empty() { return [] }
+    let out: Vec<PageImage> = Vec.with_capacity(src.len())
+    for im in src {
+        out.push(PageImage {
+            url: im.url.clone(),
+            format: im.format,
+            natural_width: im.natural_width,
+            natural_height: im.natural_height,
+            complete: im.complete,
+            broken: im.broken,
+            compressed: im.compressed.clone(),
+            cache_backed: im.cache_backed,
+        })
+    }
+    out
+}
+
+// ---- Stage-1 Pure-Blood Header Probing (ZERO Pixel Allocation!) ----
+
+priv fn img_be16(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 8) | b[at + 1].to_u32()
+}
+
+priv fn img_be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn img_le16(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn img_le24(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+}
+
+priv fn img_le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn img_check_bounds(w: u32, h: u32, fmt: u8) -> Result<ImageHeader, str> {
+    if w == 0 || h == 0 { return .Err("Image has zero width or height") }
+    if w > IMG_MAX_DIM || h > IMG_MAX_DIM || w.to_u64() * h.to_u64() > IMG_MAX_PIXELS {
+        return .Err("Image dimensions (${w}x${h}) exceed 4096x4096 / 16M pixel bomb limit")
+    }
+    .Ok(ImageHeader { format: fmt, width: w, height: h })
+}
+
+priv fn looks_like_svg(b: [u8]) -> bool {
+    let i: u64 = 0
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { i = 3 }
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+    if i >= b.len() || b[i] != '<' { return false }
+    let lim: u64 = std.num.min(b.len(), i + 512)
+    let head: str = marrow.vault.ascii_lower(std.text.from_utf8_lossy(b[i..lim]))
+    head.contains("<svg")
+}
+
+/// Probes ONLY the format header of compressed image bytes (PNG / JPEG / WebP / GIF / SVG)
+/// with ZERO RGBA pixel allocation. Rejects decompression-bomb dimensions immediately!
+pub fn probe_image_header(b: [u8]) -> Result<ImageHeader, str> {
+    let n: u64 = b.len()
+    if n == 0 { return .Err("Empty image payload") }
+    if n > IMG_MAX_BYTES { return .Err("Compressed image exceeds 5 MiB limit") }
+
+    // 1. PNG (RFC 2083)
+    if n >= 29 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10 {
+        if b[12] == 'I' && b[13] == 'H' && b[14] == 'D' && b[15] == 'R' {
+            let w: u32 = img_be32(b, 16)
+            let h: u32 = img_be32(b, 20)
+            return img_check_bounds(w, h, IMG_FMT_PNG)
+        }
+        return .Err("Malformed PNG IHDR chunk")
+    }
+
+    // 2. GIF87a / GIF89a
+    if n >= 10 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a' {
+        let w: u32 = img_le16(b, 6)
+        let h: u32 = img_le16(b, 8)
+        return img_check_bounds(w, h, IMG_FMT_GIF)
+    }
+
+    // 3. WebP (RIFF .... WEBP: VP8L / VP8 / VP8X)
+    if n >= 30 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+        && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P' {
+        if b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'L' {
+            if b[20] != 0x2F { return .Err("Malformed VP8L signature") }
+            let bits: u32 = img_le32(b, 21)
+            let w: u32 = (bits & 0x3FFF) + 1
+            let h: u32 = ((bits >> 14) & 0x3FFF) + 1
+            return img_check_bounds(w, h, IMG_FMT_WEBP)
+        }
+        if b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == ' ' {
+            if (b[20] & 1) != 0 || b[23] != 0x9D || b[24] != 0x01 || b[25] != 0x2A {
+                return .Err("Malformed VP8 keyframe header")
+            }
+            let w: u32 = img_le16(b, 26) & 0x3FFF
+            let h: u32 = img_le16(b, 28) & 0x3FFF
+            return img_check_bounds(w, h, IMG_FMT_WEBP)
+        }
+        if b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'X' {
+            let w: u32 = img_le24(b, 24) + 1
+            let h: u32 = img_le24(b, 27) + 1
+            return img_check_bounds(w, h, IMG_FMT_WEBP)
+        }
+        return .Err("Unsupported WebP chunk type")
+    }
+
+    // 4. JPEG (ITU-T T.81 SOF0 / SOF1 / SOF2)
+    if n >= 4 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+        let pos: u64 = 2
+        while pos + 2 <= n {
+            while pos < n && b[pos] != 0xFF { pos += 1 }
+            while pos < n && b[pos] == 0xFF { pos += 1 }
+            if pos >= n { break }
+            let m: u8 = b[pos]
+            pos += 1
+            if m == 0xD9 || m == 0xDA { break }
+            if m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8) { continue }
+            if pos + 2 > n { break }
+            let slen: u64 = img_be16(b, pos).to_u64()
+            if slen < 2 || pos + slen > n { break }
+            if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+                if slen < 9 { return .Err("Truncated JPEG SOF") }
+                let h: u32 = img_be16(b, pos + 3)
+                let w: u32 = img_be16(b, pos + 5)
+                return img_check_bounds(w, h, IMG_FMT_JPEG)
+            }
+            pos += slen
+        }
+        return .Err("JPEG SOF marker not found")
+    }
+
+    // 5. SVG
+    if looks_like_svg(b) {
+        let (w, h) = probe_svg_bytes(b)?
+        return img_check_bounds(w, h, IMG_FMT_SVG)
+    }
+
+    .Err("Unsupported or unrecognized image format")
+}
+
+// ---- Bounded `data:` Image URI Decoder ----
+
+/// Decodes an image `data:` URI (base64 or URL-encoded) strictly bounded to `IMG_MAX_BYTES`.
+pub fn decode_data_image_uri(uri: str) -> Result<(Vec<u8>, str), str> {
+    if uri.len() < 5 || marrow.vault.ascii_lower(uri[0..5]) != "data:" { return .Err("Not a data: URI") }
+    if uri.len() > IMG_MAX_DATA_URI_LEN { return .Err("data: image URI exceeds size limit") }
+    let .Some(comma) = (try uri.find(",")).ok() else { return .Err("Malformed data: URI (missing comma)") }
+    let meta: str = uri[5..comma].clone()
+    let low_meta: str = marrow.vault.ascii_lower(meta)
+    let is_b64: bool = low_meta.ends_with(";base64") || low_meta == "base64"
+    let mime: str = if is_b64 {
+        let cut: u64 = if low_meta.ends_with(";base64") { meta.len() - 7 } else { 0 }
+        meta[0..cut].trim().clone()
+    } else {
+        meta.trim().clone()
+    }
+    let src: [u8] = uri
+    let raw: Vec<u8> = if is_b64 {
+        decode_b64_bounded(src, comma + 1, IMG_MAX_BYTES + 1)
+    } else {
+        decode_pct_bytes_bounded(src, comma + 1, IMG_MAX_BYTES + 1)
+    }
+    if raw.len() > IMG_MAX_BYTES {
+        return .Err("Decoded data: image exceeds 5 MiB limit")
+    }
+    .Ok((raw, mime))
+}
+
+// ---- Stage-2 Lazy Pixel Decode (ONLY on Screenshot / Canvas `drawImage`) ----
+
+/// Lazily decodes compressed image bytes into a transient `marrow_raster.Surface`.
+/// Enforces `4096x4096` / `16,777,216` pixel bounds BEFORE allocating any pixel buffer!
+/// Caller MUST drop the returned `Surface` once blitted (never store decoded buffers on `Page`).
+pub fn decode_image_to_surface(
+    bytes: [u8],
+    format: u8,
+    target_w: u32,
+    target_h: u32,
+    current_color: u32,
+) -> Option<marrow_raster.Surface> needs { marrow.net.Sys } {
+    if bytes.is_empty() || bytes.len() > IMG_MAX_BYTES { return .None }
+    if format == IMG_FMT_SVG {
+        return render_svg_bytes(bytes, target_w, target_h, current_color)
+    }
+    let meta: Vec<u32> = [0u32, 0u32, 0u32]
+    let prc: i32 = marrow.net.Sys.img_probe(bytes, mut meta)
+    if prc != 0 { return .None }
+    let w: u32 = meta[0]
+    let h: u32 = meta[1]
+    if w == 0 || h == 0 || w > IMG_MAX_DIM || h > IMG_MAX_DIM || w.to_u64() * h.to_u64() > IMG_MAX_PIXELS {
+        return .None
+    }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled(need, 0u8)
+    let drc: i32 = marrow.net.Sys.img_decode(bytes, mut pixels, mut meta)
+    if drc != 0 { return .None }
+    .Some(marrow_raster.Surface { width: meta[0], height: meta[1], pixels })
+}
+
+// ---- URL Resolution & CSS `background-image` URL Extraction ----
+
+/// Resolves an image `src` or CSS `url(...)` value against `base_url`.
+/// Preserves `data:` URIs intact; rejects non-http(s)/data schemes.
+pub fn resolve_image_url(base_url: str, raw: str) -> Option<str> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.starts_with("data:") { return .Some("data:${s[5..]}") }
+    if low.starts_with("javascript:") || low.starts_with("blob:") || low.starts_with("about:") || low.starts_with("file:") {
+        return .None
+    }
+    let .Some(u) = (try std.url.resolve(base_url, s)).ok() else { return .None }
+    let sc: str = marrow.vault.ascii_lower(u.scheme)
+    if sc != "http" && sc != "https" { return .None }
+    .Some(u.text.clone())
+}
+
+/// Extracts the URL string from a CSS `background-image` or `background` declaration value
+/// (e.g. `url('/assets/test.png')`, `url("data:image/png;base64,...")`, `url(/a.png)`).
+pub fn extract_css_bg_url(val: str) -> Option<str> {
+    let low: str = marrow.vault.ascii_lower(val)
+    let .Some(pos) = (try low.find("url(")).ok() else { return .None }
+    let b: [u8] = val
+    let n: u64 = b.len()
+    let i: u64 = pos + 4
+    while i < n && is_space(b[i]) { i += 1 }
+    if i >= n { return .None }
+    let start: u64 = i
+    let end: u64 = i
+    if b[i] == '"' || b[i] == '\'' {
+        let q: u8 = b[i]
+        i += 1
+        start = i
+        while i < n && b[i] != q {
+            if b[i] == '\\' && i + 1 < n { i += 2; continue }
+            i += 1
+        }
+        end = i
+    } else {
+        while i < n && b[i] != ')' { i += 1 }
+        end = i
+        while end > start && is_space(b[end - 1]) { end -= 1 }
+    }
+    if end <= start { return .None }
+    .Some(val[start..end].clone())
+}
+
+/// Scans raw CSS text for all `url(...)` references used inside `background` / `background-image`
+/// declarations so Stage 1 can fetch them alongside `<img src>` elements.
+pub fn collect_css_bg_urls(css: str, base_url: str, mut out: Vec<str>) {
+    let low: str = marrow.vault.ascii_lower(css)
+    if !low.contains("url(") { return }
+    let scan: u64 = 0
+    while (try low.find_from("url(", scan)).ok() is .Some(at) {
+        // Check that this `url(` is NOT inside `@font-face` (`src:`) — look back to property name
+        let p: u64 = at
+        while p > 0 && low.byte(p - 1) != ';' && low.byte(p - 1) != '{' && low.byte(p - 1) != '}' { p -= 1 }
+        let decl_head: str = low[p..at].trim().clone()
+        let is_bg: bool = decl_head.starts_with("background") || decl_head.starts_with("list-style-image")
+        if is_bg {
+            if extract_css_bg_url(css[at..].clone()) is .Some(raw_u) {
+                if resolve_image_url(base_url, raw_u) is .Some(res) {
+                    if !out.contains(res) && out.len() < IMG_MAX_PER_PAGE {
+                        out.push(res)
+                    }
+                }
+            }
+        }
+        scan = at + 4
+    }
+}
+
+/// Looks up a loaded `PageImage` by resolved URL.
+pub fn find_page_image(images: Vec<PageImage>, url: str) -> Option<u64> {
+    for i in 0u64..images.len() {
+        if images[i].url == url { return .Some(i) }
+    }
+    .None
+}
+
+/// Total compressed image bytes currently stored directly on `Page.images`.
+pub fn page_images_bytes(images: Vec<PageImage>) -> u64 {
+    let total: u64 = 0
+    for im in images { total += im.compressed.len() }
+    total
+}
+
+/// Stage-1 intrinsic `(width, height)` lookup for `<img src="...">` during CSS layout (0 pixel alloc!).
+pub fn page_image_intrinsic_size(images: Vec<PageImage>, base_url: str, raw_src: str) -> Option<(f64, f64)> {
+    let .Some(resolved) = resolve_image_url(base_url, raw_src) else { return .None }
+    if find_page_image(images, resolved) is .Some(idx) {
+        let im: view PageImage = images[idx]
+        if !im.broken && im.natural_width > 0 && im.natural_height > 0 {
+            return .Some((im.natural_width.to_f64(), im.natural_height.to_f64()))
+        }
+        return .None
+    }
+    // Inline fallback for `data:` URIs probed directly from layout (e.g. unit tests without Tab.commit)
+    if resolved.starts_with("data:") {
+        if decode_data_image_uri(resolved) is .Ok((raw, _mime)) {
+            if probe_image_header(raw) is .Ok(hdr) {
+                return .Some((hdr.width.to_f64(), hdr.height.to_f64()))
+            }
+        }
+    }
+    .None
+}
+
+/// Stores a probed `data:` URI image on `Page.images` (if not already present) without allocating pixels.
+pub fn page_register_data_image(mut p: Page, uri: str) {
+    if p.images.len() >= IMG_MAX_PER_PAGE { return }
+    if find_page_image(p.images, uri).is_some() { return }
+    let .Ok((raw, _mime)) = decode_data_image_uri(uri) else {
+        p.images.push(PageImage { url: uri.clone(), format: IMG_FMT_UNKNOWN, natural_width: 0, natural_height: 0, complete: true, broken: true, compressed: [] })
+        return
+    }
+    let .Ok(hdr) = probe_image_header(raw) else {
+        p.images.push(PageImage { url: uri.clone(), format: IMG_FMT_UNKNOWN, natural_width: 0, natural_height: 0, complete: true, broken: true, compressed: [] })
+        return
+    }
+    if page_images_bytes(p.images) + raw.len() > IMG_PAGE_MAX_BYTES {
+        p.images.push(PageImage { url: uri.clone(), format: hdr.format, natural_width: 0, natural_height: 0, complete: true, broken: true, compressed: [] })
+        return
+    }
+    p.images.push(PageImage {
+        url: uri.clone(),
+        format: hdr.format,
+        natural_width: hdr.width,
+        natural_height: hdr.height,
+        complete: true,
+        broken: false,
+        compressed: raw,
+    })
+    p.img_epoch += 1
+}
+
+/// Returns true if an HTTP image response is strictly eligible for cross-tab `SwarmImageCache`
+/// sharing (no credentials on request, no `Set-Cookie` / `private` / `no-store` / `Vary: Cookie`).
+pub fn img_response_is_public_cacheable(req: marrow.net.Request, resp: marrow.net.Response) -> bool {
+    for h in req.headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if (low == "cookie" || low == "authorization" || low == "proxy-authorization") && !h.1.trim().is_empty() {
+            return false
+        }
+    }
+    for h in resp.headers {
+        let low: str = marrow.vault.ascii_lower(h.0)
+        if low == "set-cookie" { return false }
+        if low == "cache-control" {
+            let v: str = marrow.vault.ascii_lower(h.1)
+            if v.contains("private") || v.contains("no-store") || v.contains("no-cache") || v.contains("max-age=0") { return false }
+        }
+        if low == "vary" {
+            let v: str = marrow.vault.ascii_lower(h.1)
+            if v.contains("*") || v.contains("cookie") || v.contains("authorization") { return false }
+        }
+    }
+    true
+}
+
+/// `$.plat(448, nodeId)` -> returns `[naturalWidth, naturalHeight, complete ? 1 : 0]` for `<img>` elements!
+@inline(never)
+pub fn img_metrics_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+    let (di, nid) = node_at_doc(mut vm, args, 1)?
+    if di != 0 || nid.to_u64() >= vm.page.dom.nodes.len() {
+        return vm.new_array([marrow.js.Val.num(0.0), marrow.js.Val.num(0.0), marrow.js.Val.num(1.0)])
+    }
+    let raw_src: str = (vm.page.dom.attr(nid, "src") ?? "").trim().clone()
+    if raw_src.is_empty() {
+        return vm.new_array([marrow.js.Val.num(0.0), marrow.js.Val.num(0.0), marrow.js.Val.num(1.0)])
+    }
+    if resolve_image_url(vm.page.url, raw_src) is .Some(resolved) {
+        if resolved.starts_with("data:") && find_page_image(vm.page.images, resolved).is_none() {
+            page_register_data_image(mut vm.page, resolved)
+        }
+        if find_page_image(vm.page.images, resolved) is .Some(idx) {
+            let im: view PageImage = vm.page.images[idx]
+            return vm.new_array([
+                marrow.js.Val.num(im.natural_width.to_f64()),
+                marrow.js.Val.num(im.natural_height.to_f64()),
+                marrow.js.Val.num(if im.complete { 1.0 } else { 0.0 }),
+            ])
+        }
+    }
+    vm.new_array([marrow.js.Val.num(0.0), marrow.js.Val.num(0.0), marrow.js.Val.num(1.0)])
+}
+
+priv fn canvas_draw_dom_image_bytes(
+    mut vm: marrow.js.Vm,
+    args: marrow.js.Args,
+    bytes: [u8],
+    fmt: u8,
+    nw: u32,
+    nh: u32,
+) -> marrow.js.Val needs { marrow.net.Sys } fails { marrow.js.Throw } {
+    let dst_key: u32 = num_at(vm, args, 1).to_u32()
+    let dst_w: u32 = num_at(vm, args, 2).to_u32()
+    let dst_h: u32 = num_at(vm, args, 3).to_u32()
+    if bytes.is_empty() { return marrow.js.UNDEF }
+    let .Some(src_surf) = decode_image_to_surface(bytes, fmt, nw, nh, 0x000000FF) else { return marrow.js.UNDEF }
+
+    let sx: f64 = num_at(vm, args, 5)
+    let sy: f64 = num_at(vm, args, 6)
+    let sw: f64 = num_at(vm, args, 7)
+    let sh: f64 = num_at(vm, args, 8)
+    let dx: f64 = num_at(vm, args, 9)
+    let dy: f64 = num_at(vm, args, 10)
+    let dw: f64 = num_at(vm, args, 11)
+    let dh: f64 = num_at(vm, args, 12)
+    let smooth: bool = num_at(vm, args, 13) != 0.0
+    let alpha: f64 = num_at(vm, args, 14)
+    let comp_s: str = text_at(mut vm, args, 15)
+    let mat: marrow_raster.Affine2D = val_to_affine(vm, vm.arg(args, 16))
+    let .Some(didx) = ensure_canvas_surface(mut vm, dst_key, dst_w, dst_h)? else { return marrow.js.UNDEF }
+    vm.page.canvas_surfaces[didx].canvas.set_transform(mat)
+    vm.page.canvas_surfaces[didx].canvas.set_alpha(alpha)
+    vm.page.canvas_surfaces[didx].canvas.set_composite(parse_composite_op(comp_s))
+    vm.page.canvas_surfaces[didx].canvas.draw_image(
+        src_surf, sx, sy, sw, sh, dx, dy, dw, dh,
+        if smooth { .Bilinear } else { .Nearest },
+    )
+    marrow.js.UNDEF
+}
+
+/// `$.plat(449, dstKey, dstW, dstH, imgNodeId, sx, sy, sw, sh, dx, dy, dw, dh, smooth, alpha, compStr, matArr)`
+/// Stage-2 lazy pixel decode for `ctx.drawImage(HTMLImageElement, ...)`: decodes on demand, blits, and drops!
+@inline(never)
+pub fn canvas_draw_dom_image_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val needs { marrow.net.Sys } fails { marrow.js.Throw } {
+    let (di, nid) = node_at_doc(mut vm, args, 4)?
+    if di != 0 || nid.to_u64() >= vm.page.dom.nodes.len() { return marrow.js.UNDEF }
+    let raw_src: str = (vm.page.dom.attr(nid, "src") ?? "").trim().clone()
+    if raw_src.is_empty() { return marrow.js.UNDEF }
+    let .Some(resolved) = resolve_image_url(vm.page.url, raw_src) else { return marrow.js.UNDEF }
+    if resolved.starts_with("data:") && find_page_image(vm.page.images, resolved).is_none() {
+        page_register_data_image(mut vm.page, resolved)
+    }
+    let .Some(idx) = find_page_image(vm.page.images, resolved) else { return marrow.js.UNDEF }
+    if vm.page.images[idx].broken || vm.page.images[idx].compressed.is_empty() { return marrow.js.UNDEF }
+    let fmt: u8 = vm.page.images[idx].format
+    let nw: u32 = vm.page.images[idx].natural_width
+    let nh: u32 = vm.page.images[idx].natural_height
+    let bytes: Vec<u8> = vm.page.images[idx].compressed.clone()
+    canvas_draw_dom_image_bytes(mut vm, args, bytes, fmt, nw, nh)?
+}
+
+/// Shared-cache-aware variant of `plat 449` for `SwarmPageHost` (pulls public `cache_backed`
+/// compressed bytes transiently from `SharedAssetCache` without duplicating them on `Page`).
+@inline(never)
+pub fn canvas_draw_dom_image_shared(
+    mut vm: marrow.js.Vm,
+    args: marrow.js.Args,
+    swarm_state: Shared<Mutex<SwarmCacheState>>,
+) -> marrow.js.Val needs { marrow.net.Sys } fails { marrow.js.Throw } {
+    let (di, nid) = node_at_doc(mut vm, args, 4)?
+    if di != 0 || nid.to_u64() >= vm.page.dom.nodes.len() { return marrow.js.UNDEF }
+    let raw_src: str = (vm.page.dom.attr(nid, "src") ?? "").trim().clone()
+    if raw_src.is_empty() { return marrow.js.UNDEF }
+    let .Some(resolved) = resolve_image_url(vm.page.url, raw_src) else { return marrow.js.UNDEF }
+    if resolved.starts_with("data:") && find_page_image(vm.page.images, resolved).is_none() {
+        page_register_data_image(mut vm.page, resolved)
+    }
+    let .Some(idx) = find_page_image(vm.page.images, resolved) else { return marrow.js.UNDEF }
+    if vm.page.images[idx].broken { return marrow.js.UNDEF }
+    let fmt: u8 = vm.page.images[idx].format
+    let nw: u32 = vm.page.images[idx].natural_width
+    let nh: u32 = vm.page.images[idx].natural_height
+    let bytes: Vec<u8> = if !vm.page.images[idx].compressed.is_empty() {
+        vm.page.images[idx].compressed.clone()
+    } else if vm.page.images[idx].cache_backed {
+        let req: marrow.net.Request = marrow.net.Request { method: "GET", url: resolved.clone(), headers: [], body: [] }
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let cached_opt: Option<marrow.net.Response> = swarm_state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms) }
+        match cached_opt {
+            .Some(resp) => {
+                let r: marrow.net.Response = resp
+                marrow.net.decompress(mut r) catch { _ => {} }
+                r.body
+            },
+            .None => [],
+        }
+    } else {
+        []
+    }
+    canvas_draw_dom_image_bytes(mut vm, args, bytes, fmt, nw, nh)?
+}
