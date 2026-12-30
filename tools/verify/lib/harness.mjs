@@ -16,7 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CdpClient } from '../../../bench/compare/lib/cdp.mjs';
@@ -26,7 +26,11 @@ import { evalObserved } from '../observe.mjs';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_CHROMIUM = process.env.CHROMIUM || '/usr/local/bin/chrome-headless-shell';
+export const DEFAULT_CHROMIUM = process.env.CHROMIUM || (
+  process.platform === 'darwin'
+    ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    : '/usr/local/bin/chrome-headless-shell'
+);
 
 export function getJson(url) {
   return new Promise((resolveJson, reject) => {
@@ -45,8 +49,46 @@ export function getJson(url) {
   });
 }
 
+const DARWIN_PIDPATH_PY = `
+import ctypes, json, sys
+lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+buf = ctypes.create_string_buffer(4096)
+out = {}
+for raw in sys.argv[1:]:
+    pid = int(raw)
+    n = lib.proc_pidpath(pid, buf, len(buf))
+    out[str(pid)] = buf.value.decode("utf-8", "replace") if n > 0 else None
+print(json.dumps(out))
+`;
+
 export function inspectProcessTree(rootPid) {
   const pids = [...collectTreePids([rootPid])].sort((a, b) => a - b);
+  if (process.platform === 'darwin') {
+    let exeMap = {};
+    if (pids.length > 0) {
+      try {
+        const raw = execFileSync('python3', ['-c', DARWIN_PIDPATH_PY, ...pids.map(String)], {
+          encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        exeMap = JSON.parse(raw.trim());
+      } catch {}
+    }
+    const procs = [];
+    for (const pid of pids) {
+      let exe = exeMap[String(pid)] || null;
+      if (exe) {
+        try { exe = realpathSync(exe); } catch {}
+      }
+      let cmdline = null;
+      try {
+        cmdline = execFileSync('ps', ['-p', String(pid), '-o', 'args='], {
+          encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim() || null;
+      } catch {}
+      procs.push({ pid, exe, cmdline });
+    }
+    return procs;
+  }
   const procs = [];
   for (const pid of pids) {
     let exe = null;
@@ -154,7 +196,9 @@ export async function launchPinnedChromium(chromiumBin = DEFAULT_CHROMIUM) {
     LANG: 'C.UTF-8',
     TZ: 'UTC',
   };
+  const isFullChrome = basename(absBin).toLowerCase() === 'google chrome';
   const flags = [
+    ...(isFullChrome ? ['--headless=new'] : []),
     '--no-sandbox',
     '--disable-gpu',
     '--disable-dev-shm-usage',

@@ -11,6 +11,8 @@ export const DEFAULT_CEILINGS = {
   throughput_per_s: 0.01,
   pss_mib: 0.01,
   sampled_max_pss_mib: 0.01,
+  phys_footprint_mib: 0.01,
+  sampled_max_phys_footprint_mib: 0.01,
   rss_mib: 0.01,
   sampled_max_rss_mib: 0.01,
   p50_ms: 0.02,
@@ -19,6 +21,7 @@ export const DEFAULT_CEILINGS = {
   p99_ms: 0.03,
   startup_ms: 0.03,
   idle_pss_mib: 0.03,
+  idle_phys_footprint_mib: 0.03,
   clone_us: 0.03,
   output_bytes: 0.01,
 };
@@ -27,6 +30,8 @@ export const METRIC_DIRECTIONS = {
   throughput_per_s: 'higher_is_better',
   pss_mib: 'lower_is_better',
   sampled_max_pss_mib: 'lower_is_better',
+  phys_footprint_mib: 'lower_is_better',
+  sampled_max_phys_footprint_mib: 'lower_is_better',
   rss_mib: 'lower_is_better',
   sampled_max_rss_mib: 'lower_is_better',
   p50_ms: 'lower_is_better',
@@ -35,6 +40,7 @@ export const METRIC_DIRECTIONS = {
   cpu_ms_per_task: 'lower_is_better',
   startup_ms: 'lower_is_better',
   idle_pss_mib: 'lower_is_better',
+  idle_phys_footprint_mib: 'lower_is_better',
   clone_us: 'lower_is_better',
   output_bytes: 'lower_is_better',
 };

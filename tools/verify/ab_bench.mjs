@@ -45,7 +45,119 @@ function readTextSafe(p) {
   try { return readFileSync(p, 'utf8').trim(); } catch { return null; }
 }
 
+const IS_DARWIN = process.platform === 'darwin';
+
+const DARWIN_PROC_PROBE_PY = `
+import ctypes, json, os, sys
+
+class RusageInfoV4(ctypes.Structure):
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+class MachTimebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+libsys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+tb = MachTimebase()
+libsys.mach_timebase_info(ctypes.byref(tb))
+scale_ms = (tb.numer / tb.denom) / 1e6
+
+mode = sys.argv[1]
+pids = [int(x) for x in sys.argv[2:]]
+if mode == "pidpath":
+    buf = ctypes.create_string_buffer(4096)
+    out = {}
+    for pid in pids:
+        n = libproc.proc_pidpath(pid, buf, len(buf))
+        out[str(pid)] = buf.value.decode("utf-8", "replace") if n > 0 else None
+    print(json.dumps(out))
+else:
+    phys = 0
+    res = 0
+    user_ms = 0.0
+    sys_ms = 0.0
+    ok = 0
+    missed = 0
+    for pid in pids:
+        info = RusageInfoV4()
+        if libsys.proc_pid_rusage(pid, 4, ctypes.byref(info)) == 0:
+            phys += info.ri_phys_footprint
+            res += info.ri_resident_size
+            user_ms += (info.ri_user_time + info.ri_child_user_time) * scale_ms
+            sys_ms += (info.ri_system_time + info.ri_child_system_time) * scale_ms
+            ok += 1
+        else:
+            missed += 1
+    print(json.dumps({
+        "phys_bytes": phys,
+        "res_bytes": res,
+        "user_ms": user_ms,
+        "sys_ms": sys_ms,
+        "ok": ok,
+        "missed": missed,
+    }))
+`;
+
+function sysctlSafe(key) {
+  try { return execFileSync('sysctl', ['-n', key], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+  catch { return null; }
+}
+
 function captureHostTelemetry() {
+  if (IS_DARWIN) {
+    return {
+      capturedAt: new Date().toISOString(),
+      platform: platform(),
+      arch: arch(),
+      kernel: release(),
+      hwModel: sysctlSafe('hw.model'),
+      cpuModel: sysctlSafe('machdep.cpu.brand_string') || cpus()[0]?.model || arch(),
+      vcpus: availableParallelism(),
+      totalRamBytes: totalmem(),
+      pageSizeBytes: Number(sysctlSafe('hw.pagesize') || 16384),
+      clkTck: getClkTck(),
+      loadavg: sysctlSafe('vm.loadavg'),
+      swapUsage: sysctlSafe('vm.swapusage'),
+      memoryMetric: 'phys_footprint',
+    };
+  }
   return {
     capturedAt: new Date().toISOString(),
     platform: platform(),
@@ -60,16 +172,44 @@ function captureHostTelemetry() {
     memPressure: readTextSafe('/proc/pressure/memory'),
     ioPressure: readTextSafe('/proc/pressure/io'),
     swaps: readTextSafe('/proc/swaps'),
+    memoryMetric: 'pss',
   };
+}
+
+function probeDarwinRusage(pids) {
+  if (!pids.length) return { ok: 0, missed: 0, phys_bytes: 0, res_bytes: 0, user_ms: 0, sys_ms: 0 };
+  try {
+    const out = execFileSync('python3', ['-c', DARWIN_PROC_PROBE_PY, 'rusage', ...pids.map(String)], {
+      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return JSON.parse(out.trim());
+  } catch {
+    return { ok: 0, missed: pids.length, phys_bytes: 0, res_bytes: 0, user_ms: 0, sys_ms: 0 };
+  }
 }
 
 /**
  * Full-precision process-tree memory sampler.
- * Returns null for pss_mib/rss_mib if NO valid /proc/<pid>/smaps_rollup counters could be read
- * (missing counters are ALWAYS null/"unknown", NEVER 0!).
+ * Linux reports pss_mib (smaps_rollup) with phys_footprint_mib=null.
+ * Darwin reports phys_footprint_mib (proc_pid_rusage RUSAGE_INFO_V4) with pss_mib=null.
+ * Never substitutes one for the other; missing counters remain null ("unknown"), NEVER 0.
  */
 function sampleTreeMemStrict(rootPids) {
   const pids = [...collectTreePids(rootPids)];
+  if (IS_DARWIN) {
+    const r = probeDarwinRusage(pids);
+    return {
+      pids,
+      processes: pids.length,
+      okCount: r.ok,
+      missedCount: r.missed,
+      pss_mib: null,
+      phys_footprint_mib: r.ok > 0 ? r.phys_bytes / (1024 * 1024) : null,
+      rss_mib: r.ok > 0 ? r.res_bytes / (1024 * 1024) : null,
+      fds: null,
+      threads: null,
+    };
+  }
   let pssKib = 0;
   let rssKib = 0;
   let okCount = 0;
@@ -115,6 +255,7 @@ function sampleTreeMemStrict(rootPids) {
     okCount,
     missedCount,
     pss_mib: okCount > 0 ? pssKib / 1024 : null,
+    phys_footprint_mib: null,
     rss_mib: okCount > 0 ? rssKib / 1024 : null,
     fds: okCount > 0 && fdOk ? totalFds : null,
     threads: okCount > 0 && thrOk ? totalThreads : null,
@@ -122,11 +263,24 @@ function sampleTreeMemStrict(rootPids) {
 }
 
 /**
- * Full-precision process-tree CPU sampler via /proc/<pid>/stat.
+ * Full-precision process-tree CPU sampler.
+ * Linux uses /proc/<pid>/stat; Darwin uses proc_pid_rusage(RUSAGE_INFO_V4) user+sys time.
  * Returns null if counters cannot be read (NEVER coerces missing counters to 0!).
  */
 function sampleTreeCpuStrict(rootPids) {
   const pids = [...collectTreePids(rootPids)];
+  if (IS_DARWIN) {
+    const r = probeDarwinRusage(pids);
+    if (r.ok === 0) return { ok: false, missedCount: r.missed, total_ms: null, user_ms: null, sys_ms: null };
+    return {
+      ok: true,
+      okCount: r.ok,
+      missedCount: r.missed,
+      user_ms: r.user_ms,
+      sys_ms: r.sys_ms,
+      total_ms: r.user_ms + r.sys_ms,
+    };
+  }
   const hz = getClkTck();
   let userTicks = 0;
   let sysTicks = 0;
@@ -165,9 +319,20 @@ function sampleTreeCpuStrict(rootPids) {
 
 function verifyChildIdentities(handle, expectedMarrowReal, expectedMarrowdReal) {
   const verified = [];
+  let darwinMap = null;
+  if (IS_DARWIN) {
+    const out = execFileSync('python3', ['-c', DARWIN_PROC_PROBE_PY, 'pidpath', ...handle.rootPids.map(String)], {
+      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    darwinMap = JSON.parse(out.trim());
+  }
   for (let i = 0; i < handle.rootPids.length; i++) {
     const pid = handle.rootPids[i];
-    const actualExe = realpathSync(`/proc/${pid}/exe`);
+    const rawExe = IS_DARWIN ? darwinMap[String(pid)] : `/proc/${pid}/exe`;
+    if (!rawExe) {
+      throw new Error(`Child identity violation for ${handle.engine} pid=${pid}: could not resolve executable path`);
+    }
+    const actualExe = realpathSync(rawExe);
     const expected = i === 0 ? expectedMarrowdReal : expectedMarrowReal;
     if (actualExe !== expected) {
       throw new Error(
@@ -241,13 +406,25 @@ async function runFreshTrial({
       for (const pid of m.pids) seenPids.add(pid);
       if (m.processes < minProcs) minProcs = m.processes;
       if (m.processes > maxProcs) maxProcs = m.processes;
-      if (m.pss_mib !== null && m.missedCount === 0) {
+      const primaryMem = IS_DARWIN ? m.phys_footprint_mib : m.pss_mib;
+      if (primaryMem !== null && m.missedCount === 0) {
         samplesOk++;
-        inWorkloadSamples.push({ pss_mib: m.pss_mib, rss_mib: m.rss_mib, processes: m.processes });
+        inWorkloadSamples.push({
+          pss_mib: m.pss_mib,
+          phys_footprint_mib: m.phys_footprint_mib,
+          rss_mib: m.rss_mib,
+          processes: m.processes,
+        });
       } else {
         missedSamples++;
-        if (m.pss_mib !== null) {
-          inWorkloadSamples.push({ pss_mib: m.pss_mib, rss_mib: m.rss_mib, processes: m.processes, partial: true });
+        if (primaryMem !== null) {
+          inWorkloadSamples.push({
+            pss_mib: m.pss_mib,
+            phys_footprint_mib: m.phys_footprint_mib,
+            rss_mib: m.rss_mib,
+            processes: m.processes,
+            partial: true,
+          });
         }
       }
     };
@@ -292,15 +469,22 @@ async function runFreshTrial({
     }
 
     const sampledPssVals = inWorkloadSamples.map(s => s.pss_mib).filter(v => typeof v === 'number');
+    const sampledFpVals = inWorkloadSamples.map(s => s.phys_footprint_mib).filter(v => typeof v === 'number');
     const sampledRssVals = inWorkloadSamples.map(s => s.rss_mib).filter(v => typeof v === 'number');
     const sampledMaxPss = sampledPssVals.length > 0 ? Math.max(...sampledPssVals) : null;
+    const sampledMaxFp = sampledFpVals.length > 0 ? Math.max(...sampledFpVals) : null;
     const sampledMaxRss = sampledRssVals.length > 0 ? Math.max(...sampledRssVals) : null;
     const sampledP95Pss = sampledPssVals.length > 0 ? pct(sampledPssVals, 0.95) : null;
+    const sampledP95Fp = sampledFpVals.length > 0 ? pct(sampledFpVals, 0.95) : null;
 
     const processChurn = Math.max(0, seenPids.size - initialTreePids.size);
     const leakDeltaPssMib =
       postBatchMem.pss_mib !== null && preBatchMem.pss_mib !== null
         ? postBatchMem.pss_mib - preBatchMem.pss_mib
+        : null;
+    const leakDeltaFpMib =
+      postBatchMem.phys_footprint_mib !== null && preBatchMem.phys_footprint_mib !== null
+        ? postBatchMem.phys_footprint_mib - preBatchMem.phys_footprint_mib
         : null;
     const leakFdDelta =
       postBatchMem.fds !== null && preBatchMem.fds !== null
@@ -322,16 +506,20 @@ async function runFreshTrial({
         p99_ms: latencies.length > 0 ? pct(latencies, 0.99) : null,
         cpu_ms_per_task: cpuMsPerTask,
         pss_mib: postBatchMem.pss_mib,
+        phys_footprint_mib: postBatchMem.phys_footprint_mib,
         rss_mib: postBatchMem.rss_mib,
         sampled_max_pss_mib: sampledMaxPss,
+        sampled_max_phys_footprint_mib: sampledMaxFp,
         sampled_max_rss_mib: sampledMaxRss,
         startup_ms: startupMs,
         idle_pss_mib: idleMem.pss_mib,
+        idle_phys_footprint_mib: idleMem.phys_footprint_mib,
         output_bytes: outputBytes > 0 ? outputBytes : null,
       },
       memorySeries: {
         postBatch: {
           pss_mib: postBatchMem.pss_mib,
+          phys_footprint_mib: postBatchMem.phys_footprint_mib,
           rss_mib: postBatchMem.rss_mib,
           processes: postBatchMem.processes,
           fds: postBatchMem.fds,
@@ -349,12 +537,17 @@ async function runFreshTrial({
           max_procs: maxProcs || null,
           sampled_max_pss_mib: sampledMaxPss,
           sampled_p95_pss_mib: sampledP95Pss,
+          sampled_max_phys_footprint_mib: sampledMaxFp,
+          sampled_p95_phys_footprint_mib: sampledP95Fp,
           sampled_max_rss_mib: sampledMaxRss,
         },
         leakCheck: {
           preBatchPssMib: preBatchMem.pss_mib,
           postBatchPssMib: postBatchMem.pss_mib,
           deltaPssMib: leakDeltaPssMib,
+          preBatchPhysFootprintMib: preBatchMem.phys_footprint_mib,
+          postBatchPhysFootprintMib: postBatchMem.phys_footprint_mib,
+          deltaPhysFootprintMib: leakDeltaFpMib,
           fdDelta: leakFdDelta,
         },
       },
@@ -471,16 +664,27 @@ function parseArgs(argv) {
     seed: 20260603,
     replicates: 10000,
     primaryClaim: 'none',
-    protectedMetrics: [
-      'throughput_per_s',
-      'p50_ms',
-      'p95_ms',
-      'p99_ms',
-      'cpu_ms_per_task',
-      'pss_mib',
-      'sampled_max_pss_mib',
-      'idle_pss_mib',
-    ],
+    protectedMetrics: IS_DARWIN
+      ? [
+        'throughput_per_s',
+        'p50_ms',
+        'p95_ms',
+        'p99_ms',
+        'cpu_ms_per_task',
+        'phys_footprint_mib',
+        'sampled_max_phys_footprint_mib',
+        'idle_phys_footprint_mib',
+      ]
+      : [
+        'throughput_per_s',
+        'p50_ms',
+        'p95_ms',
+        'p99_ms',
+        'cpu_ms_per_task',
+        'pss_mib',
+        'sampled_max_pss_mib',
+        'idle_pss_mib',
+      ],
     wavesOverride: {},
     ceilingsOverride: {},
     allowSameBinary: false,
@@ -558,10 +762,15 @@ async function executePairedBlock({
         });
       }
       pairs.push({ pairIndex: pIdx, order, base: resA, cand: resB });
+      const memLbl = IS_DARWIN ? 'fp' : 'pss';
+      const memA = IS_DARWIN ? resA.metrics.phys_footprint_mib : resA.metrics.pss_mib;
+      const smaxA = IS_DARWIN ? resA.metrics.sampled_max_phys_footprint_mib : resA.metrics.sampled_max_pss_mib;
+      const memB = IS_DARWIN ? resB.metrics.phys_footprint_mib : resB.metrics.pss_mib;
+      const smaxB = IS_DARWIN ? resB.metrics.sampled_max_phys_footprint_mib : resB.metrics.sampled_max_pss_mib;
       console.error(
         `  [${wl.id}] pair ${String(pIdx + 1).padStart(2)}/${pairCount} (${order}) ` +
-        `A: ${resA.verified}/${resA.attempted} ${resA.metrics.throughput_per_s?.toFixed(1) ?? 'NA'}/s pss=${resA.metrics.pss_mib?.toFixed(1) ?? 'NA'}MiB (smax=${resA.metrics.sampled_max_pss_mib?.toFixed(1) ?? 'NA'}) | ` +
-        `B: ${resB.verified}/${resB.attempted} ${resB.metrics.throughput_per_s?.toFixed(1) ?? 'NA'}/s pss=${resB.metrics.pss_mib?.toFixed(1) ?? 'NA'}MiB (smax=${resB.metrics.sampled_max_pss_mib?.toFixed(1) ?? 'NA'})`
+        `A: ${resA.verified}/${resA.attempted} ${resA.metrics.throughput_per_s?.toFixed(1) ?? 'NA'}/s ${memLbl}=${memA?.toFixed(1) ?? 'NA'}MiB (smax=${smaxA?.toFixed(1) ?? 'NA'}) | ` +
+        `B: ${resB.verified}/${resB.attempted} ${resB.metrics.throughput_per_s?.toFixed(1) ?? 'NA'}/s ${memLbl}=${memB?.toFixed(1) ?? 'NA'}MiB (smax=${smaxB?.toFixed(1) ?? 'NA'})`
       );
     }
 
@@ -587,6 +796,12 @@ async function executePairedBlock({
       ...pairs.map(p => p.cand.metrics.sampled_max_pss_mib).filter(Number.isFinite),
       -Infinity
     );
+    const baseMeanFp = sampleMean(pairs.map(p => p.base.metrics.phys_footprint_mib).filter(Number.isFinite));
+    const candMeanFp = sampleMean(pairs.map(p => p.cand.metrics.phys_footprint_mib).filter(Number.isFinite));
+    const candMaxSampledFp = Math.max(
+      ...pairs.map(p => p.cand.metrics.sampled_max_phys_footprint_mib).filter(Number.isFinite),
+      -Infinity
+    );
 
     resultsByWorkload[wl.id] = {
       workload: wl,
@@ -601,6 +816,9 @@ async function executePairedBlock({
         basePssMib: baseMeanPss,
         candPssMib: candMeanPss,
         candMaxSampledPssMib: Number.isFinite(candMaxSampledPss) ? candMaxSampledPss : null,
+        basePhysFootprintMib: baseMeanFp,
+        candPhysFootprintMib: candMeanFp,
+        candMaxSampledPhysFootprintMib: Number.isFinite(candMaxSampledFp) ? candMaxSampledFp : null,
       },
       metrics: metricStats,
       rawPairs: pairs,
