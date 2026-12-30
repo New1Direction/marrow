@@ -1,0 +1,1732 @@
+/// Modern CSS Values, Custom Properties (`--*` & `var()`), CSS Nesting desugaring,
+/// `@layer` cascade ordering, `@container` size queries, modern CSS Color 4/5
+/// (`oklch`, `oklab`, `color-mix`, `light-dark`), and CSS Math (`clamp`, `min`, `max`, `calc`).
+namespace marrow.dom
+
+// ============================================================================
+// 1. Cascade Priority & `@layer` Ordering (CSS Cascade Level 5)
+// ============================================================================
+
+@derive(Copy)
+priv struct CascadePrio {
+    /// `(imp << 62) | (origin << 58) | (layer_prio << 40) | spec`
+    hi: u64
+    /// Monotonic declaration order within rules/inline styles.
+    lo: u64
+}
+
+priv fn prio_zero() -> CascadePrio {
+    CascadePrio { hi: 0u64, lo: 0u64 }
+}
+
+priv fn prio_ge(a: CascadePrio, b: CascadePrio) -> bool {
+    a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo)
+}
+
+priv fn prio_is_set(a: CascadePrio) -> bool {
+    a.hi != 0u64 || a.lo != 0u64
+}
+
+/// Packs cascade sorting order per CSS Cascade Level 5 §6.1:
+/// 1. Importance (`normal` < `!important`)
+/// 2. Origin / context / style attribute (`host normal=1 < author=2 < inline=3 < host !important=4`)
+/// 3. Cascade layer:
+///    - Normal author rules: earlier layer < later layer < unlayered (`0 .. unlayered_rank`)
+///    - `!important` author rules: unlayered < later layer < earlier layer (`unlayered_rank - layer_rank`)
+/// 4. Selector specificity (`(a << 16) | (b << 8) | c`)
+/// 5. Source declaration order
+priv fn pack_prio_layered(
+    important: bool,
+    origin: u64,
+    layer_rank: u16,
+    unlayered_rank: u16,
+    spec: u32,
+    order: u64,
+) -> CascadePrio {
+    let imp: u64 = if important { 1u64 } else { 0u64 }
+    let lr: u64 = if origin == 2u64 {
+        let clamped: u16 = std.num.min(layer_rank, unlayered_rank)
+        if important { (unlayered_rank - clamped).to_u64() } else { clamped.to_u64() }
+    } else {
+        0u64
+    }
+    let hi: u64 = (imp << 62) | ((origin & 15u64) << 58) | ((lr & 0x3FFFFu64) << 40) | (spec.to_u64() & 0xFFFFFFu64)
+    CascadePrio { hi, lo: order }
+}
+
+priv struct LayerNode {
+    name: str
+    children: Vec<u16>
+}
+
+priv struct LayerTree {
+    /// Node 0 is always the implicit root (unlayered rules).
+    nodes: Vec<LayerNode>
+    anon_seq: u32
+}
+
+priv fn layer_tree_new() -> LayerTree {
+    LayerTree {
+        nodes: [LayerNode { name: "", children: [] }],
+        anon_seq: 0u32,
+    }
+}
+
+priv fn layer_find_or_add_child(mut lt: LayerTree, parent_id: u16, seg: str) -> u16 {
+    let pi: u64 = parent_id.to_u64()
+    if pi >= lt.nodes.len() { return 0u16 }
+    for cid in lt.nodes[pi].children {
+        if lt.nodes[cid.to_u64()].name == seg { return cid }
+    }
+    if lt.nodes.len() >= 65000u64 { return parent_id }
+    let nid: u16 = lt.nodes.len().to_u16()
+    lt.nodes.push(LayerNode { name: seg.clone(), children: [] })
+    lt.nodes[pi].children.push(nid)
+    nid
+}
+
+/// Registers a possibly dot-separated layer name (`a.b.c`) relative to `cur_layer`.
+priv fn layer_register_path(mut lt: LayerTree, cur_layer: u16, raw_path: str) -> u16 {
+    let trimmed: str = raw_path.trim().clone()
+    if trimmed.is_empty() { return layer_register_anon(mut lt, cur_layer) }
+    let cur: u16 = cur_layer
+    for part in trimmed.split(".") {
+        let seg: str = part.trim().clone()
+        if seg.is_empty() { return cur_layer }
+        cur = layer_find_or_add_child(mut lt, cur, seg)
+    }
+    cur
+}
+
+/// Allocates a distinct anonymous `@layer { ... }` child under `cur_layer`.
+priv fn layer_register_anon(mut lt: LayerTree, cur_layer: u16) -> u16 {
+    let seq: u32 = lt.anon_seq
+    lt.anon_seq += 1u32
+    layer_find_or_add_child(mut lt, cur_layer, "#anon-$seq")
+}
+
+priv fn layer_dfs_ranks(lt: LayerTree, node_id: u16, mut ranks: Vec<u16>, mut next_rank: u16, depth: u32) {
+    if depth > 64u32 || node_id.to_u64() >= lt.nodes.len() { return }
+    let kids: Vec<u16> = lt.nodes[node_id.to_u64()].children.clone()
+    for cid in kids {
+        layer_dfs_ranks(lt, cid, mut ranks, mut next_rank, depth + 1u32)
+    }
+    // Post-order: a parent layer comes AFTER all its nested sub-layers (and root/unlayered comes LAST).
+    ranks[node_id.to_u64()] = next_rank
+    if next_rank < 65534u16 { next_rank += 1u16 }
+}
+
+/// Computes post-order priority ranks for every layer node.
+/// Returns `(rank_by_node_id, unlayered_rank)` where `rank_by_node_id[0] == unlayered_rank`.
+priv fn layer_compute_ranks(lt: LayerTree) -> (Vec<u16>, u16) {
+    let n: u64 = lt.nodes.len()
+    let ranks: Vec<u16> = Vec.filled(n, 0u16)
+    let next_rank: u16 = 0u16
+    layer_dfs_ranks(lt, 0u16, mut ranks, mut next_rank, 0u32)
+    let unlayered: u16 = if n > 0 { ranks[0] } else { 0u16 }
+    (ranks, unlayered)
+}
+
+// ============================================================================
+// 2. CSS Nesting Selector Desugaring (CSS Nesting Level 1)
+// ============================================================================
+
+priv fn has_unquoted_amp(s: str) -> bool {
+    let b: [u8] = s
+    let quote: u8 = 0
+    let brack: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < b.len() { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '[' { brack += 1 }
+            else if c == ']' && brack > 0 { brack -= 1 }
+            else if brack == 0 && c == '&' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_top_level_comma(s: str) -> bool {
+    split_top_level(s, ',').len() > 1
+}
+
+/// Replaces every `&` outside quotes and `[...]` attribute selectors with `rep`.
+priv fn replace_amp(s: str, rep: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + rep.len())
+    let rep_b: [u8] = rep
+    let quote: u8 = 0
+    let brack: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0 {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < b.len() {
+                out.push_byte(b[i + 1])
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' {
+                quote = c
+                out.push_byte(c)
+            } else if c == '[' {
+                brack += 1
+                out.push_byte(c)
+            } else if c == ']' {
+                if brack > 0 { brack -= 1 }
+                out.push_byte(c)
+            } else if brack == 0 && c == '&' {
+                out.push_bytes(rep_b)
+            } else {
+                out.push_byte(c)
+            }
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Counts occurrences of `&` outside quotes and `[...]`.
+priv fn count_unquoted_amp(s: str) -> u32 {
+    let b: [u8] = s
+    let quote: u8 = 0
+    let brack: u32 = 0
+    let count: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < b.len() { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '[' { brack += 1 }
+            else if c == ']' && brack > 0 { brack -= 1 }
+            else if brack == 0 && c == '&' { count += 1 }
+        }
+        i += 1
+    }
+    count
+}
+
+/// Desugars a nested selector list `nested_sel` inside `parent_sel` per CSS Nesting Level 1.
+/// Preserves `:is()` max-specificity semantics for selector lists and complex `&` placement.
+pub fn desugar_nested_selector(parent_sel: str, nested_sel: str) -> str {
+    let p: str = parent_sel.trim().clone()
+    let n: str = nested_sel.trim().clone()
+    if n.is_empty() { return "" }
+    if p.is_empty() {
+        return if has_unquoted_amp(n) { replace_amp(n, ":scope") } else { n }
+    }
+    let parent_is_list: bool = has_top_level_comma(p)
+    let is_wrap: str = ":is($p)"
+    let out_parts: Vec<str> = []
+    for raw_item in split_top_level(n, ',') {
+        let s: str = raw_item.trim().clone()
+        if s.is_empty() { continue }
+        if !has_unquoted_amp(s) {
+            // Implicit descendant or relative combinator nesting (`> p`, `+ div`, `.child`).
+            let prefix: str = if parent_is_list { is_wrap.clone() } else { p.clone() }
+            out_parts.push("$prefix $s")
+        } else if !parent_is_list && s.starts_with("&") && count_unquoted_amp(s) == 1u32 {
+            // Single leading `&` with a non-list parent (`&.active`, `&:first-child`, `& .header`, `& > p`).
+            let tail: str = s[1..].clone()
+            out_parts.push("$p$tail")
+        } else {
+            // General `&` substitution using `:is(parent)` for exact CSS Nesting L1 semantics & specificity.
+            out_parts.push(replace_amp(s, is_wrap))
+        }
+    }
+    if out_parts.is_empty() { return "" }
+    let res: str = out_parts[0].clone()
+    for i in 1u64..out_parts.len() {
+        res.push(", ")
+        res.push(out_parts[i])
+    }
+    res
+}
+
+// ============================================================================
+// 3. `@container` Size Queries (CSS Containment Level 3)
+// ============================================================================
+
+pub const CT_NORMAL: u8 = 0
+pub const CT_INLINE_SIZE: u8 = 1
+pub const CT_SIZE: u8 = 2
+
+priv struct ContainerCond {
+    /// 0 = none, >= 1 = parent `cq_id` for nested `@container` rules.
+    parent: u16
+    /// Optional container name filter (empty = match nearest size container).
+    name: str
+    /// Container query condition text (e.g. `(min-width: 250px)`).
+    query: str
+}
+
+@derive(Copy)
+priv struct ContainerSize {
+    w: f64
+    h: f64
+    has_h: bool
+}
+
+priv fn intern_container_name(mut names: Vec<str>, raw: str) -> u16 {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() { return 0u16 }
+    let low: str = marrow.vault.ascii_lower(trimmed)
+    if low == "none" || low == "initial" || low == "unset" { return 0u16 }
+    for i in 0u64..names.len() {
+        if names[i] == trimmed { return (i + 1u64).to_u16() }
+    }
+    if names.len() >= 1024u64 { return 0u16 }
+    names.push(trimmed)
+    names.len().to_u16()
+}
+
+priv fn container_name_matches(names: view Vec<str>, cid: u16, want: str) -> bool {
+    if want.is_empty() { return true }
+    if cid == 0u16 { return false }
+    let idx: u64 = (cid - 1u16).to_u64()
+    if idx >= names.len() { return false }
+    for tok in split_css_tokens(names[idx]) {
+        if tok == want { return true }
+    }
+    false
+}
+
+/// Parses `@container [name] <query>` header (after `@container`) into `(name, query)`.
+pub fn parse_container_header(raw_header: str) -> (str, str) {
+    let s: str = raw_header.trim().clone()
+    if s.is_empty() { return ("", "") }
+    if s.starts_with("(") { return ("", s) }
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.starts_with("not ") || low.starts_with("not(") || low.starts_with("not\t") {
+        return ("", s)
+    }
+    // Extract leading identifier as container name up to whitespace or `(`.
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && !is_space(b[i]) && b[i] != '(' { i += 1 }
+    if i == 0 || i >= b.len() { return ("", s) }
+    let head: str = s[0..i].clone()
+    let hlow: str = marrow.vault.ascii_lower(head)
+    if hlow == "not" || hlow == "and" || hlow == "or" || hlow == "none" {
+        return ("", s)
+    }
+    let rest: str = s[i..].trim().clone()
+    (head, rest)
+}
+
+priv fn query_needs_block_size(query: str) -> bool {
+    let low: str = marrow.vault.ascii_lower(query)
+    low.contains("height") || low.contains("block-size") || low.contains("aspect-ratio") || low.contains("orientation")
+}
+
+/// Splits a boolean condition string at top-level keyword `kw` (`"and"` or `"or"`).
+priv fn split_bool_keyword(s: str, kw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let klen: u64 = kw.len()
+    let depth: u32 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '(' { depth += 1 }
+        else if c == ')' && depth > 0 { depth -= 1 }
+        else if depth == 0 && i + klen <= b.len() {
+            let prev_ok: bool = i == 0 || is_space(b[i - 1]) || b[i - 1] == ')'
+            let next_ok: bool = i + klen == b.len() || is_space(b[i + klen]) || b[i + klen] == '('
+            if prev_ok && next_ok && std.text.eq_ignore_ascii_case(s[i..i + klen], kw) {
+                out.push(s[start..i].trim().clone())
+                i += klen
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[start..].trim().clone())
+    out
+}
+
+priv fn cq_compare(lhs: f64, op: str, rhs: f64) -> bool {
+    match op {
+        ">=" => lhs >= rhs - 0.001,
+        "<=" => lhs <= rhs + 0.001,
+        ">" => lhs > rhs + 0.001,
+        "<" => lhs < rhs - 0.001,
+        "=" => (lhs - rhs).abs() <= 0.01,
+        _ => false,
+    }
+}
+
+priv fn cq_metric_value(prop: str, cw: f64, ch: f64, has_ch: bool) -> Option<f64> {
+    match prop {
+        "width" | "inline-size" => .Some(cw),
+        "height" | "block-size" => if has_ch { .Some(ch) } else { .None },
+        "aspect-ratio" => if has_ch && ch > 0.0 { .Some(cw / ch) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn cq_parse_ratio(raw: str) -> Option<f64> {
+    let s: str = raw.trim().clone()
+    if (try s.find("/")).ok() is .Some(sl) {
+        let .Some(num) = parse_css_num(s[0..sl].clone()) else { return .None }
+        let .Some(den) = parse_css_num(s[sl + 1..].clone()) else { return .None }
+        if den <= 0.0 { return .None }
+        return .Some(num / den)
+    }
+    parse_css_num(s)
+}
+
+priv fn cq_parse_value(prop: str, raw: str, font_sz: f64, root_fs: f64, vw: f64, vh: f64) -> Option<f64> {
+    if prop == "aspect-ratio" || prop == "min-aspect-ratio" || prop == "max-aspect-ratio" {
+        return cq_parse_ratio(raw)
+    }
+    let .Some(l) = parse_len_resolved(raw, font_sz, root_fs, vw, vh) else { return .None }
+    if l.unit == Unit.Px { .Some(l.val) } else { .None }
+}
+
+/// Tokenizes a container range feature like `200px <= width <= 400px` or `width >= 250px`.
+priv fn split_range_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u32 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '(' { depth += 1; i += 1; continue }
+        if c == ')' && depth > 0 { depth -= 1; i += 1; continue }
+        if depth == 0 && (c == '<' || c == '>' || c == '=') {
+            if i > start {
+                let seg: str = s[start..i].trim().clone()
+                if !seg.is_empty() { out.push(seg) }
+            }
+            if (c == '<' || c == '>') && i + 1 < n && b[i + 1] == '=' {
+                out.push(s[i..i + 2].clone())
+                i += 2
+            } else {
+                out.push(s[i..i + 1].clone())
+                i += 1
+            }
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start < n {
+        let seg: str = s[start..n].trim().clone()
+        if !seg.is_empty() { out.push(seg) }
+    }
+    out
+}
+
+priv fn eval_container_feature(raw: str, cw: f64, ch: f64, has_ch: bool, font_sz: f64, root_fs: f64, vw: f64, vh: f64) -> bool {
+    let s: str = marrow.vault.ascii_lower(raw.trim())
+    if s.is_empty() { return false }
+    // Colon syntax: `(min-width: 250px)`, `(max-width: 200px)`, `(orientation: landscape)`.
+    if (try s.find(":")).ok() is .Some(col) {
+        let prop: str = s[0..col].trim().clone()
+        let val: str = s[col + 1..].trim().clone()
+        if prop == "orientation" {
+            if !has_ch { return false }
+            if val == "landscape" { return cw >= ch }
+            if val == "portrait" { return ch > cw }
+            return false
+        }
+        let .Some(target) = cq_parse_value(prop, val, font_sz, root_fs, vw, vh) else { return false }
+        return match prop {
+            "min-width" | "min-inline-size" => cw >= target - 0.001,
+            "max-width" | "max-inline-size" => cw <= target + 0.001,
+            "width" | "inline-size" => (cw - target).abs() <= 0.01,
+            "min-height" | "min-block-size" => has_ch && ch >= target - 0.001,
+            "max-height" | "max-block-size" => has_ch && ch <= target + 0.001,
+            "height" | "block-size" => has_ch && (ch - target).abs() <= 0.01,
+            "min-aspect-ratio" => has_ch && ch > 0.0 && (cw / ch) >= target - 0.001,
+            "max-aspect-ratio" => has_ch && ch > 0.0 && (cw / ch) <= target + 0.001,
+            "aspect-ratio" => has_ch && ch > 0.0 && ((cw / ch) - target).abs() <= 0.01,
+            _ => false,
+        }
+    }
+    // Range syntax: `width >= 250px`, `250px <= width`, `200px <= width <= 400px`.
+    let parts: Vec<str> = split_range_parts(s)
+    if parts.len() == 3 {
+        let op: str = parts[1]
+        if cq_metric_value(parts[0], cw, ch, has_ch) is .Some(m) {
+            let .Some(v) = cq_parse_value(parts[0], parts[2], font_sz, root_fs, vw, vh) else { return false }
+            return cq_compare(m, op, v)
+        }
+        if cq_metric_value(parts[2], cw, ch, has_ch) is .Some(m) {
+            let .Some(v) = cq_parse_value(parts[2], parts[0], font_sz, root_fs, vw, vh) else { return false }
+            return cq_compare(v, op, m)
+        }
+        return false
+    }
+    if parts.len() == 5 {
+        let .Some(m) = cq_metric_value(parts[2], cw, ch, has_ch) else { return false }
+        let .Some(v1) = cq_parse_value(parts[2], parts[0], font_sz, root_fs, vw, vh) else { return false }
+        let .Some(v2) = cq_parse_value(parts[2], parts[4], font_sz, root_fs, vw, vh) else { return false }
+        return cq_compare(v1, parts[1], m) && cq_compare(m, parts[3], v2)
+    }
+    // Boolean context: `(width)` / `(height)`.
+    if cq_metric_value(s, cw, ch, has_ch) is .Some(m) { return m > 0.0 }
+    false
+}
+
+/// Evaluates a `@container` query boolean expression against container size `(cw, ch, has_ch)`.
+pub fn eval_container_query(
+    query: str,
+    cw: f64,
+    ch: f64,
+    has_ch: bool,
+    font_sz: f64,
+    root_fs: f64,
+    vw: f64,
+    vh: f64,
+) -> bool {
+    eval_container_query_depth(query, cw, ch, has_ch, font_sz, root_fs, vw, vh, 0u32)
+}
+
+priv fn eval_container_query_depth(
+    raw: str,
+    cw: f64,
+    ch: f64,
+    has_ch: bool,
+    font_sz: f64,
+    root_fs: f64,
+    vw: f64,
+    vh: f64,
+    depth: u32,
+) -> bool {
+    if depth > 24u32 { return false }
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return false }
+    while is_wrapped_in_parens(s) {
+        let inner: str = s[1..s.len() - 1].trim().clone()
+        // If inner has no boolean combinators or nested parens, evaluate directly as a feature.
+        let ors: Vec<str> = split_bool_keyword(inner, "or")
+        let ands: Vec<str> = split_bool_keyword(inner, "and")
+        let ilow: str = marrow.vault.ascii_lower(inner)
+        let is_not: bool = ilow.starts_with("not ") || ilow.starts_with("not(") || ilow.starts_with("not\t")
+        if ors.len() == 1 && ands.len() == 1 && !is_not && !is_wrapped_in_parens(inner) {
+            return eval_container_feature(inner, cw, ch, has_ch, font_sz, root_fs, vw, vh)
+        }
+        s = inner
+    }
+    let ors: Vec<str> = split_bool_keyword(s, "or")
+    let ands: Vec<str> = split_bool_keyword(s, "and")
+    if ors.len() > 1 && ands.len() > 1 { return false }
+    if ors.len() > 1 {
+        for part in ors {
+            if eval_container_query_depth(part, cw, ch, has_ch, font_sz, root_fs, vw, vh, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if ands.len() > 1 {
+        for part in ands {
+            if !eval_container_query_depth(part, cw, ch, has_ch, font_sz, root_fs, vw, vh, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.starts_with("not") && s.len() > 3 && (is_space(s.byte(3)) || s.byte(3) == '(') {
+        let rest: str = s[3..].trim().clone()
+        return !eval_container_query_depth(rest, cw, ch, has_ch, font_sz, root_fs, vw, vh, depth + 1u32)
+    }
+    eval_container_feature(s, cw, ch, has_ch, font_sz, root_fs, vw, vh)
+}
+
+/// Evaluates a rule's `@container` condition chain (including nested `@container` rules)
+/// for element `id` by searching its ancestor chain for the nearest matching sized container.
+priv fn eval_container_cond_chain(
+    d: Dom,
+    id: u32,
+    cq_id: u16,
+    cq_conds: view Vec<ContainerCond>,
+    styles: view Vec<CompStyle>,
+    container_names: view Vec<str>,
+    container_sizes: view Map<u32, ContainerSize>,
+    root_fs: f64,
+    vw: f64,
+    vh: f64,
+) -> bool {
+    if cq_id == 0u16 { return true }
+    if container_sizes.is_empty() { return false }
+    let cur_cq: u16 = cq_id
+    let guard_cq: u32 = 0
+    while cur_cq != 0u16 && guard_cq < 16u32 {
+        let idx: u64 = (cur_cq - 1u16).to_u64()
+        if idx >= cq_conds.len() { return false }
+        let cond: view ContainerCond = cq_conds[idx]
+        let need_block: bool = cond.name.is_empty() && query_needs_block_size(cond.query)
+        // Walk ancestors strictly above `id` to find nearest matching container.
+        let anc: u32 = composed_parent(d, id)
+        let matched_anc: u32 = NIL
+        let guard: u32 = 0
+        while anc != NIL && guard < 1024u32 {
+            if d.at(anc).kind == ELEMENT && anc.to_u64() < styles.len() {
+                let ast: CompStyle = styles[anc.to_u64()]
+                let is_size_ct: bool = ast.container_type == CT_INLINE_SIZE || ast.container_type == CT_SIZE
+                if is_size_ct && container_name_matches(container_names, ast.container_name_id, cond.name) {
+                    if !need_block || ast.container_type == CT_SIZE {
+                        matched_anc = anc
+                        break
+                    }
+                }
+            }
+            anc = composed_parent(d, anc)
+            guard += 1u32
+        }
+        if matched_anc == NIL { return false }
+        let .Some(sz) = container_sizes.get_view(matched_anc) else { return false }
+        let anc_fs: f64 = styles[matched_anc.to_u64()].font_size
+        if !eval_container_query(cond.query, sz.w, sz.h, sz.has_h, anc_fs, root_fs, vw, vh) {
+            return false
+        }
+        cur_cq = cond.parent
+        guard_cq += 1u32
+    }
+    true
+}
+
+// ============================================================================
+// 4. CSS Custom Properties (`--*`) & `var()` Substitution (CSS Variables L1)
+// ============================================================================
+
+priv struct VarEntry {
+    name: str
+    val: str
+    /// True if guaranteed-invalid (cycle or explicit `initial`).
+    invalid: bool
+}
+
+priv struct VarFrame {
+    /// Index of parent frame in `var_frames`, or `-1` for root.
+    parent: i32
+    entries: Vec<VarEntry>
+}
+
+priv struct RawCustomDecl {
+    name: str
+    val: str
+    prio: CascadePrio
+}
+
+/// Fast ASCII case-insensitive scan for `var(` anywhere in `s`.
+pub fn contains_var_call(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 4 { return false }
+    let lim: u64 = b.len() - 3
+    for i in 0u64..lim {
+        let c0: u8 = b[i] | 0x20u8
+        if c0 == 'v' && (b[i + 1] | 0x20u8) == 'a' && (b[i + 2] | 0x20u8) == 'r' && b[i + 3] == '(' {
+            // Ensure not part of a longer identifier (e.g. `myvar(`).
+            if i == 0 || !(is_alpha(b[i - 1]) || (b[i - 1] >= '0' && b[i - 1] <= '9') || b[i - 1] == '-' || b[i - 1] == '_') {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn var_lookup_frame(frames: view Vec<VarFrame>, frame_id: i32, name: str) -> Option<VarEntry> {
+    let cur: i32 = frame_id
+    let guard: u32 = 0
+    while cur >= 0 && cur.to_u64() < frames.len() && guard < 1024u32 {
+        let f: view VarFrame = frames[cur.to_u64()]
+        for e in f.entries {
+            if e.name == name { return .Some(e.clone()) }
+        }
+        cur = f.parent
+        guard += 1u32
+    }
+    .None
+}
+
+/// Finds the matching `)` for `(` at `open_at`, respecting strings.
+priv fn find_matching_paren(b: [u8], open_at: u64) -> Option<u64> {
+    let i: u64 = open_at + 1
+    let depth: u32 = 1
+    let quote: u8 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < b.len() { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '(' { depth += 1 }
+            else if c == ')' {
+                depth -= 1
+                if depth == 0 { return .Some(i) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits `var()` argument string into `(var_name, Option<fallback>)` at the first top-level comma.
+priv fn split_var_args(inner: str) -> (str, Option<str>) {
+    let b: [u8] = inner
+    let depth: u32 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == '\\' && i + 1 < b.len() { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else {
+            if c == '"' || c == '\'' { quote = c }
+            else if c == '(' || c == '[' || c == '{' { depth += 1 }
+            else if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+            else if depth == 0 && c == ',' {
+                return (inner[0..i].trim().clone(), .Some(inner[i + 1..].clone()))
+            }
+        }
+        i += 1
+    }
+    (inner.trim().clone(), .None)
+}
+
+const MAX_VAR_DEPTH: u32 = 32
+const MAX_VAR_BYTES: u64 = 16384
+
+/// Substitutes all `var(--name[, fallback])` references in `raw` against finalized `frames[frame_id]`.
+/// Returns `.None` on IACVT (undefined/guaranteed-invalid variable without fallback, syntax error, or limit exceeded).
+priv fn substitute_vars(raw: str, frames: view Vec<VarFrame>, frame_id: i32) -> Option<str> {
+    substitute_vars_depth(raw, frames, frame_id, 0u32)
+}
+
+priv fn substitute_vars_depth(raw: str, frames: view Vec<VarFrame>, frame_id: i32, depth: u32) -> Option<str> {
+    if depth > MAX_VAR_DEPTH { return .None }
+    if !contains_var_call(raw) { return .Some(raw.clone()) }
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if quote != 0 {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                out.push_byte(b[i + 1])
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if i + 3 < n && (c | 0x20u8) == 'v' && (b[i + 1] | 0x20u8) == 'a' && (b[i + 2] | 0x20u8) == 'r' && b[i + 3] == '(' {
+            let prev_ok: bool = i == 0 || !(is_alpha(b[i - 1]) || (b[i - 1] >= '0' && b[i - 1] <= '9') || b[i - 1] == '-' || b[i - 1] == '_')
+            if prev_ok {
+                let .Some(close) = find_matching_paren(b, i + 3) else { return .None }
+                let inner: str = raw[i + 4..close].clone()
+                let (vname, fb_opt) = split_var_args(inner)
+                if !vname.starts_with("--") || vname.len() <= 2 { return .None }
+                let resolved_opt: Option<str> = match var_lookup_frame(frames, frame_id, vname) {
+                    .Some(entry) => if entry.invalid { .None } else { .Some(entry.val) },
+                    .None => .None,
+                }
+                let piece: str = match resolved_opt {
+                    .Some(v) => v,
+                    .None => match fb_opt {
+                        .Some(fb) => {
+                            let .Some(sub_fb) = substitute_vars_depth(fb, frames, frame_id, depth + 1u32) else { return .None }
+                            sub_fb
+                        },
+                        .None => return .None,
+                    },
+                }
+                let pb: [u8] = piece
+                if out.len() + pb.len() > MAX_VAR_BYTES { return .None }
+                out.push_bytes(pb)
+                i = close + 1
+                continue
+            }
+        }
+        out.push_byte(c)
+        if out.len() > MAX_VAR_BYTES { return .None }
+        i += 1
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Resolves a single custom property from `own_raw` on the current element with exact DFS cycle detection.
+/// `state`: `0` = unvisited, `1` = visiting (on stack), `2` = resolved valid, `3` = resolved invalid.
+/// `cycle_target`: `-1` when not unwinding a cycle, else index of the cycle entry node being unwound.
+priv fn resolve_own_var_idx(
+    idx: u64,
+    own_raw: view Vec<RawCustomDecl>,
+    parent_frame: i32,
+    frames: view Vec<VarFrame>,
+    mut state: Vec<u8>,
+    mut resolved_vals: Vec<str>,
+    mut cycle_target: i64,
+    depth: u32,
+) -> Option<str> {
+    if idx >= own_raw.len() { return .None }
+    if state[idx] == 2u8 { return .Some(resolved_vals[idx].clone()) }
+    if state[idx] == 3u8 { return .None }
+    if state[idx] == 1u8 || depth > MAX_VAR_DEPTH {
+        state[idx] = 3u8
+        cycle_target = idx.to_i64()
+        return .None
+    }
+    state[idx] = 1u8
+    let raw_v: str = own_raw[idx].val.clone()
+    let low: str = marrow.vault.ascii_lower(raw_v.trim())
+    if low == "initial" {
+        state[idx] = 3u8
+        return .None
+    }
+    if low == "inherit" || low == "unset" {
+        match var_lookup_frame(frames, parent_frame, own_raw[idx].name) {
+            .Some(pe) => {
+                if pe.invalid {
+                    state[idx] = 3u8
+                    return .None
+                }
+                resolved_vals[idx] = pe.val.clone()
+                state[idx] = 2u8
+                return .Some(pe.val)
+            },
+            .None => {
+                state[idx] = 3u8
+                return .None
+            },
+        }
+    }
+    let res: Option<str> = resolve_own_var_expr(raw_v, own_raw, parent_frame, frames, mut state, mut resolved_vals, mut cycle_target, depth + 1u32)
+    if cycle_target >= 0i64 || state[idx] == 3u8 {
+        state[idx] = 3u8
+        if cycle_target == idx.to_i64() {
+            // Finished unwinding the cycle; callers outside the cycle may use fallbacks.
+            cycle_target = -1i64
+        }
+        return .None
+    }
+    match res {
+        .Some(v) => {
+            resolved_vals[idx] = v.clone()
+            state[idx] = 2u8
+            .Some(v)
+        },
+        .None => {
+            state[idx] = 3u8
+            .None
+        },
+    }
+}
+
+priv fn find_own_var(own_raw: view Vec<RawCustomDecl>, name: str) -> Option<u64> {
+    for i in 0u64..own_raw.len() {
+        if own_raw[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_own_var_expr(
+    raw: str,
+    own_raw: view Vec<RawCustomDecl>,
+    parent_frame: i32,
+    frames: view Vec<VarFrame>,
+    mut state: Vec<u8>,
+    mut resolved_vals: Vec<str>,
+    mut cycle_target: i64,
+    depth: u32,
+) -> Option<str> {
+    if depth > MAX_VAR_DEPTH { return .None }
+    if !contains_var_call(raw) { return .Some(raw.clone()) }
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if quote != 0 {
+            out.push_byte(c)
+            if c == '\\' && i + 1 < n {
+                out.push_byte(b[i + 1])
+                i += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if i + 3 < n && (c | 0x20u8) == 'v' && (b[i + 1] | 0x20u8) == 'a' && (b[i + 2] | 0x20u8) == 'r' && b[i + 3] == '(' {
+            let prev_ok: bool = i == 0 || !(is_alpha(b[i - 1]) || (b[i - 1] >= '0' && b[i - 1] <= '9') || b[i - 1] == '-' || b[i - 1] == '_')
+            if prev_ok {
+                let .Some(close) = find_matching_paren(b, i + 3) else { return .None }
+                let inner: str = raw[i + 4..close].clone()
+                let (vname, fb_opt) = split_var_args(inner)
+                if !vname.starts_with("--") || vname.len() <= 2 { return .None }
+                let val_opt: Option<str> = match find_own_var(own_raw, vname) {
+                    .Some(oi) => {
+                        if state[oi] == 1u8 {
+                            // Direct/indirect cycle! Every property in the cycle becomes guaranteed-invalid.
+                            state[oi] = 3u8
+                            cycle_target = oi.to_i64()
+                            return .None
+                        }
+                        let v: Option<str> = resolve_own_var_idx(oi, own_raw, parent_frame, frames, mut state, mut resolved_vals, mut cycle_target, depth + 1u32)
+                        if cycle_target >= 0i64 { return .None }
+                        v
+                    },
+                    .None => match var_lookup_frame(frames, parent_frame, vname) {
+                        .Some(pe) => if pe.invalid { .None } else { .Some(pe.val) },
+                        .None => .None,
+                    },
+                }
+                let piece: str = match val_opt {
+                    .Some(v) => v,
+                    .None => match fb_opt {
+                        .Some(fb) => {
+                            let .Some(sub_fb) = resolve_own_var_expr(fb, own_raw, parent_frame, frames, mut state, mut resolved_vals, mut cycle_target, depth + 1u32) else { return .None }
+                            sub_fb
+                        },
+                        .None => return .None,
+                    },
+                }
+                let pb: [u8] = piece
+                if out.len() + pb.len() > MAX_VAR_BYTES { return .None }
+                out.push_bytes(pb)
+                i = close + 1
+                continue
+            }
+        }
+        out.push_byte(c)
+        if out.len() > MAX_VAR_BYTES { return .None }
+        i += 1
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Inserts or updates a cascaded custom property declaration into `own_raw`.
+priv fn merge_custom_decl(mut own_raw: Vec<RawCustomDecl>, name: str, val: str, prio: CascadePrio) {
+    for i in 0u64..own_raw.len() {
+        if own_raw[i].name == name {
+            if prio_ge(prio, own_raw[i].prio) {
+                own_raw[i].val = val.clone()
+                own_raw[i].prio = prio
+            }
+            return
+        }
+    }
+    own_raw.push(RawCustomDecl { name: name.clone(), val: val.clone(), prio })
+}
+
+/// Finalizes all custom properties declared on an element into a new `VarFrame` in `frames`.
+/// Returns `parent_frame` unchanged when `own_raw` is empty (zero allocation!).
+priv fn resolve_custom_props_frame(own_raw: Vec<RawCustomDecl>, parent_frame: i32, mut frames: Vec<VarFrame>) -> i32 {
+    if own_raw.is_empty() { return parent_frame }
+    let n: u64 = own_raw.len()
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let resolved_vals: Vec<str> = Vec.filled(n, "")
+    for i in 0u64..n {
+        if state[i] == 0u8 {
+            let ct: i64 = -1i64
+            let _ = resolve_own_var_idx(i, own_raw, parent_frame, frames, mut state, mut resolved_vals, mut ct, 0u32)
+        }
+    }
+    let entries: Vec<VarEntry> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let inv: bool = state[i] != 2u8
+        entries.push(VarEntry {
+            name: own_raw[i].name.clone(),
+            val: if inv { "" } else { resolved_vals[i].clone() },
+            invalid: inv,
+        })
+    }
+    let fid: i32 = frames.len().to_i32()
+    frames.push(VarFrame { parent: parent_frame, entries })
+    fid
+}
+
+// ============================================================================
+// 5. Modern CSS Colors: `oklch()`, `oklab()`, `color-mix()`, `light-dark()`
+// ============================================================================
+
+const CSS_PI: f64 = 3.14159265358979323846
+
+@derive(Copy)
+priv struct RgbaF64 {
+    r: f64
+    g: f64
+    b: f64
+    a: f64
+}
+
+priv fn srgb_to_linear(c: f64) -> f64 {
+    let a: f64 = c.abs()
+    if a <= 0.04045 { c / 12.92 }
+    else {
+        let sign: f64 = if c < 0.0 { -1.0 } else { 1.0 }
+        sign * ((a + 0.055) / 1.055).pow(2.4)
+    }
+}
+
+priv fn linear_to_srgb(c: f64) -> f64 {
+    let a: f64 = c.abs()
+    if a <= 0.0031308 { c * 12.92 }
+    else {
+        let sign: f64 = if c < 0.0 { -1.0 } else { 1.0 }
+        sign * (1.055 * a.pow(1.0 / 2.4) - 0.055)
+    }
+}
+
+priv fn oklab_to_srgb_f64(l: f64, a: f64, b: f64, alpha: f64) -> RgbaF64 {
+    let l_: f64 = l + 0.3963377773761749 * a + 0.2158037573099136 * b
+    let m_: f64 = l - 0.1055613458156586 * a - 0.0638541728258133 * b
+    let s_: f64 = l - 0.0894841775298119 * a - 1.2914855480194092 * b
+    let lc: f64 = l_ * l_ * l_
+    let mc: f64 = m_ * m_ * m_
+    let sc: f64 = s_ * s_ * s_
+    let r_lin: f64 = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc
+    let g_lin: f64 = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc
+    let b_lin: f64 = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc
+    RgbaF64 {
+        r: linear_to_srgb(r_lin),
+        g: linear_to_srgb(g_lin),
+        b: linear_to_srgb(b_lin),
+        a: std.num.clamp(alpha, 0.0, 1.0),
+    }
+}
+
+priv fn srgb_f64_to_oklab(c: RgbaF64) -> (f64, f64, f64) {
+    let r_lin: f64 = srgb_to_linear(c.r)
+    let g_lin: f64 = srgb_to_linear(c.g)
+    let b_lin: f64 = srgb_to_linear(c.b)
+    let l: f64 = 0.4122214708 * r_lin + 0.5363325363 * g_lin + 0.0514459929 * b_lin
+    let m: f64 = 0.2119034982 * r_lin + 0.6806995451 * g_lin + 0.1073969566 * b_lin
+    let s: f64 = 0.0883024619 * r_lin + 0.2817188376 * g_lin + 0.6299787005 * b_lin
+    let l_: f64 = l.cbrt()
+    let m_: f64 = m.cbrt()
+    let s_: f64 = s.cbrt()
+    let ol: f64 = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    let oa: f64 = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    let ob: f64 = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    (ol, oa, ob)
+}
+
+priv fn norm_deg(h: f64) -> f64 {
+    let r: f64 = h % 360.0
+    if r < 0.0 { r + 360.0 } else { r }
+}
+
+priv fn parse_css_angle_deg(raw: str) -> Option<f64> {
+    let s: str = marrow.vault.ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s == "none" { return .Some(0.0) }
+    if s.ends_with("turn") {
+        let .Some(v) = parse_css_num(s[0..s.len() - 4].clone()) else { return .None }
+        return .Some(norm_deg(v * 360.0))
+    }
+    if s.ends_with("grad") {
+        let .Some(v) = parse_css_num(s[0..s.len() - 4].clone()) else { return .None }
+        return .Some(norm_deg(v * 0.9))
+    }
+    if s.ends_with("rad") {
+        let .Some(v) = parse_css_num(s[0..s.len() - 3].clone()) else { return .None }
+        return .Some(norm_deg(v * 180.0 / CSS_PI))
+    }
+    if s.ends_with("deg") {
+        let .Some(v) = parse_css_num(s[0..s.len() - 3].clone()) else { return .None }
+        return .Some(norm_deg(v))
+    }
+    let .Some(v) = parse_css_num(s) else { return .None }
+    .Some(norm_deg(v))
+}
+
+priv fn parse_alpha_f64(raw: str) -> Option<f64> {
+    let s: str = marrow.vault.ascii_lower(raw.trim())
+    if s == "none" { return .Some(0.0) }
+    if s.ends_with("%") {
+        let .Some(pct) = parse_css_num(s[0..s.len() - 1].clone()) else { return .None }
+        return .Some(std.num.clamp(pct / 100.0, 0.0, 1.0))
+    }
+    let .Some(v) = parse_css_num(s) else { return .None }
+    .Some(std.num.clamp(v, 0.0, 1.0))
+}
+
+priv fn split_slash_top(s: str) -> (str, Option<str>) {
+    let parts: Vec<str> = split_top_level(s, '/')
+    if parts.len() == 1 { (parts[0].trim().clone(), .None) }
+    else if parts.len() == 2 { (parts[0].trim().clone(), .Some(parts[1].trim().clone())) }
+    else { ("", .None) }
+}
+
+priv fn parse_oklch_f64(inner: str) -> Option<RgbaF64> {
+    let (main_part, alpha_opt) = split_slash_top(inner)
+    if main_part.is_empty() { return .None }
+    let toks: Vec<str> = split_css_tokens(main_part)
+    if toks.len() != 3 { return .None }
+    // Lightness: 0..1 or 0%..100%
+    let l_tok: str = marrow.vault.ascii_lower(toks[0])
+    let l_val: f64 = if l_tok == "none" { 0.0 }
+        else if l_tok.ends_with("%") {
+            let .Some(p) = parse_css_num(l_tok[0..l_tok.len() - 1].clone()) else { return .None }
+            std.num.clamp(p / 100.0, 0.0, 1.0)
+        } else {
+            let .Some(v) = parse_css_num(l_tok) else { return .None }
+            std.num.clamp(v, 0.0, 1.0)
+        }
+    // Chroma: >= 0, 100% == 0.4 per CSS Color 4
+    let c_tok: str = marrow.vault.ascii_lower(toks[1])
+    let c_val: f64 = if c_tok == "none" { 0.0 }
+        else if c_tok.ends_with("%") {
+            let .Some(p) = parse_css_num(c_tok[0..c_tok.len() - 1].clone()) else { return .None }
+            std.num.max(p / 100.0 * 0.4, 0.0)
+        } else {
+            let .Some(v) = parse_css_num(c_tok) else { return .None }
+            std.num.max(v, 0.0)
+        }
+    let .Some(h_deg) = parse_css_angle_deg(toks[2]) else { return .None }
+    let alpha: f64 = match alpha_opt {
+        .Some(a_s) => parse_alpha_f64(a_s) ?? { return .None },
+        .None => 1.0,
+    }
+    let rad: f64 = h_deg * CSS_PI / 180.0
+    .Some(oklab_to_srgb_f64(l_val, c_val * rad.cos(), c_val * rad.sin(), alpha))
+}
+
+priv fn parse_oklab_f64(inner: str) -> Option<RgbaF64> {
+    let (main_part, alpha_opt) = split_slash_top(inner)
+    if main_part.is_empty() { return .None }
+    let toks: Vec<str> = split_css_tokens(main_part)
+    if toks.len() != 3 { return .None }
+    let l_tok: str = marrow.vault.ascii_lower(toks[0])
+    let l_val: f64 = if l_tok == "none" { 0.0 }
+        else if l_tok.ends_with("%") {
+            let .Some(p) = parse_css_num(l_tok[0..l_tok.len() - 1].clone()) else { return .None }
+            std.num.clamp(p / 100.0, 0.0, 1.0)
+        } else {
+            let .Some(v) = parse_css_num(l_tok) else { return .None }
+            std.num.clamp(v, 0.0, 1.0)
+        }
+    let a_tok: str = marrow.vault.ascii_lower(toks[1])
+    let a_val: f64 = if a_tok == "none" { 0.0 }
+        else if a_tok.ends_with("%") {
+            let .Some(p) = parse_css_num(a_tok[0..a_tok.len() - 1].clone()) else { return .None }
+            p / 100.0 * 0.4
+        } else {
+            let .Some(v) = parse_css_num(a_tok) else { return .None }
+            v
+        }
+    let b_tok: str = marrow.vault.ascii_lower(toks[2])
+    let b_val: f64 = if b_tok == "none" { 0.0 }
+        else if b_tok.ends_with("%") {
+            let .Some(p) = parse_css_num(b_tok[0..b_tok.len() - 1].clone()) else { return .None }
+            p / 100.0 * 0.4
+        } else {
+            let .Some(v) = parse_css_num(b_tok) else { return .None }
+            v
+        }
+    let alpha: f64 = match alpha_opt {
+        .Some(a_s) => parse_alpha_f64(a_s) ?? { return .None },
+        .None => 1.0,
+    }
+    .Some(oklab_to_srgb_f64(l_val, a_val, b_val, alpha))
+}
+
+priv fn parse_mix_item(raw: str, current_color: u32, dark_scheme: bool, depth: u32) -> Option<(RgbaF64, Option<f64>)> {
+    let toks: Vec<str> = split_css_tokens(raw.trim())
+    if toks.is_empty() || toks.len() > 2 { return .None }
+    if toks.len() == 1 {
+        let .Some(c) = parse_css_color_f64(toks[0], current_color, dark_scheme, depth + 1u32) else { return .None }
+        return .Some((c, .None))
+    }
+    // Either `<color> <pct>` or `<pct> <color>`.
+    if toks[1].ends_with("%") {
+        let .Some(p) = parse_css_num(toks[1][0..toks[1].len() - 1].clone()) else { return .None }
+        if p < 0.0 || p > 100.0 { return .None }
+        let .Some(c) = parse_css_color_f64(toks[0], current_color, dark_scheme, depth + 1u32) else { return .None }
+        return .Some((c, .Some(p)))
+    }
+    if toks[0].ends_with("%") {
+        let .Some(p) = parse_css_num(toks[0][0..toks[0].len() - 1].clone()) else { return .None }
+        if p < 0.0 || p > 100.0 { return .None }
+        let .Some(c) = parse_css_color_f64(toks[1], current_color, dark_scheme, depth + 1u32) else { return .None }
+        return .Some((c, .Some(p)))
+    }
+    .None
+}
+
+// Hue interpolation methods: 0=shorter, 1=longer, 2=increasing, 3=decreasing.
+priv fn interp_hue(h1_in: f64, m1: bool, h2_in: f64, m2: bool, w1: f64, w2: f64, method: u8) -> f64 {
+    if m1 && m2 { return 0.0 }
+    if m1 { return norm_deg(h2_in) }
+    if m2 { return norm_deg(h1_in) }
+    let h1: f64 = norm_deg(h1_in)
+    let h2: f64 = norm_deg(h2_in)
+    let diff: f64 = h2 - h1
+    if method == 0u8 {
+        // shorter
+        if diff > 180.0 { h1 += 360.0 }
+        else if diff < -180.0 { h2 += 360.0 }
+    } else if method == 1u8 {
+        // longer
+        if diff > 0.0 && diff < 180.0 { h1 += 360.0 }
+        else if diff > -180.0 && diff <= 0.0 { h2 += 360.0 }
+    } else if method == 2u8 {
+        // increasing
+        if h2 < h1 { h2 += 360.0 }
+    } else if method == 3u8 {
+        // decreasing
+        if h1 < h2 { h1 += 360.0 }
+    }
+    norm_deg(h1 * w1 + h2 * w2)
+}
+
+priv fn srgb_f64_to_hsl(c: RgbaF64) -> (f64, bool, f64, f64) {
+    let r: f64 = std.num.clamp(c.r, 0.0, 1.0)
+    let g: f64 = std.num.clamp(c.g, 0.0, 1.0)
+    let b: f64 = std.num.clamp(c.b, 0.0, 1.0)
+    let mx: f64 = std.num.max(r, std.num.max(g, b))
+    let mn: f64 = std.num.min(r, std.num.min(g, b))
+    let l: f64 = (mx + mn) * 0.5
+    let d: f64 = mx - mn
+    if d < 1e-7 { return (0.0, true, 0.0, l) }
+    let s: f64 = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) }
+    let h: f64 = if mx == r {
+        ((g - b) / d + (if g < b { 6.0 } else { 0.0 })) * 60.0
+    } else if mx == g {
+        ((b - r) / d + 2.0) * 60.0
+    } else {
+        ((r - g) / d + 4.0) * 60.0
+    }
+    (norm_deg(h), false, s, l)
+}
+
+priv fn hsl_to_srgb_f64(h_deg: f64, s: f64, l: f64, a: f64) -> RgbaF64 {
+    let sc: f64 = std.num.clamp(s, 0.0, 1.0)
+    let lc: f64 = std.num.clamp(l, 0.0, 1.0)
+    if sc <= 0.0 { return RgbaF64 { r: lc, g: lc, b: lc, a } }
+    let h: f64 = norm_deg(h_deg) / 360.0
+    let q: f64 = if lc < 0.5 { lc * (1.0 + sc) } else { lc + sc - lc * sc }
+    let p: f64 = 2.0 * lc - q
+    let r: f64 = hsl_chan(p, q, h + 1.0 / 3.0)
+    let g: f64 = hsl_chan(p, q, h)
+    let b: f64 = hsl_chan(p, q, h - 1.0 / 3.0)
+    RgbaF64 { r, g, b, a }
+}
+
+priv fn hsl_chan(p: f64, q: f64, t0: f64) -> f64 {
+    let t: f64 = t0
+    if t < 0.0 { t += 1.0 }
+    if t > 1.0 { t -= 1.0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+/// Evaluates `color-mix(in <space> [<hue-method>], <color1> [p1], <color2> [p2])` per CSS Color 5.
+priv fn parse_color_mix_f64(inner: str, current_color: u32, dark_scheme: bool, depth: u32) -> Option<RgbaF64> {
+    if depth > 12u32 { return .None }
+    let args: Vec<str> = split_top_level(inner, ',')
+    if args.len() != 3 { return .None }
+    let hdr_toks: Vec<str> = split_css_tokens(marrow.vault.ascii_lower(args[0].trim()))
+    if hdr_toks.len() < 2 || hdr_toks[0] != "in" { return .None }
+    let space: str = hdr_toks[1]
+    let hue_method: u8 = 0u8
+    if hdr_toks.len() == 4 && hdr_toks[3] == "hue" {
+        hue_method = match hdr_toks[2] {
+            "shorter" => 0u8,
+            "longer" => 1u8,
+            "increasing" => 2u8,
+            "decreasing" => 3u8,
+            _ => return .None,
+        }
+    } else if hdr_toks.len() != 2 {
+        return .None
+    }
+    let .Some((c1, p1_opt)) = parse_mix_item(args[1], current_color, dark_scheme, depth) else { return .None }
+    let .Some((c2, p2_opt)) = parse_mix_item(args[2], current_color, dark_scheme, depth) else { return .None }
+
+    // Percentage normalization (CSS Color 5 §2.2).
+    let p1: f64 = 50.0
+    let p2: f64 = 50.0
+    match (p1_opt, p2_opt) {
+        (.None, .None) => { p1 = 50.0; p2 = 50.0 },
+        (.Some(a), .None) => { p1 = a; p2 = 100.0 - a },
+        (.None, .Some(b)) => { p1 = 100.0 - b; p2 = b },
+        (.Some(a), .Some(b)) => { p1 = a; p2 = b },
+    }
+    let sum: f64 = p1 + p2
+    if sum <= 0.0 { return .None }
+    let alpha_mult: f64 = if sum < 100.0 { sum / 100.0 } else { 1.0 }
+    let w1: f64 = p1 / sum
+    let w2: f64 = p2 / sum
+    let a1: f64 = std.num.clamp(c1.a, 0.0, 1.0)
+    let a2: f64 = std.num.clamp(c2.a, 0.0, 1.0)
+    let a_interp: f64 = a1 * w1 + a2 * w2
+    let a_final: f64 = std.num.clamp(a_interp * alpha_mult, 0.0, 1.0)
+
+    match space {
+        "srgb" => {
+            if a_interp <= 1e-9 { return .Some(RgbaF64 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+            let r: f64 = (c1.r * a1 * w1 + c2.r * a2 * w2) / a_interp
+            let g: f64 = (c1.g * a1 * w1 + c2.g * a2 * w2) / a_interp
+            let b: f64 = (c1.b * a1 * w1 + c2.b * a2 * w2) / a_interp
+            .Some(RgbaF64 { r, g, b, a: a_final })
+        },
+        "srgb-linear" => {
+            if a_interp <= 1e-9 { return .Some(RgbaF64 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+            let r1: f64 = srgb_to_linear(c1.r); let g1: f64 = srgb_to_linear(c1.g); let b1: f64 = srgb_to_linear(c1.b)
+            let r2: f64 = srgb_to_linear(c2.r); let g2: f64 = srgb_to_linear(c2.g); let b2: f64 = srgb_to_linear(c2.b)
+            let rl: f64 = (r1 * a1 * w1 + r2 * a2 * w2) / a_interp
+            let gl: f64 = (g1 * a1 * w1 + g2 * a2 * w2) / a_interp
+            let bl: f64 = (b1 * a1 * w1 + b2 * a2 * w2) / a_interp
+            .Some(RgbaF64 { r: linear_to_srgb(rl), g: linear_to_srgb(gl), b: linear_to_srgb(bl), a: a_final })
+        },
+        "oklab" => {
+            if a_interp <= 1e-9 { return .Some(RgbaF64 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+            let (l1, oa1, ob1) = srgb_f64_to_oklab(c1)
+            let (l2, oa2, ob2) = srgb_f64_to_oklab(c2)
+            let l: f64 = (l1 * a1 * w1 + l2 * a2 * w2) / a_interp
+            let oa: f64 = (oa1 * a1 * w1 + oa2 * a2 * w2) / a_interp
+            let ob: f64 = (ob1 * a1 * w1 + ob2 * a2 * w2) / a_interp
+            .Some(oklab_to_srgb_f64(l, oa, ob, a_final))
+        },
+        "oklch" => {
+            if a_interp <= 1e-9 { return .Some(RgbaF64 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+            let (l1, oa1, ob1) = srgb_f64_to_oklab(c1)
+            let (l2, oa2, ob2) = srgb_f64_to_oklab(c2)
+            let ch1: f64 = (oa1 * oa1 + ob1 * ob1).sqrt()
+            let ch2: f64 = (oa2 * oa2 + ob2 * ob2).sqrt()
+            let m1: bool = ch1 < 1e-6 || a1 <= 1e-9
+            let m2: bool = ch2 < 1e-6 || a2 <= 1e-9
+            let h1: f64 = if m1 { 0.0 } else { norm_deg(ob1.atan2(oa1) * 180.0 / CSS_PI) }
+            let h2: f64 = if m2 { 0.0 } else { norm_deg(ob2.atan2(oa2) * 180.0 / CSS_PI) }
+            let l: f64 = (l1 * a1 * w1 + l2 * a2 * w2) / a_interp
+            let ch: f64 = (ch1 * a1 * w1 + ch2 * a2 * w2) / a_interp
+            let h: f64 = interp_hue(h1, m1, h2, m2, w1, w2, hue_method)
+            let rad: f64 = h * CSS_PI / 180.0
+            .Some(oklab_to_srgb_f64(l, ch * rad.cos(), ch * rad.sin(), a_final))
+        },
+        "hsl" => {
+            if a_interp <= 1e-9 { return .Some(RgbaF64 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+            let (h1, m1, s1, l1) = srgb_f64_to_hsl(c1)
+            let (h2, m2, s2, l2) = srgb_f64_to_hsl(c2)
+            let s: f64 = (s1 * a1 * w1 + s2 * a2 * w2) / a_interp
+            let l: f64 = (l1 * a1 * w1 + l2 * a2 * w2) / a_interp
+            let h: f64 = interp_hue(h1, m1 || a1 <= 1e-9, h2, m2 || a2 <= 1e-9, w1, w2, hue_method)
+            .Some(hsl_to_srgb_f64(h, s, l, a_final))
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_light_dark_f64(inner: str, current_color: u32, dark_scheme: bool, depth: u32) -> Option<RgbaF64> {
+    if depth > 12u32 { return .None }
+    let args: Vec<str> = split_top_level(inner, ',')
+    if args.len() != 2 { return .None }
+    let .Some(c_light) = parse_css_color_f64(args[0], current_color, dark_scheme, depth + 1u32) else { return .None }
+    let .Some(c_dark) = parse_css_color_f64(args[1], current_color, dark_scheme, depth + 1u32) else { return .None }
+    .Some(if dark_scheme { c_dark } else { c_light })
+}
+
+priv fn parse_css_color_f64(raw: str, current_color: u32, dark_scheme: bool, depth: u32) -> Option<RgbaF64> {
+    if depth > 16u32 { return .None }
+    let low: str = marrow.vault.ascii_lower(raw.trim())
+    if low.is_empty() { return .None }
+    if low.starts_with("oklch(") && is_wrapped_in_parens(low[5..].clone()) {
+        return parse_oklch_f64(low[6..low.len() - 1].clone())
+    }
+    if low.starts_with("oklab(") && is_wrapped_in_parens(low[5..].clone()) {
+        return parse_oklab_f64(low[6..low.len() - 1].clone())
+    }
+    if low.starts_with("color-mix(") && is_wrapped_in_parens(low[9..].clone()) {
+        return parse_color_mix_f64(low[10..low.len() - 1].clone(), current_color, dark_scheme, depth)
+    }
+    if low.starts_with("light-dark(") && is_wrapped_in_parens(low[10..].clone()) {
+        return parse_light_dark_f64(low[11..low.len() - 1].clone(), current_color, dark_scheme, depth)
+    }
+    let .Some(u) = parse_css_color(low, current_color) else { return .None }
+    .Some(RgbaF64 {
+        r: rgba_r(u).to_f64() / 255.0,
+        g: rgba_g(u).to_f64() / 255.0,
+        b: rgba_b(u).to_f64() / 255.0,
+        a: rgba_a(u).to_f64() / 255.0,
+    })
+}
+
+priv fn pack_rgba_f64(c: RgbaF64) -> u32 {
+    let r: u8 = std.num.clamp((std.num.clamp(c.r, 0.0, 1.0) * 255.0).round(), 0.0, 255.0).to_u8()
+    let g: u8 = std.num.clamp((std.num.clamp(c.g, 0.0, 1.0) * 255.0).round(), 0.0, 255.0).to_u8()
+    let b: u8 = std.num.clamp((std.num.clamp(c.b, 0.0, 1.0) * 255.0).round(), 0.0, 255.0).to_u8()
+    let a: u8 = std.num.clamp((std.num.clamp(c.a, 0.0, 1.0) * 255.0).round(), 0.0, 255.0).to_u8()
+    rgba_pack(r, g, b, a)
+}
+
+/// Extended CSS Color 4/5 parser supporting hex, named, rgb/rgba, hsl/hsla, `oklch()`,
+/// `oklab()`, `color-mix()`, and `light-dark()`.
+pub fn parse_css_color_ex(raw: str, current_color: u32, dark_scheme: bool) -> Option<u32> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    // Zero-overhead fast path for hex & named colors.
+    if !s.contains("(") {
+        return parse_css_color(s, current_color)
+    }
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.starts_with("oklch(") || low.starts_with("oklab(") || low.starts_with("color-mix(") || low.starts_with("light-dark(") {
+        let .Some(c) = parse_css_color_f64(low, current_color, dark_scheme, 0u32) else { return .None }
+        return .Some(pack_rgba_f64(c))
+    }
+    parse_css_color(low, current_color)
+}
+
+// ============================================================================
+// 6. CSS Math Functions: `clamp()`, `min()`, `max()`, `calc()` (CSS Values L4)
+// ============================================================================
+
+priv const MATH_NEG_INF: f32 = -1e30f32
+priv const MATH_POS_INF: f32 = 1e30f32
+
+/// Normalizes a `Len` into `(pct, px)` if it is purely affine (`Px`, `Pct`, or `Calc`).
+priv fn len_as_affine(l: Len) -> Option<(f64, f64)> {
+    match l.unit {
+        .Px => .Some((0.0, l.val)),
+        .Pct => .Some((l.val, 0.0)),
+        .Calc => .Some((l.val, l.px)),
+        _ => .None,
+    }
+}
+
+priv fn make_affine_len(pct: f64, px: f64) -> Len {
+    if pct.abs() < 1e-9 { Len.px(px) }
+    else if px.abs() < 1e-9 { Len.pct(pct) }
+    else { Len { unit: .Calc, val: pct, px } }
+}
+
+priv fn len_add(a: Len, b: Len, sign: f64) -> Option<Len> {
+    if len_as_affine(a) is .Some((ap, ax)) {
+        if len_as_affine(b) is .Some((bp, bx)) {
+            return .Some(make_affine_len(ap + sign * bp, ax + sign * bx))
+        }
+    }
+    // Shifting a `Clamp` / `MinAff` / `MaxAff` by a constant pixel offset.
+    if b.unit == Unit.Px {
+        let off: f64 = sign * b.val
+        return match a.unit {
+            .Clamp => {
+                let lo: f32 = if a.lo <= MATH_NEG_INF * 0.5f32 { MATH_NEG_INF } else { (a.lo.to_f64() + off).to_f32() }
+                let hi: f32 = if a.hi >= MATH_POS_INF * 0.5f32 { MATH_POS_INF } else { (a.hi.to_f64() + off).to_f32() }
+                .Some(Len { unit: .Clamp, val: a.val, px: a.px + off, lo, hi })
+            },
+            .MinAff => .Some(Len { unit: .MinAff, val: a.val, px: a.px + off, lo: a.lo, hi: (a.hi.to_f64() + off).to_f32() }),
+            .MaxAff => .Some(Len { unit: .MaxAff, val: a.val, px: a.px + off, lo: a.lo, hi: (a.hi.to_f64() + off).to_f32() }),
+            _ => .None,
+        }
+    }
+    if a.unit == Unit.Px && sign > 0.0 {
+        return len_add(b, a, 1.0)
+    }
+    .None
+}
+
+priv fn len_scale(a: Len, k: f64) -> Option<Len> {
+    if !k.is_finite() { return .None }
+    if len_as_affine(a) is .Some((ap, ax)) {
+        return .Some(make_affine_len(ap * k, ax * k))
+    }
+    match a.unit {
+        .Clamp => {
+            if k == 0.0 { return .Some(Len.px(0.0)) }
+            let lo0: f64 = if a.lo <= MATH_NEG_INF * 0.5f32 { -1e30 } else { a.lo.to_f64() * k }
+            let hi0: f64 = if a.hi >= MATH_POS_INF * 0.5f32 { 1e30 } else { a.hi.to_f64() * k }
+            if k > 0.0 {
+                .Some(Len { unit: .Clamp, val: a.val * k, px: a.px * k, lo: lo0.to_f32(), hi: hi0.to_f32() })
+            } else {
+                .Some(Len { unit: .Clamp, val: a.val * k, px: a.px * k, lo: hi0.to_f32(), hi: lo0.to_f32() })
+            }
+        },
+        .MinAff => {
+            let u: Unit = if k >= 0.0 { .MinAff } else { .MaxAff }
+            .Some(Len { unit: u, val: a.val * k, px: a.px * k, lo: (a.lo.to_f64() * k).to_f32(), hi: (a.hi.to_f64() * k).to_f32() })
+        },
+        .MaxAff => {
+            let u: Unit = if k >= 0.0 { .MaxAff } else { .MinAff }
+            .Some(Len { unit: u, val: a.val * k, px: a.px * k, lo: (a.lo.to_f64() * k).to_f32(), hi: (a.hi.to_f64() * k).to_f32() })
+        },
+        _ => .None,
+    }
+}
+
+priv fn len_min(a: Len, b: Len) -> Option<Len> {
+    if a.unit == Unit.Px && b.unit == Unit.Px {
+        return .Some(Len.px(std.num.min(a.val, b.val)))
+    }
+    if a.unit == Unit.Px { return len_min(b, a) }
+    if b.unit == Unit.Px {
+        let k: f64 = b.val
+        if len_as_affine(a) is .Some((ap, ax)) {
+            return .Some(Len { unit: .Clamp, val: ap, px: ax, lo: MATH_NEG_INF, hi: k.to_f32() })
+        }
+        if a.unit == Unit.Clamp {
+            let lo: f64 = a.lo.to_f64()
+            let hi: f64 = a.hi.to_f64()
+            if k <= lo { return .Some(Len.px(k)) }
+            return .Some(Len { unit: .Clamp, val: a.val, px: a.px, lo: a.lo, hi: std.num.min(hi, k).to_f32() })
+        }
+        return .None
+    }
+    // Two affine expressions (both containing `%`).
+    if len_as_affine(a) is .Some((ap, ax)) {
+        if len_as_affine(b) is .Some((bp, bx)) {
+            if (ap - bp).abs() < 1e-9 { return .Some(make_affine_len(ap, std.num.min(ax, bx))) }
+            return .Some(Len { unit: .MinAff, val: ap, px: ax, lo: bp.to_f32(), hi: bx.to_f32() })
+        }
+    }
+    .None
+}
+
+priv fn len_max(a: Len, b: Len) -> Option<Len> {
+    if a.unit == Unit.Px && b.unit == Unit.Px {
+        return .Some(Len.px(std.num.max(a.val, b.val)))
+    }
+    if a.unit == Unit.Px { return len_max(b, a) }
+    if b.unit == Unit.Px {
+        let k: f64 = b.val
+        if len_as_affine(a) is .Some((ap, ax)) {
+            return .Some(Len { unit: .Clamp, val: ap, px: ax, lo: k.to_f32(), hi: MATH_POS_INF })
+        }
+        if a.unit == Unit.Clamp {
+            let lo: f64 = a.lo.to_f64()
+            let hi: f64 = a.hi.to_f64()
+            if k >= hi { return .Some(Len.px(k)) }
+            return .Some(Len { unit: .Clamp, val: a.val, px: a.px, lo: std.num.max(lo, k).to_f32(), hi: a.hi })
+        }
+        return .None
+    }
+    // Special case: `clamp(lo%, pref_px, hi%)` -> `max(Pct(lo), Clamp(-inf, hi% + 0, pref_px))`
+    if a.unit == Unit.Clamp && a.lo <= MATH_NEG_INF * 0.5f32 && a.px.abs() < 1e-9 && b.unit == Unit.Pct {
+        return .Some(Len { unit: .ClampPct, val: a.hi.to_f64(), px: 0.0, lo: b.val.to_f32(), hi: a.val.to_f32() })
+    }
+    if b.unit == Unit.Clamp && b.lo <= MATH_NEG_INF * 0.5f32 && b.px.abs() < 1e-9 && a.unit == Unit.Pct {
+        return .Some(Len { unit: .ClampPct, val: b.hi.to_f64(), px: 0.0, lo: a.val.to_f32(), hi: b.val.to_f32() })
+    }
+    if len_as_affine(a) is .Some((ap, ax)) {
+        if len_as_affine(b) is .Some((bp, bx)) {
+            if (ap - bp).abs() < 1e-9 { return .Some(make_affine_len(ap, std.num.max(ax, bx))) }
+            return .Some(Len { unit: .MaxAff, val: ap, px: ax, lo: bp.to_f32(), hi: bx.to_f32() })
+        }
+    }
+    .None
+}
+
+/// Evaluates scalar math expressions (numbers with `+ - * /`, parens, `calc`, `min`, `max`, `clamp`).
+@inline(never)
+priv fn eval_math_scalar(raw: str, depth: u32) -> Option<f64> {
+    if depth > 16u32 { return .None }
+    let s: str = marrow.vault.ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if is_wrapped_in_parens(s) { return eval_math_scalar(s[1..s.len() - 1].clone(), depth + 1u32) }
+    if s.starts_with("calc(") && is_wrapped_in_parens(s[4..].clone()) {
+        return eval_math_scalar(s[5..s.len() - 1].clone(), depth + 1u32)
+    }
+    if s.starts_with("min(") && is_wrapped_in_parens(s[3..].clone()) {
+        let args: Vec<str> = split_top_level(s[4..s.len() - 1].clone(), ',')
+        if args.is_empty() { return .None }
+        let .Some(acc) = eval_math_scalar(args[0], depth + 1u32) else { return .None }
+        for i in 1u64..args.len() {
+            let .Some(v) = eval_math_scalar(args[i], depth + 1u32) else { return .None }
+            acc = std.num.min(acc, v)
+        }
+        return .Some(acc)
+    }
+    if s.starts_with("max(") && is_wrapped_in_parens(s[3..].clone()) {
+        let args: Vec<str> = split_top_level(s[4..s.len() - 1].clone(), ',')
+        if args.is_empty() { return .None }
+        let .Some(acc) = eval_math_scalar(args[0], depth + 1u32) else { return .None }
+        for i in 1u64..args.len() {
+            let .Some(v) = eval_math_scalar(args[i], depth + 1u32) else { return .None }
+            acc = std.num.max(acc, v)
+        }
+        return .Some(acc)
+    }
+    if s.starts_with("clamp(") && is_wrapped_in_parens(s[5..].clone()) {
+        let args: Vec<str> = split_top_level(s[6..s.len() - 1].clone(), ',')
+        if args.len() != 3 { return .None }
+        let .Some(lo) = eval_math_scalar(args[0], depth + 1u32) else { return .None }
+        let .Some(val) = eval_math_scalar(args[1], depth + 1u32) else { return .None }
+        let .Some(hi) = eval_math_scalar(args[2], depth + 1u32) else { return .None }
+        return .Some(std.num.max(lo, std.num.min(val, hi)))
+    }
+    if parse_css_num(s) is .Some(v) { return .Some(v) }
+    // Top-level ` + ` / ` - ` (rightmost for left-associativity).
+    let pdepth: u32 = 0
+    let split_add: Option<(u64, u8)> = .None
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '(' { pdepth += 1 }
+        else if c == ')' && pdepth > 0 { pdepth -= 1 }
+        else if pdepth == 0 && (c == '+' || c == '-') && i > 0 && is_space(s.byte(i - 1)) && i + 1 < s.len() && is_space(s.byte(i + 1)) {
+            split_add = .Some((i, c))
+        }
+    }
+    if split_add is .Some((at, op)) {
+        let .Some(l) = eval_math_scalar(s[0..at].clone(), depth + 1u32) else { return .None }
+        let .Some(r) = eval_math_scalar(s[at + 1..].clone(), depth + 1u32) else { return .None }
+        return .Some(if op == '-' { l - r } else { l + r })
+    }
+    pdepth = 0
+    let split_mul: Option<(u64, u8)> = .None
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '(' { pdepth += 1 }
+        else if c == ')' && pdepth > 0 { pdepth -= 1 }
+        else if pdepth == 0 && (c == '*' || c == '/') {
+            split_mul = .Some((i, c))
+        }
+    }
+    if split_mul is .Some((at, op)) {
+        let .Some(l) = eval_math_scalar(s[0..at].clone(), depth + 1u32) else { return .None }
+        let .Some(r) = eval_math_scalar(s[at + 1..].clone(), depth + 1u32) else { return .None }
+        if op == '/' { return if r == 0.0 { .None } else { .Some(l / r) } }
+        return .Some(l * r)
+    }
+    .None
+}
+
+/// Evaluates a CSS math length expression (`calc`, `min`, `max`, `clamp`, arithmetic, parens)
+/// resolving `em`/`rem`/`vw`/`vh`/`vmin`/`vmax` eagerly and keeping `%` lazy inside `Len`.
+@inline(never)
+pub fn eval_math_len(expr: str, font_sz: f64, root_fs: f64, vw: f64, vh: f64, rec: u32) -> Option<Len> {
+    if rec > 16u32 { return .None }
+    let s: str = marrow.vault.ascii_lower(expr.trim())
+    if s.is_empty() { return .None }
+    // Check top-level ` + ` / ` - ` outside parentheses (left-to-right).
+    let pdepth: u32 = 0
+    let split_add: Option<(u64, u8)> = .None
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '(' { pdepth += 1 }
+        else if c == ')' && pdepth > 0 { pdepth -= 1 }
+        else if pdepth == 0 && (c == '+' || c == '-') && i > 0 && is_space(s.byte(i - 1)) && i + 1 < s.len() && is_space(s.byte(i + 1)) {
+            split_add = .Some((i, c))
+        }
+    }
+    if split_add is .Some((at, op)) {
+        let .Some(l) = eval_math_len(s[0..at].clone(), font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        let .Some(r) = eval_math_len(s[at + 1..].clone(), font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        return len_add(l, r, if op == '-' { -1.0 } else { 1.0 })
+    }
+    // Check top-level `*` / `/` outside parentheses (rightmost for left-associativity).
+    pdepth = 0
+    let split_mul: Option<(u64, u8)> = .None
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '(' { pdepth += 1 }
+        else if c == ')' && pdepth > 0 { pdepth -= 1 }
+        else if pdepth == 0 && (c == '*' || c == '/') {
+            split_mul = .Some((i, c))
+        }
+    }
+    if split_mul is .Some((at, op)) {
+        let left: str = s[0..at].trim().clone()
+        let right: str = s[at + 1..].trim().clone()
+        if op == '/' {
+            let .Some(l) = eval_math_len(left, font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+            let .Some(d) = eval_math_scalar(right, rec + 1u32) else { return .None }
+            if d == 0.0 { return .None }
+            return len_scale(l, 1.0 / d)
+        }
+        if eval_math_scalar(right, rec + 1u32) is .Some(m) {
+            let .Some(l) = eval_math_len(left, font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+            return len_scale(l, m)
+        }
+        if eval_math_scalar(left, rec + 1u32) is .Some(m) {
+            let .Some(r) = eval_math_len(right, font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+            return len_scale(r, m)
+        }
+        return .None
+    }
+    if is_wrapped_in_parens(s) {
+        return eval_math_len(s[1..s.len() - 1].clone(), font_sz, root_fs, vw, vh, rec + 1u32)
+    }
+    if s.starts_with("calc(") && is_wrapped_in_parens(s[4..].clone()) {
+        return eval_math_len(s[5..s.len() - 1].clone(), font_sz, root_fs, vw, vh, rec + 1u32)
+    }
+    if s.starts_with("min(") && is_wrapped_in_parens(s[3..].clone()) {
+        let args: Vec<str> = split_top_level(s[4..s.len() - 1].clone(), ',')
+        if args.is_empty() { return .None }
+        let .Some(acc) = eval_math_len(args[0], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        for i in 1u64..args.len() {
+            let .Some(v) = eval_math_len(args[i], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+            let .Some(nxt) = len_min(acc, v) else { return .None }
+            acc = nxt
+        }
+        return .Some(acc)
+    }
+    if s.starts_with("max(") && is_wrapped_in_parens(s[3..].clone()) {
+        let args: Vec<str> = split_top_level(s[4..s.len() - 1].clone(), ',')
+        if args.is_empty() { return .None }
+        let .Some(acc) = eval_math_len(args[0], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        for i in 1u64..args.len() {
+            let .Some(v) = eval_math_len(args[i], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+            let .Some(nxt) = len_max(acc, v) else { return .None }
+            acc = nxt
+        }
+        return .Some(acc)
+    }
+    if s.starts_with("clamp(") && is_wrapped_in_parens(s[5..].clone()) {
+        let args: Vec<str> = split_top_level(s[6..s.len() - 1].clone(), ',')
+        if args.len() != 3 { return .None }
+        let .Some(lo) = eval_math_len(args[0], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        let .Some(val) = eval_math_len(args[1], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        let .Some(hi) = eval_math_len(args[2], font_sz, root_fs, vw, vh, rec + 1u32) else { return .None }
+        // Per CSS Values 4: `clamp(MIN, VAL, MAX)` == `max(MIN, min(VAL, MAX))`.
+        let .Some(upper) = len_min(val, hi) else { return .None }
+        return len_max(lo, upper)
+    }
+    let .Some(l) = parse_len_atom(s) else { return .None }
+    let r: Len = resolve_len_units(l, font_sz, root_fs, vw, vh)
+    match r.unit {
+        .Px | .Pct | .Calc => .Some(r),
+        _ => .None,
+    }
+}
+
+/// True if `low` starts with a CSS math function (`calc(`, `min(`, `max(`, `clamp(`).
+pub fn is_css_math_fn(low: str) -> bool {
+    (low.starts_with("calc(") && is_wrapped_in_parens(low[4..].clone()))
+        || (low.starts_with("min(") && is_wrapped_in_parens(low[3..].clone()))
+        || (low.starts_with("max(") && is_wrapped_in_parens(low[3..].clone()))
+        || (low.starts_with("clamp(") && is_wrapped_in_parens(low[5..].clone()))
+}
