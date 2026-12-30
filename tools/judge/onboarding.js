@@ -190,7 +190,7 @@ const siteSrv = http.createServer((req, res) => {
 
   // ---- 1. `--version` and `marrow doctor` BEFORE daemon starts (read-only) ----
   const ver = cli(['--version']);
-  check('marrow --version exits 0', [ver.code, ver.out], [0, 'marrow 0.6.0']);
+  check('marrow --version exits 0', [ver.code, ver.out], [0, 'marrow 0.6.1']);
 
   const missingSock = path.join(dir, 'absent.sock');
   const missingVault = path.join(dir, 'absent-dir', 'v.db');
@@ -211,7 +211,7 @@ const siteSrv = http.createServer((req, res) => {
   const d0 = docOffline.json;
   check('doctor offline exits 0 with clean structured JSON', [
     docOffline.code,
-    Boolean(d0 && d0.ok === false && d0.version === '0.6.0'),
+    Boolean(d0 && d0.ok === false && d0.version === '0.6.1'),
     /^linux\/(aarch64|x86_64)$/.test(d0 && d0.platform || ''),
     Boolean(d0 && d0.socket.path === missingSock && d0.socket.exists === false && d0.socket.daemon_reachable === false && d0.socket.daemon_rss_mb === null && d0.socket.daemon_uptime_s === null),
     Boolean(d0 && d0.vault.path === missingVault && d0.vault.exists === false && d0.vault.size_bytes === 0),
@@ -238,7 +238,7 @@ const siteSrv = http.createServer((req, res) => {
   check('doctor --strict exits 1 when daemon & key missing', [docStrictOff.code, docStrictOff.json && docStrictOff.json.ok], [1, false]);
 
   const docHuman = cli(['doctor', '--human', '--socket', missingSock, '--vault', missingVault], {}, clearEnv);
-  check('doctor --human exits 0 and renders summary', [docHuman.code, docHuman.out.includes('Marrow 0.6.0'), docHuman.out.includes('NOT READY')], [0, true, true]);
+  check('doctor --human exits 0 and renders summary', [docHuman.code, docHuman.out.includes('Marrow 0.6.1'), docHuman.out.includes('NOT READY')], [0, true, true]);
 
   const docBadProf = cli(['doctor', '--socket', missingSock, '--vault', missingVault], { MARROW_MCP_PROFILE: 'bogus' }, clearEnv);
   check('doctor flags invalid MARROW_MCP_PROFILE', [docBadProf.code, docBadProf.json && docBadProf.json.ok, docBadProf.json && docBadProf.json.hints.some(h => h.includes('MARROW_MCP_PROFILE'))], [0, false, true]);
@@ -499,11 +499,11 @@ const siteSrv = http.createServer((req, res) => {
     goodInstall.status,
     instMarrowMode,
     instMarrowdMode,
-    Boolean(instDocJson && instDocJson.ok === true && instDocJson.version === '0.6.0'),
+    Boolean(instDocJson && instDocJson.ok === true && instDocJson.version === '0.6.1'),
     installedVer.status,
     installedVer.stdout.trim(),
     goodInstall.stdout.includes(KEY) || goodInstall.stderr.includes(KEY),
-  ], [0, '755', '755', true, 0, 'marrow 0.6.0', false]);
+  ], [0, '755', '755', true, 0, 'marrow 0.6.1', false]);
 
   // Tampered tarball -> MUST fail closed with non-zero exit and install NOTHING!
   const badInstallDir = path.join(dir, 'installed-tampered');

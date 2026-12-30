@@ -232,7 +232,7 @@ More reports: [`docs/benchmarks.md`](docs/benchmarks.md) · 15-task protocol-mat
 | [Security Model](docs/security.md) | Threat model, AES-256-GCM vault, secret redaction, Swarm Firewall & positive-control proofs, saved flows, `auth mint`, TLS/mTLS |
 | [Benchmarks](docs/benchmarks.md) & [62 Gates](docs/gates.md) | Complete reproduce commands, full tables, and all 62 verification gates |
 | [Verification](docs/verification.md) · [Platforms](docs/platforms.md) · [Web Audit](docs/web_audit.md) | Blood `pkg/verify` + Chromium conformance gate, multi-arch Linux/macOS/OCI packaging, Wasm ([`docs/wasm.md`](docs/wasm.md)), live web audits |
-| [Changelog](CHANGELOG.md) · [Starters](examples/README.md) · [Agent Skill](skills/marrow/SKILL.md) | Release history (`v0.1.0`–`v0.6.0`), 5 verified framework starters, `SKILL.md` / [`llms.txt`](docs/llms.txt), and [`tools/README.md`](tools/README.md) |
+| [Changelog](CHANGELOG.md) · [Starters](examples/README.md) · [Agent Skill](skills/marrow/SKILL.md) | Release history (`v0.1.0`–`v0.6.1`), 5 verified framework starters, `SKILL.md` / [`llms.txt`](docs/llms.txt), and [`tools/README.md`](tools/README.md) |
 
 ## Honest Known Gaps
 
