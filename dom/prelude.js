@@ -7,6 +7,7 @@ const expose = o => def(W, o);
 const lazy = (n, make) => Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = make(); Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
 const ID = Symbol('id'), LS = Symbol('listeners'), HANDLERS = Symbol('handlers'), RAW_ON = Symbol('rawOn'), OD = Symbol('od'), INT = Symbol('int');
 const nodes = new Map();
+const clearMainNodes = () => { for (const k of nodes.keys()) if (k !== 0 && (k >>> 22) === 0) nodes.delete(k); };
 const str = v => v === null ? '' : String(v);
 let DOM_CODES = null;
 class DOMException extends Error { constructor(m = '', n = 'Error') { super(m); def(this, { name: String(n) }); } get code() { return (DOM_CODES || (DOM_CODES = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25 }))[this.name] || 0; } }
@@ -1016,6 +1017,12 @@ class Document extends Node {
   getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y)).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand() { return false; } queryCommandSupported() { return false; }
   write(...a) {
     const html = a.join('');
+    if ((this[ID] >>> 22) === 0 && this._docOpen) {
+      this._docBuf = (this._docBuf || '') + html;
+      $.plat(451, this._docBuf);
+      clearMainNodes();
+      return;
+    }
     if (!html) return;
     const at = (this[ID] >>> 22) === 0 && current && current.isConnected ? current : null;
     const p = at ? at.parentNode : (this.body || this.documentElement);
@@ -1024,7 +1031,26 @@ class Document extends Node {
     const frag = wrap($.fragment(ctx[ID], html, true));
     insert(p, frag, at ? at.nextSibling : null);
   }
-  writeln(...a) { this.write(...a, '\n'); } open() { return this; } close() {}
+  writeln(...a) { this.write(...a, '\n'); }
+  open() {
+    if ((this[ID] >>> 22) === 0) {
+      this._docOpen = true;
+      this._docBuf = '';
+      $.plat(450);
+      clearMainNodes();
+      ready = 'loading';
+    }
+    return this;
+  }
+  close() {
+    if ((this[ID] >>> 22) === 0 && this._docOpen) {
+      this._docOpen = false;
+      const buf = this._docBuf || '';
+      this._docBuf = '';
+      $.plat(452, buf);
+      clearMainNodes();
+    }
+  }
 }
 def(Document.prototype, parentNode); handlers(Document.prototype, [...EVENTS, 'visibilitychange', 'selectionchange', 'DOMContentLoaded']);
 { const ad = { get() { return getPlat().getAdopted(this); }, set(v) { getPlat().setAdopted(this, v); }, configurable: true }; Object.defineProperty(Document.prototype, 'adoptedStyleSheets', ad); Object.defineProperty(ShadowRoot.prototype, 'adoptedStyleSheets', ad); }

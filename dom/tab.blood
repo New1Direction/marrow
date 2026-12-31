@@ -1303,6 +1303,133 @@ pub fn Tab.cdp_activate(mut t: Tab) {
         t.ctx_seq = t.next_ctx_id
         t.next_ctx_id += 1
     }
+    if t.vm.page.url == "about:blank" && t.vm.page.dom.nodes.len() <= 1 {
+        t.vm.page.dom = parse("<html><head></head><body></body></html>", true)
+    }
+}
+
+/// Moves buffered `vm.cdp_console` entries into `t.cdp_events` in exact chronological order.
+pub fn Tab.flush_vm_console(mut t: Tab) needs { marrow.net.Sys } {
+    if !t.cdp_active || t.vm.cdp_console.is_empty() { return }
+    let ts: str = cdp_ts()
+    for c in std.mem.take(mut t.vm.cdp_console) {
+        if t.cdp_events.len() >= 1000 { break }
+        let params: str = "{\"type\":\"${c.0}\",\"args\":${c.1},\"executionContextId\":${t.ctx_seq},\"timestamp\":$ts}"
+        t.cdp_events.push((CDP_RUNTIME, "Runtime.consoleAPICalled", params))
+    }
+}
+
+/// Completes a `document.open() / write() / close()` replacement (including Playwright `page.setContent`):
+/// flushes console events first (preserving exact tag-before-lifecycle order), loads CSS/images/fonts/iframes,
+/// executes inline & external `<script>` tags, fires `DOMContentLoaded` and `load`, and emits CDP lifecycle events.
+pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if !t.vm.page.doc_closed { return }
+    t.vm.page.doc_closed = false
+    t.flush_vm_console()
+    t.css_scan_nodes = 0
+    t.img_scan_gen = 0
+    t.font_scan_gen = 0
+    t.refs = Map.new()
+    t.by_ref = []
+    t.frames = []
+    t.frame_flights = []
+    t.frame_refs = .None
+    t.by_ref_frame = []
+    t.vm.page.sub_doms = []
+    t.vm.page.sub_urls = []
+    t.vm.page.frame_links = []
+    t.vm.page.frame_cmds = []
+
+    let has_css_tag: bool = false
+    let has_font_tag: bool = false
+    let has_img_or_style: bool = false
+    let has_f: bool = false
+    let has_script: bool = false
+    let scan_n: u32 = t.vm.page.dom.following(0, 0)
+    while scan_n != NIL {
+        let nd: view Node = t.vm.page.dom.at(scan_n)
+        if nd.kind == ELEMENT {
+            if nd.ns == NS_HTML {
+                if nd.name == "link" {
+                    has_css_tag = true
+                    has_font_tag = true
+                } else if nd.name == "style" {
+                    let stxt: str = t.vm.page.dom.text_of(scan_n)
+                    if stxt.contains("@") {
+                        has_css_tag = true
+                        has_font_tag = true
+                    }
+                    if stxt.contains("(") { has_img_or_style = true }
+                } else if nd.name == "img" {
+                    has_img_or_style = true
+                } else if nd.name == "iframe" {
+                    has_f = true
+                } else if nd.name == "script" {
+                    has_script = true
+                }
+            }
+            if !has_img_or_style {
+                for a in nd.attrs {
+                    if a.name == "style" && a.value.contains("(") { has_img_or_style = true; break }
+                }
+            }
+        }
+        scan_n = t.vm.page.dom.following(scan_n, 0)
+    }
+    if has_css_tag {
+        t.start_css_loads()
+        t.finish_css_loads()
+    }
+    if has_img_or_style || !t.vm.page.ext_sheets.is_empty() {
+        t.scan_and_fetch_images()
+        if !t.img_flights.is_empty() { t.land_img_flights() }
+    }
+    if has_font_tag || !t.vm.page.ext_sheets.is_empty() {
+        t.scan_and_fetch_web_fonts()
+        if !t.font_flights.is_empty() { let _ = t.land_font_flights() }
+    }
+    if has_f { t.scan_iframes(true) }
+    if has_script {
+        let scripts: Vec<u32> = []
+        let n: u32 = t.vm.page.dom.following(0, 0)
+        while n != NIL {
+            if t.vm.page.dom.is(n, "script") && t.vm.page.ran.insert(n) { scripts.push(n) }
+            n = t.vm.page.dom.following(n, 0)
+        }
+        if !scripts.is_empty() { t.run_scripts(scripts) }
+    }
+    if t.vm.page.nav.is_some() || t.halted { return }
+    if has_f || !t.frames.is_empty() || !t.vm.page.frame_cmds.is_empty() {
+        t.finish_deferred_iframes()
+        t.land_frame_flights()
+        let _ = t.pump_frames()
+    }
+    if t.vm.page.nav.is_some() || t.halted { return }
+    t.flush_vm_console()
+    if t.cdp_active {
+        t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}")
+    }
+    let inter: marrow.js.Val = t.vm.h.str("interactive")
+    let _ = t.hook("ready", [inter])
+    t.microtasks()
+    t.flush_vm_console()
+    if t.cdp_active {
+        let ts1: str = cdp_ts()
+        t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts1}")
+        t.emit_lifecycle("DOMContentLoaded")
+    }
+    let done: marrow.js.Val = t.vm.h.str("complete")
+    let _ = t.hook("ready", [done])
+    t.microtasks()
+    t.flush_vm_console()
+    if t.cdp_active {
+        let ts2: str = cdp_ts()
+        t.push_cdp(CDP_PAGE, "Page.loadEventFired", "{\"timestamp\":$ts2}")
+        t.emit_lifecycle("load")
+        t.emit_lifecycle("networkIdle")
+        t.push_cdp(CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"main\"}")
+    }
+    t.refresh_tag()
 }
 
 pub fn Tab.page_title(t: Tab) -> str {
@@ -2036,6 +2163,9 @@ priv fn scripted(d: Dom) -> bool {
 /// Gives a script-free page its JavaScript environment, before an action or evaluation needs it.
 pub fn Tab.wake(mut t: Tab) needs { marrow.js.Host } {
     if t.awake { return }
+    if t.vm.page.url == "about:blank" && t.vm.page.dom.nodes.len() <= 1 {
+        t.vm.page.dom = parse("<html><head></head><body></body></html>", true)
+    }
     t.awake = true
     if !t.boot() { return }
     for state in ["interactive", "complete"] {
