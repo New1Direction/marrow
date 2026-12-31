@@ -1087,119 +1087,13 @@ const requestIdleCallback = (f, o) => getPlat().ric(f, o);
 const cancelIdleCallback = id => clear(id, 2);
 expose({ setTimeout, setInterval: (f, ms, ...a) => schedule(f, ms, a, true, 0), clearTimeout: id => clear(id, 0), clearInterval: id => clear(id, 0), requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback, setImmediate: (f, ...a) => schedule(f, 0, a, false, 0) });
 
-// ---- Binary Buffers, TypedArrays, DataView, TextEncoder/TextDecoder ----
+// ---- Binary Buffers, TypedArrays, DataView (native in js/lib_typed.blood), TextEncoder/TextDecoder ----
 const toIndex = v => { if (v === undefined) return 0; const n = Math.trunc(Number(v)) || 0; if (n < 0 || !Number.isFinite(n) || n > 9007199254740991) throw new RangeError('Invalid typed array length or offset'); return n; };
 const clampIdx = (v, len, defVal) => { if (v === undefined) return defVal; const n = Math.trunc(Number(v)) || 0; return n < 0 ? Math.max(len + n, 0) : Math.min(n, len); };
 const isBufSrc = x => $.abIs(x) || $.taKind(x) >= 0;
-class ArrayBuffer {
-  constructor(n = 0) { return $.abNew(toIndex(n), new.target.prototype); }
-  get byteLength() { const n = $.abLen(this); if (n < 0) throw new TypeError('Method get ArrayBuffer.prototype.byteLength called on incompatible receiver'); return n; }
-  slice(a, b) { const len = this.byteLength, s = clampIdx(a, len, 0), e = clampIdx(b, len, len); return $.abSlice(this, s, Math.max(e, s), ArrayBuffer.prototype); }
-  get [Symbol.toStringTag]() { return 'ArrayBuffer'; }
-  static isView(v) { return $.taKind(v) >= 0; }
-}
+const ArrayBuffer = W.ArrayBuffer;
+const DataView = W.DataView;
 const SIZES = [1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 8, 8];
-const TA_NAMES = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', '', 'BigInt64Array', 'BigUint64Array'];
-const isTAKind = k => k >= 0 && k < 12 && k !== 9;
-const numCmp = (a, b) => typeof a === 'bigint' ? (a < b ? -1 : a > b ? 1 : 0) : a !== a && b !== b ? 0 : a !== a ? 1 : b !== b ? -1 : a < b ? -1 : a > b ? 1 : (a === 0 && b === 0 ? (1 / a < 1 / b ? -1 : 1 / a > 1 / b ? 1 : 0) : 0);
-const checkTA = o => { const k = $.taKind(o); if (!isTAKind(k)) throw new TypeError('Method called on incompatible TypedArray receiver'); return k; };
-class TypedArray {
-  constructor(a, off, len) {
-    const k = new.target.K; if (k === undefined) throw new TypeError('Abstract class TypedArray not directly constructable');
-    const bpe = SIZES[k];
-    if ($.abIs(a)) {
-      const total = $.abLen(a), o = toIndex(off);
-      if (o % bpe !== 0) throw new RangeError(`start offset of ${new.target.name} should be a multiple of ${bpe}`);
-      if (o > total) throw new RangeError('Start offset is outside the bounds of the buffer');
-      let n;
-      if (len === undefined) {
-        if ((total - o) % bpe !== 0) throw new RangeError(`byte length of ${new.target.name} should be a multiple of ${bpe}`);
-        n = (total - o) / bpe;
-      } else {
-        n = toIndex(len);
-        if (o + n * bpe > total) throw new RangeError('Invalid typed array length');
-      }
-      return $.taNew(k, a, o, n, new.target.prototype);
-    }
-    if (a !== null && typeof a === 'object') {
-      const sk = $.taKind(a);
-      if (isTAKind(sk)) {
-        const n = $.taLen(a), buf = $.abNew(n * bpe, ArrayBuffer.prototype), ta = $.taNew(k, buf, 0, n, new.target.prototype);
-        if (n > 0) $.taCopy(ta, 0, a);
-        return ta;
-      }
-      const items = Array.from(a), n = items.length, buf = $.abNew(n * bpe, ArrayBuffer.prototype), ta = $.taNew(k, buf, 0, n, new.target.prototype);
-      for (let i = 0; i < n; i++) ta[i] = items[i];
-      return ta;
-    }
-    const n = toIndex(a), buf = $.abNew(n * bpe, ArrayBuffer.prototype);
-    return $.taNew(k, buf, 0, n, new.target.prototype);
-  }
-  static from(a, f, t) { return new this(Array.from(a, f, t)); }
-  static of(...a) { return new this(a); }
-  get buffer() { checkTA(this); return $.taBuf(this); }
-  get byteOffset() { checkTA(this); return $.taOff(this); }
-  get length() { checkTA(this); return $.taLen(this); }
-  get byteLength() { const k = checkTA(this); return $.taLen(this) * SIZES[k]; }
-  get [Symbol.toStringTag]() { const k = $.taKind(this); return isTAKind(k) ? TA_NAMES[k] : undefined; }
-  set(a, at = 0) {
-    checkTA(this); const o = toIndex(at), len = $.taLen(this), sk = $.taKind(a);
-    if (isTAKind(sk)) {
-      const sl = $.taLen(a); if (o + sl > len) throw new RangeError('offset is out of bounds');
-      if (sl > 0) $.taCopy(this, o, a);
-      return;
-    }
-    const src = Object(a), sl = Math.max(0, Math.trunc(Number(src.length)) || 0);
-    if (o + sl > len) throw new RangeError('offset is out of bounds');
-    for (let i = 0; i < sl; i++) this[o + i] = src[i];
-  }
-  subarray(a, b) {
-    const k = checkTA(this), len = $.taLen(this), s = clampIdx(a, len, 0), e = clampIdx(b, len, len);
-    return $.taNew(k, $.taBuf(this), $.taOff(this) + s * SIZES[k], Math.max(e - s, 0), this.constructor.prototype);
-  }
-  slice(a, b) {
-    const k = checkTA(this), len = $.taLen(this), s = clampIdx(a, len, 0), e = clampIdx(b, len, len), n = Math.max(e - s, 0);
-    const bpe = SIZES[k], buf = $.abNew(n * bpe, ArrayBuffer.prototype), out = $.taNew(k, buf, 0, n, this.constructor.prototype);
-    if (n > 0) $.taCopy(out, 0, this.subarray(s, e));
-    return out;
-  }
-  map(f, t) { return new this.constructor(Array.prototype.map.call(this, f, t)); }
-  filter(f, t) { return new this.constructor(Array.prototype.filter.call(this, f, t)); }
-  sort(f) { checkTA(this); const s = Array.from(this).sort(f || numCmp); for (let i = 0; i < s.length; i++) this[i] = s[i]; return this; }
-  toReversed() { return this.slice().reverse(); }
-  toSorted(f) { return this.slice().sort(f); }
-  with(i, v) { const len = $.taLen(this), k = Math.trunc(Number(i)) || 0, at = k < 0 ? len + k : k; if (at < 0 || at >= len) throw new RangeError('Invalid index'); const out = this.slice(); out[at] = v; return out; }
-}
-for (const m of ['at', 'copyWithin', 'entries', 'every', 'fill', 'find', 'findIndex', 'findLast', 'findLastIndex', 'forEach', 'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'reduce', 'reduceRight', 'reverse', 'some', 'values', 'toString', 'toLocaleString']) def(TypedArray.prototype, { [m]: Array.prototype[m] });
-def(TypedArray.prototype, { [Symbol.iterator]: Array.prototype.values });
-TA_NAMES.forEach((name, k) => { if (!name) return; const C = class extends TypedArray {}; Object.defineProperty(C, 'name', { value: name }); def(C, { K: k, BYTES_PER_ELEMENT: SIZES[k] }); def(C.prototype, { BYTES_PER_ELEMENT: SIZES[k] }); expose({ [name]: C }); });
-const checkDV = o => { if ($.taKind(o) !== 9) throw new TypeError('Method called on incompatible DataView receiver'); };
-class DataView {
-  constructor(b, off = 0, len) {
-    if (!$.abIs(b)) throw new TypeError('First argument to DataView constructor must be an ArrayBuffer');
-    const total = $.abLen(b), o = toIndex(off);
-    if (o > total) throw new RangeError('Start offset is outside the bounds of the buffer');
-    const n = len === undefined ? total - o : toIndex(len);
-    if (o + n > total) throw new RangeError('Invalid DataView length');
-    return $.taNew(9, b, o, n, new.target.prototype);
-  }
-  get buffer() { checkDV(this); return $.taBuf(this); }
-  get byteOffset() { checkDV(this); return $.taOff(this); }
-  get byteLength() { checkDV(this); return $.taLen(this); }
-  get [Symbol.toStringTag]() { return 'DataView'; }
-}
-[['Int8', 0], ['Uint8', 1], ['Int16', 3], ['Uint16', 4], ['Int32', 5], ['Uint32', 6], ['Float32', 7], ['Float64', 8]].forEach(([n, k]) => {
-  def(DataView.prototype, {
-    ['get' + n](at, le) { return $.dvGet(this, k, toIndex(at), !!le); },
-    ['set' + n](at, v, le) { $.dvSet(this, k, toIndex(at), Number(v), !!le); }
-  });
-});
-[['BigInt64', 10, true], ['BigUint64', 11, false]].forEach(([n, k, signed]) => {
-  def(DataView.prototype, {
-    ['get' + n](at, le) { return $.dvGet(this, k, toIndex(at), !!le); },
-    ['set' + n](at, v, le) { $.dvSet(this, k, toIndex(at), signed ? BigInt.asIntN(64, v) : BigInt.asUintN(64, v), !!le); }
-  });
-});
 class TextEncoder {
   get encoding() { return 'utf-8'; }
   get [Symbol.toStringTag]() { return 'TextEncoder'; }
@@ -1311,7 +1205,7 @@ const parseFormData = (text, ct) => {
   }
   return f;
 };
-expose({ ArrayBuffer, DataView, TextEncoder, TextDecoder, Blob, File, FormData, FormDataEvent });
+expose({ TextEncoder, TextDecoder, Blob, File, FormData, FormDataEvent });
 
 // ---- Fetch & AbortController ----
 const token = n => { n = String(n); if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(n)) throw new TypeError(`Invalid header name: ${n}`); return n.toLowerCase(); };

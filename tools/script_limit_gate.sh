@@ -243,6 +243,174 @@ try {
   } finally {
     await d2.stop();
   }
+
+  // ---- Part 3 & 4: 300k sort speed/correctness & 1M Array.from().sort() fairness on --threads 1 ----
+  const d3 = await startDaemon('sortbench', ['--script-timeout-ms', '4000', '--threads', '1']);
+  try {
+    const cdp = await CdpClient.connect(d3.wsUrl);
+    try {
+      const mkTab = async () => {
+        const { browserContextId } = await cdp.send('Target.createBrowserContext', {});
+        const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+        await cdp.send('Runtime.enable', {}, sessionId);
+        return { browserContextId, sessionId };
+      };
+      const tSort = await mkTab();
+      const tSib = await mkTab();
+
+      // 3a. Exact user repro: Array.from({length:1e6}, Math.random).sort() must NOT run 20s and must NOT freeze sibling tab on --threads 1!
+      const t1m0 = performance.now();
+      const p1m = cdp.send('Runtime.evaluate', {
+        expression: `(() => { const a = Array.from({length: 1e6}, Math.random).sort(); return { len: a.length, sorted: String(a[0]) <= String(a[1000]) && String(a[500000]) <= String(a[999999]) }; })()`,
+        returnByValue: true,
+      }, tSort.sessionId).then(r => ({ r, ms: Math.round(performance.now() - t1m0) }));
+      await sleep(25);
+      const tSib0 = performance.now();
+      const sibRes = await cdp.send('Runtime.evaluate', { expression: '40 + 2', returnByValue: true }, tSib.sessionId);
+      const sibMs = Math.round(performance.now() - tSib0);
+      const res1m = await p1m;
+      const v1m = res1m.r?.result?.value;
+      check('3a. Array.from({length:1e6}, Math.random).sort() completes fast (no 20s hang)',
+        Boolean(!res1m.r?.exceptionDetails && v1m?.len === 1000000 && v1m?.sorted === true && res1m.ms < 3500),
+        `wall=${res1m.ms}ms, len=${v1m?.len}`);
+      check('3b. Sibling tab on same --threads 1 lane does NOT freeze during 1e6 Array.from().sort()',
+        sibRes?.result?.value === 42 && sibMs < 200,
+        `sibling=${sibMs}ms, val=${sibRes?.result?.value}`);
+
+      // 4a. 300,000 random numbers default .sort() speed & exact lexicographic order
+      const rDef = await cdp.send('Runtime.evaluate', {
+        expression: `(() => { const a = Array.from({length: 300000}, Math.random); const t0 = performance.now(); a.sort(); const ms = Math.round(performance.now() - t0); let ok = true; for (let i = 1; i < a.length; i++) { if (String(a[i-1]) > String(a[i])) { ok = false; break; } } return { ms, ok, len: a.length }; })()`,
+        returnByValue: true,
+      }, tSort.sessionId);
+      const vDef = rDef?.result?.value;
+      check('4a. 300k random numbers default .sort() fast & exact',
+        Boolean(vDef?.ok === true && vDef?.len === 300000 && vDef?.ms < 1500),
+        `ms=${vDef?.ms}`);
+
+      // 4b. 300,000 random numbers numeric .sort((a,b)=>a-b) & descending .sort((a,b)=>b-a)
+      const rNum = await cdp.send('Runtime.evaluate', {
+        expression: `(() => { const a = Array.from({length: 300000}, Math.random); const t0 = performance.now(); a.sort((x, y) => x - y); const ascMs = Math.round(performance.now() - t0); let ascOk = true; for (let i = 1; i < a.length; i++) if (a[i-1] > a[i]) { ascOk = false; break; } const t1 = performance.now(); a.sort((x, y) => y - x); const descMs = Math.round(performance.now() - t1); let descOk = true; for (let i = 1; i < a.length; i++) if (a[i-1] < a[i]) { descOk = false; break; } return { ascMs, ascOk, descMs, descOk }; })()`,
+        returnByValue: true,
+      }, tSort.sessionId);
+      const vNum = rNum?.result?.value;
+      check('4b. 300k numeric sort (a-b / b-a) fast & exact',
+        Boolean(vNum?.ascOk && vNum?.descOk && vNum?.ascMs < 1000 && vNum?.descMs < 1000),
+        `asc=${vNum?.ascMs}ms, desc=${vNum?.descMs}ms`);
+
+      // 4c. 300,000 Float64Array.sort() speed + IEEE-754 edge cases (-Inf, -0, +0, +Inf, NaN)
+      const rTa = await cdp.send('Runtime.evaluate', {
+        expression: `(() => { const a = new Float64Array(300000); for (let i = 0; i < a.length; i++) a[i] = Math.random(); const t0 = performance.now(); a.sort(); const ms = Math.round(performance.now() - t0); let ok = true; for (let i = 1; i < a.length; i++) if (a[i-1] > a[i]) { ok = false; break; } const e = new Float64Array([NaN, 3, -0, 0, -Infinity, Infinity, -1.5, NaN]).sort(); const edgeOk = e[0] === -Infinity && e[1] === -1.5 && Object.is(e[2], -0) && Object.is(e[3], 0) && e[4] === 3 && e[5] === Infinity && Number.isNaN(e[6]) && Number.isNaN(e[7]); return { ms, ok, edgeOk }; })()`,
+        returnByValue: true,
+      }, tSort.sessionId);
+      const vTa = rTa?.result?.value;
+      check('4c. 300k Float64Array.sort() fast & IEEE-754 exact',
+        Boolean(vTa?.ok && vTa?.edgeOk && vTa?.ms < 500),
+        `ms=${vTa?.ms}, edgeOk=${vTa?.edgeOk}`);
+
+      // 4d. ES2019+ stability, mixed strings/numbers/UTF-16, and throwing comparator inside try/catch
+      const rStab = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const items = Array.from({length: 500}, (_, i) => ({ k: i % 10, id: i }));
+          items.sort((a, b) => a.k - b.k);
+          let stable = true;
+          for (let i = 1; i < items.length; i++) {
+            if (items[i-1].k > items[i].k || (items[i-1].k === items[i].k && items[i-1].id >= items[i].id)) { stable = false; break; }
+          }
+          const mixed = [10, '2', 'é', 'a', 0.5, 5e-7, -0, 0, -3, undefined].sort();
+          const mixOk = mixed[0] === -3 && mixed[9] === undefined && mixed.indexOf('é') === 8;
+          let caught = '';
+          try { Array.from({length: 20000}, (_, i) => i).sort((a, b) => { if (a === 100) throw new Error('cmp_boom'); return a - b; }); }
+          catch (err) { caught = err.message; }
+          return { stable, mixOk, caught };
+        })()`,
+        returnByValue: true,
+      }, tSort.sessionId);
+      const vStab = rStab?.result?.value;
+      check('4d. Sort preserves stability, UTF-16/mixed ordering, and try/catch unwinding',
+        Boolean(vStab?.stable && vStab?.mixOk && vStab?.caught === 'cmp_boom'),
+        JSON.stringify(vStab));
+
+      // 4e. O(N) fast join / replaceAll / JSON round-trip correctness on large inputs
+      const rFast = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const j = Array.from({length: 50000}, (_, i) => i).join(',');
+          const rep = 'ab'.repeat(50000).replaceAll('ab', 'x');
+          const obj = { arr: Array.from({length: 10000}, (_, i) => ({ i, s: 'v' + i })) };
+          const s = JSON.stringify(obj);
+          const p = JSON.parse(s);
+          return { jLen: j.length, repLen: rep.length, pLen: p.arr.length, last: p.arr[9999].s };
+        })()`,
+        returnByValue: true,
+      }, tSort.sessionId);
+      const vFast = rFast?.result?.value;
+      check('4e. Large join / replaceAll / JSON.stringify+parse correctness & O(N) speed',
+        Boolean(vFast?.jLen > 280000 && vFast?.repLen === 50000 && vFast?.pLen === 10000 && vFast?.last === 'v9999'),
+        JSON.stringify(vFast));
+    } finally {
+      cdp.close();
+    }
+  } finally {
+    await d3.stop();
+  }
+
+  // ---- Part 5: Every built-in obeys --script-timeout-ms & yields to sibling tabs on --threads 1 ----
+  const d4 = await startDaemon('builtins800ms', ['--script-timeout-ms', '800', '--threads', '1']);
+  try {
+    const cdp = await CdpClient.connect(d4.wsUrl);
+    try {
+      const mkTab = async () => {
+        const { browserContextId } = await cdp.send('Target.createBrowserContext', {});
+        const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+        await cdp.send('Runtime.enable', {}, sessionId);
+        return { browserContextId, sessionId };
+      };
+      const tSib = await mkTab();
+
+      const cases = [
+        ['5a. Array.prototype.sort (heavy comparator)', `Array.from({length: 50000}, (_, i) => 50000 - i).sort((a, b) => { let s = 0; for (let k = 0; k < 5000; k++) s += k; return a - b; })`, true],
+        ['5b. JSON.parse (heavy reviver on large array)', `JSON.parse('[' + '1,'.repeat(80000) + '1]', (k, v) => { let s = 0; for (let i = 0; i < 2000; i++) s += i; return v; })`, true],
+        ['5c. JSON.stringify (heavy replacer on large array)', `JSON.stringify(Array.from({length: 80000}, (_, i) => i), (k, v) => { let s = 0; for (let i = 0; i < 2000; i++) s += i; return v; })`, true],
+        ['5d. Array.prototype.join (heavy toString on large array)', `Array.from({length: 50000}, () => ({ toString() { let s = 0; for (let i = 0; i < 5000; i++) s += i; return 'x'; } })).join(',')`, true],
+        ['5e. String.prototype.replaceAll (heavy replacer)', `'a'.repeat(50000).replaceAll('a', () => { let s = 0; for (let i = 0; i < 5000; i++) s += i; return 'b'; })`, true],
+        ['5f. RegExp replace (heavy replacer)', `'a'.repeat(50000).replace(/a/g, () => { let s = 0; for (let i = 0; i < 5000; i++) s += i; return 'b'; })`, true],
+        ['5g. Large Array ops (Array.from / map / reduce)', `Array.from({length: 50000}, (_, i) => { let s = 0; for (let k = 0; k < 5000; k++) s += k; return i + s; })`, true],
+        ['5h. Large Array.prototype.map + reduce (heavy callback)', `Array.from({length: 50000}, (_, i) => i).map(x => { let s = 0; for (let k = 0; k < 5000; k++) s += k; return x + s; })`, true],
+        ['5i. Large String ops (worst-case indexOf)', `('a'.repeat(200000) + 'b').indexOf('a'.repeat(10000) + 'c')`, false],
+        ['5j. Large String.prototype.split (huge match count)', `('a,'.repeat(300000)).split(',').map(x => { let s = 0; for (let k = 0; k < 3000; k++) s += k; return x; })`, true],
+        ['5k. Large TypedArray ops (Float64Array.sort custom cmp)', `new Float64Array(50000).map((_, i) => 50000 - i).sort((a, b) => { let s = 0; for (let k = 0; k < 5000; k++) s += k; return a - b; })`, true],
+        ['5l. Large TypedArray.from (heavy mapFn)', `Float64Array.from({length: 50000}, (_, i) => { let s = 0; for (let k = 0; k < 5000; k++) s += k; return i; })`, true],
+        ['5m. Large TypedArray.prototype.map (heavy callback)', `new Float64Array(50000).map(v => { let s = 0; for (let k = 0; k < 5000; k++) s += k; return v + s; })`, true],
+      ];
+
+      for (const [label, expr, checkSibling] of cases) {
+        const tab = await mkTab();
+        const t0 = performance.now();
+        const p = cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true }, tab.sessionId)
+          .then(r => ({ r, ms: Math.round(performance.now() - t0) }));
+        let sibMs = -1;
+        let sibOk = true;
+        if (checkSibling) {
+          await sleep(40);
+          const ts = performance.now();
+          const sr = await cdp.send('Runtime.evaluate', { expression: '21 * 2', returnByValue: true }, tSib.sessionId);
+          sibMs = Math.round(performance.now() - ts);
+          sibOk = sr?.result?.value === 42 && sibMs < 350;
+        }
+        const res = await p;
+        const exc = JSON.stringify(res.r?.exceptionDetails || {});
+        const stoppedOk = /time limit/i.test(exc) && res.ms >= 650 && res.ms <= 2200;
+        check(label, stoppedOk && sibOk,
+          `stopped=${res.ms}ms${checkSibling ? `, sibling=${sibMs}ms` : ''}${stoppedOk ? '' : `, exc=${exc.slice(0, 120)}`}`);
+        await cdp.send('Target.disposeBrowserContext', { browserContextId: tab.browserContextId });
+      }
+    } finally {
+      cdp.close();
+    }
+  } finally {
+    await d4.stop();
+  }
 } finally {
   srv.close();
 }

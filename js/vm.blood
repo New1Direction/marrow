@@ -313,10 +313,17 @@ pub struct Vm {
     pub slice_deadline_ms: i64 = 0
     /// Set to true when `Vm.exec` yielded cleanly at `depth == 0` for cooperative tab fairness.
     pub time_sliced: bool = false
+    /// Set when a 5ms slice deadline expires inside a nested callback (`depth > 0`) so the enclosing
+    /// sliceable built-in at `depth == 1` yields immediately upon callback return.
+    pub slice_pending: bool = false
     /// Periodic loop/microtask counter (checks monotonic clock every 1,024 ticks -> 0 syscalls on short scripts).
     pub tick_ctr: u32 = 0
     priv slice_ret: u32 = 0
     priv slice_until: u64 = 0
+    /// Active cooperatively-sliced built-in continuation when yielded at `depth == 1`.
+    pub native_cont: Option<NativeCont> = .None
+    priv native_ret: u32 = 0
+    priv native_keep: u64 = 0
     pub exc: Val
     /// Temporaries natives must keep alive across calls back into script.
     pub roots: Vec<Val>
@@ -1004,7 +1011,9 @@ priv fn Vm.compile_and_load_script(mut vm: Vm, source: str, url: str) -> u32 nee
 /// - When `Host.mono_ms() == 0` (pure unit tests), falls back cleanly to instruction fuel.
 pub fn Vm.arm_budget(mut vm: Vm, fuel_cap: u64, timeout_ms: i64) needs { Host } {
     vm.time_sliced = false
+    vm.slice_pending = false
     vm.slice_deadline_ms = 0
+    vm.native_cont = .None
     vm.tick_ctr = 0
     let now: i64 = if timeout_ms > 0 { Host.mono_ms() } else { 0 }
     if fuel_cap > 0 {
@@ -1038,16 +1047,107 @@ pub fn Vm.check_time_budget(mut vm: Vm, can_slice: bool) -> bool needs { Host } 
             vm.time_sliced = false
             fail vm.abort("Script exceeded its time limit")
         }
-        if can_slice && vm.depth == 0 && vm.slice_deadline_ms > 0 && now >= vm.slice_deadline_ms {
-            vm.time_sliced = true
-            return true
+        if vm.slice_deadline_ms > 0 && now >= vm.slice_deadline_ms {
+            if can_slice && vm.depth == 0 {
+                vm.time_sliced = true
+                return true
+            }
+            vm.slice_pending = true
         }
     }
     false
 }
 
+/// True when the active native built-in at `depth == 1` may cooperatively slice across quanta.
+@inline(always)
+pub fn Vm.can_slice_native(vm: Vm) -> bool {
+    vm.depth == 1 && vm.slice_deadline_ms > 0 && vm.native_cont.is_none()
+}
+
+/// Checks wall-clock time budget / cancellation / slice quantum immediately (for batched tight native loops).
+pub fn Vm.check_slice_now(mut vm: Vm, can_slice: bool, fuel_cost: u64) -> bool needs { Host } fails { Throw } {
+    if vm.deadline_ms > 0 {
+        if Host.cancelled() {
+            vm.fuel = 0
+            vm.deadline_ms = 0
+            vm.slice_deadline_ms = 0
+            vm.time_sliced = false
+            vm.slice_pending = false
+            fail vm.abort("Script cancelled")
+        }
+        let now: i64 = Host.mono_ms()
+        if now >= vm.deadline_ms {
+            vm.fuel = 0
+            vm.deadline_ms = 0
+            vm.slice_deadline_ms = 0
+            vm.time_sliced = false
+            vm.slice_pending = false
+            fail vm.abort("Script exceeded its time limit")
+        }
+        if can_slice && (vm.slice_pending || (vm.slice_deadline_ms > 0 && now >= vm.slice_deadline_ms)) {
+            vm.slice_pending = false
+            vm.time_sliced = true
+            return true
+        }
+        if vm.fuel == std.u64.MAX { return false }
+    }
+    if vm.fuel < fuel_cost {
+        vm.fuel = 0
+        fail vm.abort("Script exceeded its instruction budget")
+    }
+    vm.fuel -= fuel_cost
+    false
+}
+
+/// Checks wall-clock time budget / cancellation periodically inside sliceable built-ins.
+/// Returns `true` when `can_slice` is true and the current slice quantum has elapsed.
+@inline(always)
+pub fn Vm.should_slice_native(mut vm: Vm, can_slice: bool) -> bool needs { Host } fails { Throw } {
+    if vm.deadline_ms > 0 {
+        if can_slice && vm.slice_pending {
+            vm.slice_pending = false
+            let _ = vm.check_time_budget(false)?
+            vm.time_sliced = true
+            return true
+        }
+        vm.tick_ctr += 1
+        if vm.tick_ctr >= 1024 {
+            vm.tick_ctr = 0
+            if Host.cancelled() {
+                vm.fuel = 0
+                vm.deadline_ms = 0
+                vm.slice_deadline_ms = 0
+                vm.time_sliced = false
+                vm.slice_pending = false
+                fail vm.abort("Script cancelled")
+            }
+            let now: i64 = Host.mono_ms()
+            if now >= vm.deadline_ms {
+                vm.fuel = 0
+                vm.deadline_ms = 0
+                vm.slice_deadline_ms = 0
+                vm.time_sliced = false
+                vm.slice_pending = false
+                fail vm.abort("Script exceeded its time limit")
+            }
+            if can_slice && vm.slice_deadline_ms > 0 && now >= vm.slice_deadline_ms {
+                vm.time_sliced = true
+                return true
+            }
+        }
+        if vm.fuel == std.u64.MAX { return false }
+    }
+    if vm.fuel < 4 {
+        vm.fuel = 0
+        fail vm.abort("Script exceeded its instruction budget")
+    }
+    vm.fuel -= 4
+    false
+}
+
 priv fn Vm.arm_slice_quantum(mut vm: Vm, quantum_ms: i64) needs { Host } {
     vm.time_sliced = false
+    vm.slice_pending = false
     if quantum_ms > 0 && vm.deadline_ms > 0 {
         let now: i64 = Host.mono_ms()
         if now > 0 {
@@ -1066,22 +1166,27 @@ pub fn Vm.start_call_sliced(mut vm: Vm, f: Val, this_val: Val, args: Vec<Val>, q
         return .Some(vm.call(f, this_val, args)?)
     }
     let floor: u64 = vm.stack.len()
+    let keep_roots: u64 = vm.roots.len()
     vm.stack.push(f)
     vm.stack.push(this_val)
     for v in args { vm.stack.push(v) }
     vm.slice_ret = floor.to_u32()
     vm.slice_until = 0
+    vm.native_cont = .None
     vm.arm_slice_quantum(quantum_ms)
     try {
         vm.enter(args.len().to_u32(), UNDEF)?
-        if vm.frames.len() > 0 { vm.run(0)? }
+        if !vm.time_sliced && vm.frames.len() > 0 { vm.run(0)? }
     } catch {
         e => {
             vm.time_sliced = false
             vm.slice_deadline_ms = 0
+            vm.native_cont = .None
+            vm.joining.clear()
             vm.handlers.clear()
             vm.frames.clear()
             vm.stack.truncate(floor)
+            vm.roots.truncate(keep_roots)
             fail e
         }
     }
@@ -1107,11 +1212,39 @@ pub fn Vm.resume_sliced(mut vm: Vm, quantum_ms: i64) -> Option<Val> needs { Host
     vm.arm_slice_quantum(quantum_ms)
     try {
         let _ = vm.check_time_budget(false)?
+        if vm.native_cont.is_some() {
+            vm.depth += 1
+            let caught_js: bool = false
+            let r: Val = vm.resume_native_cont() catch {
+                e => {
+                    vm.depth -= 1
+                    vm.native_cont = .None
+                    vm.time_sliced = false
+                    vm.roots.truncate(vm.native_keep)
+                    if e.fatal { fail e }
+                    vm.unwind(until)?
+                    caught_js = true
+                    UNDEF
+                }
+            }
+            if !caught_js {
+                vm.depth -= 1
+                if vm.time_sliced { return .None }
+                vm.roots.truncate(vm.native_keep)
+                vm.stack.truncate(vm.native_ret.to_u64())
+                vm.stack.push(r)
+            }
+        }
         if vm.frames.len() > until { vm.run(until)? }
     } catch {
         e => {
             vm.time_sliced = false
             vm.slice_deadline_ms = 0
+            if vm.native_cont.is_some() {
+                vm.native_cont = .None
+                if vm.roots.len() > vm.native_keep { vm.roots.truncate(vm.native_keep) }
+            }
+            vm.joining.clear()
             vm.handlers.clear()
             vm.frames.truncate(until)
             vm.stack.truncate(floor)
@@ -1132,6 +1265,11 @@ pub fn Vm.abort_sliced(mut vm: Vm) {
     let until: u64 = vm.slice_until
     vm.time_sliced = false
     vm.slice_deadline_ms = 0
+    if vm.native_cont.is_some() {
+        vm.native_cont = .None
+        if vm.roots.len() > vm.native_keep { vm.roots.truncate(vm.native_keep) }
+    }
+    vm.joining.clear()
     vm.handlers.clear()
     vm.frames.truncate(until)
     if vm.stack.len() > floor { vm.stack.truncate(floor) }
@@ -1659,6 +1797,7 @@ pub fn Vm.construct(mut vm: Vm, f: Val, args: Vec<Val>, new_target: Val) -> Val 
 }
 
 pub fn Vm.enter_and_run(mut vm: Vm, argc: u32, new_target: Val) -> Val needs { Host } fails { Throw } {
+    if vm.deadline_ms > 0 { vm.tick_ctr += 16 }
     let floor: u64 = vm.stack.len() - argc.to_u64() - 2
     if vm.depth >= MAX_DEPTH {
         vm.stack.truncate(floor)
@@ -1782,6 +1921,11 @@ pub fn Vm.enter(mut vm: Vm, argc_in: u32, new_target_in: Val) needs { Host } fai
                     }
                 }
                 vm.depth -= 1
+                if vm.time_sliced {
+                    vm.native_ret = ret.to_u32()
+                    vm.native_keep = keep
+                    return
+                }
                 vm.roots.truncate(keep)
                 vm.stack.truncate(ret)
                 vm.stack.push(r)
@@ -2449,7 +2593,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                 O_LOOP => {
                     pc = vm.scripts[sc].ops[ops_off + pc].to_u64()
                     vm.codes[code].ic_meta = code_bump_hit(vm.codes[code].ic_meta)
-                    vm.tick_ctr = vm.tick_ctr.wrapping_add(1)
+                    vm.tick_ctr += 1
                     if vm.deadline_ms == 0 {
                         if vm.fuel < 16 {
                             vm.frames[fi].pc = pc.to_u32()
@@ -2457,7 +2601,8 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                         }
                         vm.fuel -= 16
                     }
-                    if (vm.tick_ctr & 0x3FF) == 0 {
+                    if vm.tick_ctr >= 1024 {
+                        vm.tick_ctr = 0
                         vm.frames[fi].pc = pc.to_u32()
                         if vm.check_time_budget(true)? { return }
                     }
@@ -2575,6 +2720,11 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                                                 }
                                             }
                                             vm.depth -= 1
+                                            if vm.time_sliced {
+                                                vm.native_ret = ret.to_u32()
+                                                vm.native_keep = keep
+                                                return
+                                            }
                                             vm.roots.truncate(keep)
                                             vm.stack.truncate(ret)
                                             vm.stack.push(r)
@@ -2639,6 +2789,11 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                                     }
                                 }
                                 vm.depth -= 1
+                                if vm.time_sliced {
+                                    vm.native_ret = ret.to_u32()
+                                    vm.native_keep = keep
+                                    return
+                                }
                                 vm.roots.truncate(keep)
                                 vm.stack.truncate(ret)
                                 vm.stack.push(r)
@@ -2648,6 +2803,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                         }
                     }
                     vm.enter(arg, UNDEF)?
+                    if vm.time_sliced { return }
                     if vm.frames.len() != fi + 1 { break }
                     ic_base = code_ic_base(vm.codes[code].ic_meta)
                 },
@@ -2658,6 +2814,7 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
                     let argc: u64 = vm.h.objs[lid].elems.len()
                     for i in 0..argc { vm.stack.push(vm.h.objs[lid].elems[i]) }
                     vm.enter(argc.to_u32(), UNDEF)?
+                    if vm.time_sliced { return }
                     if vm.frames.len() != fi + 1 { break }
                     ic_base = code_ic_base(vm.codes[code].ic_meta)
                 },
@@ -3324,8 +3481,15 @@ pub fn Vm.exec(mut vm: Vm, until: u64) needs { Host } fails { Throw } {
 }
 
 @inline(always)
-pub fn Vm.burn(mut vm: Vm, n: u64) fails { Throw } {
-    if vm.deadline_ms > 0 && vm.fuel == std.u64.MAX { return }
+pub fn Vm.burn(mut vm: Vm, n: u64) needs { Host } fails { Throw } {
+    if vm.deadline_ms > 0 {
+        vm.tick_ctr += 1
+        if vm.tick_ctr >= 1024 {
+            vm.tick_ctr = 0
+            let _ = vm.check_time_budget(false)?
+        }
+        if vm.fuel == std.u64.MAX { return }
+    }
     if vm.fuel < n {
         vm.fuel = 0
         fail vm.abort("Script exceeded its instruction budget")
