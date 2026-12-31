@@ -52,18 +52,218 @@ pub struct BufGlyph {
     pub attach_kind: u8 = 0
 }
 
+/// Compact 3-mask glyph ID bloom digest (inspired by HarfBuzz `hb_set_digest_t`).
+/// Rejects uncovered glyphs and uncovered glyph buffers in O(1) bitwise ops with zero false negatives.
+@derive(Copy)
+pub struct GlyphDigest {
+    pub lo_gid: u16 = 65535u16
+    pub hi_gid: u16 = 0u16
+    pub m0: u64 = 0u64
+    pub m1: u64 = 0u64
+    pub m2: u64 = 0u64
+}
+
+pub fn GlyphDigest.empty() -> GlyphDigest { GlyphDigest {} }
+
+pub fn GlyphDigest.all() -> GlyphDigest {
+    GlyphDigest { lo_gid: 0u16, hi_gid: 65535u16, m0: 0xFFFF_FFFF_FFFF_FFFFu64, m1: 0xFFFF_FFFF_FFFF_FFFFu64, m2: 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+pub fn GlyphDigest.add(mut d: GlyphDigest, gid: u16) {
+    if gid < d.lo_gid { d.lo_gid = gid }
+    if gid > d.hi_gid { d.hi_gid = gid }
+    let g: u64 = gid.to_u64()
+    d.m0 = d.m0 | (1u64 << (g & 63u64))
+    d.m1 = d.m1 | (1u64 << ((g >> 3u64) & 63u64))
+    d.m2 = d.m2 | (1u64 << ((g >> 6u64) & 63u64))
+}
+
+priv fn add_shifted_range(cur: u64, a: u64, b: u64) -> u64 {
+    if b - a >= 63u64 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let out: u64 = cur
+    let x: u64 = a
+    while x <= b {
+        out = out | (1u64 << (x & 63u64))
+        x += 1u64
+    }
+    out
+}
+
+pub fn GlyphDigest.add_range(mut d: GlyphDigest, sg: u16, eg: u16) {
+    if sg > eg { return }
+    if sg < d.lo_gid { d.lo_gid = sg }
+    if eg > d.hi_gid { d.hi_gid = eg }
+    let a: u64 = sg.to_u64()
+    let b: u64 = eg.to_u64()
+    d.m0 = add_shifted_range(d.m0, a, b)
+    d.m1 = add_shifted_range(d.m1, a >> 3u64, b >> 3u64)
+    d.m2 = add_shifted_range(d.m2, a >> 6u64, b >> 6u64)
+}
+
+pub fn GlyphDigest.union_with(mut d: GlyphDigest, o: GlyphDigest) {
+    if o.lo_gid > o.hi_gid { return }
+    if o.lo_gid < d.lo_gid { d.lo_gid = o.lo_gid }
+    if o.hi_gid > d.hi_gid { d.hi_gid = o.hi_gid }
+    d.m0 = d.m0 | o.m0
+    d.m1 = d.m1 | o.m1
+    d.m2 = d.m2 | o.m2
+}
+
+pub fn GlyphDigest.may_have(d: GlyphDigest, gid: u16) -> bool {
+    if gid < d.lo_gid || gid > d.hi_gid { return false }
+    let g: u64 = gid.to_u64()
+    ((d.m0 >> (g & 63u64)) & 1u64) != 0u64
+        && ((d.m1 >> ((g >> 3u64) & 63u64)) & 1u64) != 0u64
+        && ((d.m2 >> ((g >> 6u64) & 63u64)) & 1u64) != 0u64
+}
+
+pub fn GlyphDigest.intersects(a: GlyphDigest, b: GlyphDigest) -> bool {
+    a.lo_gid <= b.hi_gid
+        && b.lo_gid <= a.hi_gid
+        && (a.m0 & b.m0) != 0u64
+        && (a.m1 & b.m1) != 0u64
+        && (a.m2 & b.m2) != 0u64
+}
+
+pub struct OtSubtableAccel {
+    pub ltype: u16
+    pub soff: u64
+    pub digest: GlyphDigest
+}
+
+pub struct OtLookupAccel {
+    pub lflag: u16
+    pub mark_set: u16
+    pub digest: GlyphDigest
+    pub subs: Vec<OtSubtableAccel>
+}
+
+priv fn coverage_digest(data: view Vec<u8>, off: u64) -> GlyphDigest {
+    if off + 4 > data.len() { return GlyphDigest.empty() }
+    let fmt: u16 = (data[off].to_u16() << 8) | data[off + 1].to_u16()
+    let count: u64 = ((data[off + 2].to_u16() << 8) | data[off + 3].to_u16()).to_u64()
+    let d: GlyphDigest = GlyphDigest.empty()
+    if fmt == 1 {
+        if off + 4 + count * 2 > data.len() { return GlyphDigest.all() }
+        for i in 0u64..count {
+            let p: u64 = off + 4 + i * 2
+            d.add((data[p].to_u16() << 8) | data[p + 1].to_u16())
+        }
+        return d
+    }
+    if fmt == 2 {
+        if off + 4 + count * 6 > data.len() { return GlyphDigest.all() }
+        for i in 0u64..count {
+            let p: u64 = off + 4 + i * 6
+            let sg: u16 = (data[p].to_u16() << 8) | data[p + 1].to_u16()
+            let eg: u16 = (data[p + 2].to_u16() << 8) | data[p + 3].to_u16()
+            d.add_range(sg, eg)
+        }
+        return d
+    }
+    GlyphDigest.all()
+}
+
+priv fn subtable_accel_for(data: view Vec<u8>, ltype: u16, soff: u64, is_gsub: bool, depth: u32) -> OtSubtableAccel {
+    if soff + 4 > data.len() || depth > 4u32 {
+        return OtSubtableAccel { ltype, soff, digest: GlyphDigest.empty() }
+    }
+    if (is_gsub && ltype == 7) || (!is_gsub && ltype == 9) {
+        if soff + 8 > data.len() { return OtSubtableAccel { ltype, soff, digest: GlyphDigest.empty() } }
+        let ext_type: u16 = be_u16(data, soff + 2)
+        let ext_rel: u64 = be_u32(data, soff + 4).to_u64()
+        if ext_rel == 0 || (is_gsub && ext_type == 7) || (!is_gsub && ext_type == 9) {
+            return OtSubtableAccel { ltype, soff, digest: GlyphDigest.empty() }
+        }
+        return subtable_accel_for(data, ext_type, soff + ext_rel, is_gsub, depth + 1u32)
+    }
+    let fmt: u16 = be_u16(data, soff)
+    let dig: GlyphDigest = GlyphDigest.all()
+    if is_gsub && (ltype == 1 || ltype == 2 || ltype == 3 || ltype == 4) {
+        let cov_rel: u64 = be_u16(data, soff + 2).to_u64()
+        dig = coverage_digest(data, soff + cov_rel)
+    } else if !is_gsub && (ltype == 1 || ltype == 2 || ltype == 4 || ltype == 5 || ltype == 6) {
+        let cov_rel: u64 = be_u16(data, soff + 2).to_u64()
+        dig = coverage_digest(data, soff + cov_rel)
+    } else if (is_gsub && (ltype == 5 || ltype == 6)) || (!is_gsub && (ltype == 7 || ltype == 8)) {
+        let is_chaining: bool = (is_gsub && ltype == 6) || (!is_gsub && ltype == 8)
+        if fmt == 1 || fmt == 2 {
+            let cov_rel: u64 = be_u16(data, soff + 2).to_u64()
+            dig = coverage_digest(data, soff + cov_rel)
+        } else if fmt == 3 {
+            if is_chaining {
+                let bcnt: u64 = be_u16(data, soff + 2).to_u64()
+                let icnt_off: u64 = soff + 4 + bcnt * 2
+                if icnt_off + 4 <= data.len() {
+                    let icnt: u64 = be_u16(data, icnt_off).to_u64()
+                    if icnt > 0 {
+                        let cov_rel: u64 = be_u16(data, icnt_off + 2).to_u64()
+                        dig = coverage_digest(data, soff + cov_rel)
+                    } else {
+                        dig = GlyphDigest.empty()
+                    }
+                }
+            } else if soff + 8 <= data.len() {
+                let icnt: u64 = be_u16(data, soff + 2).to_u64()
+                if icnt > 0 {
+                    let cov_rel: u64 = be_u16(data, soff + 6).to_u64()
+                    dig = coverage_digest(data, soff + cov_rel)
+                } else {
+                    dig = GlyphDigest.empty()
+                }
+            }
+        }
+    }
+    OtSubtableAccel { ltype, soff, digest: dig }
+}
+
+/// Precomputes unwrapped subtables and primary-coverage glyph digests for every lookup in a GSUB/GPOS table.
+pub fn build_ot_lookup_accels(data: view Vec<u8>, table: TableSpan, is_gsub: bool) -> Vec<OtLookupAccel> {
+    if !table.valid() || table.len < 10 || table.off + table.len > data.len() { return [] }
+    let ll_off: u64 = table.off + be_u16(data, table.off + 8).to_u64()
+    if ll_off + 2 > data.len() { return [] }
+    let lcnt: u64 = be_u16(data, ll_off).to_u64()
+    let out: Vec<OtLookupAccel> = Vec.with_capacity(lcnt)
+    for li in 0u64..lcnt {
+        if ll_off + 2 + li * 2 + 2 > data.len() { break }
+        let loff: u64 = ll_off + be_u16(data, ll_off + 2 + li * 2).to_u64()
+        if loff + 6 > data.len() {
+            out.push(OtLookupAccel { lflag: 0u16, mark_set: 0u16, digest: GlyphDigest.empty(), subs: [] })
+            continue
+        }
+        let ltype: u16 = be_u16(data, loff)
+        let lflag: u16 = be_u16(data, loff + 2)
+        let scnt: u64 = be_u16(data, loff + 4).to_u64()
+        let mark_set: u16 = if (lflag & LF_USE_MARK_SET) != 0 && loff + 6 + scnt * 2 + 2 <= data.len() {
+            be_u16(data, loff + 6 + scnt * 2)
+        } else { 0u16 }
+        let subs: Vec<OtSubtableAccel> = Vec.with_capacity(scnt)
+        let ldig: GlyphDigest = GlyphDigest.empty()
+        for si in 0u64..scnt {
+            if loff + 6 + si * 2 + 2 > data.len() { break }
+            let soff: u64 = loff + be_u16(data, loff + 6 + si * 2).to_u64()
+            let sa: OtSubtableAccel = subtable_accel_for(data, ltype, soff, is_gsub, 0u32)
+            ldig.union_with(sa.digest)
+            subs.push(sa)
+        }
+        out.push(OtLookupAccel { lflag, mark_set, digest: ldig, subs })
+    }
+    out
+}
+
 /// OpenType Coverage table lookup (Format 1 & Format 2). Returns `-1` if not covered.
-pub fn ot_coverage_index(data: Vec<u8>, off: u64, gid: u16) -> i32 {
+pub fn ot_coverage_index(data: view Vec<u8>, off: u64, gid: u16) -> i32 {
     if off + 4 > data.len() { return -1 }
-    let fmt: u16 = be_u16(data, off)
-    let count: u64 = be_u16(data, off + 2).to_u64()
+    let fmt: u16 = (data[off].to_u16() << 8) | data[off + 1].to_u16()
+    let count: u64 = ((data[off + 2].to_u16() << 8) | data[off + 3].to_u16()).to_u64()
     if fmt == 1 {
         if off + 4 + count * 2 > data.len() { return -1 }
         let lo: u64 = 0
         let hi: u64 = count
         while lo < hi {
             let mid: u64 = lo + (hi - lo) / 2
-            let g: u16 = be_u16(data, off + 4 + mid * 2)
+            let p: u64 = off + 4 + mid * 2
+            let g: u16 = (data[p].to_u16() << 8) | data[p + 1].to_u16()
             if g == gid { return mid.to_i32() }
             if g < gid { lo = mid + 1 } else { hi = mid }
         }
@@ -76,12 +276,12 @@ pub fn ot_coverage_index(data: Vec<u8>, off: u64, gid: u16) -> i32 {
         while lo < hi {
             let mid: u64 = lo + (hi - lo) / 2
             let rec: u64 = off + 4 + mid * 6
-            let sg: u16 = be_u16(data, rec)
-            let eg: u16 = be_u16(data, rec + 2)
+            let sg: u16 = (data[rec].to_u16() << 8) | data[rec + 1].to_u16()
+            let eg: u16 = (data[rec + 2].to_u16() << 8) | data[rec + 3].to_u16()
             if gid < sg { hi = mid }
             else if gid > eg { lo = mid + 1 }
             else {
-                let start_cov: u16 = be_u16(data, rec + 4)
+                let start_cov: u16 = (data[rec + 4].to_u16() << 8) | data[rec + 5].to_u16()
                 return (start_cov + (gid - sg)).to_i32()
             }
         }
@@ -90,47 +290,49 @@ pub fn ot_coverage_index(data: Vec<u8>, off: u64, gid: u16) -> i32 {
 }
 
 /// OpenType ClassDef lookup (Format 1 & Format 2). Returns `0` if unmapped.
-pub fn ot_class_of(data: Vec<u8>, off: u64, gid: u16) -> u16 {
+pub fn ot_class_of(data: view Vec<u8>, off: u64, gid: u16) -> u16 {
     if off == 0 || off + 4 > data.len() { return 0 }
-    let fmt: u16 = be_u16(data, off)
+    let fmt: u16 = (data[off].to_u16() << 8) | data[off + 1].to_u16()
     if fmt == 1 {
         if off + 6 > data.len() { return 0 }
-        let sg: u16 = be_u16(data, off + 2)
-        let cnt: u16 = be_u16(data, off + 4)
+        let sg: u16 = (data[off + 2].to_u16() << 8) | data[off + 3].to_u16()
+        let cnt: u16 = (data[off + 4].to_u16() << 8) | data[off + 5].to_u16()
         if gid >= sg && gid < sg + cnt {
-            return be_u16(data, off + 6 + (gid - sg).to_u64() * 2)
+            let p: u64 = off + 6 + (gid - sg).to_u64() * 2
+            if p + 2 <= data.len() { return (data[p].to_u16() << 8) | data[p + 1].to_u16() }
         }
         return 0
     }
     if fmt == 2 {
-        let count: u64 = be_u16(data, off + 2).to_u64()
+        let count: u64 = ((data[off + 2].to_u16() << 8) | data[off + 3].to_u16()).to_u64()
         if off + 4 + count * 6 > data.len() { return 0 }
         let lo: u64 = 0
         let hi: u64 = count
         while lo < hi {
             let mid: u64 = lo + (hi - lo) / 2
             let rec: u64 = off + 4 + mid * 6
-            let sg: u16 = be_u16(data, rec)
-            let eg: u16 = be_u16(data, rec + 2)
+            let sg: u16 = (data[rec].to_u16() << 8) | data[rec + 1].to_u16()
+            let eg: u16 = (data[rec + 2].to_u16() << 8) | data[rec + 3].to_u16()
             if gid < sg { hi = mid }
             else if gid > eg { lo = mid + 1 }
-            else { return be_u16(data, rec + 4) }
+            else { return (data[rec + 4].to_u16() << 8) | data[rec + 5].to_u16() }
         }
     }
     0
 }
 
-pub fn gdef_glyph_class(f: Font, gid: u16) -> u16 {
+pub fn gdef_glyph_class(f: view Font, gid: u16) -> u16 {
     if f.gdef_glyph_class_off == 0 { return 0 }
+    if gid.to_u64() < f.gid_gdef.len() { return f.gid_gdef[gid.to_u64()].to_u16() }
     ot_class_of(f.data, f.gdef_glyph_class_off, gid)
 }
 
-priv fn gdef_mark_attach_class(f: Font, gid: u16) -> u16 {
+priv fn gdef_mark_attach_class(f: view Font, gid: u16) -> u16 {
     if f.gdef_mark_attach_off == 0 { return 0 }
     ot_class_of(f.data, f.gdef_mark_attach_off, gid)
 }
 
-priv fn gdef_mark_set_has(f: Font, set_idx: u16, gid: u16) -> bool {
+priv fn gdef_mark_set_has(f: view Font, set_idx: u16, gid: u16) -> bool {
     if f.gdef_mark_sets_off == 0 || f.gdef_mark_sets_off + 4 > f.data.len() { return false }
     let cnt: u16 = be_u16(f.data, f.gdef_mark_sets_off + 2)
     if set_idx >= cnt { return false }
@@ -140,7 +342,7 @@ priv fn gdef_mark_set_has(f: Font, set_idx: u16, gid: u16) -> bool {
 }
 
 /// Returns true if `gid` must be skipped under OpenType `lookup_flag` and optional `mark_filtering_set`.
-priv fn skip_glyph(f: Font, gid: u16, lookup_flag: u16, mark_set: u16) -> bool {
+priv fn skip_glyph(f: view Font, gid: u16, lookup_flag: u16, mark_set: u16) -> bool {
     if (lookup_flag & 0xFF1E) == 0 { return false }
     let gc: u16 = gdef_glyph_class(f, gid)
     if gc == GDEF_BASE && (lookup_flag & LF_IGNORE_BASE) != 0 { return true }
@@ -155,7 +357,7 @@ priv fn skip_glyph(f: Font, gid: u16, lookup_flag: u16, mark_set: u16) -> bool {
 }
 
 /// Advances index `pos + 1..` to the next non-skipped glyph, returning `-1` if none.
-priv fn next_non_skipped(f: Font, buf: Vec<BufGlyph>, start: u64, lookup_flag: u16, mark_set: u16) -> i64 {
+priv fn next_non_skipped(f: view Font, buf: view Vec<BufGlyph>, start: u64, lookup_flag: u16, mark_set: u16) -> i64 {
     let i: u64 = start
     while i < buf.len() {
         if !skip_glyph(f, buf[i].gid, lookup_flag, mark_set) { return i.to_i64() }
@@ -165,7 +367,7 @@ priv fn next_non_skipped(f: Font, buf: Vec<BufGlyph>, start: u64, lookup_flag: u
 }
 
 /// Walks backwards from `start - 1` to the previous non-skipped glyph, returning `-1` if none.
-priv fn prev_non_skipped(f: Font, buf: Vec<BufGlyph>, start: u64, lookup_flag: u16, mark_set: u16) -> i64 {
+priv fn prev_non_skipped(f: view Font, buf: view Vec<BufGlyph>, start: u64, lookup_flag: u16, mark_set: u16) -> i64 {
     let i: u64 = start
     while i > 0 {
         i -= 1
@@ -175,7 +377,7 @@ priv fn prev_non_skipped(f: Font, buf: Vec<BufGlyph>, start: u64, lookup_flag: u
 }
 
 /// Finds a Script table offset for `tag` in a GSUB/GPOS ScriptList.
-priv fn find_script_table(data: Vec<u8>, sl_off: u64, tag: u32) -> u64 {
+priv fn find_script_table(data: view Vec<u8>, sl_off: u64, tag: u32) -> u64 {
     if sl_off + 2 > data.len() { return 0 }
     let cnt: u64 = be_u16(data, sl_off).to_u64()
     for i in 0u64..cnt {
@@ -190,7 +392,7 @@ priv fn find_script_table(data: Vec<u8>, sl_off: u64, tag: u32) -> u64 {
 }
 
 priv fn add_feat_lookups(
-    data: Vec<u8>,
+    data: view Vec<u8>,
     fl_off: u64,
     total_feats: u64,
     fi: u16,
@@ -213,11 +415,11 @@ priv fn add_feat_lookups(
 
 /// Collects sorted `(lookup_index, required_mask)` pairs for the requested `(feature_tag, mask)` list.
 pub fn ot_select_lookups(
-    data: Vec<u8>,
+    data: view Vec<u8>,
     table: TableSpan,
     script1: u32,
     script2: u32,
-    features: Vec<(u32, u32)>,
+    features: view Vec<(u32, u32)>,
 ) -> Vec<(u16, u32)> {
     if table.len < 10 || table.off + table.len > data.len() { return [] }
     let sl_off: u64 = table.off + be_u16(data, table.off + 4).to_u64()
@@ -279,7 +481,7 @@ pub fn ot_select_lookups(
     out
 }
 
-priv fn lookup_header(data: Vec<u8>, table: TableSpan, idx: u16) -> Option<(u64, u16, u16, u64, u16)> {
+priv fn lookup_header(data: view Vec<u8>, table: TableSpan, idx: u16) -> Option<(u64, u16, u16, u64, u16)> {
     let ll_off: u64 = table.off + be_u16(data, table.off + 8).to_u64()
     if ll_off + 2 > data.len() { return .None }
     let lcnt: u16 = be_u16(data, ll_off)
@@ -299,7 +501,7 @@ priv fn lookup_header(data: Vec<u8>, table: TableSpan, idx: u16) -> Option<(u64,
 // ---- GSUB Application ----
 
 priv fn apply_gsub_subtable(
-    f: Font,
+    f: view Font,
     mut buf: Vec<BufGlyph>,
     pos: u64,
     ltype: u16,
@@ -471,7 +673,7 @@ priv fn apply_gsub_subtable(
 
 /// Shared Context (GSUB 5 / GPOS 7) & Chaining Context (GSUB 6 / GPOS 8) matcher & nested-lookup applier.
 priv fn apply_context_subtable(
-    f: Font,
+    f: view Font,
     mut buf: Vec<BufGlyph>,
     pos: u64,
     is_chaining: bool,
@@ -485,47 +687,53 @@ priv fn apply_context_subtable(
     if soff + 6 > f.data.len() || depth > MAX_LOOKUP_DEPTH { return (false, pos + 1) }
     let fmt: u16 = be_u16(f.data, soff)
 
-    // Format 3 (Coverage-based — most common in Noto fonts!)
+    // Format 3 (Coverage-based — most common in Inter/Noto/Fira fonts!)
+    // Always verify `input[0]` at `pos` FIRST before scanning backtrack/lookahead or allocating!
     if fmt == 3 {
-        let cur_off: u64 = soff + 2
+        let bcnt: u64 = 0
+        let back_off: u64 = 0
+        let icnt_off: u64 = soff + 2
         if is_chaining {
-            let bcnt: u64 = be_u16(f.data, cur_off).to_u64()
-            cur_off += 2
-            if cur_off + bcnt * 2 + 2 > f.data.len() { return (false, pos + 1) }
-            // Match backtrack (backwards from pos)
+            bcnt = be_u16(f.data, soff + 2).to_u64()
+            back_off = soff + 4
+            icnt_off = back_off + bcnt * 2
+            if icnt_off + 2 > f.data.len() { return (false, pos + 1) }
+        }
+        let icnt: u64 = be_u16(f.data, icnt_off).to_u64()
+        let rcnt: u64 = 0
+        let in_off: u64 = icnt_off + 2
+        if !is_chaining {
+            if in_off + 2 > f.data.len() { return (false, pos + 1) }
+            rcnt = be_u16(f.data, in_off).to_u64()
+            in_off += 2
+        }
+        if icnt == 0 || in_off + icnt * 2 > f.data.len() { return (false, pos + 1) }
+        // Fast reject on `input[0]` at `pos` (rejects >99% of calls without walking backtrack or allocating!).
+        let cov0: u64 = soff + be_u16(f.data, in_off).to_u64()
+        if ot_coverage_index(f.data, cov0, buf[pos].gid) < 0 { return (false, pos + 1) }
+
+        if is_chaining && bcnt > 0 {
             let bp: u64 = pos
             for bi in 0u64..bcnt {
                 let p_i: i64 = prev_non_skipped(f, buf, bp, lflag, mark_set)
                 if p_i < 0 { return (false, pos + 1) }
-                let cov: u64 = soff + be_u16(f.data, cur_off + bi * 2).to_u64()
+                let cov: u64 = soff + be_u16(f.data, back_off + bi * 2).to_u64()
                 if ot_coverage_index(f.data, cov, buf[p_i.to_u64()].gid) < 0 { return (false, pos + 1) }
                 bp = p_i.to_u64()
             }
-            cur_off += bcnt * 2
         }
-        let icnt: u64 = be_u16(f.data, cur_off).to_u64()
-        cur_off += 2
-        let rcnt: u64 = 0
-        if !is_chaining {
-            // Non-chaining Context Format 3: glyphCount, substCount, coverageOffsets[glyphCount], records[substCount]
-            if cur_off + 2 > f.data.len() { return (false, pos + 1) }
-            rcnt = be_u16(f.data, cur_off).to_u64()
-            cur_off += 2
-        }
-        if icnt == 0 || cur_off + icnt * 2 > f.data.len() { return (false, pos + 1) }
         let in_positions: Vec<u64> = Vec.with_capacity(icnt)
+        in_positions.push(pos)
         let ip: u64 = pos
-        for ii in 0u64..icnt {
-            if ii > 0 {
-                let n_i: i64 = next_non_skipped(f, buf, ip + 1, lflag, mark_set)
-                if n_i < 0 { return (false, pos + 1) }
-                ip = n_i.to_u64()
-            }
-            let cov: u64 = soff + be_u16(f.data, cur_off + ii * 2).to_u64()
+        for ii in 1u64..icnt {
+            let n_i: i64 = next_non_skipped(f, buf, ip + 1, lflag, mark_set)
+            if n_i < 0 { return (false, pos + 1) }
+            ip = n_i.to_u64()
+            let cov: u64 = soff + be_u16(f.data, in_off + ii * 2).to_u64()
             if ot_coverage_index(f.data, cov, buf[ip].gid) < 0 { return (false, pos + 1) }
             in_positions.push(ip)
         }
-        cur_off += icnt * 2
+        let cur_off: u64 = in_off + icnt * 2
 
         if is_chaining {
             if cur_off + 2 > f.data.len() { return (false, pos + 1) }
@@ -656,7 +864,7 @@ priv fn apply_context_subtable(
 }
 
 priv fn exec_seq_lookup_records(
-    f: Font,
+    f: view Font,
     mut buf: Vec<BufGlyph>,
     pos: u64,
     in_positions: Vec<u64>,
@@ -696,13 +904,47 @@ priv fn exec_seq_lookup_records(
     (true, next_p)
 }
 
-/// Executes a list of GSUB lookups over `buf`.
-pub fn ot_apply_gsub(f: Font, mut buf: Vec<BufGlyph>, lookups: Vec<(u16, u32)>) {
+/// Executes a list of GSUB lookups over `buf`, accelerated by precomputed `GlyphDigest`s.
+pub fn ot_apply_gsub(f: view Font, mut buf: Vec<BufGlyph>, lookups: view Vec<(u16, u32)>) {
     if !f.gsub.valid() || lookups.is_empty() || buf.is_empty() { return }
+    let buf_dig: GlyphDigest = GlyphDigest.empty()
+    for g in buf { buf_dig.add(g.gid) }
     let next_lig_id: u16 = 1
+    let have_acc: bool = !f.gsub_accels.is_empty()
     for item in lookups {
         let li: u16 = item.0
         let req_mask: u32 = item.1
+        if have_acc && li.to_u64() < f.gsub_accels.len() {
+            let acc: view OtLookupAccel = f.gsub_accels[li.to_u64()]
+            if !acc.digest.intersects(buf_dig) { continue }
+            let lflag: u16 = acc.lflag
+            let ms: u16 = acc.mark_set
+            let pos: u64 = 0
+            while pos < buf.len() {
+                let g: u16 = buf[pos].gid
+                if !acc.digest.may_have(g) || (buf[pos].mask & req_mask) == 0 || skip_glyph(f, g, lflag, ms) {
+                    pos += 1
+                    continue
+                }
+                let applied: bool = false
+                let next_pos: u64 = pos + 1
+                for sub in acc.subs {
+                    if !sub.digest.may_have(g) { continue }
+                    let (ok, np) = apply_gsub_subtable(f, mut buf, pos, sub.ltype, lflag, ms, sub.soff, mut next_lig_id, 0)
+                    if ok {
+                        applied = true
+                        next_pos = np
+                        break
+                    }
+                }
+                if applied {
+                    let hi_u: u64 = std.num.min(if next_pos > pos { next_pos } else { pos + 1 }, buf.len())
+                    for k in pos..hi_u { buf_dig.add(buf[k].gid) }
+                }
+                pos = if applied && next_pos > pos { next_pos } else { pos + 1 }
+            }
+            continue
+        }
         let .Some((loff, ltype, lflag, scnt, ms)) = lookup_header(f.data, f.gsub, li) else { continue }
         let pos: u64 = 0
         while pos < buf.len() {
@@ -721,6 +963,10 @@ pub fn ot_apply_gsub(f: Font, mut buf: Vec<BufGlyph>, lookups: Vec<(u16, u32)>) 
                     break
                 }
             }
+            if applied {
+                let hi_u: u64 = std.num.min(if next_pos > pos { next_pos } else { pos + 1 }, buf.len())
+                for k in pos..hi_u { buf_dig.add(buf[k].gid) }
+            }
             pos = if applied && next_pos > pos { next_pos } else { pos + 1 }
         }
     }
@@ -736,7 +982,7 @@ priv fn value_record_size(vf: u16) -> u64 {
     n
 }
 
-priv fn apply_value_record(data: Vec<u8>, off: u64, vf: u16, mut g: BufGlyph) {
+priv fn apply_value_record(data: view Vec<u8>, off: u64, vf: u16, mut g: BufGlyph) {
     if vf == 0 { return }
     let p: u64 = off
     if (vf & 0x0001) != 0 { g.x_off += be_i16(data, p).to_i32(); p += 2 }
@@ -745,13 +991,13 @@ priv fn apply_value_record(data: Vec<u8>, off: u64, vf: u16, mut g: BufGlyph) {
     if (vf & 0x0008) != 0 { g.y_adv += be_i16(data, p).to_i32(); p += 2 }
 }
 
-priv fn read_anchor(data: Vec<u8>, off: u64) -> Option<(i32, i32)> {
+priv fn read_anchor(data: view Vec<u8>, off: u64) -> Option<(i32, i32)> {
     if off == 0 || off + 6 > data.len() { return .None }
     .Some((be_i16(data, off + 2).to_i32(), be_i16(data, off + 4).to_i32()))
 }
 
 priv fn apply_gpos_subtable(
-    f: Font,
+    f: view Font,
     mut buf: Vec<BufGlyph>,
     pos: u64,
     ltype: u16,
@@ -980,7 +1226,7 @@ priv fn apply_gpos_subtable(
 }
 
 /// Executes a list of GPOS lookups over `buf`, then resolves mark attachment chains into final offsets.
-pub fn ot_apply_gpos(f: Font, mut buf: Vec<BufGlyph>, lookups: Vec<(u16, u32)>, is_rtl: bool) {
+pub fn ot_apply_gpos(f: view Font, mut buf: Vec<BufGlyph>, lookups: view Vec<(u16, u32)>, is_rtl: bool) {
     if buf.is_empty() { return }
     if !f.gpos.valid() || lookups.is_empty() {
         // Fallback to legacy `kern` format 0 table if present
@@ -992,9 +1238,39 @@ pub fn ot_apply_gpos(f: Font, mut buf: Vec<BufGlyph>, lookups: Vec<(u16, u32)>, 
         }
         return
     }
+    let buf_dig: GlyphDigest = GlyphDigest.empty()
+    for g in buf { buf_dig.add(g.gid) }
+    let have_acc: bool = !f.gpos_accels.is_empty()
     for item in lookups {
         let li: u16 = item.0
         let req_mask: u32 = item.1
+        if have_acc && li.to_u64() < f.gpos_accels.len() {
+            let acc: view OtLookupAccel = f.gpos_accels[li.to_u64()]
+            if !acc.digest.intersects(buf_dig) { continue }
+            let lflag: u16 = acc.lflag
+            let ms: u16 = acc.mark_set
+            let pos: u64 = 0
+            while pos < buf.len() {
+                let g: u16 = buf[pos].gid
+                if !acc.digest.may_have(g) || (buf[pos].mask & req_mask) == 0 || skip_glyph(f, g, lflag, ms) {
+                    pos += 1
+                    continue
+                }
+                let applied: bool = false
+                let next_pos: u64 = pos + 1
+                for sub in acc.subs {
+                    if !sub.digest.may_have(g) { continue }
+                    let (ok, np) = apply_gpos_subtable(f, mut buf, pos, sub.ltype, lflag, ms, sub.soff, 0)
+                    if ok {
+                        applied = true
+                        next_pos = np
+                        break
+                    }
+                }
+                pos = if applied && next_pos > pos { next_pos } else { pos + 1 }
+            }
+            continue
+        }
         let .Some((loff, ltype, lflag, scnt, ms)) = lookup_header(f.data, f.gpos, li) else { continue }
         let pos: u64 = 0
         while pos < buf.len() {

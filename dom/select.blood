@@ -316,16 +316,114 @@ priv fn Css.pseudo(mut c: Css, mut subs: Vec<Selector>) -> Simple fails { BadSel
     }
 }
 
-// ---- Matching ----
+// ---- Matching & 128-bit Ancestor Bloom Filter ----
+
+priv fn bloom_mix_slice(prefix: u8, b: [u8], from: u64, to: u64, lower: bool) -> (u64, u64) {
+    let h: u64 = 14695981039346656037u64 ^ prefix.to_u64()
+    h = h.wrapping_mul(1099511628211u64)
+    for i in from..to {
+        let c: u8 = b[i]
+        if lower && c >= 'A' && c <= 'Z' { c += 32u8 }
+        h = (h ^ c.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    (1u64 << (h & 63u64), 1u64 << ((h >> 6u64) & 63u64))
+}
+
+priv fn bloom_token(prefix: u8, s: str, lower: bool) -> (u64, u64) {
+    let b: [u8] = s
+    bloom_mix_slice(prefix, b, 0u64, b.len(), lower)
+}
+
+/// ORs `id`'s lowercased tag, `#id`, and space-separated `.class` tokens into `(lo, hi)` with zero allocations.
+pub fn dom_node_bloom_add(d: Dom, id: u32, mut lo: u64, mut hi: u64) {
+    let n: view Node = d.at(id)
+    if n.kind != ELEMENT { return }
+    let (tl, th) = bloom_token(1u8, n.name, true)
+    lo = lo | tl; hi = hi | th
+    for a in n.attrs {
+        if a.name == "id" {
+            if !a.value.is_empty() {
+                let (il, ih) = bloom_token(2u8, a.value, false)
+                lo = lo | il; hi = hi | ih
+            }
+        } else if a.name == "class" {
+            let b: [u8] = a.value
+            let bn: u64 = b.len()
+            let from: u64 = 0
+            for i in 0u64..(bn + 1u64) {
+                if i < bn && !is_space(b[i]) { continue }
+                if i > from {
+                    let (cl, ch) = bloom_mix_slice(3u8, b, from, i, false)
+                    lo = lo | cl; hi = hi | ch
+                }
+                from = i + 1u64
+            }
+        }
+    }
+}
+
+/// Precomputes the required 128-bit ancestor bloom mask for single-chain selectors (`sel.list.len() == 1`).
+/// Walks right-to-left across `.Child`/`.Descendant` combinators and stops at any sibling combinator or `:host`,
+/// guaranteeing zero false negatives.
+pub fn Selector.ancestor_bloom(sel: view Selector) -> (u64, u64) {
+    if sel.list.len() != 1u64 || sel.list[0].len() < 2u64 { return (0u64, 0u64) }
+    let chain: view Vec<Compound> = sel.list[0]
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let k: u64 = chain.len() - 1u64
+    while k > 0u64 {
+        let rel: Rel = chain[k].rel
+        if rel != Rel.Child && rel != Rel.Descendant { break }
+        let anc: view Compound = chain[k - 1u64]
+        if compound_is_host(anc) { break }
+        for p in anc.parts {
+            match p {
+                .Tag(t) => {
+                    let (bl, bh) = bloom_token(1u8, t, true)
+                    lo = lo | bl; hi = hi | bh
+                },
+                .Id(v) => {
+                    let (bl, bh) = bloom_token(2u8, v, false)
+                    lo = lo | bl; hi = hi | bh
+                },
+                .Class(v) => {
+                    let (bl, bh) = bloom_token(3u8, v, false)
+                    lo = lo | bl; hi = hi | bh
+                },
+                .Slotted(_) => return (0u64, 0u64),
+                _ => {},
+            }
+        }
+        k -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn bytes_has_class(all: str, want: str) -> bool {
+    let b: [u8] = all
+    let w: [u8] = want
+    let n: u64 = b.len()
+    let wl: u64 = w.len()
+    if wl == 0 || wl > n { return false }
+    let from: u64 = 0
+    for i in 0..n + 1 {
+        if i < n && !is_space(b[i]) { continue }
+        if i - from == wl {
+            let eq: bool = true
+            for k in 0..wl {
+                if b[from + k] != w[k] { eq = false; break }
+            }
+            if eq { return true }
+        }
+        from = i + 1
+    }
+    false
+}
 
 pub fn Dom.has_class(d: Dom, id: u32, class: str) -> bool {
-    let .Some(all) = d.attr(id, "class") else { return false }
-    let b: [u8] = all
-    let from: u64 = 0
-    for i in 0..b.len() + 1 {
-        if i < b.len() && !is_space(b[i]) { continue }
-        if i - from == class.len() && i > from && all[from..i] == class { return true }
-        from = i + 1
+    let n: view Node = d.at(id)
+    for a in n.attrs {
+        if a.name == "class" { return bytes_has_class(a.value, class) }
     }
     false
 }
@@ -358,14 +456,19 @@ pub fn Dom.is_checked(d: Dom, id: u32) -> bool {
     (kind == "checkbox" || kind == "radio") && (d.at(id).checked ?? d.has_attr(id, "checked"))
 }
 
-priv fn Selector.simple(sel: Selector, d: Dom, id: u32, x: Simple, scope: u32) -> bool {
+priv fn Selector.simple(sel: view Selector, d: Dom, id: u32, x: view Simple, scope: u32) -> bool {
     let n: view Node = d.at(id)
     match x {
         .Any => true,
         .Tag(t) => if (n.ns & NS_MASK) == NS_HTML { std.text.eq_ignore_ascii_case(n.name, t) } else { n.name == t },
         .Id(v) => { for a in n.attrs { if a.name == "id" { return a.value == v } }
             false },
-        .Class(v) => d.has_class(id, v),
+        .Class(v) => {
+            for a in n.attrs {
+                if a.name == "class" { return bytes_has_class(a.value, v) }
+            }
+            false
+        },
         .Attr { name, op, value, fold } => {
             for a in n.attrs { if a.name == name || ((n.ns & NS_MASK) != NS_HTML && marrow.vault.ascii_lower(a.name) == name) { return attr_hits(a.value, op, value, fold) } }
             false
@@ -405,25 +508,34 @@ priv fn Selector.simple(sel: Selector, d: Dom, id: u32, x: Simple, scope: u32) -
 
 priv fn attr_hits(have: str, op: u8, want: str, fold: bool) -> bool {
     if op == 0 { return true }
-    let h: str = if fold { marrow.vault.ascii_lower(have) } else { have.clone() }
-    let w: str = if fold { marrow.vault.ascii_lower(want) } else { want.clone() }
+    if !fold {
+        return match op {
+            '=' => have == want,
+            '^' => !want.is_empty() && have.starts_with(want),
+            '$' => !want.is_empty() && have.ends_with(want),
+            '*' => !want.is_empty() && have.contains(want),
+            '|' => have == want || (have.starts_with(want) && have.len() > want.len() && have.byte(want.len()) == '-'),
+            _ => bytes_has_class(have, want),
+        }
+    }
+    let h: str = marrow.vault.ascii_lower(have)
+    let w: str = marrow.vault.ascii_lower(want)
     match op {
         '=' => h == w,
         '^' => !w.is_empty() && h.starts_with(w),
         '$' => !w.is_empty() && h.ends_with(w),
         '*' => !w.is_empty() && h.contains(w),
         '|' => h == w || (h.starts_with(w) && h.len() > w.len() && h.byte(w.len()) == '-'),
-        _ => { for part in h.replace("\t", " ").replace("\n", " ").split(" ") { if part == w && !w.is_empty() { return true } }
-            false },
+        _ => bytes_has_class(h, w),
     }
 }
 
-priv fn Selector.compound(sel: Selector, d: Dom, id: u32, c: Compound, scope: u32) -> bool {
+priv fn Selector.compound(sel: view Selector, d: Dom, id: u32, c: view Compound, scope: u32) -> bool {
     for p in c.parts { if !sel.simple(d, id, p, scope) { return false } }
     true
 }
 
-priv fn compound_is_host(c: Compound) -> bool {
+priv fn compound_is_host(c: view Compound) -> bool {
     for p in c.parts {
         match p {
             .Host | .HostFn(_) => return true,
@@ -434,7 +546,7 @@ priv fn compound_is_host(c: Compound) -> bool {
 }
 
 /// Matches compounds `0..=at` with `id` as the subject of compound `at`.
-priv fn Selector.chain(sel: Selector, d: Dom, id: u32, list: Vec<Compound>, at: u64, scope: u32) -> bool {
+priv fn Selector.chain(sel: view Selector, d: Dom, id: u32, list: view Vec<Compound>, at: u64, scope: u32) -> bool {
     if !sel.compound(d, id, list[at], scope) { return false }
     if at == 0 { return true }
     match list[at].rel {
@@ -476,14 +588,14 @@ priv fn Selector.chain(sel: Selector, d: Dom, id: u32, list: Vec<Compound>, at: 
     }
 }
 
-pub fn Selector.matches(sel: Selector, d: Dom, id: u32, scope: u32) -> bool {
+pub fn Selector.matches(sel: view Selector, d: Dom, id: u32, scope: u32) -> bool {
     if d.at(id).kind != ELEMENT { return false }
     for c in sel.list { if sel.chain(d, id, c, c.len() - 1, scope) { return true } }
     false
 }
 
 /// True when this selector targets a shadow host via `:host` or `:host(...)`.
-pub fn Selector.is_host_selector(sel: Selector) -> bool {
+pub fn Selector.is_host_selector(sel: view Selector) -> bool {
     for chain in sel.list {
         if chain.is_empty() { continue }
         for p in chain[chain.len() - 1].parts {
@@ -497,7 +609,7 @@ pub fn Selector.is_host_selector(sel: Selector) -> bool {
 }
 
 /// True when this selector targets a slotted light-DOM element via `::slotted(...)`.
-pub fn Selector.is_slotted_selector(sel: Selector) -> bool {
+pub fn Selector.is_slotted_selector(sel: view Selector) -> bool {
     for chain in sel.list {
         if chain.is_empty() { continue }
         for p in chain[chain.len() - 1].parts {
@@ -508,7 +620,7 @@ pub fn Selector.is_slotted_selector(sel: Selector) -> bool {
 }
 
 /// Matches a `::slotted(...)` shadow-tree selector against light-DOM `slotted_el` assigned to `slot_el`.
-pub fn Selector.matches_slotted(sel: Selector, d: Dom, slotted_el: u32, slot_el: u32, shadow_host: u32) -> bool {
+pub fn Selector.matches_slotted(sel: view Selector, d: Dom, slotted_el: u32, slot_el: u32, shadow_host: u32) -> bool {
     if d.at(slotted_el).kind != ELEMENT || slot_el == NIL { return false }
     for chain in sel.list {
         if chain.is_empty() { continue }
@@ -575,7 +687,7 @@ pub fn Selector.matches_slotted(sel: Selector, d: Dom, slotted_el: u32, slot_el:
 }
 
 /// `:has()`: whether anything reachable from `id` by the leading combinator matches.
-priv fn Selector.found_from(sel: Selector, d: Dom, id: u32) -> bool {
+priv fn Selector.found_from(sel: view Selector, d: Dom, id: u32) -> bool {
     for c in sel.list {
         let near: bool = c[0].rel == Rel.Next || c[0].rel == Rel.Sibling
         let root: u32 = if near { d.at(id).parent } else { id }
@@ -590,7 +702,7 @@ priv fn Selector.found_from(sel: Selector, d: Dom, id: u32) -> bool {
 }
 
 /// Like `chain`, but the leftmost compound must relate to `anchor`.
-priv fn Selector.anchored(sel: Selector, d: Dom, id: u32, list: Vec<Compound>, at: u64, anchor: u32) -> bool {
+priv fn Selector.anchored(sel: view Selector, d: Dom, id: u32, list: view Vec<Compound>, at: u64, anchor: u32) -> bool {
     if !sel.compound(d, id, list[at], anchor) { return false }
     let n: view Node = d.at(id)
     let stop: bool = at == 0
@@ -636,6 +748,14 @@ pub fn Selector.select(sel: Selector, d: Dom, root: u32, limit: u64) -> Vec<u32>
                 while n != NIL && out.len() < limit {
                     let x: view Node = d.at(n)
                     if x.kind == ELEMENT && (if (x.ns & NS_MASK) == NS_HTML { std.text.eq_ignore_ascii_case(x.name, want) } else { x.name == want }) { out.push(n) }
+                    n = d.following(n, root)
+                }
+                return out
+            },
+            .Class(want) => {
+                let n: u32 = d.following(root, root)
+                while n != NIL && out.len() < limit {
+                    if d.at(n).kind == ELEMENT && d.has_class(n, want) { out.push(n) }
                     n = d.following(n, root)
                 }
                 return out

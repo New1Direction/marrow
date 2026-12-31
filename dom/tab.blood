@@ -242,6 +242,14 @@ pub struct Tab {
     pub css_scan_nodes: u64 = 0
     pub css_scan_attrs: u64 = 0
     pub css_scan_text: u64 = 0
+    /// Cached `(page_gen, dom.version, ext_sheets.len(), cssom.len())` signatures to avoid redundant
+    /// full-CSS/DOM image and `@font-face` rescans when nothing changed.
+    pub img_scan_gen: u64 = 0
+    pub img_scan_ver: u64 = 0
+    pub img_scan_ext: u64 = 0
+    pub font_scan_gen: u64 = 0
+    pub font_scan_ver: u64 = 0
+    pub font_scan_ext: u64 = 0
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -267,6 +275,8 @@ pub struct AsyncRun {
     priv open_until: i64 = 0
     priv began: i64
     priv quiet_since: i64
+    priv last_meaningful_ms: i64 = 0
+    priv idle_timer_fires: u32 = 0
 }
 
 pub fn AsyncRun.done() -> AsyncRun {
@@ -576,6 +586,13 @@ priv fn Tab.request_image_url(mut t: Tab, orig_url: str, cur_url: str, hops: u32
 /// Stage-1 image discovery & launch: probes `data:` URIs immediately and starts guarded fetches
 /// for HTML `<img src>` and CSS `background-image: url(...)` (NEVER SVG `<image>`/`<use>`!).
 pub fn Tab.scan_and_fetch_images(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    let ext_sig: u64 = (t.vm.page.ext_sheets.len() << 16u64) | (t.vm.page.cssom.len() & 0xFFFFu64)
+    if t.img_scan_gen == t.page_gen && t.page_gen > 0 && t.img_scan_ver == t.vm.page.dom.version && t.img_scan_ext == ext_sig {
+        return
+    }
+    t.img_scan_gen = t.page_gen
+    t.img_scan_ver = t.vm.page.dom.version
+    t.img_scan_ext = ext_sig
     let urls: Vec<str> = t.collect_doc_image_urls()
     for u in urls {
         if find_page_image(t.vm.page.images, u).is_some() { continue }
@@ -585,6 +602,52 @@ pub fn Tab.scan_and_fetch_images(mut t: Tab) needs { marrow.js.Host, marrow.net.
         if t.vm.page.images.len() + t.img_flights.len() >= IMG_MAX_PER_PAGE { break }
         t.request_image_url(u.clone(), u, 0)
     }
+}
+
+/// Fast O(few nodes) check whether `<body>` already holds substantial rendered visible text
+/// (distinguishes SSR pages whose `load` already painted content from empty SPA shells waiting on hydration).
+priv fn Tab.has_rendered_body_text(t: Tab) -> bool {
+    let body: u32 = t.vm.page.dom.find_body()
+    if body == NIL { return false }
+    let vis: u64 = 0u64
+    let n: u32 = t.vm.page.dom.following(body, body)
+    let steps: u32 = 0u32
+    while n != NIL && steps < 2048u32 {
+        steps += 1u32
+        let nd: view Node = t.vm.page.dom.at(n)
+        if nd.kind == ELEMENT && (nd.name == "script" || nd.name == "style" || nd.name == "noscript" || nd.name == "template") {
+            let skip: u32 = n
+            while skip != NIL && skip != body && t.vm.page.dom.at(skip).next == NIL {
+                skip = t.vm.page.dom.at(skip).parent
+            }
+            if skip == NIL || skip == body { break }
+            n = t.vm.page.dom.at(skip).next
+            continue
+        }
+        if nd.kind == TEXT {
+            let b: [u8] = nd.text
+            for ch in b {
+                if ch > 32u8 {
+                    vis += 1u64
+                    if vis >= 200u64 { return true }
+                }
+            }
+        }
+        n = t.vm.page.dom.following(n, body)
+    }
+    false
+}
+
+/// Post-`load` settle cap: gives empty SPA shells or pending `<link>` stylesheets the full
+/// subresource budget, while bounding post-`load` background banners/telemetry/lazy chunks on
+/// already-rendered SSR pages cleanly to `<= 350 ms`.
+priv fn Tab.effective_settle_budget(t: Tab) -> (i64, bool) {
+    let full: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
+    if t.css_flights.is_empty() && t.has_rendered_body_text() {
+        let cap: i64 = std.num.min(t.limits.settle_ms, 350i64)
+        if cap < full { return (cap, true) }
+    }
+    (full, false)
 }
 
 /// Lands completed Stage-1 image fetches: follows guarded redirects, checks `5 MiB` compressed limit,
@@ -1165,9 +1228,7 @@ pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     t.clear_api_observer()
     t.vm.close_wasm()
     t.client.close()
-    let was_big: bool = t.vm.h.objs.len() >= 16_384 || t.vm.h.bytes >= 8_388_608
     t.vm.release_memory()
-    if was_big { marrow.net.Sys.trim() }
 }
 
 /// Cancels all in-flight network requests, pending scripts/modules, and stops JS fuel on this tab.
@@ -1781,9 +1842,7 @@ priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: 
     page.started = marrow.net.Sys.det_now_ms()
     page.perf_nav_transfer = transfer
     page.content_type = if content_type.is_empty() { "text/html" } else { content_type.clone() }
-    let was_big: bool = old.h.bytes >= 4_194_304 || old.codes.len() >= 1024
     old.release_memory()
-    if was_big { marrow.net.Sys.trim() }
     page
 }
 
@@ -2076,6 +2135,11 @@ priv fn Tab.run_scripts(mut t: Tab, list: Vec<u32>) needs { marrow.js.Host, marr
         } else {
             t.run_script(id, mut bodies)
         }
+        if !t.img_flights.is_empty() || !t.font_flights.is_empty() || !t.css_flights.is_empty() {
+            t.client.pump(0, -1)
+            t.land_img_flights()
+            let _ = t.land_font_flights()
+        }
         t.relief_gc_if_needed()
         if t.vm.page.nav.is_some() { return }
     }
@@ -2293,7 +2357,11 @@ priv fn Tab.cancel_stalled_script_flights(mut t: Tab) needs { marrow.net.Sys } {
 }
 
 /// Cancels any subresource flights still pending past the page settle subresource budget.
-priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+/// When `soft_ssr` is true (rendered SSR page finishing its post-`load` settle window early),
+/// background JS/telemetry fetches are cancelled while in-flight `<img>` and `@font-face`
+/// downloads stay alive (unless past `subresource_timeout()`) so an immediate `screenshot`
+/// receives complete images without re-fetching or marking them broken.
+priv fn Tab.cancel_stalled_subresources_ex(mut t: Tab, soft_ssr: bool) needs { marrow.js.Host, marrow.net.Sys } {
     for f in move std.mem.take(mut t.flights) {
         t.client.cancel(f.id)
         t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
@@ -2319,13 +2387,41 @@ priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marr
         t.vm.log.push("Subresource timed out (${scrub_origin_path(wf.req.url)})")
     }
     t.cancel_stalled_css_flights()
-    for imf in move std.mem.take(mut t.img_flights) {
-        t.client.cancel(imf.net_id)
-        t.record_img_broken(imf.orig_url)
+    let now_ms: i64 = marrow.net.Sys.det_now_ms()
+    let sub_to: i64 = t.subresource_timeout()
+    if soft_ssr {
+        let keep_img: Vec<ImgFlight> = []
+        for imf in move std.mem.take(mut t.img_flights) {
+            if now_ms - imf.started_ms >= sub_to {
+                t.client.cancel(imf.net_id)
+                t.record_img_broken(imf.orig_url)
+            } else {
+                keep_img.push(move imf)
+            }
+        }
+        t.img_flights = move keep_img
+        let keep_fnt: Vec<FontFlight> = []
+        for ff in move std.mem.take(mut t.font_flights) {
+            if now_ms - ff.started_ms >= sub_to {
+                t.client.cancel(ff.net_id)
+            } else {
+                keep_fnt.push(move ff)
+            }
+        }
+        t.font_flights = move keep_fnt
+    } else {
+        for imf in move std.mem.take(mut t.img_flights) {
+            t.client.cancel(imf.net_id)
+            t.record_img_broken(imf.orig_url)
+        }
+        for ff in move std.mem.take(mut t.font_flights) {
+            t.client.cancel(ff.net_id)
+        }
     }
-    for ff in move std.mem.take(mut t.font_flights) {
-        t.client.cancel(ff.net_id)
-    }
+}
+
+priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    t.cancel_stalled_subresources_ex(false)
 }
 
 priv fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { marrow.js.Host } {
@@ -3146,13 +3242,15 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     marrow.net.Sys.det_bind(t.profile_id)
     let began: i64 = marrow.net.Sys.det_now_ms()
     let quiet_since: i64 = began
+    let last_meaningful_ms: i64 = began
+    let idle_timer_fires: u32 = 0u32
     let bodies: Map<u32, str> = Map.new()
-    let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
+    let (settle_budget, soft_ssr) = t.effective_settle_budget()
     loop {
         if t.vm.page.nav.is_some() || t.halted { return }
         let now_top: i64 = marrow.net.Sys.det_now_ms()
         if now_top - began > settle_budget {
-            t.cancel_stalled_subresources()
+            t.cancel_stalled_subresources_ex(soft_ssr)
             return
         }
         for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
@@ -3178,25 +3276,48 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         if t.pump_broadcast() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
         if t.due_timer(now) is .Some(id) {
+            let v_before: u64 = t.vm.page.dom.version
+            let c_before: u64 = t.vm.page.calls.len()
+            let s_before: u64 = t.vm.page.scripts.len()
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
+            let did_work: bool = t.vm.page.dom.version != v_before
+                || t.vm.page.calls.len() > c_before
+                || t.vm.page.scripts.len() > s_before
+                || t.vm.page.nav.is_some()
+                || !t.vm.page.frame_cmds.is_empty()
+                || !t.vm.page.worker_cmds.is_empty()
+                || !t.vm.page.ws_cmds.is_empty()
+                || !t.vm.page.sse_cmds.is_empty()
+            if did_work {
+                idle_timer_fires = 0u32
+                last_meaningful_ms = now
+            } else {
+                idle_timer_fires += 1u32
+            }
             let (fb, _fn) = t.frame_work_status(now)
             let (wb, _wn) = t.worker_work_status(now)
-            if now - quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb { return }
+            let idle_settled: bool = (now - quiet_since > t.limits.settle_ms)
+                || (idle_timer_fires >= 4u32 && now - last_meaningful_ms >= 250)
+            if idle_settled && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb { return }
             continue
         }
         let (f_busy, f_next) = t.frame_work_status(now)
         let (w_busy, w_next) = t.worker_work_status(now)
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty() { quiet_since = now }
-        let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
-        if now - began > settle_budget {
-            t.cancel_stalled_subresources()
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty() {
+            quiet_since = now
+            last_meaningful_ms = now
+            idle_timer_fires = 0u32
+        }
+        let (settle_budget2, soft_ssr2) = t.effective_settle_budget()
+        if now - began > settle_budget2 {
+            t.cancel_stalled_subresources_ex(soft_ssr2)
             return
         }
         let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - quiet_since <= t.limits.settle_ms)
-        // Nothing in flight, and any timer is far off (or we have waited long enough): done.
-        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms) { return }
+        // Nothing in flight, and any timer is far off (or we have waited long enough, or only idle heartbeat timers remain): done.
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - quiet_since > t.limits.settle_ms || (idle_timer_fires >= 4u32 && now - last_meaningful_ms >= 250)) { return }
         if !t.vm.page.calls.is_empty() || !t.vm.page.scripts.is_empty() || t.has_unstarted_imports() || !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.vm.page.frame_cmds.is_empty() || !t.vm.page.worker_cmds.is_empty() { continue }
         if marrow.net.Sys.det_mode() != 0 && t.flights.is_empty() && t.frame_flights.is_empty() && t.worker_flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && !stream_busy && next <= 500 {
             marrow.net.Sys.det_advance(now + std.num.max(next, 1))
@@ -3975,6 +4096,8 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
     if r.stage == 2 {
         t.land(mut r.bodies)
         let _ = t.land_css_flights()
+        t.land_img_flights()
+        let _ = t.land_font_flights()
         if (t.script_flights() > 0 || !t.css_flights.is_empty()) && marrow.net.Sys.now_ms() < r.script_until {
             let left: i64 = r.script_until - marrow.net.Sys.now_ms()
             return .Some(std.num.clamp(left, 1, 250))
@@ -3988,6 +4111,12 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
                 t.run_module_script(id, mod_id)
             } else {
                 t.run_script(id, mut r.bodies)
+            }
+            // Non-blocking pump keeps concurrent image/font HTTP/2 downloads draining while JS scripts run.
+            if !t.img_flights.is_empty() || !t.font_flights.is_empty() || !t.css_flights.is_empty() {
+                t.client.pump(0, -1)
+                t.land_img_flights()
+                let _ = t.land_font_flights()
             }
             t.relief_gc_if_needed()
             if t.vm.page.nav.is_some() || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
@@ -4075,9 +4204,10 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             continue
         }
         // r.stage == 3: settle
-        let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
-        if marrow.net.Sys.det_now_ms() - r.began > settle_budget || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
-            t.cancel_stalled_subresources()
+        let (settle_budget, soft_ssr) = t.effective_settle_budget()
+        let past_open: bool = r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until
+        if marrow.net.Sys.det_now_ms() - r.began > settle_budget || past_open {
+            t.cancel_stalled_subresources_ex(soft_ssr && !past_open)
             r.stage = 0
             continue
         }
@@ -4089,10 +4219,12 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         let _ = t.land_font_flights()
         for k in r.bodies.keys_view().to_vec() {
             t.run_script(k, mut r.bodies)
-            if t.vm.page.nav.is_some() || t.halted || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
+            if t.vm.page.nav.is_some() || t.halted || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) || (marrow.net.Sys.det_now_ms() - r.began > settle_budget) { break }
         }
-        if t.vm.page.nav.is_some() || t.halted || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
-            if r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until { t.cancel_stalled_subresources() }
+        let past_open2: bool = r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until
+        let past_settle2: bool = marrow.net.Sys.det_now_ms() - r.began > settle_budget
+        if t.vm.page.nav.is_some() || t.halted || past_open2 || past_settle2 {
+            if past_open2 || past_settle2 { t.cancel_stalled_subresources_ex(soft_ssr && !past_open2) }
             r.stage = 0
             continue
         }
@@ -4113,11 +4245,31 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         if t.pump_workers() { continue }
         if t.pump_broadcast() { continue }
         let now: i64 = marrow.net.Sys.det_now_ms()
+        if r.last_meaningful_ms == 0 { r.last_meaningful_ms = r.quiet_since }
         if t.due_timer(now) is .Some(id) {
+            let v_before: u64 = t.vm.page.dom.version
+            let c_before: u64 = t.vm.page.calls.len()
+            let s_before: u64 = t.vm.page.scripts.len()
             let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
+            let did_work: bool = t.vm.page.dom.version != v_before
+                || t.vm.page.calls.len() > c_before
+                || t.vm.page.scripts.len() > s_before
+                || t.vm.page.nav.is_some()
+                || !t.vm.page.frame_cmds.is_empty()
+                || !t.vm.page.worker_cmds.is_empty()
+                || !t.vm.page.ws_cmds.is_empty()
+                || !t.vm.page.sse_cmds.is_empty()
+            if did_work {
+                r.idle_timer_fires = 0u32
+                r.last_meaningful_ms = now
+            } else {
+                r.idle_timer_fires += 1u32
+            }
             let (fb, _fn) = t.frame_work_status(now)
             let (wb, _wn) = t.worker_work_status(now)
-            if now - r.quiet_since > t.limits.settle_ms && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb {
+            let idle_settled: bool = (now - r.quiet_since > t.limits.settle_ms)
+                || (r.idle_timer_fires >= 4u32 && now - r.last_meaningful_ms >= 250)
+            if idle_settled && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && !t.has_active_stream_work() && !fb && !wb {
                 r.stage = 0
                 continue
             }
@@ -4125,17 +4277,22 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         let (f_busy, f_next) = t.frame_work_status(now)
         let (w_busy, w_next) = t.worker_work_status(now)
-        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty() { r.quiet_since = now }
-        let settle_budget: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
-        if now - r.began > settle_budget || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
-            t.cancel_stalled_subresources()
+        if t.flights.len() > 0 || !t.frame_flights.is_empty() || !t.worker_flights.is_empty() || !t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty() {
+            r.quiet_since = now
+            r.last_meaningful_ms = now
+            r.idle_timer_fires = 0u32
+        }
+        let (settle_budget2, soft_ssr2) = t.effective_settle_budget()
+        let past_open3: bool = r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until
+        if now - r.began > settle_budget2 || past_open3 {
+            t.cancel_stalled_subresources_ex(soft_ssr2 && !past_open3)
             r.stage = 0
             continue
         }
         let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let stream_busy: bool = t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
-        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms) {
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms || (r.idle_timer_fires >= 4u32 && now - r.last_meaningful_ms >= 250)) {
             r.stage = 0
             continue
         }
