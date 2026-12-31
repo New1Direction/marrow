@@ -158,7 +158,7 @@ try {
   }
 
   // ---- Part 2: Endless loops stop cleanly at --script-timeout-ms & NEVER stall 49 other tabs ----
-  const d2 = await startDaemon('loop1500ms', ['--script-timeout-ms', '1500', '--threads', '1']);
+  const d2 = await startDaemon('loop1500ms', ['--script-timeout-ms', '1500', '--worker-procs', '1', '--threads', '1']);
   try {
     // Deliberately use --threads 1 (SINGLE lane!) with 50 concurrent tabs so ALL 49 healthy tabs
     // share the EXACT SAME lane as Tab #1's endless `while (true) {}` loop!
@@ -245,7 +245,7 @@ try {
   }
 
   // ---- Part 3 & 4: 300k sort speed/correctness & 1M Array.from().sort() fairness on --threads 1 ----
-  const d3 = await startDaemon('sortbench', ['--script-timeout-ms', '4000', '--threads', '1']);
+  const d3 = await startDaemon('sortbench', ['--script-timeout-ms', '4000', '--worker-procs', '1', '--threads', '1']);
   try {
     const cdp = await CdpClient.connect(d3.wsUrl);
     try {
@@ -355,7 +355,7 @@ try {
   }
 
   // ---- Part 5: Every built-in obeys --script-timeout-ms & yields to sibling tabs on --threads 1 ----
-  const d4 = await startDaemon('builtins800ms', ['--script-timeout-ms', '800', '--threads', '1']);
+  const d4 = await startDaemon('builtins800ms', ['--script-timeout-ms', '800', '--worker-procs', '1', '--threads', '1']);
   try {
     const cdp = await CdpClient.connect(d4.wsUrl);
     try {
