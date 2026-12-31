@@ -769,7 +769,7 @@ const HTMLInputElement = tag('HTMLInputElement', class extends HTMLElement {
 }, 'input');
 reflect(HTMLInputElement, ['name', 'placeholder', 'autocomplete', 'min', 'max', 'step', 'pattern', 'accept', 'alt', 'formAction', 'formMethod', 'inputMode'], ['disabled', 'required', 'multiple', 'indeterminate'], [['maxLength', -1], ['minLength', -1], ['size', 20]]); urls(HTMLInputElement, ['src']); formControl(HTMLInputElement); validity(HTMLInputElement);
 Object.defineProperty(HTMLInputElement.prototype, 'readOnly', RO_DESC);
-const HTMLTextAreaElement = tag('HTMLTextAreaElement', class extends HTMLElement { get type() { return 'textarea'; } get value() { return $.value(this[ID]) ?? this.textContent; } set value(v) { $.setValue(this[ID], str(v)); } get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; } get textLength() { return this.value.length; } get selectionStart() { return this.value.length; } get selectionEnd() { return this.value.length; } setSelectionRange() {} select() {} }, 'textarea');
+const HTMLTextAreaElement = tag('HTMLTextAreaElement', class extends HTMLElement { get type() { return 'textarea'; } get value() { return $.value(this[ID]) ?? this.textContent; } set value(v) { $.setValue(this[ID], str(v)); } get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; } get textLength() { return this.value.length; } get selectionStart() { return this._ss ?? this.value.length; } set selectionStart(v) { def(this, { _ss: v }); } get selectionEnd() { return this._se ?? this.value.length; } set selectionEnd(v) { def(this, { _se: v }); } setSelectionRange(s, e) { def(this, { _ss: s, _se: e }); } select() { def(this, { _ss: 0, _se: this.value.length }); } }, 'textarea');
 reflect(HTMLTextAreaElement, ['name', 'placeholder', 'autocomplete', 'wrap'], ['disabled', 'required'], [['rows', 2], ['cols', 20], ['maxLength', -1], ['minLength', -1]]); formControl(HTMLTextAreaElement); validity(HTMLTextAreaElement);
 Object.defineProperty(HTMLTextAreaElement.prototype, 'readOnly', RO_DESC); RO_DESC = null;
 const HTMLOptionElement = tag('HTMLOptionElement', class extends HTMLElement { get value() { return this.getAttribute('value') ?? this.text; } set value(v) { this.setAttribute('value', v); } get text() { return this.textContent.replace(/\s+/g, ' ').trim(); } set text(v) { this.textContent = v; } get label() { return this.getAttribute('label') || this.text; } set label(v) { this.setAttribute('label', v); } get index() { const s = this.closest('select'); return s ? s.options.indexOf(this) : 0; } get form() { const s = this.closest('select'); return s && s.form; }
@@ -1814,6 +1814,15 @@ return {
   resetEnv(resized) { view = null; lang = null; frozenLang = null; if (resized) fire(W, new Event('resize')); },
   mouse(id, kind, x, y, btn, btns, clicks, mods) { getExtras().cdpMouse(id, kind, x, y, btn, btns, clicks, mods); },
   key(kind, key, code, keyCode, text, mods, repeat) { getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat); },
-  insertText(text) { getExtras().cdpInsertText(text); }
+  insertText(text) { getExtras().cdpInsertText(text); },
+  installBinding(name) {
+    const fn = function (payload) {
+      if (arguments.length !== 1 || typeof payload !== 'string') {
+        throw new TypeError('binding should be called with a single string argument');
+      }
+      $.plat(453, name, payload);
+    };
+    Object.defineProperty(W, name, { value: fn, writable: true, configurable: true, enumerable: true });
+  }
 };
 })

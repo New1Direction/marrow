@@ -1094,6 +1094,7 @@ priv struct ActiveJob {
     cdp_by_val: bool = false
     cdp_group: str = ""
     cdp_silent: bool = false
+    cdp_eval_started_ms: i64 = 0
     dry_before_snap: str = ""
     dry_action_hits: Vec<marrow.dom.DryApprovalHit> = []
     auto_escalate: bool = false
@@ -1835,7 +1836,8 @@ priv fn Lane.process_cancels(mut lane: Lane, cancels: Vec<(u64, str)>, hub: Hub,
                 if aj.kind == 4 { s.tab.cancel_wait(mut aj.wait_run) }
                 else if aj.kind == 11 { s.tab.cancel_quiesce(mut aj.quiesce_run) }
                 else { s.tab.cancel_run(mut aj.run) }
-                if aj.kind == 2 || aj.kind == 6 || (aj.kind == 11 && aj.settled_is_eval) || (aj.kind == 12 && aj.eval_keep != 0) { s.tab.drop_eval_pins(aj.eval_keep) }
+                if aj.kind == 2 || (aj.kind == 11 && aj.settled_is_eval) || (aj.kind == 12 && aj.eval_keep != 0) { s.tab.drop_eval_pins(aj.eval_keep) }
+                if aj.kind == 6 { let _ = s.tab.vm.cdp_handles.remove(aj.eval_keep) }
                 lane.slots.insert(pid, s)
             }
             lane.complete_job(aj.job, .Err(cancelled_failure()), hub, cfg)
@@ -2233,6 +2235,7 @@ priv fn Lane.flush_if_dirty(mut lane: Lane, id: u64, mut t: marrow.dom.Tab, hub:
 /// Zero work when `cfg.cdp_port == 0` or `!t.cdp_active`.
 priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
     if cfg.cdp_port == 0 || !t.cdp_active { return }
+    t.flush_vm_bindings()
     if !t.cdp_events.is_empty() {
         for ev in std.mem.take(mut t.cdp_events) {
             hub.emit_cdp(cfg, pid, ev.0, ev.1, ev.2)
@@ -2737,6 +2740,22 @@ priv fn lane_complete_job(mut lane: Lane, job: Job, r: Result<str, Failure>, hub
     lane.complete_job(job, r, hub, cfg)
 }
 
+priv fn Lane.has_active_for(lane: Lane, pid: u64) -> bool {
+    for aj in lane.active { if aj.job.profile == pid { return true } }
+    false
+}
+
+priv fn Lane.has_only_cdp_eval(lane: Lane, pid: u64) -> bool {
+    let found: bool = false
+    for aj in lane.active {
+        if aj.job.profile == pid {
+            if aj.kind != 6 { return false }
+            found = true
+        }
+    }
+    found
+}
+
 /// Starts or queues a job for its profile in this lane.
 priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     lane.sync_epoch(hub, cfg)
@@ -2750,6 +2769,13 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
     if lane.slots.remove(pid) is .Some(found) {
         let s: LaneSlot = found
         if s.busy {
+            if job.cdp && lane.has_only_cdp_eval(pid) && text_param(job.params, "method") != "Page.close" {
+                s.used = ltick
+                lane.slots.insert(pid, s)
+                hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                lane.start_job(move job, "", hub, cfg)
+                return
+            }
             s.waiting.push_back(move job)
             lane.slots.insert(pid, s)
             return
@@ -4317,6 +4343,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let did_hf: bool = if !s.tab.vm.page.fonts.is_empty() && (cdp_method == "Page.captureScreenshot" || cdp_method == "Page.getLayoutMetrics" || cdp_method == "DOM.getBoxModel") {
                 marrow.dom.hydrate_page_fonts(mut s.tab.vm.page, hub.swarm.state)
             } else { false }
+            let bcalls_before: u64 = s.tab.cdp_binding_calls
             let exec_res: Result<CdpExec, Failure> = try cdp_start(mut s.tab, job.params, job.conn, job.cdp_session)
             if did_hf { marrow.dom.dehydrate_page_fonts(mut s.tab.vm.page) }
             if cdp_method == "Runtime.enable" && exec_res.is_ok() {
@@ -4366,12 +4393,14 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
                 .Ok(.Eval { run, keep, val, return_by_value, object_group, silent }) => {
+                    let bgen: u64 = s.tab.page_gen
+                    let eval_t0: i64 = marrow.net.Sys.now_ms()
                     lane.slots.insert(pid, s)
                     let aj: ActiveJob = ActiveJob {
                         job, kind: 6, run, wait_run: marrow.dom.WaitRun.empty(), tier: "",
                         want_snap: false, want_interactive: false, want_diff: false,
-                        eval_keep: keep, eval_val: val, before_ver: 0, before_gen: 0, before_url: "", before_log: 0,
-                        cdp_by_val: return_by_value, cdp_group: object_group, cdp_silent: silent,
+                        eval_keep: keep, eval_val: val, before_ver: bcalls_before, before_gen: bgen, before_url: "", before_log: 0,
+                        cdp_by_val: return_by_value, cdp_group: object_group, cdp_silent: silent, cdp_eval_started_ms: eval_t0,
                     }
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
@@ -5785,7 +5814,13 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         lane.complete_job_ex(aj.job, .Ok(out), .Some(aj.eff_base), aj.want_effects, false, false, hub, cfg)
         return .None
     }
-    if aj.kind == 6 && s.tab.vm.is_promise(aj.eval_val) && s.tab.vm.promise_state(aj.eval_val).0 != 0 {
+    if aj.kind == 6 && s.tab.page_gen != aj.before_gen {
+        let _ = s.tab.vm.cdp_handles.remove(aj.eval_keep)
+        lane.slots.insert(pid, s)
+        lane.complete_job(aj.job, .Err(Failure { code: -32000, message: "Execution context was destroyed." }), hub, cfg)
+        return .None
+    }
+    if aj.kind == 6 && (!s.tab.vm.is_promise(aj.eval_val) || s.tab.vm.promise_state(aj.eval_val).0 != 0) {
         let ev: Result<str, Failure> = try cdp_finish_eval(mut s.tab, aj.eval_keep, aj.eval_val, aj.cdp_by_val, aj.cdp_group, aj.cdp_silent)
         drain_cdp_events(pid, mut s.tab, hub, cfg)
         lane.slots.insert(pid, s)
@@ -5796,7 +5831,13 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
     if cfg.cdp_port != 0 && s.tab.cdp_active { drain_cdp_events(pid, mut s.tab, hub, cfg) }
     match step_res {
         .Ok(.Some(_wait)) => {
-            if aj.kind == 6 && s.tab.vm.is_promise(aj.eval_val) && s.tab.vm.promise_state(aj.eval_val).0 != 0 {
+            if aj.kind == 6 && s.tab.page_gen != aj.before_gen {
+                let _ = s.tab.vm.cdp_handles.remove(aj.eval_keep)
+                lane.slots.insert(pid, s)
+                lane.complete_job(aj.job, .Err(Failure { code: -32000, message: "Execution context was destroyed." }), hub, cfg)
+                return .None
+            }
+            if aj.kind == 6 && (!s.tab.vm.is_promise(aj.eval_val) || s.tab.vm.promise_state(aj.eval_val).0 != 0) {
                 let ev: Result<str, Failure> = try cdp_finish_eval(mut s.tab, aj.eval_keep, aj.eval_val, aj.cdp_by_val, aj.cdp_group, aj.cdp_silent)
                 drain_cdp_events(pid, mut s.tab, hub, cfg)
                 lane.slots.insert(pid, s)
@@ -5808,7 +5849,8 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         },
         .Err(e) => {
             s.tab.download_dir = ""
-            if aj.kind == 2 || aj.kind == 6 { s.tab.drop_eval_pins(aj.eval_keep) }
+            if aj.kind == 2 { s.tab.drop_eval_pins(aj.eval_keep) }
+            if aj.kind == 6 { let _ = s.tab.vm.cdp_handles.remove(aj.eval_keep) }
             if aj.kind == 5 {
                 hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"main\"}")
                 lane.slots.insert(pid, s)
@@ -6007,9 +6049,26 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         },
         5 => .Ok(if aj.cdp_empty { "{}" } else { "{\"frameId\":\"main\",\"loaderId\":${quoted(aj.cdp_loader_id)}}" }),
         6 => {
-            let ev: Result<str, Failure> = try cdp_finish_eval(mut s.tab, aj.eval_keep, aj.eval_val, aj.cdp_by_val, aj.cdp_group, aj.cdp_silent)
-            drain_cdp_events(pid, mut s.tab, hub, cfg)
-            ev
+            if s.tab.page_gen != aj.before_gen {
+                let _ = s.tab.vm.cdp_handles.remove(aj.eval_keep)
+                .Err(Failure { code: -32000, message: "Execution context was destroyed." })
+            } else if s.tab.vm.is_promise(aj.eval_val) && s.tab.vm.promise_state(aj.eval_val).0 == 0 {
+                let waiting_binding: bool = s.tab.cdp_binding_calls > aj.before_ver
+                let elapsed_ms: i64 = marrow.net.Sys.now_ms() - aj.cdp_eval_started_ms
+                let cap_ms: i64 = std.num.min(std.num.max(s.tab.limits.load_ms, 15_000), 15_000)
+                if waiting_binding && elapsed_ms < cap_ms {
+                    aj.run = marrow.dom.AsyncRun.settle()
+                    lane.slots.insert(pid, s)
+                    return .Some(aj)
+                }
+                let ev: Result<str, Failure> = try cdp_finish_eval(mut s.tab, aj.eval_keep, aj.eval_val, aj.cdp_by_val, aj.cdp_group, aj.cdp_silent)
+                drain_cdp_events(pid, mut s.tab, hub, cfg)
+                ev
+            } else {
+                let ev: Result<str, Failure> = try cdp_finish_eval(mut s.tab, aj.eval_keep, aj.eval_val, aj.cdp_by_val, aj.cdp_group, aj.cdp_silent)
+                drain_cdp_events(pid, mut s.tab, hub, cfg)
+                ev
+            }
         },
         7 => .Ok("{}"),
         _ => .Err(Failure { code: -32603, message: "invalid async state" }),
@@ -6204,6 +6263,11 @@ priv fn Lane.complete_job_ex(
                 st.target_titles.insert(pid, cur_title)
             } }
         }
+    }
+    if lane.has_active_for(pid) {
+        s.busy = true
+        lane.slots.insert(pid, s)
+        return
     }
     if (s.evict_when_idle || (lane.evict_deficit > 0 && !s.tab.speculative && !is_ephemeral_id(pid))) && s.waiting.is_empty() && s.pending_installs.is_empty() {
         if !s.evict_when_idle && lane.evict_deficit > 0 { lane.evict_deficit -= 1 }
