@@ -23,15 +23,15 @@
 | ├─ Separate `T08` with `--secret` *(prompt changed)* | — *(5/5 unmodified above)* | **5/5** · $0.0264 cached / $0.2000 uncached · 11t · 11.0s | — *(5/5 unmodified above)* |
 | ├─ Cost / Completed Task (Cached / Uncached) | **$0.0147 / $0.0307** | $0.0257 / $0.1267 | $0.0285 / $0.1033 |
 | └─ Exact-PID Peak Memory (`phys_footprint`, `$0` remeasure) `*` | **10.7 MiB** (9.2–13.3, 2p) | 184.6 MiB *(drops to ~95 MiB once macOS reclaims memory; **4.5**–188.8, 2p; beats Marrow on `T05`/`T12` markdown)* | 291.4 MiB (285.7–298.6, 11p) |
-| **10 Live Public Sites × 5** (`claude-sonnet-5-6`, Cold) — Pass / Cached USD `*` | 50/50 · $0.0299 *(uncached **$0.0320**)* | 50/50 · **$0.0143** *(uncached $0.0590)* | 50/50 · $0.0152 *(uncached $0.0640)* |
-| └─ Live Sites Peak Memory (Exact-PID Med / Max; Paid Max) `*` | **101.9** / 487.4 MiB *(paid max 647.5)* | 225.7 / **408.4 MiB** *(paid max **425.1**)* | 368.9 / 659.5 MiB *(paid max 711.4)* |
+| **10 Live Public Sites × 5** (`claude-sonnet-5-6`, Cold) — Pass / Cached USD `*` | 50/50 · $0.0152 *(uncached **$0.0209**, 4.1× fewer input tokens)* | 50/50 · **$0.0148** *(uncached $0.0589)* | 50/50 · $0.0190 *(uncached $0.0660)* |
+| └─ Live Sites Peak Memory (Exact-PID Med / Max; Paid Max) | **66.8 / 162.5 MiB** *(paid max **186.8 MiB**)* | 226.7 / 405.8 MiB *(paid max 473.1 MiB)* | 372.4 / 654.9 MiB *(paid max 712.1 MiB)* |
 | **50 Agents — Sustained 31s × 5 Rotated Cart / React** & Peak RAM | **6,713/s** (**204 MiB**, 1p) · **1,334/s** (**261 MiB**, 1p) | 5,028/s (476 MiB, 51p) · 1,078/s (766 MiB, 51p) | 70/s (5,865 MiB, 208p) · 57/s (7,602 MiB, 210p) |
 | **Idle Daemon Memory** (`phys_footprint`) `*` | 7.81 MiB (1p) | **4.42 MiB** (2p) | 144.6 MiB (8p) |
 | **Infinite Loop (`while(true){}`) — Healthy 49 p95 / Max Latency** `*` | 49/49 · 27.0 / 39.7 ms *(116 MiB)* | 49/49 · **11.1 / 11.3 ms** *(356 MiB)* | 49/49 · 1,903 / 1,906 ms *(4,107 MiB)* |
 | **Memory Bomb (`1 MiB/iter`) — Healthy 49 / Peak RAM** | **49/49 · 149 MiB** *(stopped 149 ms)* | 49/49 · 2,419 MiB *(2,243 ms)* | 49/49 · 8,025 MiB *(8,044 ms)* |
 | **Heavy Valid 2-Second Script** `*` | **KILLED** at 1,306 ms *(600M fuel cap)* | **PASS** (2,001 ms) | **PASS** (2,017 ms) |
 | **Real Crash Isolation** (1 Killed Worker / 50 Active) `*` | **0/49 survive** *(1p panic, 283 ms restart)* | **49/49 survive** *(SIGKILL, 260 ms)* | **49/49 survive** *(SIGKILL, 376 ms)* |
-| **MCP Reply Size** (10 local ops / Live Hacker News default) `*` | **-25% to -56%** local · 11,097 B HN (199 els) | baseline local · **8,056 B** HN (8 KB cap, 108 els) | larger local · 44,521 B HN |
+| **MCP Reply Size** (10 local ops / Live Hacker News default) | **-25% to -56%** local · **8,000 B** HN (8 KB cap, 142 els; 11,268 B full) | baseline local · 8,056 B HN (8 KB cap, 105 els; 15,117 B full) | larger local · 44,913 B HN |
 | **Official Playwright CDP Score** (Tier 2 only, `page + library`) `*` | 58.1% (2,999 / 5,162) | — | **100%** (5,162 / 5,162 control) |
 
 ---

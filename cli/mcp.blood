@@ -472,6 +472,225 @@ pub fn format_mcp_compact_reply(tool_name: str, redacted_json: str, include_safe
     fallback
 }
 
+pub const DEFAULT_MCP_MAX_BYTES: u64 = 8192
+
+priv fn utf8_floor_idx(s: str, max_idx: u64) -> u64 {
+    let b: [u8] = s
+    if max_idx >= b.len() { return b.len() }
+    let i: u64 = max_idx
+    while i > 0 && (b[i] & 0xC0) == 0x80 { i -= 1 }
+    i
+}
+
+priv fn split_lines_vec(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start <= b.len() {
+        out.push(text[start..b.len()].clone())
+    }
+    out
+}
+
+priv fn is_find_stopword(tok: str) -> bool {
+    match tok {
+        "the" | "and" | "for" | "of" | "to" | "in" | "on" | "is" | "at" | "by" | "or" | "an" | "as" | "be" | "it" => true,
+        _ => false,
+    }
+}
+
+priv fn extract_find_tokens(lower_q: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let b: [u8] = lower_q
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() {
+            let c: u8 = b[i]
+            let alnum: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c >= 0x80
+            if alnum { break }
+            i += 1
+        }
+        let st: u64 = i
+        while i < b.len() {
+            let c: u8 = b[i]
+            let alnum: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c >= 0x80
+            if !alnum { break }
+            i += 1
+        }
+        if i > st {
+            let tok: str = lower_q[st..i].clone()
+            if tok.len() >= 2 && !is_find_stopword(tok) && !toks.contains(tok) {
+                toks.push(tok)
+            }
+        }
+    }
+    toks
+}
+
+/// Filters a formatted page reply to lines matching `query` (case-insensitive) plus +/-2 lines of
+/// context, always preserving the header line. Falls back to multi-word token matching if the
+/// exact phrase does not appear verbatim.
+pub fn filter_compact_find(text: str, query: str) -> str {
+    let q: str = query.trim().clone()
+    if q.is_empty() { return text.clone() }
+    let lines: Vec<str> = split_lines_vec(text)
+    if lines.is_empty() { return text.clone() }
+    let q_low: str = marrow.vault.ascii_lower(q)
+    let low_lines: Vec<str> = Vec.with_capacity(lines.len())
+    for ln in lines { low_lines.push(marrow.vault.ascii_lower(ln)) }
+
+    let hits: Vec<u64> = []
+    for i in 0..low_lines.len() {
+        if low_lines[i].contains(q_low) { hits.push(i) }
+    }
+    if hits.is_empty() {
+        let toks: Vec<str> = extract_find_tokens(q_low)
+        if !toks.is_empty() {
+            let min_need: u64 = if toks.len() >= 2 { 2 } else { 1 }
+            let best: u64 = 0
+            let scores: Vec<u64> = Vec.filled(low_lines.len(), 0)
+            for i in 0..low_lines.len() {
+                let sc: u64 = 0
+                for tk in toks {
+                    if low_lines[i].contains(tk) { sc += 1 }
+                }
+                scores[i] = sc
+                if sc > best { best = sc }
+            }
+            if best >= min_need {
+                let thresh: u64 = if best >= 3 { best - 1 } else { best }
+                for i in 0..scores.len() {
+                    if scores[i] >= thresh { hits.push(i) }
+                }
+            }
+        }
+    }
+
+    let header: str = lines[0].clone()
+    if hits.is_empty() {
+        return "$header\n[find: 0 matches for ${cquote(q)} in ${text.len()}B; try a shorter term or call snapshot(offset:0)]"
+    }
+
+    let keep: Vec<bool> = Vec.filled(lines.len(), false)
+    keep[0] = true
+    for h in hits {
+        let lo: u64 = if h >= 2 { h - 2 } else { 0 }
+        let hi: u64 = std.num.min(h + 2, lines.len() - 1)
+        for j in lo..(hi + 1) { keep[j] = true }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(text.len(), 8192))
+    out.push_str(header)
+    let last_emitted: u64 = 0
+    for i in 1..lines.len() {
+        if !keep[i] { continue }
+        if i > last_emitted + 1 { out.push_str("\n...") }
+        out.push('\n')
+        out.push_str(lines[i])
+        last_emitted = i
+    }
+    out.push_str("\n[find: ${hits.len()} match(es) for ${cquote(q)} in ${text.len()}B]")
+    std.text.from_utf8_lossy(out)
+}
+
+/// Paginates an MCP page reply cleanly at UTF-8 line boundaries so default replies stay around
+/// `max_bytes` (~8 KB) while giving the agent an exact `offset` and `find` hint for more.
+pub fn paginate_mcp_text(
+    text: str, offset: u64, max_bytes: u64, is_interactive: bool, is_markdown: bool, find_query: str,
+) -> str {
+    let total: u64 = text.len()
+    if max_bytes == 0 {
+        if offset == 0 { return text.clone() }
+        if offset >= total { return "[end: offset=$offset >= ${total}B total]" }
+        let st0: u64 = utf8_floor_idx(text, offset)
+        return text[st0..].clone()
+    }
+    let cap: u64 = if max_bytes < 256 { 256 } else if max_bytes > 65536 { 65536 } else { max_bytes }
+    if offset == 0 && total <= cap { return text.clone() }
+    if offset >= total { return "[end: offset=$offset >= ${total}B total]" }
+    let start: u64 = utf8_floor_idx(text, offset)
+    if total - start <= cap { return text[start..].clone() }
+
+    let reserve: u64 = 148
+    let body_budget: u64 = if cap > reserve + 64 { cap - reserve } else { cap / 2 }
+    let raw_end: u64 = utf8_floor_idx(text, start + body_budget)
+    let end: u64 = raw_end
+    let min_nl: u64 = start + (body_budget / 2)
+    let b: [u8] = text
+    let k: u64 = raw_end
+    while k > min_nl {
+        k -= 1
+        if b[k] == '\n' {
+            end = k
+            break
+        }
+    }
+    if end <= start { end = raw_end }
+    let next_off: u64 = if end < total && b[end] == '\n' { end + 1 } else { end }
+    let q: str = find_query.trim().clone()
+    let footer: str = if !q.is_empty() {
+        "\n[more: $start..$end/${total}B; call snapshot(find:${cquote(q)}, offset:$next_off)]"
+    } else if is_markdown {
+        "\n[more: $start..$end/${total}B; call snapshot(format:\"markdown\", offset:$next_off) or snapshot(find:\"<term>\")]"
+    } else if is_interactive {
+        "\n[more: $start..$end/${total}B; call snapshot(interactive:true, offset:$next_off) or snapshot(find:\"<term>\")]"
+    } else {
+        "\n[more: $start..$end/${total}B; call snapshot(offset:$next_off) or snapshot(find:\"<term>\")]"
+    }
+    let out: Vec<u8> = Vec.with_capacity((end - start) + footer.len())
+    out.push_str(text[start..end])
+    out.push_str(footer)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Extracts clean header + Markdown body for MCP `format:"markdown"` replies when no security
+/// envelope (`taint_wrap`/`sanitize`/`untrusted_content`/`effects`) requires preserving raw JSON.
+pub fn format_mcp_markdown_reply(redacted_json: str) -> Option<str> {
+    let root: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(redacted_json), 128) catch { _ => return .None }
+    if !(root is .Object { .. }) { return .None }
+    if root.get_view("taint_wrap").is_some()
+        || root.get_view("untrusted_content").is_some()
+        || root.get_view("warnings").is_some()
+        || root.get_view("sanitized").is_some()
+        || root.get_view("security").is_some()
+        || root.get_view("effects").is_some()
+    {
+        return .None
+    }
+    let .Some(mv) = root.get_view("markdown") else { return .None }
+    let .Some(md) = mv.as_str() else { return .None }
+    let out: Vec<u8> = Vec.with_capacity(md.len() + 128)
+    push_compact_header(mut out, root)
+    out.push('\n')
+    out.push_str(md)
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn should_preserve_raw_json_reply(txt: str) -> bool {
+    if !txt.starts_with("{") { return false }
+    let root: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(txt), 128) catch { _ => return false }
+    if !(root is .Object { .. }) { return false }
+    if root.get_view("ok") is .Some(ov) {
+        if ov.as_bool() == .Some(false) { return true }
+    }
+    root.get_view("occluded").is_some()
+        || root.get_view("blocked_for_approval").is_some()
+        || root.get_view("dry_run").is_some()
+        || root.get_view("value").is_some()
+        || root.get_view("taint_wrap").is_some()
+        || root.get_view("untrusted_content").is_some()
+        || root.get_view("warnings").is_some()
+        || root.get_view("sanitized").is_some()
+        || root.get_view("security").is_some()
+        || root.get_view("effects").is_some()
+}
+
 priv fn strip_mcp_only_args(obj: std.json.Value) -> str {
     let .Object { keys, .. } = obj else { return obj.encode() }
     let out: Vec<u8> = Vec.with_capacity(128)
@@ -479,7 +698,7 @@ priv fn strip_mcp_only_args(obj: std.json.Value) -> str {
     let first: bool = true
     for i in 0..keys.len() {
         let k: str = keys[i]
-        if k == "safe_refs" { continue }
+        if k == "safe_refs" || k == "offset" || k == "max_bytes" || k == "find" { continue }
         let .Some(vv) = obj.get_view(k) else { continue }
         if k == "format" {
             let fs: str = vv.as_str() ?? ""
@@ -512,7 +731,32 @@ pub fn push_mcp_tool_reply_ex(mut out: Vec<u8>, op: PendingOp, res: Result<str, 
         .Ok(t) => {
             let red: str = redact_secrets(t)
             let final_txt: str = if op.compact_reply {
-                format_mcp_compact_reply(op.tool_name, red, op.include_safe_refs)
+                let txt: str = format_mcp_compact_reply(op.tool_name, red, op.include_safe_refs)
+                if !should_preserve_raw_json_reply(txt) {
+                    if !op.reply_find.is_empty() {
+                        txt = filter_compact_find(txt, op.reply_find)
+                    }
+                    if op.cap_reply {
+                        txt = paginate_mcp_text(txt, op.reply_offset, op.reply_max_bytes, op.reply_interactive, false, op.reply_find)
+                    }
+                }
+                txt
+            } else if op.reply_markdown {
+                if format_mcp_markdown_reply(red) is .Some(md0) {
+                    let txt: str = md0
+                    if !op.reply_find.is_empty() {
+                        txt = filter_compact_find(txt, op.reply_find)
+                    }
+                    if op.cap_reply {
+                        txt = paginate_mcp_text(txt, op.reply_offset, op.reply_max_bytes, false, true, op.reply_find)
+                    }
+                    txt
+                } else {
+                    red
+                }
+            } else if op.cap_reply && op.reply_max_bytes > 0 && red.len() > op.reply_max_bytes {
+                let txt: str = if !op.reply_find.is_empty() { filter_compact_find(red, op.reply_find) } else { red }
+                paginate_mcp_text(txt, op.reply_offset, op.reply_max_bytes, false, false, op.reply_find)
             } else if !op.include_safe_refs && (op.tool_name == "open" || op.tool_name == "snapshot" || op.tool_name == "act" || op.tool_name == "wait") {
                 strip_json_safe_refs(red)
             } else {
@@ -595,12 +839,17 @@ pub fn handle_mcp_value(mut b: ConnectorBridge, v: std.json.Value) needs { marro
             let fmt_raw: str = marrow.daemon.text_param(args_val, "format")
             let want_safe_refs: bool = if args_val.get_view("safe_refs") is .Some(sv) { sv.as_bool() ?? false } else { false }
             let is_page_tool: bool = name == "open" || name == "snapshot" || name == "act" || name == "wait"
+            let is_recipe_tool: bool = name == "tool_run" || name == "tool_adapt" || name == "flow_run"
             let has_steps: bool = match args_val.get_view("steps") {
                 .Some(sv) => !(sv is .Null),
                 .None => false,
             }
             let is_single_eval: bool = name == "act" && !has_steps && marrow.daemon.text_param(args_val, "action") == "eval"
             let want_effects: bool = if args_val.get_view("effects") is .Some(ev) { ev.as_bool() ?? false } else { false }
+            let want_interactive: bool = if args_val.get_view("interactive") is .Some(iv) { iv.as_bool() ?? false } else { false }
+            let reply_offset: u64 = if args_val.get_view("offset") is .Some(ov) { ov.as_u64() ?? 0 } else { 0 }
+            let reply_max_bytes: u64 = if args_val.get_view("max_bytes") is .Some(mv) { mv.as_u64() ?? DEFAULT_MCP_MAX_BYTES } else { DEFAULT_MCP_MAX_BYTES }
+            let reply_find: str = marrow.daemon.text_param(args_val, "find").trim().clone()
             let use_compact: bool = is_page_tool
                 && !is_single_eval
                 && !want_effects
@@ -608,11 +857,16 @@ pub fn handle_mcp_value(mut b: ConnectorBridge, v: std.json.Value) needs { marro
                 && fmt_raw != "a11y"
                 && fmt_raw != "markdown"
                 && fmt_raw != "tables"
+            let use_markdown: bool = is_page_tool && !want_effects && fmt_raw == "markdown"
             let sent: str = if is_page_tool { strip_mcp_only_args(args_val) } else { _validated }
             b.dispatch(daemon_method, sent, PendingOp {
                 client_id: id, kind: 0, uri: "", is_console: false,
                 tool_name: name, summary: "", safety_json: "",
                 compact_reply: use_compact, include_safe_refs: want_safe_refs,
+                cap_reply: use_compact || use_markdown || is_recipe_tool,
+                reply_offset, reply_max_bytes, reply_find,
+                reply_interactive: want_interactive,
+                reply_markdown: use_markdown,
             })
         },
         "resources/list" => b.emit_local(id, mcp_resources_list_json(id)),

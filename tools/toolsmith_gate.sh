@@ -1199,6 +1199,31 @@ const scanVaultPlaintext = needles => {
         sdBilling.json && sdBilling.json.secrets_redacted >= 1,
         lmAfterD.json && lmAfterD.json.tool && lmAfterD.json.tool.pass_count,
       ], [0, 'site_index', 'exact', 0, true, true, 0, 'site_index', 'matched_entry', true, true, 0, true, 'matched_entry', `${llmsMatchSrv.origin}/docs/billing.json`, true, true, 3]);
+
+      // Scenario E: Zero-hint automatic reuse on plain `open` (NO `--auto-adapt` flag!)
+      //   - Matching verified saved tools (`exact_path` rssSrv and `site_index` leaf llmsMatchSrv) run automatically with 0 probes.
+      //   - `--no-shared-tools` explicitly opts out and loads normal HTML.
+      //   - Non-matching leaf on a site_index tool silently falls through to normal HTML (never `blocked_human_required`).
+      const autoPlain = await cli(['open', 'p2', `${rssSrv.origin}/articles`]);
+      const autoLeaf = await cli(['open', 'p2', `${llmsMatchSrv.origin}/docs/oauth`]);
+      const optOutPlain = await cli(['open', 'p2', `${rssSrv.origin}/articles`, '--no-shared-tools']);
+      const missFallthrough = await cli(['open', 'p2', `${sitemapOnlySrv.origin}/products/999`]);
+      check('6e. Zero-hint plain open auto-runs verified saved tools, respects --no-shared-tools, and falls through cleanly on mismatch', [
+        autoPlain.code,
+        Boolean(autoPlain.json && autoPlain.json.adapted),
+        Boolean(autoPlain.json && autoPlain.json.tool_reused),
+        autoPlain.json && autoPlain.json.probes_tried,
+        autoPlain.out.includes('Engineering Feed'),
+        autoLeaf.code,
+        Boolean(autoLeaf.json && autoLeaf.json.adapted),
+        Boolean(autoLeaf.json && autoLeaf.json.tool_reused),
+        autoLeaf.out.includes('OAuth 2.0'),
+        optOutPlain.code,
+        Boolean(optOutPlain.json && optOutPlain.json.adapted),
+        missFallthrough.code,
+        Boolean(missFallthrough.json && missFallthrough.json.adapted),
+        (missFallthrough.json && missFallthrough.json.status) !== 'blocked_human_required',
+      ], [0, true, true, 0, true, 0, true, true, true, 0, false, 0, false, true]);
     } finally {
       relShopSrv.srv.close();
       redirHomeSrv.srv.close();

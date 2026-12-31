@@ -142,6 +142,7 @@ void mw_net_init(void) {
 }
 
 static _Atomic int64_t g_last_trim_ms = 0;
+static _Atomic int64_t g_last_pressure_trim_ms = 0;
 
 void mw_trim(void) {
     struct timespec ts;
@@ -154,6 +155,46 @@ void mw_trim(void) {
                                                  memory_order_acq_rel, memory_order_relaxed)) {
         return;
     }
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(NULL, 0);
+#else
+    malloc_trim(0);
+#endif
+}
+
+/* Reclaims cached empty MALLOC_LARGE/arena pages immediately during heavy multi-bundle
+ * page loads (e.g., GitHub / Vite) once RSS crosses `threshold_bytes`, while remaining a
+ * near-zero-cost no-op (< 25 ns) on lightweight tabs and 50-agent benchmarks. */
+void mw_trim_if_over(uint64_t threshold_bytes) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (now_ms <= 0) now_ms = 1;
+    int64_t prev = atomic_load_explicit(&g_last_pressure_trim_ms, memory_order_relaxed);
+    if (prev != 0 && now_ms - prev < 25) return;
+    int64_t rss = mw_rss_bytes();
+    if (rss <= 0 || (uint64_t)rss < threshold_bytes) return;
+    if (!atomic_compare_exchange_strong_explicit(&g_last_pressure_trim_ms, &prev, now_ms,
+                                                 memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(NULL, 0);
+#else
+    malloc_trim(0);
+#endif
+}
+
+/* Unthrottled post-navigation relief used once at the end of a heavy `open` when RSS
+ * remains above `threshold_bytes`, so an earlier mid-load trim cannot suppress final purge. */
+void mw_trim_now_if_over(uint64_t threshold_bytes) {
+    int64_t rss = mw_rss_bytes();
+    if (rss <= 0 || (uint64_t)rss < threshold_bytes) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (now_ms <= 0) now_ms = 1;
+    atomic_store_explicit(&g_last_pressure_trim_ms, now_ms, memory_order_release);
 #ifdef __APPLE__
     malloc_zone_pressure_relief(NULL, 0);
 #else
