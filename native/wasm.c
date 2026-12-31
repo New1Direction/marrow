@@ -4031,7 +4031,7 @@ int32_t mw_wasm_exec_step(uint64_t exec_h,
             return WASM_STEP_OUT_OF_FUEL;
         }
         if (fuel == 0) {
-            e->paused_state = 4u;
+            e->paused_state = 0u;
             fuel_io[0] = 0;
             set_err(err_out, err_cap, "Script exceeded its instruction budget");
             return WASM_STEP_OUT_OF_FUEL;

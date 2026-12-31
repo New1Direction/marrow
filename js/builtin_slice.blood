@@ -1,0 +1,2772 @@
+/// Fast, time-limited, and cooperatively 5ms-sliceable JS built-ins.
+/// Ensures built-in functions (`Array.from`, `Array/TypedArray.prototype.sort`, `join`, `replace`,
+/// `JSON.parse`, `JSON.stringify`, `map`/`filter`/`forEach`/`reduce`/`fill`, and large `TypedArray`
+/// operations) strictly obey `--script-timeout-ms` and yield cleanly back to the daemon lane every
+/// slice quantum so other tabs on `--threads 1` never freeze.
+namespace marrow.js
+
+// ---- O(N) String Builder (Latin-1 fast path, lazy UTF-16 upgrade) ----
+
+pub struct StrBuild {
+    pub l1: Vec<u8>
+    pub u16s: Vec<u16>
+    pub wide: bool
+}
+
+pub fn StrBuild.new() -> StrBuild {
+    StrBuild { l1: [], u16s: [], wide: false }
+}
+
+pub fn StrBuild.len(b: StrBuild) -> u64 {
+    if b.wide { b.u16s.len() } else { b.l1.len() }
+}
+
+priv fn StrBuild.upgrade_wide(mut b: StrBuild) {
+    if b.wide { return }
+    let out: Vec<u16> = Vec.with_capacity(b.l1.len() + 32)
+    for x in b.l1 { out.push(x.to_u16()) }
+    b.l1.clear()
+    b.u16s = out
+    b.wide = true
+}
+
+pub fn StrBuild.push_ascii(mut b: StrBuild, s: str) {
+    let raw: [u8] = s
+    if b.wide {
+        for x in raw { b.u16s.push(x.to_u16()) }
+    } else {
+        b.l1.push_bytes(raw)
+    }
+}
+
+pub fn StrBuild.push_str_id(mut b: StrBuild, mut vm: Vm, id: u32) fails { Throw } {
+    let add_len: u64 = vm.h.str_len(id).to_u64()
+    if add_len == 0 { return }
+    let total: u64 = b.len() + add_len
+    if total > MAX_STRING { fail vm.range_error("Invalid string length") }
+    vm.h.flatten(id)
+    let is_w: bool = vm.h.strs[id.to_u64()].wide
+    if !is_w {
+        if b.wide {
+            vm.need(total * 2)?
+            let sl: [u8] = vm.h.str_slice(id)
+            for x in sl { b.u16s.push(x.to_u16()) }
+        } else {
+            vm.need(total)?
+            let sl: [u8] = vm.h.str_slice(id)
+            b.l1.push_bytes(sl)
+        }
+    } else {
+        vm.need(total * 2)?
+        if !b.wide { b.upgrade_wide() }
+        let sl: [u8] = vm.h.str_slice(id)
+        for i in 0..add_len {
+            let u: u16 = sl[i * 2].to_u16() | (sl[i * 2 + 1].to_u16() << 8)
+            b.u16s.push(u)
+        }
+    }
+}
+
+pub fn StrBuild.push_substr(mut b: StrBuild, mut vm: Vm, id: u32, from: u64, to: u64) fails { Throw } {
+    if to <= from { return }
+    let add_len: u64 = to - from
+    let total: u64 = b.len() + add_len
+    if total > MAX_STRING { fail vm.range_error("Invalid string length") }
+    vm.h.flatten(id)
+    let is_w: bool = vm.h.strs[id.to_u64()].wide
+    if !is_w {
+        if b.wide {
+            vm.need(total * 2)?
+            let sl: [u8] = vm.h.str_slice(id)
+            for i in from..to { b.u16s.push(sl[i].to_u16()) }
+        } else {
+            vm.need(total)?
+            let sl: [u8] = vm.h.str_slice(id)
+            b.l1.push_bytes(sl[from..to])
+        }
+    } else {
+        vm.need(total * 2)?
+        if !b.wide { b.upgrade_wide() }
+        let sl: [u8] = vm.h.str_slice(id)
+        for i in from..to {
+            let u: u16 = sl[i * 2].to_u16() | (sl[i * 2 + 1].to_u16() << 8)
+            b.u16s.push(u)
+        }
+    }
+}
+
+pub fn StrBuild.finish(move b: StrBuild, mut vm: Vm) -> Val fails { Throw } {
+    let n: u64 = if b.wide { b.u16s.len() } else { b.l1.len() }
+    if n == 0 { return Val.str_id(vm.h.empty_str()) }
+    if n > MAX_STRING { fail vm.range_error("Invalid string length") }
+    if b.wide {
+        vm.need(n * 2)?
+        Val.str_id(vm.h.str_units(b.u16s))
+    } else {
+        vm.need(n)?
+        if n == 1 { return Val.str_id(vm.h.char(b.l1[0].to_u32())) }
+        Val.str_id(vm.h.put_str_raw(move b.l1, false))
+    }
+}
+
+// ---- Fast Sort Helpers ----
+
+/// Order-preserving IEEE-754 f64 -> u64 key matching ECMA-262 TypedArray default numeric sort:
+/// `-Infinity < negative < -0.0 < +0.0 < positive < +Infinity < NaN`.
+@inline(always)
+pub fn float_sort_key(x: f64) -> u64 {
+    if x != x { return 0xFFFF_FFFF_FFFF_FFFF }
+    let bits: u64 = x.to_bits()
+    if (bits >> 63) != 0 {
+        // Negative (including -0.0): flip all bits so more-negative sorts earlier, -0.0 -> 0x7FFF_FFFF_FFFF_FFFF.
+        bits ^ 0xFFFF_FFFF_FFFF_FFFF
+    } else {
+        // Positive (including +0.0): flip sign bit so +0.0 -> 0x8000_0000_0000_0000 (immediately after -0.0).
+        bits ^ 0x8000_0000_0000_0000
+    }
+}
+
+/// Exact inverse of `float_sort_key`: recovers `-Infinity`, negatives, `-0.0`, `+0.0`, positives, `+Infinity`, and canonical `NaN`.
+@inline(always)
+pub fn float_from_sort_key(k: u64) -> f64 {
+    if k == 0xFFFF_FFFF_FFFF_FFFF { return std.f64.from_bits(NAN_BITS) }
+    if (k >> 63) != 0 {
+        std.f64.from_bits(k ^ 0x8000_0000_0000_0000)
+    } else {
+        std.f64.from_bits(k ^ 0xFFFF_FFFF_FFFF_FFFF)
+    }
+}
+
+/// Zero-allocation decimal ASCII formatter for exact integers `|v| < 1e15`.
+@inline(always)
+priv fn push_i64_ascii(mut out: Vec<u8>, v0: i64) {
+    let v: u64 = if v0 < 0 {
+        out.push('-')
+        (-v0).to_u64()
+    } else {
+        v0.to_u64()
+    }
+    if v < 10 {
+        out.push((48u64 + v).to_u8())
+        return
+    }
+    let tmp: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    while v > 0 {
+        tmp[n] = (48u64 + (v % 10)).to_u8()
+        v = v / 10
+        n += 1
+    }
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        out.push(tmp[i])
+    }
+}
+
+/// Packs up to the first 8 bytes of an ASCII key big-endian into a `u64` (zero-padded).
+/// Valid for exact prefix ordering when keys contain no `\0` bytes.
+@inline(always)
+priv fn pack_ascii_prefix(bytes: [u8], off: u64, len: u64) -> u64 {
+    let k: u64 = 0
+    let take: u64 = std.num.min(len, 8u64)
+    for i in 0..take {
+        k = (k << 8) | bytes[off + i].to_u64()
+    }
+    if take < 8 { k = k << ((8 - take) * 8) }
+    k
+}
+
+@inline(always)
+priv fn cmp_ascii_keys(bytes: [u8], pfx: [u64], offs: [u32], lens: [u32], nums: [f64], x: u64, y: u64) -> bool {
+    let px: u64 = pfx[x]
+    let py: u64 = pfx[y]
+    if px != py { return px > py }
+    let lx_u: u32 = lens[x]
+    if lx_u == 0xFFFF_FFFF { return nums[x] > nums[y] }
+    let lx: u64 = lx_u.to_u64()
+    let ly: u64 = lens[y].to_u64()
+    if lx <= 8 && ly <= 8 { return lx > ly }
+    let ox: u64 = offs[x].to_u64()
+    let oy: u64 = offs[y].to_u64()
+    let lim: u64 = std.num.min(lx, ly)
+    let i: u64 = 8
+    while i < lim {
+        let bx: u8 = bytes[ox + i]
+        let by: u8 = bytes[oy + i]
+        if bx != by { return bx > by }
+        i += 1
+    }
+    lx > ly
+}
+
+/// Detects pure numeric subtraction comparators `(a, b) => a - b` (+1) or `(a, b) => b - a` (-1)
+/// by inspecting the compiled bytecode directly (zero side effects when all array elements are numbers).
+pub fn Vm.detect_numeric_sub_cmp(vm: Vm, f: Val) -> i8 {
+    if !f.is_obj() { return 0 }
+    let at: u64 = f.id().to_u64()
+    if vm.h.objs[at].cls != Cls.Function { return 0 }
+    let cidx: u64 = vm.h.closures.items[vm.h.objs[at].data.to_u64()].code.to_u64()
+    let c: view Code = vm.codes[cidx]
+    if c.is_async || c.is_gen || c.kind == FuncKind.Ctor || c.kind == FuncKind.DerivedCtor { return 0 }
+    let sc: u64 = c.script.to_u64()
+    let off: u64 = c.ops_off.to_u64()
+    let len: u64 = c.ops_len.to_u64()
+    if len < 4 || len > 20 { return 0 }
+    // Collect non-NOP / non-param-fresh words (function preamble emits O_FRESH_U / O_FRESH before O_ARG).
+    let ops: Vec<u32> = []
+    let i: u64 = 0
+    while i < len {
+        let w: u32 = vm.scripts[sc].ops[off + i]
+        let op: u32 = w & 0xFF
+        if op == O_NOP || op == O_FRESH_U || op == O_FRESH { i += 1; continue }
+        if op >= OP_WIDE { return 0 }
+        ops.push(w)
+        i += 1
+    }
+    // Pattern: O_ARG 0, O_INIT s0 (or O_SET s0, O_POP), O_ARG 1, O_INIT s1 (or O_SET s1, O_POP),
+    //          O_GET x, O_GET y, O_SUB (or O_BIN OP_SUB), O_RETURN
+    let p: u64 = 0
+    if p + 2 > ops.len() || ops[p] != (O_ARG | (0 << 8)) { return 0 }
+    p += 1
+    let s0: u32 = 0
+    if (ops[p] & 0xFF) == O_INIT {
+        s0 = ops[p] >> 8
+        p += 1
+    } else if (ops[p] & 0xFF) == O_SET && p + 1 < ops.len() && ops[p + 1] == O_POP {
+        s0 = ops[p] >> 8
+        p += 2
+    } else { return 0 }
+
+    if p + 2 > ops.len() || ops[p] != (O_ARG | (1 << 8)) { return 0 }
+    p += 1
+    let s1: u32 = 0
+    if (ops[p] & 0xFF) == O_INIT {
+        s1 = ops[p] >> 8
+        p += 1
+    } else if (ops[p] & 0xFF) == O_SET && p + 1 < ops.len() && ops[p + 1] == O_POP {
+        s1 = ops[p] >> 8
+        p += 2
+    } else { return 0 }
+
+    if s0 == s1 || p + 4 > ops.len() { return 0 }
+    let g0: u32 = ops[p]
+    let g1: u32 = ops[p + 1]
+    let sub_w: u32 = ops[p + 2]
+    let ret_w: u32 = ops[p + 3]
+    let is_sub: bool = sub_w == O_SUB || sub_w == (O_BIN | (OP_SUB.to_u32() << 8))
+    if !is_sub || ret_w != O_RETURN { return 0 }
+    if g0 == (O_GET | (s0 << 8)) && g1 == (O_GET | (s1 << 8)) { return 1 }
+    if g0 == (O_GET | (s1 << 8)) && g1 == (O_GET | (s0 << 8)) { return -1 }
+    0
+}
+
+/// Direct 2-argument call without allocating a temporary `Vec<Val>` on the heap.
+@inline(always)
+priv fn Vm.call2_direct(mut vm: Vm, f: Val, this_val: Val, a: Val, b: Val) -> Val needs { Host } fails { Throw } {
+    vm.stack.push(f)
+    vm.stack.push(this_val)
+    vm.stack.push(a)
+    vm.stack.push(b)
+    vm.enter_and_run(2, UNDEF)?
+}
+
+// ---- Iterative JSON Parse / Stringify Frames ----
+
+pub struct JsonParseFrame {
+    /// 0 = array, 1 = object
+    pub kind: u8
+    pub arr_elems: Vec<Val>
+    pub obj: Val
+    pub pending_key: u32
+    /// 0 = expecting first elem/key or close, 1 = expecting next value after key/comma, 2 = expecting comma/close
+    pub expect: u8
+}
+
+pub struct JsonStrFrame {
+    /// 0 = array, 1 = object
+    pub kind: u8
+    pub obj: Val
+    pub len: u64
+    pub idx: u64
+    pub keys: Vec<Key>
+    pub outer_indent: str
+    pub any: bool
+}
+
+pub struct JsonReviveFrame {
+    pub holder: Val
+    pub key: Key
+    pub val: Val
+    pub keys: Vec<Key>
+    pub idx: u64
+    pub entered: bool
+}
+
+// ---- Cooperatively Sliceable Built-In Continuation State ----
+
+pub enum NativeCont {
+    ArrayFrom {
+        src: Val
+        out: Val
+        mapfn: Val
+        this_arg: Val
+        iter: Val
+        next_fn: Val
+        is_iter: bool
+        dense_out: bool
+        src_plain_empty: bool
+        map_is_random: bool
+        i: u64
+        len: u64
+    }
+    ArraySort {
+        target: Val
+        cmp: Val
+        to_sorted: bool
+        dense_src: bool
+        n: u64
+        undefined_cnt: u64
+        /// 0=collect, 1=keygen, 2=insert_runs, 3=merge, 4=writeback
+        phase: u8
+        /// 0=default_ascii, 1=num_asc, 2=num_desc, 3=default_utf16, 4=custom_cmp
+        sort_mode: u8
+        collect_i: u64
+        all_nums: bool
+        xs: Vec<Val>
+        nums: Vec<f64>
+        num_scratch: Vec<f64>
+        key_bytes: Vec<u8>
+        key_offs: Vec<u32>
+        key_lens: Vec<u32>
+        key_pfx: Vec<u64>
+        key_vals: Vec<Val>
+        order: Vec<u32>
+        scratch: Vec<u32>
+        run_i: u64
+        width: u64
+        lo: u64
+        mid: u64
+        hi: u64
+        a: u64
+        b: u64
+        dst: u64
+        in_merge: bool
+        write_i: u64
+        out_arr: Val
+    }
+    TypedSort {
+        target: Val
+        tv: u64
+        kind: u8
+        cmp: Val
+        to_sorted: bool
+        fast_num: bool
+        n: u64
+        /// 0=read, 1=radix_or_insert, 2=merge, 3=write
+        phase: u8
+        idx: u64
+        fkeys: Vec<u64>
+        fscratch: Vec<u64>
+        counts: Vec<u32>
+        radix_pass: u8
+        radix_sub: u8
+        items: Vec<Val>
+        order: Vec<u32>
+        scratch: Vec<u32>
+        width: u64
+        lo: u64
+        mid: u64
+        hi: u64
+        a: u64
+        b: u64
+        dst: u64
+        in_merge: bool
+        out_arr: Val
+        out_tv: u64
+    }
+    ArrayJoin {
+        target: Val
+        sep_id: u32
+        i: u64
+        n: u64
+        sb: StrBuild
+    }
+    ArrayEach {
+        target: Val
+        out: Val
+        f: Val
+        this_arg: Val
+        mode: u8
+        step: u64
+        n: u64
+        kept: u64
+    }
+    ArrayFold {
+        target: Val
+        f: Val
+        acc: Val
+        back: bool
+        step: u64
+        n: u64
+    }
+    ArrayFill {
+        target: Val
+        val: Val
+        i: u64
+        end: u64
+        dense: bool
+        typed_tv: u64
+        typed_kind: u8
+        is_typed: bool
+    }
+    StrReplace {
+        s: u32
+        p: u32
+        by: Val
+        by_fn: bool
+        all: bool
+        m: u64
+        from: u64
+        search: u64
+        sb: StrBuild
+    }
+    ReReplace {
+        r: Val
+        s: u32
+        template: Val
+        by_fn: bool
+        found: Vec<Vec<u32>>
+        idx: u64
+        last: u64
+        sb: StrBuild
+    }
+    JsonParse {
+        s: Vec<u8>
+        at: u64
+        reviver: Val
+        frames: Vec<JsonParseFrame>
+        have_val: bool
+        cur_val: Val
+    }
+    JsonRevive {
+        reviver: Val
+        frames: Vec<JsonReviveFrame>
+    }
+    JsonStringify {
+        out: Vec<u8>
+        gap: str
+        indent: str
+        replacer: Val
+        only: Vec<Key>
+        filtered: bool
+        path: Vec<Val>
+        frames: Vec<JsonStrFrame>
+        root_done: bool
+        has_result: bool
+        root_holder: Val
+        root_val: Val
+    }
+    TypedFrom {
+        ctor: Val
+        src: Val
+        mapfn: Val
+        this_arg: Val
+        iter: Val
+        next_fn: Val
+        is_iter: bool
+        /// 0=collect, 1=write
+        phase: u8
+        i: u64
+        len: u64
+        vals: Vec<Val>
+        out: Val
+    }
+    TypedMapFilter {
+        target: Val
+        tv: u64
+        kind: u8
+        f: Val
+        this_arg: Val
+        is_filter: bool
+        i: u64
+        len: u64
+        out: Val
+        out_tv: u64
+        kept: Vec<Val>
+    }
+}
+
+/// Resumes the active `vm.native_cont` for one slice quantum.
+/// If it yields again, sets `vm.time_sliced = true`, restores `vm.native_cont`, and returns `UNDEF`.
+/// If it finishes, leaves `vm.native_cont = .None` and returns the completed JS `Val`.
+pub fn Vm.resume_native_cont(mut vm: Vm) -> Val needs { Host } fails { Throw } {
+    let .Some(cont) = std.mem.replace(mut vm.native_cont, .None) else { return UNDEF }
+    let can_slice: bool = vm.slice_deadline_ms > 0
+    match cont {
+        .ArrayFrom { src, out, mapfn, this_arg, iter, next_fn, is_iter, dense_out, src_plain_empty, map_is_random, i, len } => {
+            vm.step_array_from(src, out, mapfn, this_arg, iter, next_fn, is_iter, dense_out, src_plain_empty, map_is_random, i, len, can_slice)?
+        },
+        .ArraySort {
+            target, cmp, to_sorted, dense_src, n, undefined_cnt, phase, sort_mode, collect_i, all_nums,
+            xs, nums, num_scratch, key_bytes, key_offs, key_lens, key_pfx, key_vals, order, scratch,
+            run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+        } => {
+            vm.step_array_sort(
+                target, cmp, to_sorted, dense_src, n, undefined_cnt, phase, sort_mode, collect_i, all_nums,
+                move xs, move nums, move num_scratch, move key_bytes, move key_offs, move key_lens, move key_pfx, move key_vals,
+                move order, move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr, can_slice,
+            )?
+        },
+        .TypedSort {
+            target, tv, kind, cmp, to_sorted, fast_num, n, phase, idx,
+            fkeys, fscratch, counts, radix_pass, radix_sub, items, order, scratch, width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+        } => {
+            vm.step_typed_sort(
+                target, tv, kind, cmp, to_sorted, fast_num, n, phase, idx,
+                move fkeys, move fscratch, move counts, radix_pass, radix_sub, move items, move order, move scratch,
+                width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv, can_slice,
+            )?
+        },
+        .ArrayJoin { target, sep_id, i, n, sb } => {
+            vm.step_array_join(target, sep_id, i, n, move sb, can_slice)?
+        },
+        .ArrayEach { target, out, f, this_arg, mode, step, n, kept } => {
+            vm.step_array_each(target, out, f, this_arg, mode, step, n, kept, can_slice)?
+        },
+        .ArrayFold { target, f, acc, back, step, n } => {
+            vm.step_array_fold(target, f, acc, back, step, n, can_slice)?
+        },
+        .ArrayFill { target, val, i, end, dense, typed_tv, typed_kind, is_typed } => {
+            vm.step_array_fill(target, val, i, end, dense, typed_tv, typed_kind, is_typed, can_slice)?
+        },
+        .StrReplace { s, p, by, by_fn, all, m, from, search, sb } => {
+            vm.step_str_replace(s, p, by, by_fn, all, m, from, search, move sb, can_slice)?
+        },
+        .ReReplace { r, s, template, by_fn, found, idx, last, sb } => {
+            vm.step_re_replace(r, s, template, by_fn, move found, idx, last, move sb, can_slice)?
+        },
+        .JsonParse { s, at, reviver, frames, have_val, cur_val } => {
+            vm.step_json_parse(move s, at, reviver, move frames, have_val, cur_val, can_slice)?
+        },
+        .JsonRevive { reviver, frames } => {
+            vm.step_json_revive(reviver, move frames, can_slice)?
+        },
+        .JsonStringify { out, gap, indent, replacer, only, filtered, path, frames, root_done, has_result, root_holder, root_val } => {
+            vm.step_json_stringify(move out, gap, indent, replacer, move only, filtered, move path, move frames, root_done, has_result, root_holder, root_val, can_slice)?
+        },
+        .TypedFrom { ctor, src, mapfn, this_arg, iter, next_fn, is_iter, phase, i, len, vals, out } => {
+            vm.step_typed_from(ctor, src, mapfn, this_arg, iter, next_fn, is_iter, phase, i, len, move vals, out, can_slice)?
+        },
+        .TypedMapFilter { target, tv, kind, f, this_arg, is_filter, i, len, out, out_tv, kept } => {
+            vm.step_typed_map_filter(target, tv, kind, f, this_arg, is_filter, i, len, out, out_tv, move kept, can_slice)?
+        },
+    }
+}
+
+// ---- 1. Array.from ----
+
+pub fn Vm.start_array_from(mut vm: Vm, this_val: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let source: Val = vm.arg(args, 0)
+    let f: Val = vm.arg(args, 1)
+    let this_arg: Val = vm.arg(args, 2)
+    if !f.is_undef() { vm.need_fn(f)? }
+    if source.is_nullish() { fail vm.type_error("Array.from requires an array-like or iterable object") }
+    let can_slice: bool = vm.can_slice_native()
+    let is_std_array: bool = !vm.is_ctor(this_val)
+        || (this_val.is_obj() && vm.h.objs[this_val.id().to_u64()].cls == Cls.Native && vm.h.objs[this_val.id().to_u64()].data == N_ARRAY_STATIC_ARRAY)
+    let it: Val = vm.get_key(source, vm.a.sym_iterator)?
+    if !it.is_nullish() {
+        vm.need_fn(it)?
+        let out: Val = vm.keep(if is_std_array { vm.new_array([]) } else { vm.construct(this_val, [], this_val)? })
+        let iter: Val = vm.keep(vm.call(it, source, [])?)
+        if !iter.is_obj() { fail vm.type_error("Result of Symbol.iterator is not an object") }
+        let next_fn: Val = vm.keep(vm.get_name(iter, vm.a.next)?)
+        let _ = vm.keep(f)
+        let _ = vm.keep(this_arg)
+        let dense_out: bool = is_std_array && vm.dense(out.id())
+        return vm.step_array_from(source, out, f, this_arg, iter, next_fn, true, dense_out, false, false, 0, 0, can_slice)?
+    }
+    let o: Val = vm.keep(Val.obj_id(vm.to_object(source)?))
+    let len: u64 = vm.length_of(o)?
+    let dense_out: bool = is_std_array
+    let out: Val = vm.keep(if !is_std_array {
+        vm.construct(this_val, [Val.size(len)], this_val)?
+    } else {
+        if len > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+        let cap: u64 = std.num.min(len, 65536u64)
+        Val.obj_id(vm.h.array_cap(vm.r.array, cap))
+    })
+    let _ = vm.keep(f)
+    let _ = vm.keep(this_arg)
+    let oat: u64 = o.id().to_u64()
+    let src_plain_empty: bool = vm.h.objs[oat].cls == Cls.Plain
+        && vm.h.objs[oat].proto == vm.r.object
+        && vm.h.objs[oat].elems.is_empty()
+        && (vm.h.objs[oat].flags & (O_SPARSE | O_EXOTIC)) == 0
+        && vm.h.objs[vm.r.object.to_u64()].elems.is_empty()
+        && (vm.h.objs[vm.r.object.to_u64()].flags & O_SPARSE) == 0
+    let map_is_random: bool = !f.is_undef() && f.is_obj()
+        && vm.h.objs[f.id().to_u64()].cls == Cls.Native
+        && vm.h.objs[f.id().to_u64()].data == N_MATH_RANDOM
+    vm.step_array_from(o, out, f, this_arg, UNDEF, UNDEF, false, dense_out, src_plain_empty, map_is_random, 0, len, can_slice)?
+}
+
+priv fn Vm.step_array_from(
+    mut vm: Vm, src: Val, out: Val, mapfn: Val, this_arg: Val, iter: Val, next_fn: Val,
+    is_iter: bool, dense_out: bool, src_plain_empty: bool, map_is_random: bool,
+    i0: u64, len: u64, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let i: u64 = i0
+    if is_iter {
+        loop {
+            if vm.should_slice_native(can_slice)? {
+                vm.native_cont = .Some(NativeCont.ArrayFrom {
+                    src, out, mapfn, this_arg, iter, next_fn, is_iter: true,
+                    dense_out, src_plain_empty: false, map_is_random: false, i, len: 0,
+                })
+                return UNDEF
+            }
+            if i >= 9007199254740991 {
+                let e: Val = vm.make_error(vm.r.errors[E_TYPE], "Array length exceeded maximum safe integer")
+                let _ = vm.close_iterator(iter, false) catch { e2 => { if e2.fatal { fail e2 }; UNDEF } }
+                fail vm.throw(e)
+            }
+            let (item, done) = vm.iter_next(iter, next_fn)?
+            if done { break }
+            let keep: u64 = vm.roots.len()
+            vm.roots.push(item)
+            try {
+                let v: Val = if mapfn.is_undef() { item } else { vm.keep(vm.call2_direct(mapfn, this_arg, item, Val.size(i))?) }
+                let out_at: u64 = out.id().to_u64()
+                if dense_out && vm.h.objs[out_at].cls == Cls.Array
+                    && (vm.h.objs[out_at].flags & (O_SPARSE | O_FROZEN_EXT | O_ELEMS_FROZEN | O_ELEMS_SEALED | O_LEN_FROZEN)) == 0
+                    && vm.h.objs[out_at].elems.len() == i {
+                    vm.h.charge(8)
+                    vm.h.objs[out_at].elems.push(v)
+                    if vm.h.over { vm.need(1)? }
+                } else {
+                    vm.put_at(out, i, v)?
+                }
+            } catch {
+                e => {
+                    vm.roots.truncate(keep)
+                    if e.fatal { fail e }
+                    let err: Val = vm.exc
+                    let _ = vm.close_iterator(iter, false) catch { e2 => { if e2.fatal { fail e2 }; UNDEF } }
+                    fail vm.throw(err)
+                }
+            }
+            vm.roots.truncate(keep)
+            i += 1
+        }
+        if !dense_out { vm.set_len(out, i)? }
+        return out
+    }
+
+    let out_at: u64 = out.id().to_u64()
+    if dense_out && src_plain_empty && map_is_random {
+        // Blazing-fast path for `Array.from({ length: N }, Math.random)` with 5ms cooperative slicing!
+        while i < len {
+            if vm.check_slice_now(can_slice, 4096)? {
+                vm.native_cont = .Some(NativeCont.ArrayFrom {
+                    src, out, mapfn, this_arg, iter, next_fn, is_iter: false,
+                    dense_out: true, src_plain_empty: true, map_is_random: true, i, len,
+                })
+                return UNDEF
+            }
+            let batch_end: u64 = std.num.min(i + 4096, len)
+            let add_bytes: u64 = (batch_end - i) * 8
+            vm.need(add_bytes)?
+            vm.h.charge(add_bytes)
+            while i < batch_end {
+                vm.h.objs[out_at].elems.push(Val.num(Host.random()))
+                i += 1
+            }
+            if vm.h.bytes >= vm.h.next_gc || vm.h.over { vm.safe_point()? }
+        }
+        return out
+    }
+
+    let src_at: u64 = src.id().to_u64()
+    let src_dense: bool = vm.h.objs[src_at].cls == Cls.Array && (vm.h.objs[src_at].flags & (O_SPARSE | O_EXOTIC)) == 0
+    while i < len {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.ArrayFrom {
+                src, out, mapfn, this_arg, iter, next_fn, is_iter: false,
+                dense_out, src_plain_empty, map_is_random, i, len,
+            })
+            return UNDEF
+        }
+        let keep: u64 = vm.roots.len()
+        let raw: Val = if src_plain_empty {
+            UNDEF
+        } else if src_dense && i < vm.h.objs[src_at].elems.len() && !vm.h.objs[src_at].elems[i].is_empty() {
+            vm.h.objs[src_at].elems[i]
+        } else {
+            vm.keep(vm.get(src, vm.key_u64(i))?)
+        }
+        let v: Val = if mapfn.is_undef() {
+            raw
+        } else if map_is_random {
+            Val.num(Host.random())
+        } else {
+            vm.keep(vm.call2_direct(mapfn, this_arg, raw, Val.size(i))?)
+        }
+        if dense_out && vm.h.objs[out_at].cls == Cls.Array
+            && (vm.h.objs[out_at].flags & (O_SPARSE | O_FROZEN_EXT | O_ELEMS_FROZEN | O_ELEMS_SEALED | O_LEN_FROZEN)) == 0
+            && vm.h.objs[out_at].elems.len() == i {
+            vm.h.charge(8)
+            vm.h.objs[out_at].elems.push(v)
+            if vm.h.bytes >= vm.h.next_gc || vm.h.over { vm.safe_point()? }
+        } else {
+            vm.put_at(out, i, v)?
+        }
+        vm.roots.truncate(keep)
+        i += 1
+    }
+    if !dense_out { vm.set_len(out, len)? }
+    out
+}
+
+// ---- 2. Array.prototype.sort & toSorted ----
+
+pub fn Vm.start_array_sort(mut vm: Vm, this_val: Val, args: Args, to_sorted: bool) -> Val needs { Host } fails { Throw } {
+    let cmp: Val = vm.arg(args, 0)
+    if !cmp.is_undef() { vm.need_fn(cmp)? }
+    let o: Val = vm.keep(Val.obj_id(vm.to_object(this_val)?))
+    let _ = vm.keep(cmp)
+    let n: u64 = vm.length_of(o)?
+    if to_sorted && n > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+    if n <= 1 {
+        if !to_sorted { return o }
+        if n == 0 { return vm.new_array([]) }
+        let v0: Val = vm.get(o, at_index(0))?
+        return vm.new_array([v0])
+    }
+    if to_sorted { vm.need(n * 8)? }
+    let dense_src: bool = vm.dense(o.id()) && vm.h.objs[o.id().to_u64()].elems.len() == n
+    let can_slice: bool = vm.can_slice_native()
+    let xs: Vec<Val> = Vec.with_capacity(std.num.min(n, 65536u64))
+    vm.step_array_sort(
+        o, cmp, to_sorted, dense_src, n, 0, 0, 0, 0, true,
+        move xs, [], [], [], [], [], [], [], [], [],
+        0, 16, 0, 0, 0, 0, 0, 0, false, 0, UNDEF, can_slice,
+    )?
+}
+
+priv fn Vm.sort_compare_pair(
+    mut vm: Vm, sort_mode: u8, cmp: Val, xs: [Val], nums: [f64],
+    key_bytes: [u8], key_pfx: [u64], key_offs: [u32], key_lens: [u32], key_vals: [Val],
+    x: u64, y: u64,
+) -> bool needs { Host } fails { Throw } {
+    if sort_mode == 1 {
+        return (nums[x] - nums[y]) > 0.0
+    }
+    if sort_mode == 2 {
+        return (nums[y] - nums[x]) > 0.0
+    }
+    if sort_mode == 0 {
+        return cmp_ascii_keys(key_bytes, key_pfx, key_offs, key_lens, nums, x, y)
+    }
+    if sort_mode == 3 {
+        return vm.h.str_cmp(key_vals[x].id(), key_vals[y].id()) > 0
+    }
+    let r: Val = vm.call2_direct(cmp, UNDEF, xs[x], xs[y])?
+    vm.to_num(r)? > 0.0
+}
+
+priv fn Vm.step_array_sort(
+    mut vm: Vm, target: Val, cmp: Val, to_sorted: bool, dense_src: bool,
+    n: u64, undefined_cnt0: u64, phase0: u8, sort_mode0: u8, collect_i0: u64, all_nums0: bool,
+    move xs0: Vec<Val>, move nums0: Vec<f64>, move num_scratch0: Vec<f64>,
+    move key_bytes0: Vec<u8>, move key_offs0: Vec<u32>, move key_lens0: Vec<u32>, move key_pfx0: Vec<u64>, move key_vals0: Vec<Val>,
+    move order0: Vec<u32>, move scratch0: Vec<u32>,
+    run_i0: u64, width0: u64, lo0: u64, mid0: u64, hi0: u64, a0: u64, b0: u64, dst0: u64,
+    in_merge0: bool, write_i0: u64, out_arr0: Val, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let undefined_cnt: u64 = undefined_cnt0
+    let phase: u8 = phase0
+    let sort_mode: u8 = sort_mode0
+    let collect_i: u64 = collect_i0
+    let all_nums: bool = all_nums0
+    let run_i: u64 = run_i0
+    let width: u64 = width0
+    let lo: u64 = lo0
+    let mid: u64 = mid0
+    let hi: u64 = hi0
+    let a: u64 = a0
+    let b: u64 = b0
+    let dst: u64 = dst0
+    let in_merge: bool = in_merge0
+    let write_i: u64 = write_i0
+    let out_arr: Val = out_arr0
+    let xs: Vec<Val> = xs0
+    let nums: Vec<f64> = nums0
+    let num_scratch: Vec<f64> = num_scratch0
+    let key_bytes: Vec<u8> = key_bytes0
+    let key_offs: Vec<u32> = key_offs0
+    let key_lens: Vec<u32> = key_lens0
+    let key_pfx: Vec<u64> = key_pfx0
+    let key_vals: Vec<Val> = key_vals0
+    let order: Vec<u32> = order0
+    let scratch: Vec<u32> = scratch0
+
+    // Phase 0: Collect defined elements.
+    if phase == 0 {
+        let tat: u64 = target.id().to_u64()
+        if dense_src {
+            while collect_i < n {
+                if vm.check_slice_now(can_slice, 4096)? {
+                    vm.native_cont = .Some(NativeCont.ArraySort {
+                        target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 0, sort_mode, collect_i, all_nums,
+                        xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                        key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                        order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                    })
+                    return UNDEF
+                }
+                let batch_end: u64 = std.num.min(collect_i + 4096, n)
+                while collect_i < batch_end {
+                    let v: Val = vm.h.objs[tat].elems[collect_i]
+                    if v.is_undef() {
+                        undefined_cnt += 1
+                    } else {
+                        if all_nums && !v.is_num() { all_nums = false }
+                        xs.push(v)
+                    }
+                    collect_i += 1
+                }
+            }
+        } else {
+            while collect_i < n {
+                if vm.should_slice_native(can_slice)? {
+                    vm.native_cont = .Some(NativeCont.ArraySort {
+                        target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 0, sort_mode, collect_i, all_nums,
+                        xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                        key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                        order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                    })
+                    return UNDEF
+                }
+                let ki: Key = vm.key_u64(collect_i)
+                if to_sorted || vm.has(target.id(), ki)? {
+                    let v: Val = vm.get(target, ki)?
+                    if v.is_undef() {
+                        undefined_cnt += 1
+                    } else {
+                        if all_nums && !v.is_num() { all_nums = false }
+                        xs.push(vm.keep(v))
+                    }
+                }
+                collect_i += 1
+            }
+        }
+        let m: u64 = xs.len()
+        if m <= 1 {
+            phase = 4
+            write_i = 0
+            if m == 1 { order.push(0) }
+        } else if cmp.is_undef() {
+            if all_nums {
+                // Check if all numbers lie in `{0.0} U [1e-6, 1.0)` where lexicographic `String(x)` order == exact numeric `f64` order!
+                nums = Vec.with_capacity(m)
+                let all_unit: bool = true
+                for idx in 0..m {
+                    let fv: f64 = xs[idx].f()
+                    nums.push(fv)
+                    if all_unit && !(fv == 0.0 || (fv >= 1e-6 && fv < 1.0)) { all_unit = false }
+                }
+                if all_unit {
+                    sort_mode = 1
+                    num_scratch = Vec.filled(m, 0.0)
+                    xs.clear()
+                    run_i = 0
+                    phase = 2
+                } else {
+                    sort_mode = 0
+                    order = Vec.with_capacity(m)
+                    for idx in 0..m { order.push(idx.to_u32()) }
+                    scratch = Vec.filled(m, 0u32)
+                    key_bytes = Vec.with_capacity(std.num.min(m * 12, 4_194_304u64))
+                    key_offs = Vec.with_capacity(m)
+                    key_lens = Vec.with_capacity(m)
+                    key_pfx = Vec.with_capacity(m)
+                    collect_i = 0
+                    phase = 1
+                }
+            } else {
+                sort_mode = 0
+                order = Vec.with_capacity(m)
+                for idx in 0..m { order.push(idx.to_u32()) }
+                scratch = Vec.filled(m, 0u32)
+                key_bytes = Vec.with_capacity(std.num.min(m * 16, 4_194_304u64))
+                key_offs = Vec.with_capacity(m)
+                key_lens = Vec.with_capacity(m)
+                key_pfx = Vec.with_capacity(m)
+                collect_i = 0
+                phase = 1
+            }
+        } else {
+            let sub_dir: i8 = if all_nums { vm.detect_numeric_sub_cmp(cmp) } else { 0 }
+            if sub_dir != 0 {
+                sort_mode = if sub_dir > 0 { 1 } else { 2 }
+                nums = Vec.with_capacity(m)
+                for idx in 0..m { nums.push(xs[idx].f()) }
+                num_scratch = Vec.filled(m, 0.0)
+                xs.clear()
+                run_i = 0
+                phase = 2
+            } else {
+                sort_mode = 4
+                order = Vec.with_capacity(m)
+                for idx in 0..m { order.push(idx.to_u32()) }
+                scratch = Vec.filled(m, 0u32)
+                if dense_src {
+                    for idx in 0..m { vm.roots.push(xs[idx]) }
+                }
+                run_i = 0
+                phase = 2
+            }
+        }
+    }
+
+    let m: u64 = if sort_mode == 1 || sort_mode == 2 { nums.len() } else { xs.len() }
+
+    // Phase 1: Default `.sort()` key generation (zero-StrCell flat ASCII arena + unit-float fast path + automatic UTF-16 fallback).
+    if phase == 1 {
+        while collect_i < m {
+            if vm.check_slice_now(can_slice, 2048)? {
+                vm.native_cont = .Some(NativeCont.ArraySort {
+                    target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 1, sort_mode, collect_i, all_nums,
+                    xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                    key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                    order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                })
+                return UNDEF
+            }
+            let batch_end: u64 = std.num.min(collect_i + 2048, m)
+            while collect_i < batch_end {
+                let x: Val = xs[collect_i]
+                if sort_mode == 0 {
+                    if x.is_num() {
+                        let fv: f64 = x.f()
+                        if all_nums && (fv == 0.0 || (fv >= 1e-6 && fv < 1.0)) {
+                            // Exact proof: no other JS number has `String(x)[0] == '0'`, and on `{0} U [1e-6, 1)` `String(x) < String(y) <=> x < y`.
+                            key_offs.push(0)
+                            key_lens.push(0xFFFF_FFFFu32)
+                            key_pfx.push(0x3000_0000_0000_0000u64)
+                        } else if fv.is_finite() && fv.abs() < 1e15 && fv.trunc() == fv {
+                            let off: u64 = key_bytes.len()
+                            push_i64_ascii(mut key_bytes, fv.to_i64())
+                            let klen: u64 = key_bytes.len() - off
+                            key_offs.push(off.to_u32())
+                            key_lens.push(klen.to_u32())
+                            key_pfx.push(pack_ascii_prefix(key_bytes.view_of(), off, klen))
+                        } else {
+                            let s: str = num_to_str(fv)
+                            let raw: [u8] = s
+                            let off: u64 = key_bytes.len()
+                            key_bytes.push_bytes(raw)
+                            key_offs.push(off.to_u32())
+                            key_lens.push(raw.len().to_u32())
+                            key_pfx.push(pack_ascii_prefix(key_bytes.view_of(), off, raw.len()))
+                        }
+                    } else {
+                        let sid: u32 = vm.to_str(x)?
+                        vm.h.flatten(sid)
+                        let is_w: bool = vm.h.strs[sid.to_u64()].wide
+                        let sl: [u8] = vm.h.str_slice(sid)
+                        let ok_ascii: bool = !is_w
+                        if ok_ascii {
+                            for bb in sl {
+                                if bb == 0 || bb >= 0x80 { ok_ascii = false; break }
+                            }
+                        }
+                        if ok_ascii {
+                            let off: u64 = key_bytes.len()
+                            key_bytes.push_bytes(sl)
+                            key_offs.push(off.to_u32())
+                            key_lens.push(sl.len().to_u32())
+                            key_pfx.push(pack_ascii_prefix(key_bytes.view_of(), off, sl.len()))
+                        } else {
+                            sort_mode = 3
+                            key_vals = Vec.with_capacity(m)
+                            for prev in 0..collect_i {
+                                let po: u64 = key_offs[prev].to_u64()
+                                let pl: u64 = key_lens[prev].to_u64()
+                                let prev_id: u32 = vm.h.str_bytes(key_bytes.view_of()[po..po + pl])
+                                key_vals.push(vm.keep(Val.str_id(prev_id)))
+                            }
+                            key_bytes.clear()
+                            key_offs.clear()
+                            key_lens.clear()
+                            key_pfx.clear()
+                            key_vals.push(vm.keep(Val.str_id(sid)))
+                        }
+                    }
+                } else {
+                    key_vals.push(vm.keep(Val.str_id(vm.to_str(x)?)))
+                }
+                collect_i += 1
+            }
+        }
+        run_i = 0
+        phase = 2
+    }
+
+    // Phase 2: Insertion-sort base runs of width 16 (stable, slashes 4 merge levels!).
+    if phase == 2 {
+        let base_run: u64 = 16
+        if sort_mode == 1 || sort_mode == 2 {
+            let asc: bool = sort_mode == 1
+            while run_i < m {
+                if vm.check_slice_now(can_slice, 4096)? {
+                    vm.native_cont = .Some(NativeCont.ArraySort {
+                        target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 2, sort_mode, collect_i, all_nums,
+                        xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                        key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                        order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                    })
+                    return UNDEF
+                }
+                let batch_lim: u64 = std.num.min(run_i + 4096, m)
+                while run_i < batch_lim {
+                    let r_end: u64 = std.num.min(run_i + base_run, m)
+                    let p: u64 = run_i + 1
+                    while p < r_end {
+                        let cur: f64 = nums[p]
+                        let j: u64 = p
+                        while j > run_i {
+                            let prev: f64 = nums[j - 1]
+                            let gt: bool = if asc { (prev - cur) > 0.0 } else { (cur - prev) > 0.0 }
+                            if !gt { break }
+                            nums[j] = prev
+                            j -= 1
+                        }
+                        nums[j] = cur
+                        p += 1
+                    }
+                    run_i = r_end
+                }
+            }
+        } else if sort_mode == 0 {
+            while run_i < m {
+                if vm.check_slice_now(can_slice, 4096)? {
+                    vm.native_cont = .Some(NativeCont.ArraySort {
+                        target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 2, sort_mode, collect_i, all_nums,
+                        xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                        key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                        order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                    })
+                    return UNDEF
+                }
+                let batch_lim: u64 = std.num.min(run_i + 2048, m)
+                while run_i < batch_lim {
+                    let r_end: u64 = std.num.min(run_i + base_run, m)
+                    let p: u64 = run_i + 1
+                    while p < r_end {
+                        let cur: u32 = order[p]
+                        let cur_i: u64 = cur.to_u64()
+                        let j: u64 = p
+                        while j > run_i {
+                            let prev_i: u64 = order[j - 1].to_u64()
+                            if !cmp_ascii_keys(key_bytes.view_of(), key_pfx.view_of(), key_offs.view_of(), key_lens.view_of(), nums.view_of(), prev_i, cur_i) { break }
+                            order[j] = order[j - 1]
+                            j -= 1
+                        }
+                        order[j] = cur
+                        p += 1
+                    }
+                    run_i = r_end
+                }
+            }
+        } else {
+            while run_i < m {
+                if vm.should_slice_native(can_slice)? {
+                    vm.native_cont = .Some(NativeCont.ArraySort {
+                        target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 2, sort_mode, collect_i, all_nums,
+                        xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                        key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                        order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                    })
+                    return UNDEF
+                }
+                let r_end: u64 = std.num.min(run_i + base_run, m)
+                let p: u64 = run_i + 1
+                while p < r_end {
+                    let cur: u32 = order[p]
+                    let j: u64 = p
+                    while j > run_i {
+                        let prev_idx: u64 = order[j - 1].to_u64()
+                        let cur_idx: u64 = cur.to_u64()
+                        let gt: bool = vm.sort_compare_pair(
+                            sort_mode, cmp, xs.view_of(), nums.view_of(),
+                            key_bytes.view_of(), key_pfx.view_of(), key_offs.view_of(), key_lens.view_of(), key_vals.view_of(),
+                            prev_idx, cur_idx,
+                        )?
+                        if !gt { break }
+                        order[j] = order[j - 1]
+                        j -= 1
+                    }
+                    order[j] = cur
+                    p += 1
+                }
+                run_i = r_end
+            }
+        }
+        width = base_run
+        lo = 0
+        in_merge = false
+        phase = 3
+    }
+
+    // Phase 3: Stable bottom-up ping-pong merge sort (batched tight inner loops, zero per-comp Host calls!).
+    if phase == 3 {
+        if sort_mode == 1 || sort_mode == 2 {
+            let asc: bool = sort_mode == 1
+            while width < m {
+                while lo < m {
+                    if !in_merge {
+                        mid = std.num.min(lo + width, m)
+                        hi = std.num.min(lo + width * 2, m)
+                        a = lo
+                        b = mid
+                        dst = lo
+                        in_merge = true
+                    }
+                    while a < mid && b < hi {
+                        if vm.check_slice_now(can_slice, 4096)? {
+                            vm.native_cont = .Some(NativeCont.ArraySort {
+                                target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 3, sort_mode, collect_i, all_nums,
+                                xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                                key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                                order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                            })
+                            return UNDEF
+                        }
+                        let rem: u64 = 4096
+                        if asc {
+                            while a < mid && b < hi && rem > 0 {
+                                let va: f64 = nums[a]
+                                let vb: f64 = nums[b]
+                                if (va - vb) > 0.0 {
+                                    num_scratch[dst] = vb
+                                    b += 1
+                                } else {
+                                    num_scratch[dst] = va
+                                    a += 1
+                                }
+                                dst += 1
+                                rem -= 1
+                            }
+                        } else {
+                            while a < mid && b < hi && rem > 0 {
+                                let va: f64 = nums[a]
+                                let vb: f64 = nums[b]
+                                if (vb - va) > 0.0 {
+                                    num_scratch[dst] = vb
+                                    b += 1
+                                } else {
+                                    num_scratch[dst] = va
+                                    a += 1
+                                }
+                                dst += 1
+                                rem -= 1
+                            }
+                        }
+                    }
+                    while a < mid { num_scratch[dst] = nums[a]; a += 1; dst += 1 }
+                    while b < hi { num_scratch[dst] = nums[b]; b += 1; dst += 1 }
+                    lo = hi
+                    in_merge = false
+                }
+                let tmp: Vec<f64> = nums
+                nums = num_scratch
+                num_scratch = tmp
+                width *= 2
+                lo = 0
+            }
+        } else if sort_mode == 0 {
+            while width < m {
+                while lo < m {
+                    if !in_merge {
+                        mid = std.num.min(lo + width, m)
+                        hi = std.num.min(lo + width * 2, m)
+                        a = lo
+                        b = mid
+                        dst = lo
+                        in_merge = true
+                    }
+                    while a < mid && b < hi {
+                        if vm.check_slice_now(can_slice, 4096)? {
+                            vm.native_cont = .Some(NativeCont.ArraySort {
+                                target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 3, sort_mode, collect_i, all_nums,
+                                xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                                key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                                order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                            })
+                            return UNDEF
+                        }
+                        let rem: u64 = 4096
+                        while a < mid && b < hi && rem > 0 {
+                            let oa: u32 = order[a]
+                            let ob: u32 = order[b]
+                            let ia: u64 = oa.to_u64()
+                            let ib: u64 = ob.to_u64()
+                            let pa: u64 = key_pfx[ia]
+                            let pb: u64 = key_pfx[ib]
+                            let take_b: bool = if pa != pb {
+                                pa > pb
+                            } else if key_lens[ia] == 0xFFFF_FFFF {
+                                nums[ia] > nums[ib]
+                            } else {
+                                cmp_ascii_keys(key_bytes.view_of(), key_pfx.view_of(), key_offs.view_of(), key_lens.view_of(), nums.view_of(), ia, ib)
+                            }
+                            if take_b {
+                                scratch[dst] = ob
+                                b += 1
+                            } else {
+                                scratch[dst] = oa
+                                a += 1
+                            }
+                            dst += 1
+                            rem -= 1
+                        }
+                    }
+                    while a < mid { scratch[dst] = order[a]; a += 1; dst += 1 }
+                    while b < hi { scratch[dst] = order[b]; b += 1; dst += 1 }
+                    lo = hi
+                    in_merge = false
+                }
+                let tmp: Vec<u32> = order
+                order = scratch
+                scratch = tmp
+                width *= 2
+                lo = 0
+            }
+        } else {
+            while width < m {
+                while lo < m {
+                    if !in_merge {
+                        mid = std.num.min(lo + width, m)
+                        hi = std.num.min(lo + width * 2, m)
+                        a = lo
+                        b = mid
+                        dst = lo
+                        in_merge = true
+                    }
+                    while a < mid && b < hi {
+                        if vm.should_slice_native(can_slice)? {
+                            vm.native_cont = .Some(NativeCont.ArraySort {
+                                target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 3, sort_mode, collect_i, all_nums,
+                                xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                                key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                                order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+                            })
+                            return UNDEF
+                        }
+                        let take_b: bool = vm.sort_compare_pair(
+                            sort_mode, cmp, xs.view_of(), nums.view_of(),
+                            key_bytes.view_of(), key_pfx.view_of(), key_offs.view_of(), key_lens.view_of(), key_vals.view_of(),
+                            order[a].to_u64(), order[b].to_u64(),
+                        )?
+                        if take_b {
+                            scratch[dst] = order[b]
+                            b += 1
+                        } else {
+                            scratch[dst] = order[a]
+                            a += 1
+                        }
+                        dst += 1
+                    }
+                    while a < mid { scratch[dst] = order[a]; a += 1; dst += 1 }
+                    while b < hi { scratch[dst] = order[b]; b += 1; dst += 1 }
+                    lo = hi
+                    in_merge = false
+                }
+                let tmp: Vec<u32> = order
+                order = scratch
+                scratch = tmp
+                width *= 2
+                lo = 0
+            }
+        }
+        write_i = 0
+        phase = 4
+    }
+
+    // Phase 4: Writeback.
+    let direct_nums: bool = sort_mode == 1 || sort_mode == 2
+    if to_sorted {
+        let out_elems: Vec<Val> = Vec.with_capacity(n)
+        if direct_nums {
+            for i in 0..m { out_elems.push(Val.num(nums[i])) }
+        } else {
+            for i in 0..m { out_elems.push(xs[order[i].to_u64()]) }
+        }
+        for _u in 0..undefined_cnt { out_elems.push(UNDEF) }
+        return vm.new_array(out_elems)
+    }
+
+    if dense_src && vm.dense(target.id()) && vm.h.objs[target.id().to_u64()].elems.len() == n {
+        let tat: u64 = target.id().to_u64()
+        if direct_nums {
+            for i in 0..m { vm.h.objs[tat].elems[i] = Val.num(nums[i]) }
+            for u in 0..undefined_cnt { vm.h.objs[tat].elems[m + u] = UNDEF }
+        } else {
+            let out_elems: Vec<Val> = Vec.with_capacity(n)
+            for i in 0..m { out_elems.push(xs[order[i].to_u64()]) }
+            for _u in 0..undefined_cnt { out_elems.push(UNDEF) }
+            vm.h.objs[tat].elems = out_elems
+        }
+        return target
+    }
+
+    let total_def: u64 = m + undefined_cnt
+    while write_i < n {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.ArraySort {
+                target, cmp, to_sorted, dense_src, n, undefined_cnt, phase: 4, sort_mode, collect_i, all_nums,
+                xs: move xs, nums: move nums, num_scratch: move num_scratch, key_bytes: move key_bytes, key_offs: move key_offs,
+                key_lens: move key_lens, key_pfx: move key_pfx, key_vals: move key_vals,
+                order: move order, scratch: move scratch, run_i, width, lo, mid, hi, a, b, dst, in_merge, write_i, out_arr,
+            })
+            return UNDEF
+        }
+        if write_i < m {
+            let v_out: Val = if direct_nums { Val.num(nums[write_i]) } else { xs[order[write_i].to_u64()] }
+            let _ = vm.set(target, at_index(write_i), v_out, true)?
+        } else if write_i < total_def {
+            let _ = vm.set(target, at_index(write_i), UNDEF, true)?
+        } else {
+            if !vm.delete(target.id(), at_index(write_i))? { fail vm.type_error("Cannot delete property of array") }
+        }
+        write_i += 1
+    }
+    target
+}
+
+// ---- 3. TypedArray.prototype.sort & toSorted (8-pass 256-bucket LSB Radix Sort for fast_num!) ----
+
+pub fn Vm.start_typed_sort(mut vm: Vm, this_val: Val, args: Args, to_sorted: bool) -> Val needs { Host } fails { Throw } {
+    let cmp: Val = vm.arg(args, 0)
+    if !cmp.is_undef() { vm.need_fn(cmp)? }
+    let tv: u64 = vm.need_typed_live(this_val, if to_sorted { "%TypedArray%.prototype.toSorted" } else { "%TypedArray%.prototype.sort" })?
+    let kind: u8 = vm.h.views.items[tv].kind
+    let n: u64 = vm.h.views.items[tv].len.to_u64()
+    let _ = vm.keep(this_val)
+    let _ = vm.keep(cmp)
+    let out_arr: Val = this_val
+    let out_tv: u64 = tv
+    if to_sorted {
+        let bpe: u64 = typed_elem_size(kind).to_u64()
+        let ab: Val = vm.keep(vm.alloc_array_buffer(n * bpe, vm.r.array_buffer)?)
+        out_arr = vm.keep(vm.alloc_typed_view(kind, ab.id(), 0, n.to_u32(), vm.r.typed_protos[kind.to_u64()]))
+        out_tv = vm.h.objs[out_arr.id().to_u64()].data.to_u64()
+    }
+    if n <= 1 {
+        if to_sorted && n == 1 {
+            let v0: Val = vm.typed_read_elem(tv, 0)
+            vm.typed_write_elem(out_tv, 0, v0)?
+        }
+        return out_arr
+    }
+    let fast_num: bool = cmp.is_undef() && kind < 10
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_typed_sort(
+        this_val, tv, kind, cmp, to_sorted, fast_num, n, 0, 0,
+        [], [], [], 0, 0, [], [], [], 16, 0, 0, 0, 0, 0, 0, false, out_arr, out_tv, can_slice,
+    )?
+}
+
+priv fn Vm.step_typed_sort(
+    mut vm: Vm, target: Val, tv: u64, kind: u8, cmp: Val, to_sorted: bool, fast_num: bool,
+    n: u64, phase0: u8, idx0: u64,
+    move fkeys0: Vec<u64>, move fscratch0: Vec<u64>, move counts0: Vec<u32>, radix_pass0: u8, radix_sub0: u8,
+    move items0: Vec<Val>, move order0: Vec<u32>, move scratch0: Vec<u32>,
+    width0: u64, lo0: u64, mid0: u64, hi0: u64, a0: u64, b0: u64, dst0: u64,
+    in_merge0: bool, out_arr: Val, out_tv: u64, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let phase: u8 = phase0
+    let idx: u64 = idx0
+    let radix_pass: u8 = radix_pass0
+    let radix_sub: u8 = radix_sub0
+    let width: u64 = width0
+    let lo: u64 = lo0
+    let mid: u64 = mid0
+    let hi: u64 = hi0
+    let a: u64 = a0
+    let b: u64 = b0
+    let dst: u64 = dst0
+    let in_merge: bool = in_merge0
+    let fkeys: Vec<u64> = fkeys0
+    let fscratch: Vec<u64> = fscratch0
+    let counts: Vec<u32> = counts0
+    let items: Vec<Val> = items0
+    let order: Vec<u32> = order0
+    let scratch: Vec<u32> = scratch0
+
+    // Phase 0: Read elements.
+    if phase == 0 {
+        if fast_num {
+            if fkeys.is_empty() { fkeys = Vec.with_capacity(n) }
+            let buf_id: u32 = vm.h.views.items[tv].buf
+            let off: u64 = vm.h.views.items[tv].offset.to_u64()
+            let bd: u64 = vm.h.objs[buf_id.to_u64()].data.to_u64()
+            let bpe: u64 = typed_elem_size(kind).to_u64()
+            while idx < n {
+                if vm.check_slice_now(can_slice, 4096)? {
+                    vm.native_cont = .Some(NativeCont.TypedSort {
+                        target, tv, kind, cmp, to_sorted, fast_num, n, phase: 0, idx,
+                        fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub,
+                        items: move items, order: move order, scratch: move scratch,
+                        width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                    })
+                    return UNDEF
+                }
+                let batch_end: u64 = std.num.min(idx + 4096, n)
+                while idx < batch_end {
+                    let x: f64 = read_typed_at(vm.h.buffers.items[bd].bytes.view_of(), kind, off + idx * bpe, true)
+                    fkeys.push(float_sort_key(x))
+                    idx += 1
+                }
+            }
+            if n <= 32 {
+                // Insertion sort for tiny typed arrays (zero scratch allocation).
+                let p: u64 = 1
+                while p < n {
+                    let cur: u64 = fkeys[p]
+                    let j: u64 = p
+                    while j > 0 && fkeys[j - 1] > cur {
+                        fkeys[j] = fkeys[j - 1]
+                        j -= 1
+                    }
+                    fkeys[j] = cur
+                    p += 1
+                }
+                idx = 0
+                phase = 3
+            } else {
+                fscratch = Vec.filled(n, 0u64)
+                counts = Vec.filled(256, 0u32)
+                radix_pass = 0
+                radix_sub = 0
+                idx = 0
+                phase = 1
+            }
+        } else {
+            if items.is_empty() { items = Vec.with_capacity(n) }
+            while idx < n {
+                if vm.should_slice_native(can_slice)? {
+                    vm.native_cont = .Some(NativeCont.TypedSort {
+                        target, tv, kind, cmp, to_sorted, fast_num, n, phase: 0, idx,
+                        fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub,
+                        items: move items, order: move order, scratch: move scratch,
+                        width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                    })
+                    return UNDEF
+                }
+                let v: Val = vm.typed_read_elem(tv, idx)
+                vm.roots.push(v)
+                items.push(v)
+                idx += 1
+            }
+            order = Vec.with_capacity(n)
+            for i in 0..n { order.push(i.to_u32()) }
+            scratch = Vec.filled(n, 0u32)
+            idx = 0
+            phase = 1
+        }
+    }
+
+    // Phase 1 (fast_num): 8-pass 256-bucket LSB Radix Sort on `fkeys: Vec<u64>` (O(N), stable, skips constant bytes!).
+    if phase == 1 && fast_num {
+        while radix_pass < 8 {
+            let shift: u64 = radix_pass.to_u64() * 8
+            if radix_sub == 0 {
+                if idx == 0 {
+                    for c in 0..256u64 { counts[c] = 0 }
+                }
+                while idx < n {
+                    if vm.check_slice_now(can_slice, 4096)? {
+                        vm.native_cont = .Some(NativeCont.TypedSort {
+                            target, tv, kind, cmp, to_sorted, fast_num, n, phase: 1, idx,
+                            fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub: 0,
+                            items: move items, order: move order, scratch: move scratch,
+                            width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                        })
+                        return UNDEF
+                    }
+                    let batch_end: u64 = std.num.min(idx + 8192, n)
+                    while idx < batch_end {
+                        let bkt: u64 = (fkeys[idx] >> shift) & 0xFF
+                        counts[bkt] += 1
+                        idx += 1
+                    }
+                }
+                // Skip pass if all keys share the exact same byte value!
+                let skip_pass: bool = false
+                let n32: u32 = n.to_u32()
+                for c in 0..256u64 {
+                    if counts[c] == n32 { skip_pass = true; break }
+                }
+                if skip_pass {
+                    radix_pass += 1
+                    idx = 0
+                    continue
+                }
+                let sum: u32 = 0
+                for c in 0..256u64 {
+                    let cnt: u32 = counts[c]
+                    counts[c] = sum
+                    sum += cnt
+                }
+                radix_sub = 1
+                idx = 0
+            }
+            while idx < n {
+                if vm.check_slice_now(can_slice, 4096)? {
+                    vm.native_cont = .Some(NativeCont.TypedSort {
+                        target, tv, kind, cmp, to_sorted, fast_num, n, phase: 1, idx,
+                        fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub: 1,
+                        items: move items, order: move order, scratch: move scratch,
+                        width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                    })
+                    return UNDEF
+                }
+                let batch_end: u64 = std.num.min(idx + 8192, n)
+                while idx < batch_end {
+                    let k: u64 = fkeys[idx]
+                    let bkt: u64 = (k >> shift) & 0xFF
+                    let pos: u64 = counts[bkt].to_u64()
+                    counts[bkt] = (pos + 1).to_u32()
+                    fscratch[pos] = k
+                    idx += 1
+                }
+            }
+            let tmp: Vec<u64> = fkeys
+            fkeys = fscratch
+            fscratch = tmp
+            radix_pass += 1
+            radix_sub = 0
+            idx = 0
+        }
+        idx = 0
+        phase = 3
+    }
+
+    // Phase 1 (non-fast_num: BigInt or custom JS comparator): 16-element stable insertion sort runs.
+    if phase == 1 && !fast_num {
+        let base_run: u64 = 16
+        while idx < n {
+            if vm.should_slice_native(can_slice)? {
+                vm.native_cont = .Some(NativeCont.TypedSort {
+                    target, tv, kind, cmp, to_sorted, fast_num, n, phase: 1, idx,
+                    fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub,
+                    items: move items, order: move order, scratch: move scratch,
+                    width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                })
+                return UNDEF
+            }
+            let r_end: u64 = std.num.min(idx + base_run, n)
+            let p: u64 = idx + 1
+            while p < r_end {
+                let cur: u32 = order[p]
+                let j: u64 = p
+                while j > idx {
+                    let prev_i: u64 = order[j - 1].to_u64()
+                    let cur_i: u64 = cur.to_u64()
+                    let gt: bool = if cmp.is_undef() {
+                        vm.typed_cmp_default(items[prev_i], items[cur_i]) > 0
+                    } else {
+                        let res: Val = vm.call2_direct(cmp, UNDEF, items[prev_i], items[cur_i])?
+                        let d: f64 = vm.to_num(res)?
+                        d > 0.0
+                    }
+                    if !gt { break }
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = cur
+                p += 1
+            }
+            idx = r_end
+        }
+        width = base_run
+        lo = 0
+        in_merge = false
+        phase = 2
+    }
+
+    // Phase 2 (non-fast_num): Ping-pong merge sort.
+    if phase == 2 {
+        while width < n {
+            while lo < n {
+                if !in_merge {
+                    mid = std.num.min(lo + width, n)
+                    hi = std.num.min(lo + width * 2, n)
+                    a = lo
+                    b = mid
+                    dst = lo
+                    in_merge = true
+                }
+                while a < mid && b < hi {
+                    if vm.should_slice_native(can_slice)? {
+                        vm.native_cont = .Some(NativeCont.TypedSort {
+                            target, tv, kind, cmp, to_sorted, fast_num, n, phase: 2, idx,
+                            fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub,
+                            items: move items, order: move order, scratch: move scratch,
+                            width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                        })
+                        return UNDEF
+                    }
+                    let ia: u64 = order[a].to_u64()
+                    let ib: u64 = order[b].to_u64()
+                    let take_b: bool = if cmp.is_undef() {
+                        vm.typed_cmp_default(items[ia], items[ib]) > 0
+                    } else {
+                        let res: Val = vm.call2_direct(cmp, UNDEF, items[ia], items[ib])?
+                        let d: f64 = vm.to_num(res)?
+                        d > 0.0
+                    }
+                    if take_b {
+                        scratch[dst] = order[b]
+                        b += 1
+                    } else {
+                        scratch[dst] = order[a]
+                        a += 1
+                    }
+                    dst += 1
+                }
+                while a < mid { scratch[dst] = order[a]; a += 1; dst += 1 }
+                while b < hi { scratch[dst] = order[b]; b += 1; dst += 1 }
+                lo = hi
+                in_merge = false
+            }
+            let tmp: Vec<u32> = order
+            order = scratch
+            scratch = tmp
+            width *= 2
+            lo = 0
+        }
+        idx = 0
+        phase = 3
+    }
+
+    // Phase 3: Writeback.
+    if fast_num {
+        let buf_id: u32 = vm.h.views.items[out_tv].buf
+        let off: u64 = vm.h.views.items[out_tv].offset.to_u64()
+        let bd: u64 = vm.h.objs[buf_id.to_u64()].data.to_u64()
+        let bpe: u64 = typed_elem_size(kind).to_u64()
+        while idx < n {
+            if vm.check_slice_now(can_slice, 4096)? {
+                vm.native_cont = .Some(NativeCont.TypedSort {
+                    target, tv, kind, cmp, to_sorted, fast_num, n, phase: 3, idx,
+                    fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub,
+                    items: move items, order: move order, scratch: move scratch,
+                    width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+                })
+                return UNDEF
+            }
+            if vm.h.buffers.items[bd].detached { return out_arr }
+            let batch_end: u64 = std.num.min(idx + 4096, n)
+            while idx < batch_end {
+                let pos: u64 = off + idx * bpe
+                if pos + bpe <= vm.h.buffers.items[bd].bytes.len() {
+                    write_typed_at(mut vm.h.buffers.items[bd].bytes, kind, pos, float_from_sort_key(fkeys[idx]), true)
+                }
+                idx += 1
+            }
+        }
+        return out_arr
+    }
+    while idx < n {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.TypedSort {
+                target, tv, kind, cmp, to_sorted, fast_num, n, phase: 3, idx,
+                fkeys: move fkeys, fscratch: move fscratch, counts: move counts, radix_pass, radix_sub,
+                items: move items, order: move order, scratch: move scratch,
+                width, lo, mid, hi, a, b, dst, in_merge, out_arr, out_tv,
+            })
+            return UNDEF
+        }
+        vm.typed_write_elem(out_tv, idx, items[order[idx].to_u64()])?
+        idx += 1
+    }
+    out_arr
+}
+
+// ---- 4. Array.prototype.join (O(N) + 5ms sliceable; also powers TypedArray.prototype.join) ----
+
+pub fn Vm.start_array_join(mut vm: Vm, o: Val, sep: str) -> Val needs { Host } fails { Throw } {
+    for v in vm.joining { if v.same(o) { return vm.h.str("") } }
+    let sep_id: u32 = vm.h.str_bytes(std.bytes.of_str(sep))
+    let _ = vm.keep(o)
+    let _ = vm.keep(Val.str_id(sep_id))
+    let n: u64 = vm.length_of(o)?
+    if n == 0 { return vm.h.str("") }
+    if n > 1 && sep.len() > 0 { vm.need((n - 1) * std.num.min(sep.len(), 8u64))? }
+    vm.joining.push(o)
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_array_join(o, sep_id, 0, n, StrBuild.new(), can_slice)?
+}
+
+priv fn Vm.step_array_join(
+    mut vm: Vm, target: Val, sep_id: u32, i0: u64, n: u64, move sb0: StrBuild, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let i: u64 = i0
+    let sb: StrBuild = sb0
+    let tat: u64 = target.id().to_u64()
+    let is_dense: bool = vm.h.objs[tat].cls == Cls.Array && (vm.h.objs[tat].flags & (O_SPARSE | O_EXOTIC)) == 0
+    while i < n {
+        let slice_res: Result<bool, Throw> = try vm.should_slice_native(can_slice)
+        match slice_res {
+            .Err(e) => {
+                let _ = try vm.joining.pop()
+                fail e
+            },
+            .Ok(true) => {
+                vm.native_cont = .Some(NativeCont.ArrayJoin { target, sep_id, i, n, sb: move sb })
+                return UNDEF
+            },
+            .Ok(false) => {},
+        }
+        try {
+            if i > 0 { sb.push_str_id(mut vm, sep_id)? }
+            let v: Val = if is_dense && i < vm.h.objs[tat].elems.len() && !vm.h.objs[tat].elems[i].is_empty() {
+                vm.h.objs[tat].elems[i]
+            } else {
+                vm.get(target, vm.key_u64(i))?
+            }
+            if !v.is_nullish() {
+                if v.is_num() {
+                    sb.push_ascii(num_to_str(v.f()))
+                    if sb.len() > MAX_STRING { fail vm.range_error("Invalid string length") }
+                } else {
+                    let s: u32 = vm.to_str(v)?
+                    sb.push_str_id(mut vm, s)?
+                }
+            }
+        } catch {
+            e => {
+                let _ = try vm.joining.pop()
+                fail e
+            }
+        }
+        i += 1
+    }
+    let _ = try vm.joining.pop()
+    sb.finish(mut vm)?
+}
+
+// ---- 5. Array/TypedArray Higher-Order Iteration (`each`, `fold`, `fill`) ----
+
+pub fn Vm.start_array_each(mut vm: Vm, this_val: Val, args: Args, mode: u8) -> Val needs { Host } fails { Throw } {
+    let o: Val = vm.keep(Val.obj_id(vm.to_object(this_val)?))
+    let n: u64 = vm.length_of(o)?
+    let f: Val = vm.arg(args, 0)
+    vm.need_fn(f)?
+    let this_arg: Val = vm.arg(args, 1)
+    let _ = vm.keep(f)
+    let _ = vm.keep(this_arg)
+    let out: Val = if mode == 1 { vm.species(o, n)? } else if mode == 2 { vm.species(o, 0)? } else { UNDEF }
+    let _ = vm.keep(out)
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_array_each(o, out, f, this_arg, mode, 0, n, 0, can_slice)?
+}
+
+priv fn Vm.step_array_each(
+    mut vm: Vm, target: Val, out: Val, f: Val, this_arg: Val, mode: u8, step0: u64, n: u64, kept0: u64, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let step: u64 = step0
+    let kept: u64 = kept0
+    let back: bool = mode == 7 || mode == 8
+    let o_at: u64 = target.id().to_u64()
+    while step < n {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.ArrayEach { target, out, f, this_arg, mode, step, n, kept })
+            return UNDEF
+        }
+        let i: u64 = if back { n - 1 - step } else { step }
+        let v: Val = EMPTY
+        let got: bool = false
+        if vm.h.objs[o_at].cls == Cls.Array && (vm.h.objs[o_at].flags & (O_SPARSE | O_EXOTIC)) == 0 && i < vm.h.objs[o_at].elems.len() {
+            let elem: Val = vm.h.objs[o_at].elems[i]
+            if !elem.is_empty() {
+                v = elem
+                got = true
+            }
+        }
+        if !got {
+            let k: Key = vm.key_u64(i)
+            if mode < 5 && !vm.has(target.id(), k)? { step += 1; continue }
+            v = vm.get(target, k)?
+        }
+        let keep_r: u64 = vm.roots.len()
+        vm.roots.push(v)
+        vm.stack.push(f)
+        vm.stack.push(this_arg)
+        vm.stack.push(v)
+        vm.stack.push(Val.size(i))
+        vm.stack.push(target)
+        let r: Val = vm.enter_and_run(3, UNDEF)?
+        let yes: bool = vm.truthy(r)
+        match mode {
+            1 => {
+                let out_at: u64 = out.id().to_u64()
+                if vm.h.objs[out_at].cls == Cls.Array && (vm.h.objs[out_at].flags & (O_SPARSE | O_FROZEN_EXT | O_ELEMS_FROZEN | O_ELEMS_SEALED | O_LEN_FROZEN)) == 0 && i < vm.h.objs[out_at].elems.len() {
+                    vm.h.objs[out_at].elems[i] = r
+                } else {
+                    vm.put_at(out, i, r)?
+                }
+            },
+            2 => {
+                if yes {
+                    let out_at: u64 = out.id().to_u64()
+                    if vm.h.objs[out_at].cls == Cls.Array && (vm.h.objs[out_at].flags & (O_SPARSE | O_FROZEN_EXT | O_ELEMS_FROZEN | O_ELEMS_SEALED | O_LEN_FROZEN)) == 0 && vm.h.objs[out_at].elems.len() == kept {
+                        vm.h.charge(8)
+                        vm.h.objs[out_at].elems.push(v)
+                    } else {
+                        vm.put_at(out, kept, v)?
+                    }
+                    kept += 1
+                }
+            },
+            3 => { if yes { vm.roots.truncate(keep_r); return TRUE } },
+            4 => { if !yes { vm.roots.truncate(keep_r); return FALSE } },
+            5 | 7 => { if yes { vm.roots.truncate(keep_r); return v } },
+            6 | 8 => { if yes { vm.roots.truncate(keep_r); return Val.size(i) } },
+            _ => {},
+        }
+        vm.roots.truncate(keep_r)
+        step += 1
+    }
+    if mode == 1 && vm.h.objs[out.id().to_u64()].elems.len() < n && vm.h.objs[out.id().to_u64()].cls == Cls.Array { vm.grow(out.id(), n)? }
+    match mode { 1 | 2 => out, 3 => FALSE, 4 => TRUE, 6 | 8 => Val.int(-1), _ => UNDEF }
+}
+
+pub fn Vm.start_array_fold(mut vm: Vm, this_val: Val, args: Args, back: bool) -> Val needs { Host } fails { Throw } {
+    let o: Val = vm.keep(Val.obj_id(vm.to_object(this_val)?))
+    let n: u64 = vm.length_of(o)?
+    let f: Val = vm.arg(args, 0)
+    vm.need_fn(f)?
+    let _ = vm.keep(f)
+    let acc: Val = if args.n > 1 { vm.keep(vm.arg(args, 1)) } else { EMPTY }
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_array_fold(o, f, acc, back, 0, n, can_slice)?
+}
+
+priv fn Vm.step_array_fold(
+    mut vm: Vm, target: Val, f: Val, acc0: Val, back: bool, step0: u64, n: u64, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let acc: Val = acc0
+    let step: u64 = step0
+    let o_at: u64 = target.id().to_u64()
+    while step < n {
+        if vm.should_slice_native(can_slice)? {
+            vm.roots.push(acc)
+            vm.native_cont = .Some(NativeCont.ArrayFold { target, f, acc, back, step, n })
+            return UNDEF
+        }
+        let i: u64 = if back { n - 1 - step } else { step }
+        let v: Val = EMPTY
+        let got: bool = false
+        if vm.h.objs[o_at].cls == Cls.Array && (vm.h.objs[o_at].flags & (O_SPARSE | O_EXOTIC)) == 0 && i < vm.h.objs[o_at].elems.len() {
+            let elem: Val = vm.h.objs[o_at].elems[i]
+            if !elem.is_empty() {
+                v = elem
+                got = true
+            }
+        }
+        if !got {
+            let k: Key = vm.key_u64(i)
+            if !vm.has(target.id(), k)? { step += 1; continue }
+            v = vm.get(target, k)?
+        }
+        if acc.is_empty() {
+            acc = v
+            step += 1
+            continue
+        }
+        let keep_r: u64 = vm.roots.len()
+        vm.roots.push(acc)
+        vm.stack.push(f)
+        vm.stack.push(UNDEF)
+        vm.stack.push(acc)
+        vm.stack.push(v)
+        vm.stack.push(Val.size(i))
+        vm.stack.push(target)
+        acc = vm.enter_and_run(4, UNDEF)?
+        vm.roots.truncate(keep_r)
+        step += 1
+    }
+    if acc.is_empty() { fail vm.type_error("Reduce of empty array with no initial value") }
+    acc
+}
+
+pub fn Vm.start_array_fill(mut vm: Vm, this_val: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o: Val = vm.keep(Val.obj_id(vm.to_object(this_val)?))
+    let val: Val = vm.keep(vm.arg(args, 0))
+    let n: u64 = vm.length_of(o)?
+    let from: u64 = vm.to_pos(vm.arg(args, 1), n, 0)?
+    let end: u64 = std.num.max(vm.to_pos(vm.arg(args, 2), n, n)?, from)
+    let is_typed: bool = vm.h.objs[o.id().to_u64()].cls == Cls.Typed
+    let typed_tv: u64 = if is_typed { vm.h.objs[o.id().to_u64()].data.to_u64() } else { 0 }
+    let typed_kind: u8 = if is_typed { vm.h.views.items[typed_tv].kind } else { 0 }
+    let dense: bool = !is_typed && vm.dense(o.id()) && end <= vm.h.objs[o.id().to_u64()].elems.len()
+    let fill_val: Val = if is_typed {
+        if typed_kind == 10 || typed_kind == 11 { vm.keep(vm.to_bigint(val)?) } else { Val.num(vm.to_num(val)?) }
+    } else { val }
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_array_fill(o, fill_val, from, end, dense, typed_tv, typed_kind, is_typed, can_slice)?
+}
+
+priv fn Vm.step_array_fill(
+    mut vm: Vm, target: Val, val: Val, i0: u64, end: u64, dense: bool, typed_tv: u64, typed_kind: u8, is_typed: bool, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let i: u64 = i0
+    if is_typed && typed_kind < 10 {
+        let buf_id: u32 = vm.h.views.items[typed_tv].buf
+        let off: u64 = vm.h.views.items[typed_tv].offset.to_u64()
+        let bd: u64 = vm.h.objs[buf_id.to_u64()].data.to_u64()
+        let bpe: u64 = typed_elem_size(typed_kind).to_u64()
+        let x: f64 = val.f()
+        while i < end {
+            if vm.should_slice_native(can_slice)? {
+                vm.native_cont = .Some(NativeCont.ArrayFill { target, val, i, end, dense, typed_tv, typed_kind, is_typed })
+                return UNDEF
+            }
+            if vm.h.buffers.items[bd].detached { fail vm.type_error("Cannot perform TypedArray fill on a detached ArrayBuffer") }
+            let batch_end: u64 = std.num.min(i + 4096, end)
+            while i < batch_end {
+                let pos: u64 = off + i * bpe
+                if pos + bpe <= vm.h.buffers.items[bd].bytes.len() {
+                    write_typed_at(mut vm.h.buffers.items[bd].bytes, typed_kind, pos, x, true)
+                }
+                i += 1
+            }
+        }
+        return target
+    }
+    if dense {
+        let tat: u64 = target.id().to_u64()
+        while i < end {
+            if vm.should_slice_native(can_slice)? {
+                vm.native_cont = .Some(NativeCont.ArrayFill { target, val, i, end, dense, typed_tv, typed_kind, is_typed })
+                return UNDEF
+            }
+            let batch_end: u64 = std.num.min(i + 4096, end)
+            while i < batch_end {
+                vm.h.objs[tat].elems[i] = val
+                i += 1
+            }
+        }
+        return target
+    }
+    while i < end {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.ArrayFill { target, val, i, end, dense, typed_tv, typed_kind, is_typed })
+            return UNDEF
+        }
+        let _ = vm.set(target, vm.key_u64(i), val, true)?
+        i += 1
+    }
+    target
+}
+
+// ---- 6. String.prototype.replace / replaceAll & RegExp.prototype[@@replace] (O(N) + 5ms sliceable) ----
+
+pub fn Vm.start_str_replace(mut vm: Vm, s: u32, p: u32, by: Val, by_fn: bool, all: bool) -> Val needs { Host } fails { Throw } {
+    let _ = vm.keep(Val.str_id(s))
+    let _ = vm.keep(Val.str_id(p))
+    let _ = vm.keep(by)
+    let m: u64 = vm.h.str_len(p).to_u64()
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_str_replace(s, p, by, by_fn, all, m, 0, 0, StrBuild.new(), can_slice)?
+}
+
+priv fn Vm.step_str_replace(
+    mut vm: Vm, s: u32, p: u32, by: Val, by_fn: bool, all: bool, m: u64, from0: u64, search0: u64,
+    move sb0: StrBuild, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let from: u64 = from0
+    let search: u64 = search0
+    let sb: StrBuild = sb0
+    while vm.str_find_budget(s, p, search)? is .Some(at) {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.StrReplace { s, p, by, by_fn, all, m, from, search, sb: move sb })
+            return UNDEF
+        }
+        let keep_r: u64 = vm.roots.len()
+        let r: u32 = if by_fn {
+            vm.stack.push(by)
+            vm.stack.push(UNDEF)
+            vm.stack.push(Val.str_id(p))
+            vm.stack.push(Val.size(at))
+            vm.stack.push(Val.str_id(s))
+            let v: Val = vm.enter_and_run(3, UNDEF)?
+            vm.to_str(v)?
+        } else {
+            vm.expand_template(by.id(), s, at, m, [], UNDEF)?
+        }
+        vm.roots.push(Val.str_id(r))
+        sb.push_substr(mut vm, s, from, at)?
+        sb.push_str_id(mut vm, r)?
+        vm.roots.truncate(keep_r)
+        from = at + m
+        search = if m == 0 { at + 1 } else { from }
+        if !all { break }
+    }
+    let slen: u64 = vm.h.str_len(s).to_u64()
+    sb.push_substr(mut vm, s, from, slen)?
+    sb.finish(mut vm)?
+}
+
+/// True when `pat` is a plain `RegExp` instance using the unmodified built-in `exec` and `flags`
+/// (allowing `String.prototype.replace` and `RegExp.prototype[@@replace]` to run our O(N) 5ms-sliceable engine at `depth == 1`).
+pub fn Vm.is_plain_regexp_fast(mut vm: Vm, pat: Val) -> bool {
+    if !pat.is_obj() { return false }
+    let pid: u32 = pat.id()
+    let at: u64 = pid.to_u64()
+    if vm.h.objs[at].cls != Cls.RegExp || vm.h.objs[at].proto != vm.r.regexp { return false }
+    if (vm.h.objs[at].flags & O_EXOTIC) != 0 { return false }
+    let exec_k: u32 = vm.h.atom_of("exec")
+    let flags_k: u32 = vm.h.atom_of("flags")
+    let (oe, _) = vm.h.find(pid, exec_k)
+    if oe != NONE { return false }
+    let (of, _) = vm.h.find(pid, flags_k)
+    if of != NONE { return false }
+    let (pe, pef) = vm.h.find(vm.r.regexp, exec_k)
+    if pe == NONE || (pef & F_ACCESSOR) != 0 { return false }
+    let ev: Val = vm.h.objs[vm.r.regexp.to_u64()].slots[pe.to_u64()]
+    if !ev.is_obj() || vm.h.objs[ev.id().to_u64()].cls != Cls.Native || vm.h.objs[ev.id().to_u64()].data != N_REGEXP_EXEC { return false }
+    let (pf, pff) = vm.h.find(vm.r.regexp, flags_k)
+    if pf == NONE || (pff & F_ACCESSOR) == 0 { return false }
+    let fv: Val = vm.h.objs[vm.r.regexp.to_u64()].slots[pf.to_u64()]
+    if !fv.is_obj() || vm.h.objs[fv.id().to_u64()].slots.is_empty() { return false }
+    let fg: Val = vm.h.objs[fv.id().to_u64()].slots[0]
+    fg.is_obj() && vm.h.objs[fg.id().to_u64()].cls == Cls.Native && vm.h.objs[fg.id().to_u64()].data == N_REGEXP_GET_FLAGS
+}
+
+pub fn Vm.start_re_replace(mut vm: Vm, r: Val, s: u32, by: Val, all: bool) -> Val needs { Host } fails { Throw } {
+    let global: bool = vm.re_flags(r).contains("g")
+    if all && !global { fail vm.type_error("replaceAll must be called with a global RegExp") }
+    let by_fn: bool = vm.callable(by)
+    let template: Val = if by_fn { vm.keep(by) } else { vm.keep(Val.str_id(vm.to_str(by)?)) }
+    let _ = vm.keep(r)
+    let _ = vm.keep(Val.str_id(s))
+    let found: Vec<Vec<u32>> = []
+    if global {
+        vm.set_name(r, vm.a.last_index, Val.int(0))?
+        found = vm.all_matches(r, s, std.u64.MAX)?
+    } else if vm.re_exec(r, s)? is .Some(c) {
+        found.push(c.clone())
+    }
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_re_replace(r, s, template, by_fn, move found, 0, 0, StrBuild.new(), can_slice)?
+}
+
+priv fn Vm.step_re_replace(
+    mut vm: Vm, r: Val, s: u32, template: Val, by_fn: bool, move found0: Vec<Vec<u32>>,
+    idx0: u64, last0: u64, move sb0: StrBuild, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let idx: u64 = idx0
+    let last: u64 = last0
+    let found: Vec<Vec<u32>> = found0
+    let sb: StrBuild = sb0
+    while idx < found.len() {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.ReReplace { r, s, template, by_fn, found: move found, idx, last, sb: move sb })
+            return UNDEF
+        }
+        let c: view Vec<u32> = found[idx]
+        let keep_r: u64 = vm.roots.len()
+        let groups: Vec<Val> = []
+        for g in 1..c.len() / 2 { groups.push(vm.keep(vm.capture_val(s, c, g))) }
+        let names: Val = vm.named_groups(r, s, c)
+        let whole: Val = vm.keep(vm.capture_val(s, c, 0))
+        let piece: u32 = if by_fn {
+            let call_args: Vec<Val> = [whole]
+            call_args.append_copy(groups)
+            call_args.push(Val.int(c[0].to_i64()))
+            call_args.push(Val.str_id(s))
+            if !names.is_undef() { call_args.push(names) }
+            let v: Val = vm.call(template, UNDEF, call_args)?
+            vm.to_str(v)?
+        } else {
+            vm.expand_template(template.id(), s, c[0].to_u64(), (c[1] - c[0]).to_u64(), groups, names)?
+        }
+        vm.roots.push(Val.str_id(piece))
+        let start_u: u64 = c[0].to_u64()
+        let end_u: u64 = c[1].to_u64()
+        if start_u >= last {
+            sb.push_substr(mut vm, s, last, start_u)?
+            sb.push_str_id(mut vm, piece)?
+            last = end_u
+        }
+        vm.roots.truncate(keep_r)
+        idx += 1
+    }
+    let slen: u64 = vm.h.str_len(s).to_u64()
+    sb.push_substr(mut vm, s, last, slen)?
+    sb.finish(mut vm)?
+}
+
+// ---- 7. Iterative Stack-Based JSON.parse (5ms sliceable & time-limited) ----
+
+@inline(always)
+priv fn json_skip_ws(s: [u8], at0: u64) -> u64 {
+    let at: u64 = at0
+    while at < s.len() && (s[at] == ' ' || (s[at] >= 9 && s[at] <= 13 && s[at] != 11 && s[at] != 12)) { at += 1 }
+    at
+}
+
+priv fn Vm.json_bad_at(mut vm: Vm, s: [u8], at: u64) -> Throw {
+    if at >= s.len() { return vm.error(E_SYNTAX, "Unexpected end of JSON input") }
+    vm.error(E_SYNTAX, "Unexpected token in JSON at position $at")
+}
+
+priv fn Vm.json_read_str_at(mut vm: Vm, s: [u8], at0: u64) -> (u32, u64) needs { Host } fails { Throw } {
+    let at: u64 = at0 + 1
+    let start: u64 = at
+    while at < s.len() && s[at] != '"' && s[at] != '\\' && s[at] >= 0x20 {
+        if (at & 0x3FF) == 0 { vm.burn(4)? }
+        at += 1
+    }
+    if at < s.len() && s[at] == '"' {
+        let sid: u32 = vm.h.str_bytes(s[start..at])
+        return (sid, at + 1)
+    }
+    let out: Vec<u8> = s[start..at].to_vec()
+    loop {
+        if (at & 0x3FF) == 0 { vm.burn(4)? }
+        if at >= s.len() || s[at] < 0x20 { fail vm.json_bad_at(s, at) }
+        let c: u8 = s[at]
+        at += 1
+        if c == '"' { break }
+        if c != '\\' { out.push(c); continue }
+        if at >= s.len() { fail vm.json_bad_at(s, at) }
+        let e: u8 = s[at]
+        at += 1
+        let plain: u8 = match e { '"' => '"', '\\' => '\\', '/' => '/', 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, _ => 0 }
+        if plain != 0 { out.push(plain); continue }
+        if e != 'u' || at + 4 > s.len() { fail vm.json_bad_at(s, at) }
+        let cp: u32 = 0
+        for _i in 0..4u32 {
+            let .Some(d) = hex_digit(s[at]) else { fail vm.json_bad_at(s, at) }
+            cp = cp * 16 + d
+            at += 1
+        }
+        push_wtf8(mut out, cp)
+    }
+    (vm.h.str_bytes(out), at)
+}
+
+pub fn Vm.start_json_parse(mut vm: Vm, move s: Vec<u8>, reviver: Val) -> Val needs { Host } fails { Throw } {
+    let _ = vm.keep(reviver)
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_json_parse(move s, 0, reviver, [], false, UNDEF, can_slice)?
+}
+
+priv fn Vm.step_json_parse(
+    mut vm: Vm, move s0: Vec<u8>, at0: u64, reviver: Val,
+    move frames0: Vec<JsonParseFrame>, have_val0: bool, cur_val0: Val, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let at: u64 = at0
+    let have_val: bool = have_val0
+    let cur_val: Val = cur_val0
+    let s: Vec<u8> = s0
+    let frames: Vec<JsonParseFrame> = frames0
+    loop {
+        if vm.should_slice_native(can_slice)? {
+            if have_val { vm.roots.push(cur_val) }
+            vm.native_cont = .Some(NativeCont.JsonParse { s: move s, at, reviver, frames: move frames, have_val, cur_val })
+            return UNDEF
+        }
+        if vm.h.over { vm.need(1)? }
+        if !have_val {
+            // Read one value at `at` (or push a container frame).
+            at = json_skip_ws(s.view_of(), at)
+            if at >= s.len() { fail vm.json_bad_at(s.view_of(), at) }
+            let c: u8 = s[at]
+            if c == '"' {
+                let (sid, next_at) = vm.json_read_str_at(s.view_of(), at)?
+                at = next_at
+                cur_val = Val.str_id(sid)
+                have_val = true
+                continue
+            }
+            if c == '[' {
+                if frames.len() >= 500 { fail vm.range_error("JSON is nested too deeply") }
+                at = json_skip_ws(s.view_of(), at + 1)
+                if at < s.len() && s[at] == ']' {
+                    at += 1
+                    cur_val = vm.new_array([])
+                    have_val = true
+                    continue
+                }
+                frames.push(JsonParseFrame { kind: 0, arr_elems: [], obj: UNDEF, pending_key: NONE, expect: 1 })
+                continue
+            }
+            if c == '{' {
+                if frames.len() >= 500 { fail vm.range_error("JSON is nested too deeply") }
+                let o: Val = vm.keep(vm.new_object())
+                at = json_skip_ws(s.view_of(), at + 1)
+                if at < s.len() && s[at] == '}' {
+                    at += 1
+                    cur_val = o
+                    have_val = true
+                    continue
+                }
+                // Parse first key.
+                if at >= s.len() || s[at] != '"' { fail vm.json_bad_at(s.view_of(), at) }
+                let kstart: u64 = at + 1
+                let kp: u64 = kstart
+                let plain_key: bool = true
+                while kp < s.len() {
+                    let kb: u8 = s[kp]
+                    if kb == '"' { break }
+                    if kb == '\\' || kb < 0x20 || kb >= 0x80 { plain_key = false; break }
+                    kp += 1
+                }
+                let name: u32 = if plain_key && kp < s.len() {
+                    at = kp + 1
+                    vm.h.atom_bytes(s.view_of()[kstart..kp])
+                } else {
+                    let (raw, nat) = vm.json_read_str_at(s.view_of(), at)?
+                    at = nat
+                    vm.h.atom(raw)
+                }
+                at = json_skip_ws(s.view_of(), at)
+                if at >= s.len() || s[at] != ':' { fail vm.json_bad_at(s.view_of(), at) }
+                at += 1
+                frames.push(JsonParseFrame { kind: 1, arr_elems: [], obj: o, pending_key: name, expect: 1 })
+                continue
+            }
+            if c == 't' && at + 4 <= s.len() && s[at + 1] == 'r' && s[at + 2] == 'u' && s[at + 3] == 'e' {
+                at += 4; cur_val = TRUE; have_val = true; continue
+            }
+            if c == 'f' && at + 5 <= s.len() && s[at + 1] == 'a' && s[at + 2] == 'l' && s[at + 3] == 's' && s[at + 4] == 'e' {
+                at += 5; cur_val = FALSE; have_val = true; continue
+            }
+            if c == 'n' && at + 4 <= s.len() && s[at + 1] == 'u' && s[at + 2] == 'l' && s[at + 3] == 'l' {
+                at += 4; cur_val = NULL; have_val = true; continue
+            }
+            // Number: -? int frac? exp?
+            let start: u64 = at
+            if c == '-' { at += 1 }
+            let first: u8 = if at < s.len() { s[at] } else { 0 }
+            let d0: u64 = at
+            while at < s.len() && s[at] >= '0' && s[at] <= '9' { at += 1 }
+            let digits: u64 = at - d0
+            if digits == 0 || (first == '0' && digits > 1) { fail vm.json_bad_at(s.view_of(), at) }
+            if at < s.len() && s[at] == '.' {
+                at += 1
+                let f0: u64 = at
+                while at < s.len() && s[at] >= '0' && s[at] <= '9' { at += 1 }
+                if at == f0 { fail vm.json_bad_at(s.view_of(), at) }
+            }
+            if at < s.len() && (s[at] | 0x20) == 'e' {
+                at += 1
+                if at < s.len() && (s[at] == '+' || s[at] == '-') { at += 1 }
+                let e0: u64 = at
+                while at < s.len() && s[at] >= '0' && s[at] <= '9' { at += 1 }
+                if at == e0 { fail vm.json_bad_at(s.view_of(), at) }
+            }
+            cur_val = Val.num(parse_decimal(std.text.from_utf8_lossy(s.view_of()[start..at])))
+            have_val = true
+            continue
+        }
+
+        // We have a parsed `cur_val`: attach it to the top frame or finish.
+        if frames.is_empty() {
+            at = json_skip_ws(s.view_of(), at)
+            if at < s.len() { fail vm.json_bad_at(s.view_of(), at) }
+            if !vm.callable(reviver) { return cur_val }
+            let holder: Val = vm.keep(vm.new_object())
+            let empty: u32 = vm.h.atom_of("")
+            vm.h.put(holder.id(), empty, cur_val, F_ALL)
+            return vm.start_json_revive(holder, named(empty), reviver, can_slice)?
+        }
+
+        let top: u64 = frames.len() - 1
+        if frames[top].kind == 0 {
+            // Array element
+            vm.roots.push(cur_val)
+            frames[top].arr_elems.push(cur_val)
+            at = json_skip_ws(s.view_of(), at)
+            if at >= s.len() || (s[at] != ',' && s[at] != ']') { fail vm.json_bad_at(s.view_of(), at) }
+            let sep: u8 = s[at]
+            at += 1
+            if sep == ']' {
+                let f: JsonParseFrame = frames.pop() catch { _ => break }
+                cur_val = vm.keep(vm.new_array(move f.arr_elems))
+                have_val = true
+            } else {
+                have_val = false
+            }
+        } else {
+            // Object property value
+            let oid: u32 = frames[top].obj.id()
+            let kname: u32 = frames[top].pending_key
+            let idx: u32 = vm.h.atom_index(kname)
+            if idx == NONE { vm.h.put(oid, kname, cur_val, F_ALL) } else { vm.json_index(oid, idx, kname, cur_val) }
+            at = json_skip_ws(s.view_of(), at)
+            if at >= s.len() || (s[at] != ',' && s[at] != '}') { fail vm.json_bad_at(s.view_of(), at) }
+            let sep: u8 = s[at]
+            at += 1
+            if sep == '}' {
+                let f: JsonParseFrame = frames.pop() catch { _ => break }
+                cur_val = f.obj
+                have_val = true
+            } else {
+                at = json_skip_ws(s.view_of(), at)
+                if at >= s.len() || s[at] != '"' { fail vm.json_bad_at(s.view_of(), at) }
+                let kstart: u64 = at + 1
+                let kp: u64 = kstart
+                let plain_key: bool = true
+                while kp < s.len() {
+                    let kb: u8 = s[kp]
+                    if kb == '"' { break }
+                    if kb == '\\' || kb < 0x20 || kb >= 0x80 { plain_key = false; break }
+                    kp += 1
+                }
+                let name: u32 = if plain_key && kp < s.len() {
+                    at = kp + 1
+                    vm.h.atom_bytes(s.view_of()[kstart..kp])
+                } else {
+                    let (raw, nat) = vm.json_read_str_at(s.view_of(), at)?
+                    at = nat
+                    vm.h.atom(raw)
+                }
+                at = json_skip_ws(s.view_of(), at)
+                if at >= s.len() || s[at] != ':' { fail vm.json_bad_at(s.view_of(), at) }
+                at += 1
+                frames[top].pending_key = name
+                have_val = false
+            }
+        }
+    }
+    cur_val
+}
+
+/// Iterative, 5ms cooperatively sliceable `JSON.parse` reviver (ECMA-262 §25.5.1.1 InternalizeJSONProperty).
+priv fn Vm.start_json_revive(mut vm: Vm, holder: Val, key: Key, reviver: Val, can_slice: bool) -> Val needs { Host } fails { Throw } {
+    let frames: Vec<JsonReviveFrame> = [JsonReviveFrame { holder, key, val: UNDEF, keys: [], idx: 0, entered: false }]
+    vm.step_json_revive(reviver, move frames, can_slice)?
+}
+
+priv fn Vm.step_json_revive(mut vm: Vm, reviver: Val, move frames0: Vec<JsonReviveFrame>, can_slice: bool) -> Val needs { Host } fails { Throw } {
+    let frames: Vec<JsonReviveFrame> = frames0
+    loop {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.JsonRevive { reviver, frames: move frames })
+            return UNDEF
+        }
+        let top: u64 = frames.len() - 1
+        if !frames[top].entered {
+            if frames.len() > 501 { fail vm.range_error("JSON is nested too deeply") }
+            let h: Val = frames[top].holder
+            let k: Key = frames[top].key
+            let v: Val = vm.get(h, k)?
+            vm.roots.push(v)
+            frames[top].val = v
+            frames[top].entered = true
+            if v.is_obj() {
+                if vm.is_array(v)? {
+                    let len: u64 = vm.length_of(v)?
+                    let ks: Vec<Key> = Vec.with_capacity(std.num.min(len, 65536u64))
+                    for i in 0..len { ks.push(vm.key_u64(i)) }
+                    frames[top].keys = move ks
+                } else {
+                    let ks: Vec<Key> = []
+                    for key in vm.own_keys(v.id())? {
+                        if (key.id != NONE && is_sym_key(key.id)) || !vm.enumerable(v.id(), key)? { continue }
+                        ks.push(key)
+                    }
+                    frames[top].keys = move ks
+                }
+            }
+        }
+        if frames[top].idx < frames[top].keys.len() {
+            let ck: Key = frames[top].keys[frames[top].idx]
+            let parent_v: Val = frames[top].val
+            frames.push(JsonReviveFrame { holder: parent_v, key: ck, val: UNDEF, keys: [], idx: 0, entered: false })
+            continue
+        }
+        let f: JsonReviveFrame = frames.pop() catch { _ => break }
+        let kv: Val = vm.keep(vm.key_to_val(f.key))
+        let res: Val = vm.call2_direct(reviver, f.holder, kv, f.val)?
+        if frames.is_empty() { return res }
+        let pt: u64 = frames.len() - 1
+        let pv: Val = frames[pt].val
+        let pk: Key = frames[pt].keys[frames[pt].idx]
+        frames[pt].idx += 1
+        if res.is_undef() {
+            let _ = vm.delete(pv.id(), pk)?
+        } else {
+            let _ = vm.create_data_prop(pv.id(), pk, res)?
+        }
+    }
+    UNDEF
+}
+
+// ---- 8. Iterative Stack-Based JSON.stringify (5ms sliceable & time-limited) ----
+
+pub fn Vm.start_json_stringify(mut vm: Vm, v: Val, replacer: Val, space: Val) -> Val needs { Host } fails { Throw } {
+    let only: Vec<Key> = []
+    let filtered: bool = !vm.callable(replacer) && vm.is_array(replacer)?
+    if filtered {
+        let rlen: u64 = vm.length_of(replacer)?
+        for i in 0..rlen {
+            vm.burn(4)?
+            let x: Val = vm.get(replacer, vm.key_u64(i))?
+            let item: Val = UNDEF
+            if x.is_str() {
+                item = x
+            } else if x.is_num() {
+                item = Val.str_id(vm.to_str(x)?)
+            } else if x.is_obj() {
+                let c: Cls = vm.h.objs[x.id().to_u64()].cls
+                if c == Cls.String || c == Cls.Number { item = Val.str_id(vm.to_str(x)?) }
+            }
+            if !item.is_str() { continue }
+            let k: Key = vm.to_key(item)?
+            let dup: bool = false
+            for o in only { if o.idx == k.idx && o.id == k.id { dup = true } }
+            if !dup { only.push(k) }
+        }
+    }
+    let gap: str = ""
+    if space.is_num() || (space.is_obj() && vm.h.objs[space.id().to_u64()].cls == Cls.Number) {
+        for _i in 0..std.num.clamp(vm.to_int(space)?, 0.0, 10.0).to_u64() { gap.push(" ") }
+    } else if space.is_str() || (space.is_obj() && vm.h.objs[space.id().to_u64()].cls == Cls.String) {
+        let s: u32 = vm.to_str(space)?
+        let cut: u32 = vm.h.substr(s, 0, std.num.min(vm.h.str_len(s).to_u64(), 10))
+        gap = vm.h.text(cut)
+    }
+    let rep_fn: Val = if vm.callable(replacer) { vm.keep(replacer) } else { UNDEF }
+    let holder: Val = vm.keep(vm.new_object())
+    let empty: u32 = vm.h.atom_of("")
+    vm.h.put(holder.id(), empty, v, F_ALL)
+    let _ = vm.keep(v)
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_json_stringify([], gap, "", rep_fn, move only, filtered, [], [], false, false, holder, v, can_slice)?
+}
+
+priv fn json_push_nl(mut out: Vec<u8>, gap: str, indent: str) {
+    if gap.is_empty() { return }
+    out.push('\n')
+    out.push_str(indent)
+}
+
+/// Resolves `toJSON`, replacer, and boxed primitives for one property.
+/// Returns `.Some(0)` if omitted (undefined/function), `.Some(1)` if emitted primitive directly into `out`,
+/// or `.None` if `v` is a nested object/array to push onto `frames`.
+priv fn Vm.json_emit_or_nest(
+    mut vm: Vm, mut out: Vec<u8>, replacer: Val, holder: Val, k: Key, move v0: Val,
+) -> (u8, Val) needs { Host } fails { Throw } {
+    let v: Val = v0
+    let keep_r: u64 = vm.roots.len()
+    vm.roots.push(v)
+    if v.is_obj() || v.is_bigint() {
+        let f: Val = vm.get_name(v, vm.a.to_json)?
+        if vm.callable(f) {
+            let kv: Val = vm.keep(vm.key_to_val(k))
+            v = vm.keep(vm.call(f, v, [kv])?)
+        }
+    }
+    if !replacer.is_undef() {
+        let kv: Val = vm.keep(vm.key_to_val(k))
+        v = vm.keep(vm.call2_direct(replacer, holder, kv, v)?)
+    }
+    if v.is_obj() {
+        let cls: Cls = vm.h.objs[v.id().to_u64()].cls
+        if cls == Cls.Number { v = Val.num(vm.to_num(v)?) }
+        else if cls == Cls.String { v = vm.keep(Val.str_id(vm.to_str(v)?)) }
+        else if cls == Cls.Boolean || cls == Cls.BigInt { v = vm.h.objs[v.id().to_u64()].prim }
+    }
+    if v.is_bigint() { vm.roots.truncate(keep_r); fail vm.type_error("Do not know how to serialize a BigInt") }
+    if v.same(NULL) || (v.is_num() && !v.f().is_finite()) {
+        out.push_str("null")
+        vm.roots.truncate(keep_r)
+        return (1, UNDEF)
+    }
+    if v.is_num() {
+        out.push_str(num_to_str(v.f()))
+        vm.roots.truncate(keep_r)
+        return (1, UNDEF)
+    }
+    if v.is_bool() {
+        out.push_str(if v.same(TRUE) { "true" } else { "false" })
+        vm.roots.truncate(keep_r)
+        return (1, UNDEF)
+    }
+    if v.is_str() {
+        vm.json_quote_budget(v.id(), mut out)?
+        vm.roots.truncate(keep_r)
+        return (1, UNDEF)
+    }
+    if !v.is_obj() || vm.callable(v) {
+        vm.roots.truncate(keep_r)
+        return (0, UNDEF)
+    }
+    vm.roots.truncate(keep_r)
+    (2, v)
+}
+
+priv fn Vm.json_push_container(
+    mut vm: Vm, mut out: Vec<u8>, gap: str, indent0: str, only: [Key], filtered: bool,
+    mut path: Vec<Val>, mut frames: Vec<JsonStrFrame>, v: Val,
+) -> str needs { Host } fails { Throw } {
+    let indent: str = indent0.clone()
+    for p in path { if p.same(v) { fail vm.type_error("Converting circular structure to JSON") } }
+    if path.len() > 400 { fail vm.range_error("JSON is nested too deeply") }
+    vm.need(out.len())?
+    vm.roots.push(v)
+    path.push(v)
+    let outer: str = indent.clone()
+    indent.push(gap)
+    let is_arr: bool = vm.is_array(v)?
+    out.push(if is_arr { '[' } else { '{' })
+    if is_arr {
+        let len: u64 = vm.length_of(v)?
+        frames.push(JsonStrFrame { kind: 0, obj: v, len, idx: 0, keys: [], outer_indent: outer, any: false })
+    } else {
+        let keys: Vec<Key> = []
+        if filtered {
+            for k in only { keys.push(k) }
+        } else {
+            for k in vm.own_keys(v.id())? {
+                if (k.id != NONE && is_sym_key(k.id)) || !vm.enumerable(v.id(), k)? { continue }
+                keys.push(k)
+            }
+        }
+        frames.push(JsonStrFrame { kind: 1, obj: v, len: keys.len(), idx: 0, keys: move keys, outer_indent: outer, any: false })
+    }
+    indent
+}
+
+priv fn Vm.step_json_stringify(
+    mut vm: Vm, move out0: Vec<u8>, gap0: str, indent0: str, replacer: Val, move only0: Vec<Key>, filtered: bool,
+    move path0: Vec<Val>, move frames0: Vec<JsonStrFrame>, root_done0: bool, has_result0: bool,
+    root_holder: Val, root_val: Val, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let gap: str = gap0.clone()
+    let indent: str = indent0.clone()
+    let root_done: bool = root_done0
+    let has_result: bool = has_result0
+    let out: Vec<u8> = out0
+    let only: Vec<Key> = only0
+    let path: Vec<Val> = path0
+    let frames: Vec<JsonStrFrame> = frames0
+
+    if !root_done {
+        root_done = true
+        let empty: u32 = vm.h.atom_of("")
+        let (st, nested) = vm.json_emit_or_nest(mut out, replacer, root_holder, named(empty), root_val)?
+        if st == 0 { return UNDEF }
+        has_result = true
+        if st == 2 {
+            indent = vm.json_push_container(mut out, gap, indent, only.view_of(), filtered, mut path, mut frames, nested)?
+        }
+    }
+
+    while !frames.is_empty() {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.JsonStringify {
+                out: move out, gap, indent, replacer, only: move only, filtered,
+                path: move path, frames: move frames, root_done, has_result, root_holder, root_val,
+            })
+            return UNDEF
+        }
+        let top: u64 = frames.len() - 1
+        if frames[top].idx >= frames[top].len {
+            let f: JsonStrFrame = frames.pop() catch { _ => break }
+            indent = f.outer_indent
+            if f.any { json_push_nl(mut out, gap, indent) }
+            out.push(if f.kind == 0 { ']' } else { '}' })
+            let _ = try path.pop()
+            continue
+        }
+        vm.need(out.len())?
+        if frames[top].kind == 0 {
+            let i: u64 = frames[top].idx
+            frames[top].idx = i + 1
+            if frames[top].any { out.push(',') }
+            frames[top].any = true
+            json_push_nl(mut out, gap, indent)
+            let obj: Val = frames[top].obj
+            let ki: Key = vm.key_u64(i)
+            let x: Val = vm.get(obj, ki)?
+            let (st, nested) = vm.json_emit_or_nest(mut out, replacer, obj, ki, x)?
+            if st == 0 {
+                out.push_str("null")
+            } else if st == 2 {
+                indent = vm.json_push_container(mut out, gap, indent, only.view_of(), filtered, mut path, mut frames, nested)?
+            }
+        } else {
+            let ki_idx: u64 = frames[top].idx
+            frames[top].idx = ki_idx + 1
+            let k: Key = frames[top].keys[ki_idx]
+            let obj: Val = frames[top].obj
+            let x: Val = vm.get(obj, k)?
+            let mark: u64 = out.len()
+            let was_any: bool = frames[top].any
+            if was_any { out.push(',') }
+            json_push_nl(mut out, gap, indent)
+            let name: Val = vm.key_to_val(k)
+            vm.json_quote_budget(name.id(), mut out)?
+            out.push(':')
+            if !gap.is_empty() { out.push(' ') }
+            let (st, nested) = vm.json_emit_or_nest(mut out, replacer, obj, k, x)?
+            if st == 0 {
+                out.truncate(mark)
+            } else {
+                frames[top].any = true
+                if st == 2 {
+                    indent = vm.json_push_container(mut out, gap, indent, only.view_of(), filtered, mut path, mut frames, nested)?
+                }
+            }
+        }
+    }
+    if !has_result { return UNDEF }
+    vm.need(out.len())?
+    Val.str_id(vm.h.str_bytes(out))
+}
+
+// ---- 9. TypedArray.from & TypedArray.prototype.map / filter (5ms sliceable) ----
+
+pub fn Vm.start_typed_from(mut vm: Vm, this_val: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !vm.is_ctor(this_val) { fail vm.type_error("TypedArray.from requires a constructor") }
+    let src: Val = vm.arg(args, 0)
+    let mapfn: Val = vm.arg(args, 1)
+    if !mapfn.is_undef() { vm.need_fn(mapfn)? }
+    let this_arg: Val = vm.arg(args, 2)
+    let _ = vm.keep(this_val)
+    let _ = vm.keep(src)
+    let _ = vm.keep(mapfn)
+    let _ = vm.keep(this_arg)
+    let can_slice: bool = vm.can_slice_native()
+    let iter_fn: Val = if src.is_nullish() { UNDEF } else { vm.get_key(src, vm.a.sym_iterator)? }
+    if !iter_fn.is_nullish() {
+        if !vm.callable(iter_fn) { fail vm.type_error("Symbol.iterator is not a function") }
+        let iter: Val = vm.keep(vm.call(iter_fn, src, [])?)
+        if !iter.is_obj() { fail vm.type_error("Result of the Symbol.iterator method is not an object") }
+        let next_fn: Val = vm.keep(vm.get_name(iter, vm.a.next)?)
+        let fast_next: Val = if next_fn.is_obj() && vm.h.objs[iter.id().to_u64()].cls == Cls.Iterator
+            && vm.h.objs[next_fn.id().to_u64()].cls == Cls.Native
+            && vm.h.objs[next_fn.id().to_u64()].data == N_ITER_NEXT { EMPTY } else { next_fn }
+        return vm.step_typed_from(this_val, src, mapfn, this_arg, iter, fast_next, true, 0, 0, 0, [], UNDEF, can_slice)?
+    }
+    let o: Val = vm.keep(Val.obj_id(vm.to_object(src)?))
+    let len: u64 = vm.length_of(o)?
+    vm.step_typed_from(this_val, o, mapfn, this_arg, UNDEF, UNDEF, false, 0, 0, len, [], UNDEF, can_slice)?
+}
+
+priv fn Vm.step_typed_from(
+    mut vm: Vm, ctor: Val, src: Val, mapfn: Val, this_arg: Val, iter: Val, next_fn: Val,
+    is_iter: bool, phase0: u8, i0: u64, len0: u64, move vals0: Vec<Val>, out0: Val, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let phase: u8 = phase0
+    let i: u64 = i0
+    let len: u64 = len0
+    let out: Val = out0
+    let vals: Vec<Val> = vals0
+    if phase == 0 {
+        if is_iter {
+            loop {
+                if vm.should_slice_native(can_slice)? {
+                    vm.native_cont = .Some(NativeCont.TypedFrom { ctor, src, mapfn, this_arg, iter, next_fn, is_iter, phase: 0, i, len, vals: move vals, out })
+                    return UNDEF
+                }
+                let (x, done) = vm.iter_next(iter, next_fn)?
+                if done { break }
+                vm.roots.push(x)
+                vals.push(x)
+            }
+            len = vals.len()
+        } else {
+            while i < len {
+                if vm.should_slice_native(can_slice)? {
+                    vm.native_cont = .Some(NativeCont.TypedFrom { ctor, src, mapfn, this_arg, iter, next_fn, is_iter, phase: 0, i, len, vals: move vals, out })
+                    return UNDEF
+                }
+                let v: Val = vm.get(src, vm.key_u64(i))?
+                vm.roots.push(v)
+                vals.push(v)
+                i += 1
+            }
+        }
+        out = vm.keep(vm.construct(ctor, [Val.size(len)], ctor)?)
+        let tv: u64 = vm.need_typed_live(out, "TypedArray.from")?
+        if vm.h.views.items[tv].len.to_u64() < len { fail vm.type_error("Derived TypedArray constructor created too small array") }
+        i = 0
+        phase = 1
+    }
+    while i < len {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.TypedFrom { ctor, src, mapfn, this_arg, iter, next_fn, is_iter, phase: 1, i, len, vals: move vals, out })
+            return UNDEF
+        }
+        let v: Val = if mapfn.is_undef() { vals[i] } else { vm.call2_direct(mapfn, this_arg, vals[i], Val.size(i))? }
+        let _ = vm.set(out, vm.key_u64(i), v, true)?
+        i += 1
+    }
+    out
+}
+
+pub fn Vm.start_typed_map_filter(mut vm: Vm, this_val: Val, args: Args, is_filter: bool) -> Val needs { Host } fails { Throw } {
+    let tv: u64 = vm.need_typed_live(this_val, if is_filter { "%TypedArray%.prototype.filter" } else { "%TypedArray%.prototype.map" })?
+    let kind: u8 = vm.h.views.items[tv].kind
+    let len: u64 = vm.h.views.items[tv].len.to_u64()
+    let f: Val = vm.arg(args, 0)
+    vm.need_fn(f)?
+    let this_arg: Val = vm.arg(args, 1)
+    let _ = vm.keep(this_val)
+    let _ = vm.keep(f)
+    let _ = vm.keep(this_arg)
+    let out: Val = if is_filter { UNDEF } else { vm.typed_species_create(this_val, kind, [Val.size(len)], len)? }
+    let out_tv: u64 = if is_filter { 0 } else { vm.h.objs[out.id().to_u64()].data.to_u64() }
+    let _ = vm.keep(out)
+    let can_slice: bool = vm.can_slice_native()
+    vm.step_typed_map_filter(this_val, tv, kind, f, this_arg, is_filter, 0, len, out, out_tv, [], can_slice)?
+}
+
+priv fn Vm.step_typed_map_filter(
+    mut vm: Vm, target: Val, tv: u64, kind: u8, f: Val, this_arg: Val, is_filter: bool,
+    i0: u64, len: u64, out: Val, out_tv: u64, move kept0: Vec<Val>, can_slice: bool,
+) -> Val needs { Host } fails { Throw } {
+    let i: u64 = i0
+    let kept: Vec<Val> = kept0
+    while i < len {
+        if vm.should_slice_native(can_slice)? {
+            vm.native_cont = .Some(NativeCont.TypedMapFilter { target, tv, kind, f, this_arg, is_filter, i, len, out, out_tv, kept: move kept })
+            return UNDEF
+        }
+        let v: Val = vm.typed_read_elem(tv, i)
+        if is_filter { vm.roots.push(v) }
+        vm.stack.push(f)
+        vm.stack.push(this_arg)
+        vm.stack.push(v)
+        vm.stack.push(Val.size(i))
+        vm.stack.push(target)
+        let r: Val = vm.enter_and_run(3, UNDEF)?
+        if is_filter {
+            if vm.truthy(r) { kept.push(v) }
+        } else {
+            vm.typed_write_elem(out_tv, i, r)?
+        }
+        i += 1
+    }
+    if !is_filter { return out }
+    let res_out: Val = vm.typed_species_create(target, kind, [Val.size(kept.len())], kept.len())?
+    let res_tv: u64 = vm.h.objs[res_out.id().to_u64()].data.to_u64()
+    for j in 0..kept.len() {
+        vm.burn(4)?
+        vm.typed_write_elem(res_tv, j, kept[j])?
+    }
+    res_out
+}

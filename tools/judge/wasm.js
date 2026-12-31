@@ -100,7 +100,7 @@ async function startDaemon(name, extraArgs = [], extraEnv = {}) {
   check('/loop DOM snapshot preserved pre-loop content', loopSnap, /loaded/);
   check('/loop did not reach post-loop line', loopSnap.includes('unreachable'), false);
   const loopCons = cli('console', 'p3').json;
-  check('/loop logged budget abort', JSON.stringify(loopCons), /instruction budget/i);
+  check('/loop logged budget abort', JSON.stringify(loopCons), /instruction budget|time limit/i);
   const p2StillAlive = cli('act', 'p2', 'eval', "document.getElementById('ok').textContent").json;
   check('other profile stays alive after Wasm fuel abort', p2StillAlive?.value, 'SIMPLE_OK');
   check('halted profile recovers cleanly on next navigation', cli('open', 'p3', site + '/simple').code, 0);

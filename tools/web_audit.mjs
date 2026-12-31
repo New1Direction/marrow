@@ -361,7 +361,7 @@ function runCli(sock, args, timeoutMs = 20000) {
 function isErrorLine(line) {
   if (!line || typeof line !== 'string') return false;
   return /^(Uncaught|Page scripts stopped|Iframe scripts stopped|TypeError:|ReferenceError:|SyntaxError:|RangeError:|URIError:|EvalError:|DOMException:|Module |Invalid import map|Mixed Content|Failed to execute)/i.test(line.trim())
-    || /\b(ReferenceError|TypeError|SyntaxError|RangeError|DOMException|is not defined|is not a function|is not a constructor|Cannot read propert|Cannot set propert|out of fuel|instruction budget|heap cap)/i.test(line);
+    || /\b(ReferenceError|TypeError|SyntaxError|RangeError|DOMException|is not defined|is not a function|is not a constructor|Cannot read propert|Cannot set propert|out of fuel|instruction budget|time limit|heap cap)/i.test(line);
 }
 
 function normalizeError(line) {
@@ -386,7 +386,7 @@ function normalizeError(line) {
   if ((m = /DOMException:\s*(.{1,80})/i.exec(s))) {
     return `DOMException: ${m[1].replace(/https?:\/\/\S+/g, '<url>').trim()}`;
   }
-  if (/instruction budget|out of fuel/i.test(s)) return 'Script budget exceeded (fuel cap)';
+  if (/instruction budget|out of fuel|time limit/i.test(s)) return 'Script budget exceeded (time/fuel cap)';
   if (/heap cap|out of memory/i.test(s)) return 'Script heap cap exceeded';
   if (/Failed to resolve module specifier\s+['"]([^'"]+)['"]/i.test(s)) {
     return `ESM specifier resolution: ${RegExp.$1}`;

@@ -109,7 +109,7 @@ class RpcClient {
 function isErrorLine(line) {
   if (!line || typeof line !== 'string') return false;
   return /^(Uncaught|Page scripts stopped|Iframe scripts stopped|TypeError:|ReferenceError:|SyntaxError:|RangeError:|URIError:|EvalError:|DOMException:|Module |Invalid import map|Mixed Content|Failed to execute)/i.test(line.trim())
-    || /\b(ReferenceError|TypeError|SyntaxError|RangeError|DOMException|is not defined|is not a function|is not a constructor|Cannot read propert|Cannot set propert|out of fuel|instruction budget|heap cap)/i.test(line);
+    || /\b(ReferenceError|TypeError|SyntaxError|RangeError|DOMException|is not defined|is not a function|is not a constructor|Cannot read propert|Cannot set propert|out of fuel|instruction budget|time limit|heap cap)/i.test(line);
 }
 
 function walkNodes(nodes, visit) {
