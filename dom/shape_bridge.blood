@@ -9,15 +9,21 @@ pub const MAX_PAGE_FONTS: u64 = 64
 pub const MAX_SWARM_FONTS: u64 = 64
 pub const MAX_SWARM_FONT_BYTES: u64 = 67_108_864 // 64 MiB daemon-wide cap
 
-/// One parsed OpenType/TrueType font face registered on a `Page` via `FontFace` or `@font-face`.
+/// One parsed OpenType/TrueType font face registered on a `Page` via `FontFace` or `@font-face`,
+/// or transiently attached from system fonts during `paint_page_png`.
 /// In `marrowd`, `swarm_id != 0` points into the daemon-shared `SwarmFontCache` and `local_font`
 /// stays empty at rest (`0` bytes of font data per tab across 50+ agents).
 pub struct LoadedFont {
     pub id: u32
     pub family_lower: str
     pub weight: u16
+    pub weight_min: u16 = 400
+    pub weight_max: u16 = 400
     pub italic: bool
     pub active: bool
+    pub is_system: bool = false
+    pub is_fallback: bool = false
+    pub source_url: str = ""
     pub swarm_id: u32 = 0
     pub local_font: Vec<marrow_shape.Font> = []
 }
@@ -163,7 +169,9 @@ pub struct LayoutTextRun {
     pub font_family_id: u16
     pub font_weight: u16
     pub font_italic: bool
+    pub font_var_id: u16 = 0
     pub text_decor: u8 = 0
+    pub is_marker: bool = false
     pub run: marrow_shape.ShapedRun
 }
 
@@ -179,8 +187,13 @@ pub fn clone_loaded_fonts(src: Vec<LoadedFont>) -> Vec<LoadedFont> {
             id: lf.id,
             family_lower: lf.family_lower.clone(),
             weight: lf.weight,
+            weight_min: lf.weight_min,
+            weight_max: lf.weight_max,
             italic: lf.italic,
             active: lf.active,
+            is_system: lf.is_system,
+            is_fallback: lf.is_fallback,
+            source_url: lf.source_url.clone(),
             swarm_id: lf.swarm_id,
             local_font: move loc,
         })
@@ -221,20 +234,168 @@ pub fn parse_css_font_weight(raw: str) -> u16 {
     400
 }
 
+/// Parses a CSS `@font-face` `font-weight` descriptor supporting single values (`"700"`, `"bold"`)
+/// and CSS Fonts 4 variable-font ranges (`"100 900"`, `"normal bold"`).
+pub fn parse_css_font_weight_range(raw: str) -> (u16, u16) {
+    let toks: Vec<str> = split_css_tokens(raw.trim())
+    if toks.is_empty() { return (400, 400) }
+    if toks.len() == 1 {
+        let w: u16 = parse_css_font_weight(toks[0])
+        return (w, w)
+    }
+    let w1: u16 = parse_css_font_weight(toks[0])
+    let w2: u16 = parse_css_font_weight(toks[1])
+    if w1 <= w2 { (w1, w2) } else { (w2, w1) }
+}
+
+/// Parses CSS `font-variation-settings` (`"wght" 700, "wdth" 85`) merged with CSS `font-weight` (`wght`).
+pub fn parse_font_variation_settings(raw: str, css_weight: u16) -> Vec<(u32, f64)> {
+    let out: Vec<(u32, f64)> = [(0x7767_6874u32, css_weight.to_f64())] // 'wght'
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() || marrow.vault.ascii_lower(trimmed) == "normal" { return out }
+    for part in split_top_level(trimmed, ',') {
+        let p: str = part.trim().clone()
+        let b: [u8] = p
+        if b.len() < 7 { continue }
+        let q: u8 = b[0]
+        if (q != '"' && q != '\'') || b[5] != q { continue }
+        let tag: u32 = (b[1].to_u32() << 24) | (b[2].to_u32() << 16) | (b[3].to_u32() << 8) | b[4].to_u32()
+        let val_s: str = p[6..].trim().clone()
+        if parse_css_num(val_s) is .Some(v) {
+            let replaced: bool = false
+            for i in 0u64..out.len() {
+                if out[i].0 == tag { out[i] = (tag, v); replaced = true; break }
+            }
+            if !replaced { out.push((tag, v)) }
+        }
+    }
+    out
+}
+
+/// Bounded decoder converting WOFF2 (RFC 7932 Brotli + W3C transforms), WOFF1 (zlib), or raw SFNT
+/// into validated SFNT TTF/OTF bytes with strict `4 MiB` compressed / `16 MiB` decompressed caps.
+pub fn decode_font_bytes_bounded(bytes: Vec<u8>) -> Result<Vec<u8>, str> needs { marrow.net.Sys } {
+    if bytes.len() < 12 { return .Err("font buffer empty or truncated") }
+    let sig: u32 = (bytes[0].to_u32() << 24) | (bytes[1].to_u32() << 16) | (bytes[2].to_u32() << 8) | bytes[3].to_u32()
+    // Raw uncompressed SFNT (TTF / Apple TrueType / OTF / TTC): bounded by 16 MiB decompressed cap
+    if sig == 0x0001_0000 || sig == 0x7472_7565 || sig == 0x4F54_544F || sig == 0x7474_6366 {
+        if bytes.len() > 16_777_216 { return .Err("font exceeds 16 MiB decompressed size limit") }
+        return .Ok(bytes.clone())
+    }
+    // Compressed containers (WOFF2 / WOFF1): strictly bounded to 4 MiB compressed and 16 MiB decompressed
+    if sig != 0x774F_4632 && sig != 0x774F_4646 {
+        return .Err("invalid or unsupported font container")
+    }
+    if bytes.len() > 4_194_304 { return .Err("font exceeds 4 MiB compressed size limit") }
+    let err_out: Vec<i32> = [0i32]
+    let h: u64 = marrow.net.Sys.font_buf_decode(bytes, mut err_out)
+    if h == 0 {
+        if err_out[0] == -2 { return .Err("font exceeds 16 MiB decompressed size limit") }
+        return .Err("invalid or unsupported font container")
+    }
+    let out_len: u64 = marrow.net.Sys.font_buf_len(h)
+    if out_len < 12 || out_len > 16_777_216 {
+        marrow.net.Sys.font_buf_free(h)
+        return .Err("font exceeds 16 MiB decompressed size limit")
+    }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let copied: u64 = marrow.net.Sys.font_buf_copy(h, mut out)
+    marrow.net.Sys.font_buf_free(h)
+    if copied != out_len { return .Err("font buffer copy failed") }
+    .Ok(out)
+}
+
 priv fn is_mono_family_name(fam: str) -> bool {
     fam == "monospace" || fam == "ui-monospace" || fam == "courier" || fam == "courier new"
         || fam == "consolas" || fam == "menlo" || fam == "monaco" || fam == "noto sans mono"
         || fam == "fira code" || fam == "jetbrains mono" || fam == "dejavu sans mono"
+        || fam == "liberation mono"
+}
+
+priv fn canonical_sys_family(fam: str) -> str {
+    match fam {
+        "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif"
+        | "helvetica" | "helvetica neue" | "arial" | "liberation sans" | "dejavu sans"
+        | "noto sans" | "segoe ui" | "roboto" | "sans" | "ubuntu" | "freesans" => "sans-serif",
+        "serif" | "ui-serif" | "times" | "times new roman" | "georgia"
+        | "liberation serif" | "dejavu serif" | "noto serif" | "freeserif" => "serif",
+        "monospace" | "ui-monospace" | "menlo" | "monaco" | "courier" | "courier new"
+        | "consolas" | "liberation mono" | "dejavu sans mono" | "noto sans mono"
+        | "fira code" | "jetbrains mono" | "ubuntu mono" | "freemono" => "monospace",
+        _ => "",
+    }
+}
+
+/// Returns `(synth_bold, synth_italic)` for a resolved font face vs requested CSS weight & style.
+pub fn font_chain_synth_flags(f: marrow_shape.Font, want_weight: u16, want_italic: bool) -> (bool, bool) {
+    let synth_italic: bool = want_italic && !f.metrics.is_italic && !f.has_color_tables()
+    let synth_bold: bool = want_weight >= 600 && f.metrics.weight_class < 550 && !f.has_variations() && !f.has_color_tables()
+    (synth_bold, synth_italic)
+}
+
+priv fn pick_best_loaded_font(
+    loaded: Vec<LoadedFont>,
+    fam: str,
+    want_system: bool,
+    weight: u16,
+    italic: bool,
+    used_ids: Vec<u32>,
+) -> i64 {
+    let best_i: i64 = -1
+    let best_score: i32 = 1_000_000
+    for i in 0u64..loaded.len() {
+        if !loaded[i].active || loaded[i].is_fallback || loaded[i].is_system != want_system { continue }
+        if loaded[i].family_lower != fam { continue }
+        let dup: bool = false
+        for uid in used_ids { if uid == loaded[i].id { dup = true; break } }
+        if dup { continue }
+        let wmin: u16 = if loaded[i].weight_min > 0 { loaded[i].weight_min } else { loaded[i].weight }
+        let wmax: u16 = if loaded[i].weight_max >= wmin { loaded[i].weight_max } else { wmin }
+        let wdiff: i32 = if weight >= wmin && weight <= wmax {
+            0
+        } else if weight < wmin {
+            (wmin - weight).to_i32()
+        } else {
+            (weight - wmax).to_i32()
+        }
+        let sdiff: i32 = if loaded[i].italic == italic { 0 } else { 500 }
+        let sc: i32 = wdiff + sdiff
+        if sc < best_score {
+            best_score = sc
+            best_i = i.to_i64()
+        }
+    }
+    best_i
+}
+
+priv fn push_instanced_font(
+    mut chain: Vec<marrow_shape.Font>,
+    f0: marrow_shape.Font,
+    weight: u16,
+    var_raw: str,
+    mark_fallback: bool,
+) {
+    let f: marrow_shape.Font = if f0.has_variations() {
+        let coords: Vec<(u32, f64)> = parse_font_variation_settings(var_raw, weight)
+        f0.with_variations(coords)
+    } else {
+        f0.duplicate()
+    }
+    f.is_fallback = mark_fallback
+    chain.push(f)
 }
 
 /// Resolves an ordered fallback chain of `marrow_shape.Font` faces for a CSS `font-family` list
-/// against the page's active `LoadedFont`s, ending with built-in OFL Noto Sans / Noto Sans Mono.
-pub fn resolve_font_chain(
+/// against active `@font-face` and transient system `LoadedFont`s, applying OpenType variable-font
+/// axis coordinates (`fvar`/`avar`/`gvar`/`HVAR`), followed by script/emoji fallback fonts and
+/// built-in OFL Noto Sans / Noto Sans Mono.
+pub fn resolve_font_chain_ex(
     mut st: marrow_shape.ShapeStore,
     loaded: Vec<LoadedFont>,
     family_raw: str,
     weight: u16,
     italic: bool,
+    var_raw: str,
 ) -> Vec<marrow_shape.Font> {
     let want_mono: bool = false
     if loaded.is_empty() {
@@ -250,37 +411,76 @@ pub fn resolve_font_chain(
     let used_ids: Vec<u32> = []
     for fam in fams {
         if is_mono_family_name(fam) { want_mono = true }
-        // Find best active LoadedFont matching `fam` (closest weight + matching italic)
-        let best_i: i64 = -1
-        let best_score: i32 = 1_000_000
-        for i in 0u64..loaded.len() {
-            if !loaded[i].active || loaded[i].family_lower != fam { continue }
-            let dup: bool = false
-            for uid in used_ids { if uid == loaded[i].id { dup = true; break } }
-            if dup { continue }
-            let wdiff: i32 = (loaded[i].weight.to_i32() - weight.to_i32()).abs()
-            let sdiff: i32 = if loaded[i].italic == italic { 0 } else { 500 }
-            let sc: i32 = wdiff + sdiff
-            if sc < best_score {
-                best_score = sc
-                best_i = i.to_i64()
-            }
-        }
+        // 1. Prefer author `@font-face` exact match first.
+        let best_i: i64 = pick_best_loaded_font(loaded, fam, false, weight, italic, used_ids)
         if best_i >= 0 {
             let bi: u64 = best_i.to_u64()
             if !loaded[bi].local_font.is_empty() {
-                chain.push(loaded[bi].local_font[0].duplicate())
+                push_instanced_font(mut chain, loaded[bi].local_font[0], weight, var_raw, false)
+                used_ids.push(loaded[bi].id)
+            }
+            continue
+        }
+        // 2. Try exact system font family match, then canonical generic system family (`serif`/`sans-serif`/`monospace`).
+        let sys_i: i64 = pick_best_loaded_font(loaded, fam, true, weight, italic, used_ids)
+        if sys_i < 0 {
+            let gen: str = canonical_sys_family(fam)
+            if !gen.is_empty() {
+                sys_i = pick_best_loaded_font(loaded, gen, true, weight, italic, used_ids)
+            }
+        }
+        if sys_i >= 0 {
+            let bi: u64 = sys_i.to_u64()
+            if !loaded[bi].local_font.is_empty() {
+                push_instanced_font(mut chain, loaded[bi].local_font[0], weight, var_raw, false)
                 used_ids.push(loaded[bi].id)
             }
         }
     }
-    // Append built-in OFL fallback font at end of chain
-    if want_mono {
-        chain.push(st.default_mono())
-    } else {
-        chain.push(st.default_sans())
+
+    // When `font-family` was omitted (initial default) and system fonts are attached, match browser default (`serif` -> `sans-serif`).
+    if chain.is_empty() {
+        let def_gen: str = if want_mono { "monospace" } else { "serif" }
+        let sys_i: i64 = pick_best_loaded_font(loaded, def_gen, true, weight, italic, used_ids)
+        if sys_i < 0 && def_gen != "sans-serif" {
+            sys_i = pick_best_loaded_font(loaded, "sans-serif", true, weight, italic, used_ids)
+        }
+        if sys_i >= 0 {
+            let bi: u64 = sys_i.to_u64()
+            if !loaded[bi].local_font.is_empty() {
+                push_instanced_font(mut chain, loaded[bi].local_font[0], weight, var_raw, false)
+                used_ids.push(loaded[bi].id)
+            }
+        }
     }
+
+    // Append active script/symbol/color-emoji fallback fonts (`is_fallback == true`).
+    for i in 0u64..loaded.len() {
+        if !loaded[i].active || !loaded[i].is_fallback || loaded[i].local_font.is_empty() { continue }
+        let dup: bool = false
+        for uid in used_ids { if uid == loaded[i].id { dup = true; break } }
+        if dup { continue }
+        push_instanced_font(mut chain, loaded[i].local_font[0], weight, var_raw, true)
+        used_ids.push(loaded[i].id)
+    }
+
+    // Append built-in OFL fallback font at end of chain
+    let builtin: marrow_shape.Font = if want_mono { st.default_mono() } else { st.default_sans() }
+    builtin.is_fallback = !chain.is_empty()
+    chain.push(builtin)
     chain
+}
+
+/// Resolves an ordered fallback chain of `marrow_shape.Font` faces for a CSS `font-family` list
+/// against the page's active `LoadedFont`s, ending with built-in OFL Noto Sans / Noto Sans Mono.
+pub fn resolve_font_chain(
+    mut st: marrow_shape.ShapeStore,
+    loaded: Vec<LoadedFont>,
+    family_raw: str,
+    weight: u16,
+    italic: bool,
+) -> Vec<marrow_shape.Font> {
+    resolve_font_chain_ex(mut st, loaded, family_raw, weight, italic, "")
 }
 
 /// Ensures `p.shape_store` holds one lazily initialized `marrow_shape.ShapeStore`.
@@ -423,20 +623,22 @@ priv fn font_buf_take_or_copy(mut vm: marrow.js.Vm, v: marrow.js.Val, detach_ab:
 priv fn push_loaded_font(mut vm: marrow.js.Vm, family_raw: str, parsed_fam: str, weight_raw: str, style_raw: str, swarm_id: u32, move local_font: Vec<marrow_shape.Font>) -> marrow.js.Val {
     let fam_low: str = normalize_font_family(family_raw)
     if fam_low.is_empty() { fam_low = marrow.vault.ascii_lower(parsed_fam) }
-    let weight: u16 = parse_css_font_weight(weight_raw)
+    let (wmin, wmax) = parse_css_font_weight_range(weight_raw)
     let st_low: str = marrow.vault.ascii_lower(style_raw.trim())
     let italic: bool = st_low == "italic" || st_low == "oblique"
     let id: u32 = (vm.page.fonts.len() + 1).to_u32()
     vm.page.fonts.push(LoadedFont {
-        id, family_lower: fam_low, weight, italic, active: false, swarm_id, local_font: move local_font,
+        id, family_lower: fam_low, weight: wmin, weight_min: wmin, weight_max: wmax,
+        italic, active: false, is_system: false, is_fallback: false, source_url: "",
+        swarm_id, local_font: move local_font,
     })
     marrow.js.Val.num(id.to_f64())
 }
 
 /// `$.plat(425, family, buf_source, weight_str, style_str, [detach_internal])` -> registers a parsed
-/// OpenType font on `vm.page.fonts` (local fallback for standalone `PageHost` tests/CLI).
+/// OpenType/WOFF2/WOFF1 font on `vm.page.fonts` (local fallback for standalone `PageHost` tests/CLI).
 @inline(never)
-pub fn font_register_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val fails { marrow.js.Throw } {
+pub fn font_register_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marrow.js.Val needs { marrow.net.Sys } fails { marrow.js.Throw } {
     let family_raw: str = text_at(mut vm, args, 1)
     let src: marrow.js.Val = vm.arg(args, 2)
     let weight_raw: str = text_at(mut vm, args, 3)
@@ -445,17 +647,22 @@ pub fn font_register_native(mut vm: marrow.js.Vm, args: marrow.js.Args) -> marro
         fail vm.type_error("FontFace source must be an ArrayBuffer or ArrayBufferView")
     }
     if vm.page.fonts.len() >= MAX_PAGE_FONTS { fail vm.type_error("Page font face limit reached") }
-    let parsed: marrow_shape.Font = marrow_shape.Font.parse(bytes) catch { e => {
+    let sfnt: Vec<u8> = match decode_font_bytes_bounded(bytes) {
+        .Ok(b) => b,
+        .Err(msg) => fail vm.type_error("Failed to decode font: $msg"),
+    }
+    let parsed: marrow_shape.Font = marrow_shape.Font.parse(sfnt) catch { e => {
         fail vm.type_error("Failed to decode font: ${e.message}")
     } }
     let pfam: str = parsed.metrics.family_name.clone()
     push_loaded_font(mut vm, family_raw, pfam, weight_raw, style_raw, 0, [move parsed])
 }
 
-/// Daemon-shared `$.plat(425, ...)` path: deduplicates identical TTF/OTF binaries across all tabs
-/// & worker lanes inside `SwarmCacheState.font_cache` so each tab retains 0 bytes of raw font data at rest.
+/// Daemon-shared `$.plat(425, ...)` path: decodes WOFF2/WOFF1/SFNT and deduplicates identical
+/// binaries across all tabs & worker lanes inside `SwarmCacheState.font_cache` so each tab retains
+/// 0 bytes of raw font data at rest.
 @inline(never)
-pub fn font_register_shared(mut vm: marrow.js.Vm, args: marrow.js.Args, ss: Shared<Mutex<SwarmCacheState>>) -> marrow.js.Val fails { marrow.js.Throw } {
+pub fn font_register_shared(mut vm: marrow.js.Vm, args: marrow.js.Args, ss: Shared<Mutex<SwarmCacheState>>) -> marrow.js.Val needs { marrow.net.Sys } fails { marrow.js.Throw } {
     let family_raw: str = text_at(mut vm, args, 1)
     let src: marrow.js.Val = vm.arg(args, 2)
     let weight_raw: str = text_at(mut vm, args, 3)
@@ -464,14 +671,18 @@ pub fn font_register_shared(mut vm: marrow.js.Vm, args: marrow.js.Args, ss: Shar
         fail vm.type_error("FontFace source must be an ArrayBuffer or ArrayBufferView")
     }
     if vm.page.fonts.len() >= MAX_PAGE_FONTS { fail vm.type_error("Page font face limit reached") }
-    let (h1, h2) = font_bytes_hash(bytes)
-    let hit: Option<(u32, str)> = ss.with_mutex { sc => sc.font_cache.lookup(bytes, h1, h2) }
+    let sfnt: Vec<u8> = match decode_font_bytes_bounded(bytes) {
+        .Ok(b) => b,
+        .Err(msg) => fail vm.type_error("Failed to decode font: $msg"),
+    }
+    let (h1, h2) = font_bytes_hash(sfnt)
+    let hit: Option<(u32, str)> = ss.with_mutex { sc => sc.font_cache.lookup(sfnt, h1, h2) }
     let swarm_id: u32 = 0
     let parsed_fam: str = ""
     match hit {
         .Some((sid, pfam)) => { swarm_id = sid; parsed_fam = pfam },
         .None => {
-            let parsed: marrow_shape.Font = marrow_shape.Font.parse(bytes) catch { e => {
+            let parsed: marrow_shape.Font = marrow_shape.Font.parse(sfnt) catch { e => {
                 fail vm.type_error("Failed to decode font: ${e.message}")
             } }
             parsed_fam = parsed.metrics.family_name.clone()
