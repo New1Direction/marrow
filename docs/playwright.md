@@ -28,6 +28,20 @@ node eval/playwright/run_playwright_cdp.mjs --suite all --workers 8 --marrow-wor
 | `library` | **1290 / 2542** | **50.75%** | 91 failed, 90 skipped, 4 timedOut | 910 failed, 325 timedOut, 17 skipped | 425.71s / 1209.16s |
 | **Combined (`page + library`)** | **2999 / 5162** | **58.1%** | 100 failed, 109 skipped, 9 timedOut | 1561 failed, 545 timedOut, 57 skipped | — |
 
+## Fix Progression (Same Machine, Same Chrome Control, Same 30s Timeout)
+
+| Stage | Commit | `page` | `library` | Combined (`page + library`) | Delta vs. Baseline |
+|---|---|---:|---:|---:|---:|
+| Baseline (committed before any fixes) | `3294e1b` | 866 / 2620 (33.05%) | 1014 / 2542 (39.89%) | **1880 / 5162 (36.42%)** | — |
+| Fix #1: `document.open()/write()/close()` lifecycle, console-before-lifecycle CDP ordering & `about:blank` DOM | `791f23c` | 1651 / 2620 (63.02%) | 1120 / 2542 (44.06%) | **2771 / 5162 (53.68%)** | **+891** (`0` regressions) |
+| Fix #2: `Runtime.addBinding`/`removeBinding`/`bindingCalled`, re-entrant `awaitPromise` CDP dispatch & `<textarea>` selection setters | `b75adfc` | **1709 / 2620 (65.23%)** | **1290 / 2542 (50.75%)** | **2999 / 5162 (58.1%)** | **+1119** (`0` regressions vs. baseline) |
+
+## Regression Gate & Honest Stability Notes
+
+- **CI Regression Gate:** [`tools/playwright_regression_gate.sh`](../tools/playwright_regression_gate.sh) (wired into [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) executes all 1,703 `--test-list`-compatible baseline-passing `page` tests against Marrow Tier 2 on every push and fails loudly if any passing test breaks.
+- **WebSocket `awaitPromise` race fix:** Regression testing caught a timing race in `library/web-socket.spec.ts::WS-001` where `AsyncRun.settle()` expired at ~150 ms while waiting for an incoming frame on an open WebSocket; `daemon/worker.blood` now keeps `awaitPromise` active while `s.tab.has_open_streams()` is true (up to 15 s).
+- **Known flaky / host-recorder tests in `library`:** Re-running all 1,288 baseline-passing `library` tests at 12 workers exposed 5 non-deterministic tests that depend on host timing or Playwright's separate `_showRecorder` Chrome UI window (`library/screenshot.spec.ts::SS-080`, where Marrow's JS fuel cap can terminate `while (true) {}` faster than the test's 200 ms timeout expectation; `library/inspector/pause.spec.ts::IN-011` and `IN-017`; and `library/selector-generator.spec.ts::GN-045` and `GN-063` failing with `Failed to launch "chrome" channel` under 12-way concurrency). Because CI runners test pure Tier 2 without relying on host Chrome recorder UI windows, CI runs the full 100% pure-Tier-2 `page` regression gate (`1,703` tests), while `bash tools/playwright_regression_gate.sh` supports running both `page` and `library`.
+
 ## Top Failure Root Causes (Combined, Chrome-Passing Tests)
 
 | Count | Failure Signature | Sample Test |
