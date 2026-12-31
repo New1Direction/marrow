@@ -1,20 +1,20 @@
 # 50-Agent Concurrency, Fault-Isolation, Real-Crash & Valid-2s-Script Benchmark
 
-> Generated directly from [`bench_50_agents_results.json`](./bench_50_agents_results.json) · Recorded: `2026-12-31T14:26:04.513Z` · Reproduce: `node eval/agent-eval/bench_50_agents.mjs`
+> Generated directly from [`bench_50_agents_throughput_results.json`](./bench_50_agents_throughput_results.json) (sustained 31s × 5 rotated rounds) and [`bench_50_agents_results.json`](./bench_50_agents_results.json) (idle, limits, 2s script, fault isolation & real crash) · Reproduce: `node eval/agent-eval/bench_50_agents_throughput.mjs && node eval/agent-eval/bench_50_agents.mjs`
 
-## 1. 50-Agent Concurrent Throughput & Total Memory
+## 1. Sustained 50-Agent Concurrent Throughput & Total Memory (31s × 5 Rotated Rounds)
 
-All 50 isolated BrowserContexts run concurrently against identical local fixtures with 100% DOM receipt verification. Memory is sampled out-of-process every 120 ms without blocking the CDP event loop.
+All 50 isolated BrowserContexts run continuously for **31 seconds per round × 5 rounds in rotated engine order** (`(round + workloadIdx) % 3`) against identical local fixtures with 100% DOM receipt verification (`0` failures across >2.19M verified tasks). Memory is sampled out-of-process without blocking the CDP event loop. Values show **median (min–max)** across the 5 rotated rounds.
 
 | Metric | Marrow (`marrow 0.7.0`) | Blood Browser (`blood-browser 0.1.14`) | Headless Chrome (`Google Chrome 159.0.8154.113`) |
 |---|---:|---:|---:|
 | Idle Daemon Memory (Phys Footprint / RSS) | 7.81 / 12.42 MiB (1p) | **4.42** / 15.17 MiB (2p) | 144.56 / 656.69 MiB (8p) |
-| **50-Agent Cart Throughput** (200 tasks) | **3203.59 tasks/s** (200/200) | 3262.64 tasks/s (200/200) | 39.64 tasks/s (200/200) |
-| Cart Latency (med / p95 / max) | 14.5 / 21.41 / 22.69 ms | 15.39 / 17.16 / 19.38 ms | 1067.89 / 2041.06 / 2133.62 ms |
-| Cart Peak Memory (Phys Footprint / RSS / procs) | **129.81 / 136.36 MiB** (1p) | 404.49 / 1183.14 MiB (51p) | 4324.14 / 16081.52 MiB (212p) |
-| **50-Agent React Throughput** (100 tasks) | **852.01 tasks/s** (100/100) | 797.45 tasks/s (100/100) | 33.28 tasks/s (100/100) |
-| React Latency (med / p95 / max) | 51.97 / 94.3 / 95.19 ms | 57.29 / 72.47 / 84.79 ms | 1499.85 / 1511.13 / 1514.32 ms |
-| React Peak Memory (Phys Footprint / RSS / procs) | **203.16 / 209.94 MiB** (1p) | 558.32 / 1391.63 MiB (51p) | 4817.08 / 15181.06 MiB (208p) |
+| **50-Agent Cart Throughput** (5 × 31s rotated) | **6,713.2 tasks/s** (6,487.8–7,051.5/s; 1,046,857 ok, 0 fail) | 5,027.9 tasks/s (4,604.5–5,303.3/s; 771,309 ok, 0 fail) | 69.7 tasks/s (60.9–74.0/s; 10,773 ok, 0 fail) |
+| Cart Median Latency (med, range across 5 rounds) | **7.11 ms** (6.75–7.47 ms) | 9.63 ms (9.16–10.07 ms) | 680.75 ms (663.15–749.21 ms) |
+| Cart Peak Memory (Phys Footprint, med, range; procs) | **203.81 MiB** (202.94–210.13 MiB, 1p) | 476.11 MiB (473.68–480.77 MiB, 51p) | 5,865.37 MiB (5,686.43–6,144.85 MiB, 208p) |
+| **50-Agent React Throughput** (5 × 31s rotated) | **1,334.0 tasks/s** (778.1–1,454.3/s; 191,826 ok, 0 fail) | 1,078.0 tasks/s (985.6–1,143.4/s; 167,313 ok, 0 fail) | 57.4 tasks/s (18.7–58.6/s; 7,700 ok, 0 fail) |
+| React Median Latency (med, range across 5 rounds) | **35.93 ms** (32.85–48.53 ms) | 43.07 ms (41.27–47.03 ms) | 852.59 ms (827.94–2,808.10 ms) |
+| React Peak Memory (Phys Footprint, med, range; procs) | **261.02 MiB** (253.97–281.83 MiB, 1p) | 765.61 MiB (758.96–767.94 MiB, 51p) | 7,601.66 MiB (5,227.67–7,668.81 MiB, 210p) |
 
 ## 2. Engine Script Time, Fuel & Memory Limits + Heavy Valid 2-Second Script
 

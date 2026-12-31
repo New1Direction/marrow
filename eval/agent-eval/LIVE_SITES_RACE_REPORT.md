@@ -14,7 +14,8 @@
 | Output Tokens / Run (med, range) | 292 (190–1,334) | 289 (201–445) | 353 (203–941) |
 | Turns / Run (med, range) | 2 (2–8) | 3 (2–5) | 3 (2–7) |
 | Wall Time / Run (med, range) | 4.37s (2.86s–13.16s) | 4.75s (3.75s–6.42s) | 5.08s (3.39s–21.79s) |
-| Peak Memory (Phys Footprint) / Run (med, range) | 57.21 MiB (13.95 MiB–647.5 MiB) | 133.78 MiB (67.5 MiB–425.13 MiB) | 405.68 MiB (319.05 MiB–711.44 MiB) |
+| Peak Memory (Exact-PID Phys Footprint, `$0` Remeasure) | **101.87 MiB** (15.39–487.39 MiB, 2p) | 225.69 MiB (69.16–**408.35 MiB**, 2p) | 368.92 MiB (309.38–659.53 MiB, 11–12p) |
+| Peak Memory During Paid Run (already `2p` for Cold & BB) | **57.21 MiB** (13.95–647.5 MiB, 2p) | 133.78 MiB (67.5–**425.13 MiB**, 2p) | 405.68 MiB (319.05–711.44 MiB, 11–15p) |
 
 ## 2. Marrow Warm (Reported Separately — Shared Toolsmith Recipes & Saved Flows Built on Distinct Seed Targets)
 
@@ -28,7 +29,9 @@
 | Output Tokens / Run (med, range) | 292 (190–1,334) | 277 (191–1,652) |
 | Turns / Run (med, range) | 2 (2–8) | 2 (2–10) |
 | Wall Time / Run (med, range) | 4.37s (2.86s–13.16s) | 4.45s (2.76s–16.44s) |
-| Peak Memory (Phys Footprint) / Run (med, range) | 57.21 MiB (13.95 MiB–647.5 MiB) | 224.94 MiB (59.78 MiB–542.85 MiB) |
+| Peak Memory (Exact-PID Phys Footprint, `$0` Remeasure) | **101.87 MiB** (15.39–487.39 MiB, 2p) | 266.80 MiB (52.97–661.36 MiB, 2p) |
+
+> **Warm-Arm Node Bridge Correction:** In the original paid run, `marrow-cold` (`2p`) and `blood-browser-mcp` (`2p`) already excluded Node shims, but `marrow-warm` (`3p`, `224.94 MiB`) inadvertently included `node swarm_mcp_bridge.mjs` (`~13 MiB`) because `findMcpChildPids` substring-matched the worktree path. `findMcpChildPids` is now fixed to match exact executable PIDs (`marrow`/`marrowd` only), and all 4 arms were remeasured deterministically over MCP with zero LLM calls ([`memory_remeasure_results.json`](./memory_remeasure_results.json), `2p` for both `marrow-cold` and `marrow-warm`). Note that Marrow's peak memory still spikes to `487–648 MiB` on `github.com`/`vite.dev` (higher than Blood Browser's `408–425 MiB` max).
 
 ## 3. Per-Site Breakdown
 
@@ -53,4 +56,5 @@
 
 ```sh
 node eval/agent-eval/run_live_sites_race.mjs --repeats 5 --model claude-sonnet-5-6
+node eval/agent-eval/remeasure_memory_exact.mjs   # zero-API-cost exact-PID memory verification
 ```

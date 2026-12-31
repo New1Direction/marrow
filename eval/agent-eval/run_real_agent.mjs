@@ -319,9 +319,16 @@ async function killTree(procs, timeoutMs = 3000) {
   await sleep(120);
 }
 
-// Find MCP server child processes spawned by claude (excluding claude itself and lightweight relay shims)
-// so memory reflects the complete Browser + MCP Server process tree without charging Claude CLI itself.
-function findMcpChildPids(claudePid) {
+// Find exact browser/MCP server child processes spawned by claude (excluding claude itself
+// and excluding benchmark Node relay shims like blood_mcp_proxy.mjs or swarm_mcp_bridge.mjs).
+// Matches argv[0] / exact binary path rather than substring-matching full paths (which would
+// falsely match worktree directory names containing "marrow" or "blood-browser").
+function findMcpChildPids(claudePid, engineId, args) {
+  if (engineId === 'blood-browser-mcp') {
+    // daemonPid already tracks the exact blood-browser PID (and its __cdp-page children).
+    // Never include blood_mcp_proxy.mjs Node processes!
+    return [];
+  }
   if (!Number.isInteger(claudePid) || claudePid <= 0) return [];
   const tree = collectTreePids([claudePid]);
   tree.delete(claudePid);
@@ -336,15 +343,28 @@ function findMcpChildPids(claudePid) {
       const m = line.trim().match(/^(\d+)\s+(.*)$/);
       if (!m) continue;
       const pid = Number(m[1]);
-      const cmd = m[2];
-      if (
-        cmd.includes('marrow') ||
-        cmd.includes('blood-browser') ||
-        cmd.includes('playwright-mcp') ||
-        cmd.includes('chrome') ||
-        cmd.includes('Chrome')
-      ) {
-        matched.push(pid);
+      const cmd = m[2].trim();
+      const toks = cmd.split(/\s+/);
+      const argv0 = toks[0] || '';
+      const base0 = path.basename(argv0);
+      if (engineId === 'marrow-mcp') {
+        if (argv0 === args.marrow || base0 === 'marrow' || argv0 === args.marrowd || base0 === 'marrowd') {
+          matched.push(pid);
+        }
+      } else if (engineId === 'chromium-pw-mcp') {
+        const argv1 = toks[1] || '';
+        const isPwMcp =
+          argv0 === args.playwrightMcp ||
+          argv1 === args.playwrightMcp ||
+          base0 === 'playwright-mcp' ||
+          path.basename(argv1) === 'playwright-mcp' ||
+          argv1.includes('@playwright/mcp');
+        const isChrome =
+          argv0 === args.chromium ||
+          base0 === 'Google Chrome' ||
+          base0 === 'Chromium' ||
+          base0 === 'chrome-headless-shell';
+        if (isPwMcp || isChrome) matched.push(pid);
       }
     }
     return matched;
@@ -666,7 +686,7 @@ function buildAutonomousTasks(mainOrigin) {
 // =============================================================================
 // Autonomous Claude CLI Task Runner + Live Browser Process-Tree Memory Sampler
 // =============================================================================
-async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, maxTurns, timeoutMs, daemonPid }) {
+async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, maxTurns, timeoutMs, daemonPid, engineId, args }) {
   return new Promise(resolve => {
     const argv = [
       '-p', prompt,
@@ -692,7 +712,7 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
     const memSamples = [];
     const sampleOnce = () => {
       try {
-        const mcpPids = findMcpChildPids(proc.pid);
+        const mcpPids = findMcpChildPids(proc.pid, engineId, args);
         const roots = [daemonPid, ...mcpPids].filter(Boolean);
         if (roots.length) {
           const m = sampleMemory(roots);
@@ -978,6 +998,8 @@ async function executeTaskOnEngine(engineId, repeatIdx, task, srv, args, pricing
       maxTurns: args.maxTurns,
       timeoutMs: args.timeoutMs,
       daemonPid: inst.daemonPid,
+      engineId,
+      args,
     });
 
     const finalDaemonMem = sampleMemory([inst.daemonPid]);
@@ -1112,7 +1134,8 @@ async function runHarnessVerification(args) {
         if (navRes.error || navRes.result?.isError) {
           throw new Error(`${eng} ${navTool} failed: ${JSON.stringify(navRes)}`);
         }
-        const mem = sampleMemory([inst.daemonPid, mcpClientProc.pid]);
+        const memRoots = eng === 'blood-browser-mcp' ? [inst.daemonPid] : [inst.daemonPid, mcpClientProc.pid];
+        const mem = sampleMemory(memRoots);
         // Simulate Claude exiting before verifyLiveDom!
         await killTree([mcpClientProc]);
         mcpClientProc = null;

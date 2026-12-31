@@ -175,7 +175,9 @@ async function killTree(procs, timeoutMs = 3000) {
   await sleep(100);
 }
 
-function findMcpChildPids(claudePid) {
+// Match exact browser/MCP executable PIDs (argv[0] / exact binary path), never substring-matching
+// full command-line directory paths (so Node wrapper shims like swarm_mcp_bridge.mjs are excluded).
+function findMcpChildPids(claudePid, engineId, args) {
   if (!Number.isInteger(claudePid) || claudePid <= 0) return [];
   const tree = collectTreePids([claudePid]);
   tree.delete(claudePid);
@@ -186,15 +188,32 @@ function findMcpChildPids(claudePid) {
     for (const line of out.split('\n')) {
       const m = line.trim().match(/^(\d+)\s+(.*)$/);
       if (!m) continue;
-      const cmd = m[2];
-      if (
-        cmd.includes('marrow') ||
-        cmd.includes('blood-browser') ||
-        cmd.includes('playwright-mcp') ||
-        cmd.includes('chrome') ||
-        cmd.includes('Chrome')
-      ) {
-        matched.push(Number(m[1]));
+      const pid = Number(m[1]);
+      const toks = m[2].trim().split(/\s+/);
+      const argv0 = toks[0] || '';
+      const argv1 = toks[1] || '';
+      const base0 = path.basename(argv0);
+      if (engineId === 'marrow-cold' || engineId === 'marrow-warm') {
+        if (argv0 === args.marrow || base0 === 'marrow' || argv0 === args.marrowd || base0 === 'marrowd') {
+          matched.push(pid);
+        }
+      } else if (engineId === 'blood-browser-mcp') {
+        if (argv0 === args.bloodBrowser?.binPath || base0 === 'blood-browser') {
+          matched.push(pid);
+        }
+      } else if (engineId === 'chromium-pw-mcp') {
+        const isPwMcp =
+          argv0 === args.playwrightMcp ||
+          argv1 === args.playwrightMcp ||
+          base0 === 'playwright-mcp' ||
+          path.basename(argv1) === 'playwright-mcp' ||
+          argv1.includes('@playwright/mcp');
+        const isChrome =
+          argv0 === args.chromium ||
+          base0 === 'Google Chrome' ||
+          base0 === 'Chromium' ||
+          base0 === 'chrome-headless-shell';
+        if (isPwMcp || isChrome) matched.push(pid);
       }
     }
     return matched;
@@ -555,7 +574,7 @@ function parseArgs(argv) {
   return args;
 }
 
-async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, maxTurns, timeoutMs, daemonPid }) {
+async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, maxTurns, timeoutMs, daemonPid, engineId, args }) {
   return new Promise(resolve => {
     const argv = [
       '-p', prompt,
@@ -581,7 +600,7 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
     const memSamples = [];
     const sampleOnce = () => {
       try {
-        const roots = [daemonPid, ...findMcpChildPids(proc.pid)].filter(Boolean);
+        const roots = [daemonPid, ...findMcpChildPids(proc.pid, engineId, args)].filter(Boolean);
         if (roots.length) {
           const m = sampleMemory(roots);
           if (m.processes > 0) memSamples.push(m);
@@ -742,6 +761,8 @@ async function executeLiveTask(engineId, repeatIdx, task, args, pricing, warmDae
       maxTurns: args.maxTurns,
       timeoutMs: args.timeoutMs,
       daemonPid,
+      engineId,
+      args,
     });
 
     const finalMem = daemonPid ? sampleMemory([daemonPid]) : { pss_mib: 0, rss_mib: 0, processes: 0 };
