@@ -237,7 +237,7 @@ export async function runCompatibilityMatrix(engines, bins, baseUrl) {
  * Compares exact observation payload bytes & estimated tokens (ceil(bytes / 4))
  * across 5 identical verified steps for Marrow modes vs Lightpanda CDP vs Chromium CDP.
  */
-export async function runTokenEfficiency(bins, baseUrl) {
+export async function runTokenEfficiency(bins, baseUrl, engines = null) {
   const appUrl = `${baseUrl}/agent-app.html`;
   const expectedFinal = ['Order Confirmed', '1', 'Order confirmed: 1 item ($89)'];
   const modes = {};
@@ -300,6 +300,8 @@ export async function runTokenEfficiency(bins, baseUrl) {
 
   // 2. Lightpanda & Chromium CDP DOM (getOuterHTML) and Accessibility (getFullAXTree)
   for (const eng of ['lightpanda', 'chromium']) {
+    if (!bins[eng]) continue;
+    if (Array.isArray(engines) && !engines.includes(eng)) continue;
     for (const obsMode of ['dom', 'ax']) {
       const handle = await launchEngine(eng, 1, bins);
       try {

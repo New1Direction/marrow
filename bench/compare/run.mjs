@@ -103,7 +103,7 @@ function rotateOrder(list, r) {
 }
 
 async function main() {
-  const bins = resolveBinaries();
+  const bins = resolveBinaries({ engines });
   const meta = collectBinaryMetadata(bins);
   const server = await startFixtureServer();
 
@@ -147,8 +147,8 @@ async function main() {
   try {
     console.log(`[bench] Mode=${report.mode} rounds=${rounds} concurrencies=${concurrencies.join(',')} engines=${engines.join(',')}`);
     console.log(`[bench] Marrow:     ${meta.marrow.version}`);
-    console.log(`[bench] Lightpanda: ${meta.lightpanda.version}`);
-    console.log(`[bench] Chromium:   ${meta.chromium.version}`);
+    console.log(`[bench] Lightpanda: ${meta.lightpanda?.version || 'n/a (not requested)'}`);
+    console.log(`[bench] Chromium:   ${meta.chromium?.version || 'n/a (not requested)'}`);
 
     // 1. Cold start + idle memory
     console.log('\n[1/6] Measuring cold-start & idle footprint...');
@@ -276,7 +276,7 @@ async function main() {
 
     // 5. Workload 9: Multi-step Agent Token Efficiency
     console.log('\n[5/6] Running 5-step agent token efficiency benchmark...');
-    report.token_efficiency = await runTokenEfficiency(bins, server.baseUrl);
+    report.token_efficiency = await runTokenEfficiency(bins, server.baseUrl, engines);
     for (const [mode, m] of Object.entries(report.token_efficiency.modes)) {
       console.log(`  ${mode.padEnd(24)} ${String(m.total_bytes).padStart(7)} bytes (~${String(m.total_tokens_est).padStart(6)} tokens) verified=${m.verified}`);
     }

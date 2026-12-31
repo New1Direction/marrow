@@ -25,19 +25,25 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
 
 export function resolveBinaries(opts = {}) {
   const E = process.env;
+  const engines = Array.isArray(opts.engines) && opts.engines.length ? opts.engines : null;
+  const needLp = engines ? engines.includes('lightpanda') : !opts.optionalLightpanda;
+  const needChrome = engines ? engines.includes('chromium') : !opts.optionalChromium;
   const defaultChrome = process.platform === 'darwin'
     ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
     : '/usr/local/bin/chrome-headless-shell';
   const lpRaw = E.LIGHTPANDA !== undefined ? E.LIGHTPANDA : '/usr/local/bin/lightpanda';
   const lpPath = (lpRaw && lpRaw !== 'none') ? resolve(lpRaw) : '';
+  const chRaw = E.CHROMIUM !== undefined ? E.CHROMIUM : defaultChrome;
+  const chPath = (chRaw && chRaw !== 'none') ? resolve(chRaw) : '';
   const bins = {
     marrow: resolve(E.MARROW || resolve(repoRoot, 'build/marrow')),
     marrowd: resolve(E.MARROWD || resolve(repoRoot, 'build/marrowd')),
     lightpanda: (lpPath && existsSync(lpPath)) ? lpPath : '',
-    chromium: resolve(E.CHROMIUM || defaultChrome)
+    chromium: (chPath && existsSync(chPath)) ? chPath : ''
   };
   for (const [k, p] of Object.entries(bins)) {
-    if (k === 'lightpanda' && opts.optionalLightpanda) continue;
+    if (k === 'lightpanda' && !needLp) continue;
+    if (k === 'chromium' && !needChrome) continue;
     if (!p || !existsSync(p)) {
       throw new Error(`Missing required binary for ${k}: ${p || '(unset)'}`);
     }
@@ -93,7 +99,7 @@ export function collectBinaryMetadata(bins) {
   const marrowVer = safeExec(bins.marrow, ['--version']) || 'marrow';
   const marrowHelp = safeExec(bins.marrow, ['--help']);
   const lpVer = bins.lightpanda ? safeExec(bins.lightpanda, ['version']) : '';
-  const chVer = safeExec(bins.chromium, ['--version']);
+  const chVer = bins.chromium ? safeExec(bins.chromium, ['--version']) : '';
 
   return {
     git_commit: gitRev,
@@ -113,11 +119,11 @@ export function collectBinaryMetadata(bins) {
       sha256: sha256(readFileSync(bins.lightpanda)),
       version: `Lightpanda ${lpVer}`
     } : null,
-    chromium: {
+    chromium: bins.chromium ? {
       path: portablePath(bins.chromium),
       sha256: sha256(readFileSync(bins.chromium)),
       version: chVer
-    }
+    } : null
   };
 }
 
