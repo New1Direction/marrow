@@ -2048,6 +2048,7 @@ pub struct WorkerSlot {
     pub in_flight: Vec<InFlightReq>
     pub dead: bool
     pub dedicated_profile: u64 = 0
+    pub last_active_profile: u64 = 0
 }
 
 pub struct WorkerPool {
@@ -2058,7 +2059,6 @@ pub struct WorkerPool {
     pub workers: Vec<WorkerSlot>
     pub profile_to_worker: Map<u64, u64>
     pub profile_lru: Map<u64, u64>
-    pub profile_last_active_ms: Map<u64, i64>
     pub lru_tick: u64
     pub restored_notices: Map<u64, RestoredNotice>
     pub crash_states: Map<u64, CrashState>
@@ -2077,7 +2077,7 @@ pub struct WorkerPool {
 pub fn WorkerPool.disabled() -> WorkerPool {
     WorkerPool {
         enabled: false, exe_path: "", next_worker_id: 0, next_req_seq: 1,
-        workers: [], profile_to_worker: Map.new(), profile_lru: Map.new(), profile_last_active_ms: Map.new(), lru_tick: 0,
+        workers: [], profile_to_worker: Map.new(), profile_lru: Map.new(), lru_tick: 0,
         restored_notices: Map.new(), crash_states: Map.new(), pending_restores: [], deferred_jobs: [], deferred_cdp: [],
         last_wal_seq: Map.new(), crashes: 0, restores: 0,
         replay_armed: .None, record_armed: .None, cdp_emit_ep: 0, cdp_emit_cache: Map.new(),
@@ -2107,7 +2107,6 @@ pub fn WorkerPool.start(hub: Hub, cfg: Config) -> WorkerPool needs { std.sys.Std
         workers: [],
         profile_to_worker: Map.new(),
         profile_lru: Map.new(),
-        profile_last_active_ms: Map.new(),
         lru_tick: 0,
         restored_notices: Map.new(),
         crash_states: Map.new(),
@@ -2462,7 +2461,7 @@ priv fn WorkerPool.dispatch_run_job_now(mut p: WorkerPool, move job: Job, pin_sa
     if job.profile > 0 {
         p.lru_tick += 1
         p.profile_lru.insert(job.profile, p.lru_tick)
-        p.profile_last_active_ms.insert(job.profile, marrow.net.Sys.now_ms())
+        p.workers[idx].last_active_profile = job.profile
     }
     if job.conn != 0 {
         p.workers[idx].in_flight.push(InFlightReq {
@@ -2493,7 +2492,7 @@ priv fn WorkerPool.dispatch_cdp_now(
             p.lru_tick += 1
             p.profile_lru.insert(profile, p.lru_tick)
         }
-        p.profile_last_active_ms.insert(profile, marrow.net.Sys.now_ms())
+        p.workers[idx].last_active_profile = profile
     }
     if conn != 0 {
         p.workers[idx].in_flight.push(InFlightReq {
@@ -2538,7 +2537,7 @@ pub fn WorkerPool.pump_pending_restores(mut p: WorkerPool, hub: Hub, cfg: Config
         restored_pids.push(pr.pid)
         if p.assign_profile(pr.pid, 0, hub, cfg) is .Some(nidx) {
             if pr.isolated { p.workers[nidx].dedicated_profile = pr.pid }
-            p.profile_last_active_ms.insert(pr.pid, now)
+            p.workers[nidx].last_active_profile = pr.pid
             if !pr.skip_auto_get {
                 let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RESTORE_TAB)
                 e.u64(pr.pid)
@@ -2607,7 +2606,7 @@ pub fn WorkerPool.dispatch_cdp_fast(
     mut p: WorkerPool, hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, cdp_session: str, raw_bytes: [u8],
 ) needs { std.sys.Stdio, marrow.net.Sys } {
     hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-    if profile > 0 {
+    if profile > 0 && (!p.crash_states.is_empty() || !p.pending_restores.is_empty()) {
         let is_nav: bool = false
         let nav_url: str = ""
         if (try std.json.decode_value_bytes(raw_bytes, 16)).ok() is .Some(jv) {
@@ -2687,7 +2686,7 @@ pub fn WorkerPool.drain_inbox(mut p: WorkerPool, hub: Hub, cfg: Config) needs { 
                 }
             },
             .RunJob { job, pin_same_as } => {
-                if job.profile > 0 {
+                if job.profile > 0 && (!p.crash_states.is_empty() || !p.pending_restores.is_empty()) {
                     let is_open: bool = job.method == "open"
                     let open_u: str = if is_open { text_param(job.params, "url") } else { "" }
                     if p.check_quarantine(job.profile, is_open, open_u) is .Some(qerr) {
@@ -3515,6 +3514,7 @@ priv fn WorkerPool.handle_worker_crash(
     let dead_pid: i64 = p.workers[idx].pid
     let dead_fd: i32 = p.workers[idx].rpc_fd
     let dead_dedicated: u64 = p.workers[idx].dedicated_profile
+    let dead_last_active: u64 = p.workers[idx].last_active_profile
     let affected: Vec<u64> = std.mem.take(mut p.workers[idx].profiles)
     let inflight: Vec<InFlightReq> = std.mem.take(mut p.workers[idx].in_flight)
     if dead_fd >= 0 {
@@ -3552,17 +3552,21 @@ priv fn WorkerPool.handle_worker_crash(
         culprits.push(dead_dedicated)
     }
     if culprits.is_empty() {
-        let best_pid: u64 = 0
-        let best_ms: i64 = -1
-        for pid in affected {
-            if pid == 0 || is_ephemeral_id(pid) { continue }
-            let act_ms: i64 = p.profile_last_active_ms.lookup(pid) ?? 0
-            if best_pid == 0 || act_ms >= best_ms {
-                best_ms = act_ms
-                best_pid = pid
+        if dead_last_active != 0 && !is_ephemeral_id(dead_last_active) && affected.contains(dead_last_active) {
+            culprits.push(dead_last_active)
+        } else {
+            let best_pid: u64 = 0
+            let best_lru: u64 = 0
+            for pid in affected {
+                if pid == 0 || is_ephemeral_id(pid) { continue }
+                let tick: u64 = p.profile_lru.lookup(pid) ?? 0
+                if best_pid == 0 || tick >= best_lru {
+                    best_lru = tick
+                    best_pid = pid
+                }
             }
+            if best_pid != 0 { culprits.push(best_pid) }
         }
-        if best_pid != 0 { culprits.push(best_pid) }
     }
 
     // 2. Separate vaulted culprits and innocent neighbors; clean up ephemeral speculative/CoW profiles.
