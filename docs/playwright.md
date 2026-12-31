@@ -6,7 +6,7 @@ Official Playwright `chromium-page` and `chromium-library` suites executed over 
 
 ## Environment & Provenance
 
-- **Commit:** `791f23ca3ed345e33e68cb43958ec161c31db007`
+- **Commit:** `b75adfc1d7afef7cf8c95ae563dd65797bdf05c7` *(note: the initial JSON header recorded `HEAD` `791f23c` because the run executed against the compiled Fix #2 tree — `marrowd` SHA-256 `54c607401b9847dc...` — immediately before `b75adfc` was committed; `e0ef22d` subsequently fixed the `WS-001` WebSocket settle race)*
 - **Date (UTC):** `2026-12-31T10:56:18.941Z`
 - **Marrow:** `marrowd 0.7.0` (Tier 2 only; SHA-256 `54c607401b9847dc...`)
 - **Chrome (Control):** `Google Chrome 159.0.8154.113`
@@ -38,9 +38,39 @@ node eval/playwright/run_playwright_cdp.mjs --suite all --workers 8 --marrow-wor
 
 ## Regression Gate & Honest Stability Notes
 
-- **CI Regression Gate:** [`tools/playwright_regression_gate.sh`](../tools/playwright_regression_gate.sh) (wired into [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) executes all 1,703 `--test-list`-compatible baseline-passing `page` tests against Marrow Tier 2 on every push and fails loudly if any passing test breaks.
+- **CI Regression Gate (`2,836` tests):** [`tools/playwright_regression_gate.sh`](../tools/playwright_regression_gate.sh) (`--ci`, wired into [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) executes all **1,703** baseline-passing `page` tests **plus** all **1,133** stable pure-Tier-2 baseline-passing `library` tests (**2,836** total) against Marrow Tier 2 on every push and fails loudly if any passing test breaks.
 - **WebSocket `awaitPromise` race fix:** Regression testing caught a timing race in `library/web-socket.spec.ts::WS-001` where `AsyncRun.settle()` expired at ~150 ms while waiting for an incoming frame on an open WebSocket; `daemon/worker.blood` now keeps `awaitPromise` active while `s.tab.has_open_streams()` is true (up to 15 s).
-- **Known flaky / host-recorder tests in `library`:** Re-running all 1,288 baseline-passing `library` tests at 12 workers exposed 5 non-deterministic tests that depend on host timing or Playwright's separate `_showRecorder` Chrome UI window (`library/screenshot.spec.ts::SS-080`, where Marrow's JS fuel cap can terminate `while (true) {}` faster than the test's 200 ms timeout expectation; `library/inspector/pause.spec.ts::IN-011` and `IN-017`; and `library/selector-generator.spec.ts::GN-045` and `GN-063` failing with `Failed to launch "chrome" channel` under 12-way concurrency). Because CI runners test pure Tier 2 without relying on host Chrome recorder UI windows, CI runs the full 100% pure-Tier-2 `page` regression gate (`1,703` tests), while `bash tools/playwright_regression_gate.sh` supports running both `page` and `library`.
+- **Transparent `--ci` exclusions (`155` `library` tests):** On headless CI runners with no host Chrome GUI channel, `--ci` excludes only:
+  1. `154` Playwright Inspector / Recorder tests (`library/inspector/*`, `library/selector-generator.spec.ts`, `library/locator-generator.spec.ts`) that spawn a separate host `"chrome"` GUI window (`_showRecorder`) rather than exercising Marrow Tier 2, and
+  2. `library/screenshot.spec.ts::SS-080`, where Marrow's JS instruction fuel cap terminates `while (true) {}` faster than the test's 200 ms script timeout expectation.
+  Running `bash tools/playwright_regression_gate.sh` without `--ci` still runs all passing tests locally.
+
+## Launch-Blocked & Cookie-Redaction Miss Accounting
+
+### 1. `library` Misses From Blocking Browser Launch (`401 / 1,252` misses — `32.0%`)
+
+Because this run enforces **strict Marrow Tier 2 only**, `CRPATH` is bound to a fail-closed shim (`no-launch-tier2-only.sh`) so no test can silently spawn Chrome via `browserType.launch()`, `launchPersistentContext()`, `launchServer()`, or `browserType.connect()`. Exactly **401 of the 1,252 `library` misses** directly hit that browser-launch blocker:
+
+| Count | Launch-Blocked Error Signature |
+|---:|---|
+| 165 | `browserType.launch: Target page, context or browser has been closed` |
+| 59 | Launcher log / stderr assertions hitting `no-launch-tier2-only.sh` |
+| 55 | `browserType.connect: Target page, context or browser has been closed` |
+| 45 | `browserType.launchPersistentContext: Target page, context or browser has been closed` |
+| 42 | `Protocol error (Browser.getVersion): Internal server error, session closed. Failed to launch browser.` |
+| 31 | `browserType.launch: Failed to launch the browser process.` |
+| 4 | `launchPersistentContext` / generic `Failed to launch the browser process.` |
+
+### 2. Cookie Tests Failing Because Marrow Hides Cookie Values (`25` `library` tests)
+
+By design, `daemon/cdp.blood` (`encode_cdp_cookies`) returns cookie names and scopes with `"value": "", "redacted": true` on `Network.getCookies` / `Storage.getCookies` so secret cookie values remain sealed in the vault across every interface. That security policy directly causes **25 `library` test failures** (plus `CO-050`, which additionally expects `partitionKey`):
+
+- **`library/browsercontext-add-cookies.spec.ts` (7):** `CO-022`, `CO-025`, `CO-026`, `CO-027`, `CO-032`, `CO-033`, `CO-038`
+- **`library/browsercontext-cookies.spec.ts` (9):** `CO-002`, `CO-003`, `CO-004`, `CO-008`, `CO-009`, `CO-010`, `CO-013`, `CO-015`, `CO-017`
+- **`library/browsercontext-fetch.spec.ts` (7):** `FE-107`, `FE-108`, `FE-111`, `FE-114`, `FE-116`, `FE-166`, `FE-171` (Playwright's `APIRequestContext` reads context cookies via `Storage.getCookies`, forwarding `name=` with an empty value)
+- **`library/browsercontext-proxy.spec.ts` (1):** `PR-023`
+- **`library/browsercontext-storage-state.spec.ts` (1):** `ST-006`
+- *(Additional partial overlap: `library/browsercontext-clearcookies.spec.ts::CO-050` also receives `"value": ""` while asserting `partitionKey`.)*
 
 ## Top Failure Root Causes (Combined, Chrome-Passing Tests)
 
