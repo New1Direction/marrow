@@ -880,7 +880,7 @@ function makeCli(sock) {
       '{"jsonrpc":"2.0","method":"notifications/initialized"}',
       JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p2', url: siteUrl + '/normal' } } }),
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'screenshot', arguments: { profile: 'p2', out: mcpShot, auto_escalate: true } } }),
-      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p2', url: siteUrl + '/normal' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p2', url: siteUrl + '/normal', format: 'json' } } }),
     ].join('\n') + '\n',
   });
   const mcpMsgs = mcpRaw.out.split('\n').map(JSON.parse);
