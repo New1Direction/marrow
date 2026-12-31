@@ -141,7 +141,19 @@ void mw_net_init(void) {
 #endif
 }
 
+static _Atomic int64_t g_last_trim_ms = 0;
+
 void mw_trim(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (now_ms <= 0) now_ms = 1;
+    int64_t prev = atomic_load_explicit(&g_last_trim_ms, memory_order_relaxed);
+    if (prev != 0 && now_ms - prev < 1000) return;
+    if (!atomic_compare_exchange_strong_explicit(&g_last_trim_ms, &prev, now_ms,
+                                                 memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
 #ifdef __APPLE__
     malloc_zone_pressure_relief(NULL, 0);
 #else
