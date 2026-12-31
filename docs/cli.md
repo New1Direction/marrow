@@ -40,6 +40,8 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | `--vault PATH` | `MARROW_VAULT` | AES-256-GCM SQLite WAL vault (`$HOME/.marrow/vault.db`, mode `0600`) |
 | `--max-workers N` | — | Max concurrently mounted profiles (`64`, range `1..4096`) |
 | `--threads N` | — | Sharded worker lanes (default `clamp(ncpu + ncpu/2, 4, 24)`, range `1..256`) |
+| `--worker-procs N` | — | Isolated worker child process pool cap (`8` default; starts with `1` idle worker and scales lazily up to `N` as tabs open; `0` selects legacy single-process mode) |
+| `--isolate-tabs` | — | Dedicate one isolated OS worker process per mounted tab (`49/49` crash survival; empty workers are reclaimed on `evict`) |
 | `--max-rss-mb N` | — | Soft RSS ceiling for idle vaulted tab eviction (`450` MiB) |
 | `--js-heap-mb N` | — | Base per-tab JS heap limit under load (`32` MiB) |
 | `--max-tab-heap-mb N` | — | Adaptive per-tab JS heap ceiling on light loads (`96` MiB, scales down to `--js-heap-mb`) |
@@ -65,6 +67,12 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | `--replay-seed N` | `MARROW_REPLAY_SEED` | Deterministic PRNG seed for replay |
 | — | `MARROW_CA_FILE` | Extra trusted CA bundle for outbound HTTPS |
 | — | `MARROW_BUNDLE_KEY` | Default independent passphrase (`>= 16` chars) for `.marrowprofile` export/import |
+
+**Crash recovery & what is lost in a crash (`--worker-procs` / `--isolate-tabs`):**
+- When an isolated worker process crashes (`SIGKILL`, OOM, or panic), in-flight requests fail immediately with `-32025` (`replayed: false`) — clicks, form submits, and purchases are **never** replayed automatically.
+- **Preserved (restored from encrypted vault):** last URL, cookies, and committed `localStorage`/`sessionStorage`/`IndexedDB`.
+- **Lost in a crash:** unsaved in-memory JavaScript variables and closures, unsaved form field drafts, uncommitted DOM mutations, and in-flight network/action state. The next reply on a restored tab sets `tab_restored: true`, `unsaved_state_lost: true`, and `recovery_notice` (and prepends `[WARNING: ...]` in MCP).
+- **Crash-loop protection:** innocent neighbor tabs restore immediately onto healthy shared worker(s), while the crashing tab reopens in its own dedicated worker after exponential backoff (`500 ms -> 1.5 s -> 4 s -> 10 s`). If a tab crashes twice within 60 seconds, automatic reopening stops (`-32026`, `crash_loop_quarantined`) until you call `open` with a different URL.
 
 ---
 

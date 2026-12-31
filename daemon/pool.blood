@@ -11,6 +11,22 @@
 namespace marrow.daemon
 
 pub const WORKER_CRASH_CODE: i64 = -32025
+pub const WORKER_QUARANTINE_CODE: i64 = -32026
+const CRASH_LOOP_WINDOW_MS: i64 = 60_000
+const CRASH_LOOP_MAX: u64 = 2
+
+priv fn crash_retry_backoff_ms(attempt: u32) -> i64 {
+    if attempt <= 1 { return 500 }
+    if attempt == 2 { return 1_500 }
+    if attempt == 3 { return 4_000 }
+    10_000
+}
+
+priv fn normalize_open_url(raw: str) -> str {
+    let t: str = raw.trim().clone()
+    if t.is_empty() { return "" }
+    if t.contains("://") || t.starts_with("about:") || t.starts_with("data:") { t } else { "https://$t" }
+}
 /// Sentinel `persisted_seq` returned inside worker children when Coordinator owns WAL+idem commit.
 pub const WORKER_WAL_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
@@ -1476,7 +1492,7 @@ pub fn broker_thread(move arg: BrokerArg) needs { marrow.net.Sys, marrow.vault.S
     let stopping: bool = false
     loop {
         let cmds: Vec<BrokerCmd> = hub.pool.broker_inbox.with_mutex { mut box => std.mem.take(mut box.cmds) }
-        for cmd in cmds {
+        for cmd in move cmds {
             match cmd {
                 .Add { worker_id, fd } => {
                     let _ = marrow.net.Sys.set_nonblock(fd)
@@ -1984,6 +2000,40 @@ pub struct InFlightReq {
 pub struct RestoredNotice {
     pub url: str
     pub crash_count: u64
+    pub isolated: bool = false
+}
+
+pub struct CrashState {
+    pub crash_times: Vec<i64>
+    pub backoff_level: u32 = 0
+    pub isolated: bool = false
+    pub quarantined: bool = false
+    pub crash_url: str = ""
+    pub reason: str = ""
+}
+
+pub struct PendingRestore {
+    pub pid: u64
+    pub url: str
+    pub cdp_on: bool
+    pub vw: u32
+    pub vh: u32
+    pub due_ms: i64
+    pub isolated: bool
+    pub skip_auto_get: bool = false
+}
+
+pub struct DeferredJob {
+    pub job: Job
+    pub pin_same_as: u64
+}
+
+pub struct DeferredCdp {
+    pub conn: u64
+    pub id: str
+    pub profile: u64
+    pub cdp_session: str
+    pub raw_bytes: Vec<u8>
 }
 
 pub struct WorkerSlot {
@@ -1997,6 +2047,7 @@ pub struct WorkerSlot {
     pub profiles: Vec<u64>
     pub in_flight: Vec<InFlightReq>
     pub dead: bool
+    pub dedicated_profile: u64 = 0
 }
 
 pub struct WorkerPool {
@@ -2007,8 +2058,13 @@ pub struct WorkerPool {
     pub workers: Vec<WorkerSlot>
     pub profile_to_worker: Map<u64, u64>
     pub profile_lru: Map<u64, u64>
+    pub profile_last_active_ms: Map<u64, i64>
     pub lru_tick: u64
     pub restored_notices: Map<u64, RestoredNotice>
+    pub crash_states: Map<u64, CrashState>
+    pub pending_restores: Vec<PendingRestore>
+    pub deferred_jobs: Vec<DeferredJob>
+    pub deferred_cdp: Vec<DeferredCdp>
     pub last_wal_seq: Map<u64, u64>
     pub crashes: u64
     pub restores: u64
@@ -2021,8 +2077,9 @@ pub struct WorkerPool {
 pub fn WorkerPool.disabled() -> WorkerPool {
     WorkerPool {
         enabled: false, exe_path: "", next_worker_id: 0, next_req_seq: 1,
-        workers: [], profile_to_worker: Map.new(), profile_lru: Map.new(), lru_tick: 0,
-        restored_notices: Map.new(), last_wal_seq: Map.new(), crashes: 0, restores: 0,
+        workers: [], profile_to_worker: Map.new(), profile_lru: Map.new(), profile_last_active_ms: Map.new(), lru_tick: 0,
+        restored_notices: Map.new(), crash_states: Map.new(), pending_restores: [], deferred_jobs: [], deferred_cdp: [],
+        last_wal_seq: Map.new(), crashes: 0, restores: 0,
         replay_armed: .None, record_armed: .None, cdp_emit_ep: 0, cdp_emit_cache: Map.new(),
     }
 }
@@ -2050,8 +2107,13 @@ pub fn WorkerPool.start(hub: Hub, cfg: Config) -> WorkerPool needs { std.sys.Std
         workers: [],
         profile_to_worker: Map.new(),
         profile_lru: Map.new(),
+        profile_last_active_ms: Map.new(),
         lru_tick: 0,
         restored_notices: Map.new(),
+        crash_states: Map.new(),
+        pending_restores: [],
+        deferred_jobs: [],
+        deferred_cdp: [],
         last_wal_seq: Map.new(),
         crashes: 0,
         restores: 0,
@@ -2220,34 +2282,41 @@ priv fn WorkerPool.assign_profile(mut p: WorkerPool, pid: u64, pin_same_as: u64,
     }
     let chosen_idx: Option<u64> = .None
     let max_pool_procs: u64 = std.num.max(std.num.min(cfg.worker_procs, cfg.max_workers), 1u64)
-    if cfg.isolate_tabs {
-        // Reuse any idle worker with 0 assigned profiles first (such as initial worker 0),
-        // then spawn a dedicated worker process per tab up to `cfg.max_workers`.
+    let want_isolated: bool = cfg.isolate_tabs || (if p.crash_states.get_view(pid) is .Some(cs) { cs.isolated } else { false })
+    if want_isolated {
+        // Dedicated process for `--isolate-tabs` or crash-isolated culprit tab (never shared with neighbors).
         for i in 0..p.workers.len() {
-            if !p.workers[i].dead && p.workers[i].profiles.is_empty() {
+            if !p.workers[i].dead && p.workers[i].profiles.is_empty() && (p.workers[i].dedicated_profile == 0 || p.workers[i].dedicated_profile == pid) {
                 chosen_idx = .Some(i)
                 break
             }
         }
-        if chosen_idx.is_none() && p.workers.len() < cfg.max_workers {
+        let max_total: u64 = if cfg.isolate_tabs { cfg.max_workers } else { std.num.max(cfg.max_workers, max_pool_procs + 8) }
+        if chosen_idx.is_none() && p.workers.len() < max_total {
             if p.spawn_worker(hub, cfg) is .Some(nwid) {
                 chosen_idx = p.find_slot(nwid)
             }
         }
+        if chosen_idx is .Some(cidx) {
+            p.workers[cidx].dedicated_profile = pid
+        }
     } else {
         // Default pool (`1 -> min(worker_procs, max_workers)`, default 8):
-        // Scale up lazily whenever every live worker already holds >= 1 profile and we are below cap.
+        // Scale up lazily whenever every live shared worker already holds >= 1 profile and we are below cap.
+        // Never assign normal tabs onto a worker dedicated to a crash-isolated profile.
         let min_load: u64 = std.u64.MAX
         let min_idx: Option<u64> = .None
+        let shared_cnt: u64 = 0
         for i in 0..p.workers.len() {
-            if p.workers[i].dead { continue }
+            if p.workers[i].dead || p.workers[i].dedicated_profile != 0 { continue }
+            shared_cnt += 1
             let load: u64 = p.workers[i].profiles.len()
             if load < min_load {
                 min_load = load
                 min_idx = .Some(i)
             }
         }
-        if min_load > 0 && p.workers.len() < max_pool_procs {
+        if (shared_cnt == 0 || min_load > 0) && shared_cnt < max_pool_procs {
             if p.spawn_worker(hub, cfg) is .Some(nwid) {
                 chosen_idx = p.find_slot(nwid)
             }
@@ -2255,14 +2324,16 @@ priv fn WorkerPool.assign_profile(mut p: WorkerPool, pid: u64, pin_same_as: u64,
         if chosen_idx.is_none() { chosen_idx = min_idx }
     }
     if chosen_idx.is_none() {
-        // Fallback: pick least-loaded live worker or spawn one.
-        if p.workers.is_empty() { let _ = p.spawn_worker(hub, cfg) }
+        // Fallback: pick least-loaded live non-dedicated worker or spawn one.
         let best_load: u64 = std.u64.MAX
         for i in 0..p.workers.len() {
-            if !p.workers[i].dead && p.workers[i].profiles.len() < best_load {
+            if !p.workers[i].dead && p.workers[i].dedicated_profile == 0 && p.workers[i].profiles.len() < best_load {
                 best_load = p.workers[i].profiles.len()
                 chosen_idx = .Some(i)
             }
+        }
+        if chosen_idx.is_none() {
+            if p.spawn_worker(hub, cfg) is .Some(nwid) { chosen_idx = p.find_slot(nwid) }
         }
     }
     let .Some(idx) = chosen_idx else { return .None }
@@ -2276,12 +2347,13 @@ priv fn WorkerPool.assign_profile(mut p: WorkerPool, pid: u64, pin_same_as: u64,
 }
 
 priv fn WorkerPool.reclaim_empty_isolated(mut p: WorkerPool, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
-    if !cfg.isolate_tabs || p.workers.len() <= 1 { return }
+    if p.workers.len() <= 1 { return }
     let removed_any: bool = false
     let i: u64 = p.workers.len()
     while i > 0 && p.workers.len() > 1 {
         i -= 1
         if p.workers[i].dead { continue }
+        if !cfg.isolate_tabs && p.workers[i].dedicated_profile == 0 { continue }
         if !p.workers[i].profiles.is_empty() || !p.workers[i].in_flight.is_empty() { continue }
         let shut: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_SHUTDOWN)
         p.send_to_slot(i, shut.finish())
@@ -2297,6 +2369,208 @@ priv fn WorkerPool.reclaim_empty_isolated(mut p: WorkerPool, hub: Hub, cfg: Conf
         removed_any = true
     }
     if removed_any { p.sync_stats(hub, cfg) }
+}
+
+priv fn WorkerPool.has_pending_restore(p: WorkerPool, pid: u64) -> bool {
+    for pr in p.pending_restores {
+        if pr.pid == pid { return true }
+    }
+    false
+}
+
+priv fn WorkerPool.cancel_pending_restore(mut p: WorkerPool, pid: u64) {
+    let keep: Vec<PendingRestore> = []
+    for pr in move std.mem.take(mut p.pending_restores) {
+        if pr.pid != pid { keep.push(move pr) }
+    }
+    p.pending_restores = keep
+}
+
+priv fn quarantine_failure(pid: u64, cs: CrashState) -> Failure {
+    let safe_url: str = marrow.dom.scrub_origin_path(cs.crash_url)
+    let data: str = "{\"reason\":\"crash_loop_quarantined\",\"quarantined\":true,\"auto_reopen_stopped\":true,\"crashes_in_60s\":${cs.crash_times.len()},\"crash_url\":${quoted(safe_url)},\"unsaved_state_lost\":true,\"replayed\":false,\"profile\":\"p$pid\"}"
+    Failure {
+        code: WORKER_QUARANTINE_CODE,
+        message: if !cs.reason.is_empty() { cs.reason.clone() } else { "Tab p$pid crashed repeatedly within 60s and was quarantined; automatic reopen stopped. Open a different URL to recover." },
+        data,
+    }
+}
+
+/// Checks if `pid` is crash-loop quarantined. Clears quarantine if the caller is opening a different URL;
+/// otherwise returns the structured `-32026` quarantine error telling the agent why auto-reopen stopped.
+priv fn WorkerPool.check_quarantine(mut p: WorkerPool, pid: u64, is_open: bool, open_url: str) -> Option<Failure> needs { marrow.net.Sys } {
+    if pid == 0 { return .None }
+    let is_q: bool = if p.crash_states.get_view(pid) is .Some(cs) { cs.quarantined } else { false }
+    if !is_q { return .None }
+    let .Some(cs0) = p.crash_states.remove(pid) else { return .None }
+    let cs: CrashState = cs0
+    let norm: str = if is_open { normalize_open_url(open_url) } else { "" }
+    let now: i64 = marrow.net.Sys.now_ms()
+    let recent_crashes: Vec<i64> = []
+    for t in cs.crash_times {
+        if now - t <= CRASH_LOOP_WINDOW_MS { recent_crashes.push(t) }
+    }
+    cs.crash_times = recent_crashes
+    if is_open && !norm.is_empty() && norm != cs.crash_url {
+        // Explicit navigation to a different URL clears quarantine while keeping isolated worker safety.
+        cs.quarantined = false
+        cs.crash_url = ""
+        cs.reason = ""
+        cs.backoff_level = 0
+        cs.crash_times.clear()
+        p.crash_states.insert(pid, cs)
+        return .None
+    }
+    if is_open && cs.crash_times.len() < CRASH_LOOP_MAX {
+        // 60s crash window expired; allow explicit reopen with preserved backoff level.
+        cs.quarantined = false
+        cs.reason = ""
+        p.crash_states.insert(pid, cs)
+        return .None
+    }
+    let err: Failure = quarantine_failure(pid, cs)
+    p.crash_states.insert(pid, cs)
+    .Some(err)
+}
+
+/// Returns milliseconds until the earliest pending crash-restore backoff expires, or `-1` if none.
+pub fn WorkerPool.next_poll_wait_ms(p: WorkerPool) -> i32 needs { marrow.net.Sys } {
+    if !p.enabled || p.pending_restores.is_empty() { return -1 }
+    let now: i64 = marrow.net.Sys.now_ms()
+    let best: i64 = p.pending_restores[0].due_ms - now
+    for i in 1..p.pending_restores.len() {
+        let d: i64 = p.pending_restores[i].due_ms - now
+        if d < best { best = d }
+    }
+    if best <= 0 { 0 } else if best > 60_000 { 60_000 } else { best.to_i32() }
+}
+
+priv fn WorkerPool.dispatch_run_job_now(mut p: WorkerPool, move job: Job, pin_same_as: u64, hub: Hub, cfg: Config) needs { std.sys.Stdio, marrow.net.Sys } {
+    let .Some(idx) = p.assign_profile(job.profile, pin_same_as, hub, cfg) else {
+        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        let err: Failure = Failure { code: -32603, message: "no worker process available" }
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.idem_finish_err(cfg, job.profile, job.idem_key, err)
+        if job.conn != 0 {
+            let msg: str = reply_error(job, err)
+            if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
+        }
+        return
+    }
+    let rseq: u64 = p.next_req_seq
+    p.next_req_seq += 1
+    if job.profile > 0 {
+        p.lru_tick += 1
+        p.profile_lru.insert(job.profile, p.lru_tick)
+        p.profile_last_active_ms.insert(job.profile, marrow.net.Sys.now_ms())
+    }
+    if job.conn != 0 {
+        p.workers[idx].in_flight.push(InFlightReq {
+            req_seq: rseq, conn: job.conn, id: job.id.clone(), profile: job.profile,
+            method: job.method.clone(), cdp: job.cdp, cdp_session: job.cdp_session.clone(),
+            idem_key: job.idem_key.clone(), started_ms: job.started_ms,
+        })
+    }
+    if !p.workers[idx].dead {
+        enc_job_frame_into(mut p.workers[idx].out, rseq, job)
+    }
+}
+
+priv fn WorkerPool.dispatch_cdp_now(
+    mut p: WorkerPool, hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, cdp_session: str, raw_bytes: [u8],
+) needs { std.sys.Stdio, marrow.net.Sys } {
+    let .Some(idx) = p.assign_profile(profile, 0, hub, cfg) else {
+        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        let err: Failure = Failure { code: -32603, message: "no worker process available" }
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        if conn != 0 { hub.cdp_send(cfg, conn, 0, cdp_reply_err(id, cdp_session, err)) }
+        return
+    }
+    let rseq: u64 = p.next_req_seq
+    p.next_req_seq += 1
+    if profile > 0 {
+        if (rseq & 15) == 0 {
+            p.lru_tick += 1
+            p.profile_lru.insert(profile, p.lru_tick)
+        }
+        p.profile_last_active_ms.insert(profile, marrow.net.Sys.now_ms())
+    }
+    if conn != 0 {
+        p.workers[idx].in_flight.push(InFlightReq {
+            req_seq: rseq, conn, id: id.clone(), profile,
+            method: "cdp", cdp: true, cdp_session: cdp_session.clone(),
+            idem_key: "", started_ms: 0,
+        })
+    }
+    if !p.workers[idx].dead {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut p.workers[idx].out), marrow.net.WMSG_JOB)
+        e.u64(rseq)
+        e.u64(conn)
+        e.str(id)
+        e.str("cdp")
+        e.u64(profile)
+        e.bytes(raw_bytes)
+        e.bool(true)
+        e.str(cdp_session)
+        e.str("")
+        e.bool(false)
+        e.i64(0)
+        e.str("")
+        p.workers[idx].out = e.finish()
+    }
+}
+
+/// Fires any due crash-recovery restores (each isolated culprit in its own dedicated worker process)
+/// and flushes jobs that arrived during its backoff window.
+pub fn WorkerPool.pump_pending_restores(mut p: WorkerPool, hub: Hub, cfg: Config) needs { std.sys.Stdio, marrow.net.Sys } {
+    if !p.enabled || p.pending_restores.is_empty() { return }
+    let now: i64 = marrow.net.Sys.now_ms()
+    let due: Vec<PendingRestore> = []
+    let still: Vec<PendingRestore> = []
+    for pr in move std.mem.take(mut p.pending_restores) {
+        if now >= pr.due_ms { due.push(move pr) } else { still.push(move pr) }
+    }
+    p.pending_restores = still
+    if due.is_empty() { return }
+
+    let restored_pids: Vec<u64> = []
+    for pr in move due {
+        restored_pids.push(pr.pid)
+        if p.assign_profile(pr.pid, 0, hub, cfg) is .Some(nidx) {
+            if pr.isolated { p.workers[nidx].dedicated_profile = pr.pid }
+            p.profile_last_active_ms.insert(pr.pid, now)
+            if !pr.skip_auto_get {
+                let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RESTORE_TAB)
+                e.u64(pr.pid)
+                e.str(pr.url)
+                e.bool(pr.cdp_on)
+                e.u32(pr.vw)
+                e.u32(pr.vh)
+                p.send_to_slot(nidx, e.finish())
+            }
+        }
+    }
+    // Dispatch any RPC or CDP jobs that waited for these restored profiles behind `WMSG_RESTORE_TAB`.
+    if !p.deferred_jobs.is_empty() {
+        let keep_j: Vec<DeferredJob> = []
+        let run_j: Vec<DeferredJob> = []
+        for dj in move std.mem.take(mut p.deferred_jobs) {
+            if restored_pids.contains(dj.job.profile) { run_j.push(move dj) } else { keep_j.push(move dj) }
+        }
+        p.deferred_jobs = keep_j
+        for dj in move run_j { p.dispatch_run_job_now(move dj.job, dj.pin_same_as, hub, cfg) }
+    }
+    if !p.deferred_cdp.is_empty() {
+        let keep_c: Vec<DeferredCdp> = []
+        let run_c: Vec<DeferredCdp> = []
+        for dc in move std.mem.take(mut p.deferred_cdp) {
+            if restored_pids.contains(dc.profile) { run_c.push(move dc) } else { keep_c.push(move dc) }
+        }
+        p.deferred_cdp = keep_c
+        for dc in move run_c { p.dispatch_cdp_now(hub, cfg, dc.conn, dc.id, dc.profile, dc.cdp_session, dc.raw_bytes.view_of()) }
+    }
+    p.flush_all()
+    p.sync_stats(hub, cfg)
 }
 
 priv fn WorkerPool.unassign_profile(mut p: WorkerPool, pid: u64, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
@@ -2333,42 +2607,43 @@ pub fn WorkerPool.dispatch_cdp_fast(
     mut p: WorkerPool, hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, cdp_session: str, raw_bytes: [u8],
 ) needs { std.sys.Stdio, marrow.net.Sys } {
     hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-    let .Some(idx) = p.assign_profile(profile, 0, hub, cfg) else {
-        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
-        let err: Failure = Failure { code: -32603, message: "no worker process available" }
-        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-        if conn != 0 { hub.cdp_send(cfg, conn, 0, cdp_reply_err(id, cdp_session, err)) }
-        return
+    if profile > 0 {
+        let is_nav: bool = false
+        let nav_url: str = ""
+        if (try std.json.decode_value_bytes(raw_bytes, 16)).ok() is .Some(jv) {
+            if text_param(jv, "method") == "Page.navigate" {
+                is_nav = true
+                if jv.get_view("params") is .Some(pv) { nav_url = text_param(pv.to_owned(), "url") }
+            }
+        }
+        if p.check_quarantine(profile, is_nav, nav_url) is .Some(qerr) {
+            hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+            hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+            if conn != 0 { hub.cdp_send(cfg, conn, 0, cdp_reply_err(id, cdp_session, qerr)) }
+            return
+        }
+        if p.has_pending_restore(profile) {
+            let norm: str = if is_nav { normalize_open_url(nav_url) } else { "" }
+            let diff_url: bool = false
+            if is_nav && !norm.is_empty() {
+                for pr in p.pending_restores {
+                    if pr.pid == profile && pr.url != norm { diff_url = true; break }
+                }
+            }
+            if diff_url {
+                p.cancel_pending_restore(profile)
+            } else {
+                if is_nav {
+                    for i in 0..p.pending_restores.len() {
+                        if p.pending_restores[i].pid == profile { p.pending_restores[i].skip_auto_get = true }
+                    }
+                }
+                p.deferred_cdp.push(DeferredCdp { conn, id: id.clone(), profile, cdp_session: cdp_session.clone(), raw_bytes: raw_bytes.to_vec() })
+                return
+            }
+        }
     }
-    let rseq: u64 = p.next_req_seq
-    p.next_req_seq += 1
-    if profile > 0 && (rseq & 15) == 0 {
-        p.lru_tick += 1
-        p.profile_lru.insert(profile, p.lru_tick)
-    }
-    if conn != 0 {
-        p.workers[idx].in_flight.push(InFlightReq {
-            req_seq: rseq, conn, id: id.clone(), profile,
-            method: "cdp", cdp: true, cdp_session: cdp_session.clone(),
-            idem_key: "", started_ms: 0,
-        })
-    }
-    if !p.workers[idx].dead {
-        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut p.workers[idx].out), marrow.net.WMSG_JOB)
-        e.u64(rseq)
-        e.u64(conn)
-        e.str(id)
-        e.str("cdp")
-        e.u64(profile)
-        e.bytes(raw_bytes)
-        e.bool(true)
-        e.str(cdp_session)
-        e.str("")
-        e.bool(false)
-        e.i64(0)
-        e.str("")
-        p.workers[idx].out = e.finish()
-    }
+    p.dispatch_cdp_now(hub, cfg, conn, id, profile, cdp_session, raw_bytes)
 }
 
 pub fn WorkerPool.flush_all(mut p: WorkerPool) needs { marrow.net.Sys } {
@@ -2384,7 +2659,7 @@ pub fn WorkerPool.drain_inbox(mut p: WorkerPool, hub: Hub, cfg: Config) needs { 
     if !p.enabled { return }
     let cmds: Vec<PoolCmd> = hub.pool.inbox.with_mutex { mut box => std.mem.take(mut box.cmds) }
     if cmds.is_empty() { return }
-    for cmd in cmds {
+    for cmd in move cmds {
         match cmd {
             .SyncFlags => {
                 // Flush flag updates in strict FIFO order so subsequent jobs see updated policy/firewall/rate-limit flags.
@@ -2412,35 +2687,45 @@ pub fn WorkerPool.drain_inbox(mut p: WorkerPool, hub: Hub, cfg: Config) needs { 
                 }
             },
             .RunJob { job, pin_same_as } => {
-                let .Some(idx) = p.assign_profile(job.profile, pin_same_as, hub, cfg) else {
-                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
-                    let err: Failure = Failure { code: -32603, message: "no worker process available" }
-                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-                    hub.idem_finish_err(cfg, job.profile, job.idem_key, err)
-                    if job.conn != 0 {
-                        let msg: str = reply_error(job, err)
-                        if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
-                    }
-                    continue
-                }
-                let rseq: u64 = p.next_req_seq
-                p.next_req_seq += 1
                 if job.profile > 0 {
-                    p.lru_tick += 1
-                    p.profile_lru.insert(job.profile, p.lru_tick)
+                    let is_open: bool = job.method == "open"
+                    let open_u: str = if is_open { text_param(job.params, "url") } else { "" }
+                    if p.check_quarantine(job.profile, is_open, open_u) is .Some(qerr) {
+                        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        hub.idem_finish_err(cfg, job.profile, job.idem_key, qerr)
+                        if job.conn != 0 {
+                            let msg: str = reply_error(job, qerr)
+                            if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
+                        }
+                        continue
+                    }
+                    if p.has_pending_restore(job.profile) {
+                        let norm: str = if is_open { normalize_open_url(open_u) } else { "" }
+                        let diff_url: bool = false
+                        if is_open && !norm.is_empty() {
+                            for pr in p.pending_restores {
+                                if pr.pid == job.profile && pr.url != norm { diff_url = true; break }
+                            }
+                        }
+                        if diff_url {
+                            p.cancel_pending_restore(job.profile)
+                        } else {
+                            if is_open {
+                                for pi in 0..p.pending_restores.len() {
+                                    if p.pending_restores[pi].pid == job.profile { p.pending_restores[pi].skip_auto_get = true }
+                                }
+                            }
+                            p.deferred_jobs.push(DeferredJob { job: move job, pin_same_as })
+                            continue
+                        }
+                    }
                 }
-                if job.conn != 0 {
-                    p.workers[idx].in_flight.push(InFlightReq {
-                        req_seq: rseq, conn: job.conn, id: job.id.clone(), profile: job.profile,
-                        method: job.method.clone(), cdp: job.cdp, cdp_session: job.cdp_session.clone(),
-                        idem_key: job.idem_key.clone(), started_ms: job.started_ms,
-                    })
-                }
-                if !p.workers[idx].dead {
-                    enc_job_frame_into(mut p.workers[idx].out, rseq, job)
-                }
+                p.dispatch_run_job_now(move job, pin_same_as, hub, cfg)
             },
             .Evict { profile } => {
+                p.cancel_pending_restore(profile)
+                let _ = p.crash_states.remove(profile)
                 if p.profile_to_worker.lookup(profile) is .Some(wid) {
                     if p.find_slot(wid) is .Some(idx) {
                         let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_EVICT)
@@ -2634,14 +2919,14 @@ pub fn WorkerPool.handle_io(
     mut cdp_out: Vec<OutMsg>,
 ) needs { std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
     if !p.enabled { return }
-    let crashed: Vec<u64> = []
+    let crashed_wids: Vec<u64> = []
     let need_wal_wake: bool = false
     let n_w: u64 = p.workers.len()
     for i in 0..n_w {
         if base_idx + i >= events.len() { break }
         let ev: u8 = events[base_idx + i]
         if p.workers[i].dead {
-            crashed.push(i)
+            crashed_wids.push(p.workers[i].id)
             continue
         }
         if ev == 0 { continue }
@@ -2679,7 +2964,7 @@ pub fn WorkerPool.handle_io(
             p.workers[i].inp = inp_buf
             p.workers[i].inp_at = inp_at
         }
-        if p.workers[i].dead { crashed.push(i) }
+        if p.workers[i].dead { crashed_wids.push(p.workers[i].id) }
     }
     if need_wal_wake { marrow.net.Sys.event_set(cfg.wal_wake) }
     for i in 0..p.workers.len() {
@@ -2687,9 +2972,11 @@ pub fn WorkerPool.handle_io(
             p.flush_slot(i)
         }
     }
-    if !crashed.is_empty() {
-        for idx in crashed {
-            p.handle_worker_crash(idx, reader, hub, cfg)
+    if !crashed_wids.is_empty() {
+        for cwid in crashed_wids {
+            if p.find_slot(cwid) is .Some(cidx) {
+                p.handle_worker_crash(cidx, reader, hub, cfg)
+            }
         }
         p.sync_stats(hub, cfg)
     }
@@ -3207,13 +3494,15 @@ priv fn WorkerPool.handle_worker_msg_cold(mut p: WorkerPool, idx: u64, tag: u8, 
     }
 }
 
-/// Handles a real worker process crash (`SIGKILL`/panic/OOM):
+/// Handles a real worker process crash (`SIGKILL`/panic/OOM) with crash-loop protection:
 /// 1. Reaps dead child process cleanly.
-/// 2. Immediately fails EVERY in-flight request with structured `-32025` (`replayed: false`) — NEVER repeats
+/// 2. Identifies running/most-recently-active culprit tab(s) vs innocent neighbor tabs.
+/// 3. Immediately fails EVERY in-flight request (`-32025` or `-32026`, `replayed: false`) — NEVER repeats
 ///    any click, form submit, or purchase!
-/// 3. Spawns a replacement worker process.
-/// 4. Reopens every vaulted tab from that worker from the vault (URL, cookies, saved storage) via GET-only
-///    `WMSG_RESTORE_TAB` and records a clear `RestoredNotice` delivered on the agent's next command.
+/// 4. Immediately restores innocent neighbors onto healthy shared worker(s) away from the culprit,
+///    so neighbors are restored at most once and never reloaded by repeat crashes of the culprit.
+/// 5. Isolates each culprit tab to its own dedicated worker with exponential retry backoff (`500ms -> 1.5s -> 4s -> 10s`).
+///    If a culprit crashes >= 2 times within 60s, stops reopening it (`quarantined = true`) and tells the agent why.
 priv fn WorkerPool.handle_worker_crash(
     mut p: WorkerPool,
     idx: u64,
@@ -3225,6 +3514,7 @@ priv fn WorkerPool.handle_worker_crash(
     let dead_wid: u64 = p.workers[idx].id
     let dead_pid: i64 = p.workers[idx].pid
     let dead_fd: i32 = p.workers[idx].rpc_fd
+    let dead_dedicated: u64 = p.workers[idx].dedicated_profile
     let affected: Vec<u64> = std.mem.take(mut p.workers[idx].profiles)
     let inflight: Vec<InFlightReq> = std.mem.take(mut p.workers[idx].in_flight)
     if dead_fd >= 0 {
@@ -3237,6 +3527,7 @@ priv fn WorkerPool.handle_worker_crash(
     let _ = marrow.net.Sys.worker_wait(dead_pid, mut wstat)
     p.crashes += 1
     let crash_n: u64 = p.crashes
+    let now: i64 = marrow.net.Sys.now_ms()
     std.sys.Stdio.eprintln("marrowd: worker $dead_wid (pid $dead_pid) crashed (wait_status=${wstat[0]}); failing ${inflight.len()} in-flight req(s), recovering ${affected.len()} tab(s)")
 
     // Remove dead worker's in-memory checkpoints from Coordinator mirror.
@@ -3250,30 +3541,33 @@ priv fn WorkerPool.handle_worker_crash(
         for k in drop_k { let _ = m.remove(k) }
     } }
 
-    // 1. Fail EVERY in-flight request immediately — NEVER replay clicks, form submits, or purchases!
+    // 1. Identify culprit profile(s) (actively running in-flight, dedicated worker owner, or most recently active).
+    let culprits: Vec<u64> = []
     for inf in inflight {
-        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
-        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
-        hub.observe_duration(cfg, inf.started_ms)
-        let data: str = "{\"reason\":\"worker_crashed\",\"worker_crashed\":true,\"replayed\":false,\"tab_restoring\":true,\"unsaved_state_lost\":true,\"profile\":\"p${inf.profile}\",\"method\":${quoted(inf.method)}}"
-        let err: Failure = Failure {
-            code: WORKER_CRASH_CODE,
-            message: "worker process crashed while executing '${inf.method}' on profile p${inf.profile}; action was NOT replayed and tab is being restored from vault (unsaved page state lost)",
-            data,
-        }
-        hub.idem_finish_err(cfg, inf.profile, inf.idem_key, err)
-        if inf.conn != 0 {
-            let wire: str = if inf.cdp {
-                cdp_reply_err(inf.id, inf.cdp_session, err)
-            } else {
-                error_text(inf.id, err, false)
-            }
-            if inf.cdp { hub.cdp_send(cfg, inf.conn, 0, move wire) } else { hub.reply(cfg, inf.conn, move wire) }
+        if inf.profile > 0 && !is_ephemeral_id(inf.profile) && !culprits.contains(inf.profile) {
+            culprits.push(inf.profile)
         }
     }
+    if dead_dedicated != 0 && !is_ephemeral_id(dead_dedicated) && !culprits.contains(dead_dedicated) {
+        culprits.push(dead_dedicated)
+    }
+    if culprits.is_empty() {
+        let best_pid: u64 = 0
+        let best_ms: i64 = -1
+        for pid in affected {
+            if pid == 0 || is_ephemeral_id(pid) { continue }
+            let act_ms: i64 = p.profile_last_active_ms.lookup(pid) ?? 0
+            if best_pid == 0 || act_ms >= best_ms {
+                best_ms = act_ms
+                best_pid = pid
+            }
+        }
+        if best_pid != 0 { culprits.push(best_pid) }
+    }
 
-    // 2. Separate vaulted profiles (to restore from vault) from ephemeral speculative/CoW profiles (to clean up).
-    let vaulted_restore: Vec<(u64, str, bool, u32, u32)> = []
+    // 2. Separate vaulted culprits and innocent neighbors; clean up ephemeral speculative/CoW profiles.
+    let culprit_items: Vec<(u64, str, bool, u32, u32)> = []
+    let neighbor_items: Vec<(u64, str, bool, u32, u32)> = []
     for pid in affected {
         let _ = p.profile_to_worker.remove(pid)
         if is_spec_id(pid) {
@@ -3302,33 +3596,186 @@ priv fn WorkerPool.handle_worker_crash(
                 (on, w0, h0)
             } }
         } else { (false, 1280u32, 800u32) }
-        vaulted_restore.push((pid, restore_url.clone(), cdp_on, vw, vh))
-        p.restored_notices.insert(pid, RestoredNotice { url: restore_url.clone(), crash_count: crash_n })
-        p.restores += 1
-        if cfg.cdp_port != 0 && cdp_on {
-            let msg: str = "Marrow worker crashed and restarted: tab p$pid was restored from vault (URL, cookies, saved storage); unsaved in-page state was lost and no actions were replayed."
-            let ev_params: str = "{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":${quoted(msg)}}],\"executionContextId\":1}"
-            hub.emit_cdp(cfg, pid, marrow.dom.CDP_RUNTIME, "Runtime.consoleAPICalled", ev_params)
+        if culprits.contains(pid) {
+            culprit_items.push((pid, restore_url, cdp_on, vw, vh))
+        } else {
+            neighbor_items.push((pid, restore_url, cdp_on, vw, vh))
         }
     }
 
-    // 3. Remove dead slot and spawn a fresh replacement worker process.
-    let _ = try p.workers.remove(idx)
-    if p.spawn_worker(hub, cfg) is .Some(new_wid) {
-        if p.find_slot(new_wid) is .Some(nidx) {
-            for item in vaulted_restore {
-                let pid: u64 = item.0
-                p.profile_to_worker.insert(pid, new_wid)
-                p.workers[nidx].profiles.push(pid)
-                let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RESTORE_TAB)
-                e.u64(pid)
-                e.str(item.1)
-                e.bool(item.2)
-                e.u32(item.3)
-                e.u32(item.4)
-                p.send_to_slot(nidx, e.finish())
+    // 3. Update culprit crash states: isolate to dedicated worker, apply backoff, and quarantine at >= 2 crashes / 60s.
+    let quarantined_now: Vec<u64> = []
+    for item in culprit_items {
+        let pid: u64 = item.0
+        let restore_url: str = item.1
+        let cdp_on: bool = item.2
+        let vw: u32 = item.3
+        let vh: u32 = item.4
+        let cs: CrashState = p.crash_states.remove(pid) ?? CrashState { crash_times: [] }
+        let kept_times: Vec<i64> = []
+        for t in cs.crash_times {
+            if now - t <= CRASH_LOOP_WINDOW_MS { kept_times.push(t) }
+        }
+        kept_times.push(now)
+        cs.crash_times = kept_times
+        cs.backoff_level += 1
+        cs.isolated = true
+        cs.crash_url = normalize_open_url(restore_url)
+        let safe_url: str = marrow.dom.scrub_origin_path(restore_url)
+        if cs.crash_times.len() >= CRASH_LOOP_MAX {
+            cs.quarantined = true
+            cs.reason = "Tab p$pid crashed ${cs.crash_times.len()} times within 60s while loading $safe_url; automatic reopen was stopped to prevent a crash loop. Unsaved page state was lost and no actions were replayed. Call open with a different URL to recover."
+            let _ = p.restored_notices.remove(pid)
+            p.cancel_pending_restore(pid)
+            quarantined_now.push(pid)
+            std.sys.Stdio.eprintln("marrowd: quarantining tab p$pid after ${cs.crash_times.len()} crashes in 60s ($safe_url); auto-reopen stopped")
+            if cfg.cdp_port != 0 && cdp_on {
+                let ev_params: str = "{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":${quoted(cs.reason)}}],\"executionContextId\":1}"
+                hub.emit_cdp(cfg, pid, marrow.dom.CDP_RUNTIME, "Runtime.consoleAPICalled", ev_params)
+            }
+            let qerr: Failure = quarantine_failure(pid, cs)
+            p.crash_states.insert(pid, cs)
+            // Fail any deferred RPC/CDP requests waiting on this now-quarantined profile.
+            if !p.deferred_jobs.is_empty() {
+                let keep_dj: Vec<DeferredJob> = []
+                for dj in move std.mem.take(mut p.deferred_jobs) {
+                    if dj.job.profile == pid {
+                        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        hub.idem_finish_err(cfg, dj.job.profile, dj.job.idem_key, qerr.clone())
+                        if dj.job.conn != 0 {
+                            let msg: str = reply_error(dj.job, qerr.clone())
+                            if dj.job.cdp { hub.cdp_send(cfg, dj.job.conn, 0, move msg) } else { hub.reply(cfg, dj.job.conn, move msg) }
+                        }
+                    } else { keep_dj.push(move dj) }
+                }
+                p.deferred_jobs = keep_dj
+            }
+            if !p.deferred_cdp.is_empty() {
+                let keep_dc: Vec<DeferredCdp> = []
+                for dc in move std.mem.take(mut p.deferred_cdp) {
+                    if dc.profile == pid {
+                        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        if dc.conn != 0 { hub.cdp_send(cfg, dc.conn, 0, cdp_reply_err(dc.id, dc.cdp_session, qerr.clone())) }
+                    } else { keep_dc.push(move dc) }
+                }
+                p.deferred_cdp = keep_dc
+            }
+        } else {
+            let delay_ms: i64 = crash_retry_backoff_ms(cs.backoff_level)
+            p.crash_states.insert(pid, cs)
+            p.cancel_pending_restore(pid)
+            p.pending_restores.push(PendingRestore {
+                pid, url: restore_url.clone(), cdp_on, vw, vh,
+                due_ms: now + delay_ms, isolated: true, skip_auto_get: false,
+            })
+            p.restored_notices.insert(pid, RestoredNotice { url: restore_url.clone(), crash_count: crash_n, isolated: true })
+            p.restores += 1
+            if cfg.cdp_port != 0 && cdp_on {
+                let msg: str = "Marrow worker crashed: tab p$pid is reopening in its own isolated worker from vault after ${delay_ms}ms backoff (URL, cookies, saved storage); unsaved in-page state was lost and no actions were replayed."
+                let ev_params: str = "{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":${quoted(msg)}}],\"executionContextId\":1}"
+                hub.emit_cdp(cfg, pid, marrow.dom.CDP_RUNTIME, "Runtime.consoleAPICalled", ev_params)
             }
         }
+    }
+
+    // 4. Fail EVERY in-flight request immediately — NEVER replay clicks, form submits, or purchases!
+    for inf in inflight {
+        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.observe_duration(cfg, inf.started_ms)
+        let is_q: bool = quarantined_now.contains(inf.profile)
+        let err: Failure = if is_q {
+            let qmsg: str = if p.crash_states.get_view(inf.profile) is .Some(qcs) {
+                qcs.reason.clone()
+            } else {
+                "Tab p${inf.profile} crashed repeatedly within 60s; automatic reopen stopped."
+            }
+            Failure {
+                code: WORKER_CRASH_CODE,
+                message: qmsg,
+                data: "{\"reason\":\"worker_crashed\",\"worker_crashed\":true,\"quarantined\":true,\"auto_reopen_stopped\":true,\"tab_restoring\":false,\"replayed\":false,\"unsaved_state_lost\":true,\"profile\":\"p${inf.profile}\",\"method\":${quoted(inf.method)}}",
+            }
+        } else {
+            let is_iso: bool = culprits.contains(inf.profile)
+            let data: str = "{\"reason\":\"worker_crashed\",\"worker_crashed\":true,\"replayed\":false,\"tab_restoring\":true,\"isolated_worker\":$is_iso,\"unsaved_state_lost\":true,\"profile\":\"p${inf.profile}\",\"method\":${quoted(inf.method)}}"
+            Failure {
+                code: WORKER_CRASH_CODE,
+                message: "worker process crashed while executing '${inf.method}' on profile p${inf.profile}; action was NOT replayed and tab is being restored from vault in an isolated worker (unsaved page state lost)",
+                data,
+            }
+        }
+        hub.idem_finish_err(cfg, inf.profile, inf.idem_key, err)
+        if inf.conn != 0 {
+            let wire: str = if inf.cdp {
+                cdp_reply_err(inf.id, inf.cdp_session, err)
+            } else {
+                error_text(inf.id, err, false)
+            }
+            if inf.cdp { hub.cdp_send(cfg, inf.conn, 0, move wire) } else { hub.reply(cfg, inf.conn, move wire) }
+        }
+    }
+
+    // 5. Remove dead slot, then immediately restore innocent neighbors onto healthy shared worker(s)
+    //    completely away from the isolated culprit(s)!
+    let _ = try p.workers.remove(idx)
+    if !neighbor_items.is_empty() {
+        if cfg.isolate_tabs {
+            for item in neighbor_items {
+                let pid: u64 = item.0
+                if p.assign_profile(pid, 0, hub, cfg) is .Some(nidx) {
+                    p.restored_notices.insert(pid, RestoredNotice { url: item.1.clone(), crash_count: crash_n, isolated: false })
+                    p.restores += 1
+                    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RESTORE_TAB)
+                    e.u64(pid); e.str(item.1); e.bool(item.2); e.u32(item.3); e.u32(item.4)
+                    p.send_to_slot(nidx, e.finish())
+                    if cfg.cdp_port != 0 && item.2 {
+                        let msg: str = "Marrow worker crashed and restarted: tab p$pid was restored from vault (URL, cookies, saved storage); unsaved in-page state was lost and no actions were replayed."
+                        let ev_params: str = "{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":${quoted(msg)}}],\"executionContextId\":1}"
+                        hub.emit_cdp(cfg, pid, marrow.dom.CDP_RUNTIME, "Runtime.consoleAPICalled", ev_params)
+                    }
+                }
+            }
+        } else {
+            // Ensure at least one healthy shared (non-dedicated) worker exists for innocent neighbors.
+            let have_shared: bool = false
+            for w in p.workers {
+                if !w.dead && w.dedicated_profile == 0 { have_shared = true; break }
+            }
+            if !have_shared { let _ = p.spawn_worker(hub, cfg) }
+            for item in neighbor_items {
+                let pid: u64 = item.0
+                // Place neighbor onto the least-loaded healthy shared worker (never on any dedicated culprit worker).
+                let best_idx: Option<u64> = .None
+                let best_load: u64 = std.u64.MAX
+                for wi in 0..p.workers.len() {
+                    if !p.workers[wi].dead && p.workers[wi].dedicated_profile == 0 && p.workers[wi].profiles.len() < best_load {
+                        best_load = p.workers[wi].profiles.len()
+                        best_idx = .Some(wi)
+                    }
+                }
+                if best_idx is .Some(nidx) {
+                    let nwid: u64 = p.workers[nidx].id
+                    p.profile_to_worker.insert(pid, nwid)
+                    if !p.workers[nidx].profiles.contains(pid) { p.workers[nidx].profiles.push(pid) }
+                    p.restored_notices.insert(pid, RestoredNotice { url: item.1.clone(), crash_count: crash_n, isolated: false })
+                    p.restores += 1
+                    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RESTORE_TAB)
+                    e.u64(pid); e.str(item.1); e.bool(item.2); e.u32(item.3); e.u32(item.4)
+                    p.send_to_slot(nidx, e.finish())
+                    if cfg.cdp_port != 0 && item.2 {
+                        let msg: str = "Marrow worker crashed and restarted: tab p$pid was restored from vault (URL, cookies, saved storage); unsaved in-page state was lost and no actions were replayed."
+                        let ev_params: str = "{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":${quoted(msg)}}],\"executionContextId\":1}"
+                        hub.emit_cdp(cfg, pid, marrow.dom.CDP_RUNTIME, "Runtime.consoleAPICalled", ev_params)
+                    }
+                }
+            }
+        }
+    }
+    // Keep at least 1 idle shared worker alive if all workers died and none are pending restore.
+    if p.workers.is_empty() && p.pending_restores.is_empty() {
+        let _ = p.spawn_worker(hub, cfg)
     }
 }
 

@@ -115,12 +115,31 @@ function mcpSingleCall(sock, toolName, args) {
     fwDelete: 0,
     fwStage: 0,
     rlReq: 0,
+    crashLoopPage: 0,
+    crashNeighbor1: 0,
+    crashNeighbor2: 0,
   };
   let chargeCrashArrived = null;
   let purchaseArrived = null;
+  let onCrashLoopLoad = null;
 
   const srv = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/crash-loop') {
+      hits.crashLoopPage++;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>Crash Loop ${hits.crashLoopPage}</title></head><body><h1>Crash Load ${hits.crashLoopPage}</h1></body></html>`);
+      if (onCrashLoopLoad) onCrashLoopLoad(hits.crashLoopPage);
+      return;
+    }
+    if (u.pathname === '/neighbor') {
+      const n = u.searchParams.get('n') || '1';
+      if (n === '1') hits.crashNeighbor1++;
+      if (n === '2') hits.crashNeighbor2++;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><title>Neighbor ${n}</title></head><body><h1 id="nh">Neighbor ${n}</h1></body></html>`);
+      return;
+    }
     if (u.pathname === '/tab') {
       const n = u.searchParams.get('n') || '0';
       res.writeHead(200, {
@@ -380,8 +399,10 @@ function mcpSingleCall(sock, toolName, args) {
     ], [1, 2, 1]);
 
     // 2B. Atomic single-use approval_token when worker CRASHES MIDWAY!
+    // Use p3 (fresh un-crashed tab) so killing its worker mid-action is its 1st crash (restored in isolated worker).
+    const wP3 = stAfter.workers.find(w => w.profiles.includes('p3'));
     const blkMid = await rpc(dDef.sock, 'act', {
-      profile: 'p1', action: 'eval',
+      profile: 'p3', action: 'eval',
       ref: `fetch('/api/charge-crash?delay=500', { method: 'POST', body: 'm=1' }).then(r => r.text())`,
       snapshot: false,
     }, 2010);
@@ -394,23 +415,23 @@ function mcpSingleCall(sock, toolName, args) {
     const midBefore = hits.chargeCrash;
     const midArrivedP = new Promise(resolve => { chargeCrashArrived = resolve; });
     const midInFlight = rpc(dDef.sock, 'act', {
-      profile: 'p1', action: 'eval',
+      profile: 'p3', action: 'eval',
       ref: `fetch('/api/charge-crash?delay=500', { method: 'POST', body: 'm=1' }).then(r => r.text())`,
       approval_token: tokMid, snapshot: false,
     }, 2011);
     await Promise.race([midArrivedP, sleep(1500)]);
-    // Kill p1's worker MID-ACTION while POST /api/charge-crash is still waiting for server response!
-    process.kill(wP1.pid, 'SIGKILL');
+    // Kill p3's worker MID-ACTION while POST /api/charge-crash is still waiting for server response!
+    process.kill(wP3.pid, 'SIGKILL');
     const midCrashRes = await midInFlight;
-    await sleep(300);
-    // Retry the SAME token on BOTH restarted worker (p1) AND via Tier-1 fetch!
+    await sleep(600);
+    // Retry the SAME token on BOTH restarted worker (p3) AND via Tier-1 fetch!
     const retryWorker = await rpc(dDef.sock, 'act', {
-      profile: 'p1', action: 'eval',
+      profile: 'p3', action: 'eval',
       ref: `fetch('/api/charge-crash?delay=10', { method: 'POST', body: 'm=2' }).then(r => r.text())`,
       approval_token: tokMid, snapshot: false,
     }, 2012);
     const retryFetch = await rpc(dDef.sock, 'fetch', {
-      profile: 'p1', method: 'POST', url: `${site}/api/charge-crash?delay=10`,
+      profile: 'p3', method: 'POST', url: `${site}/api/charge-crash?delay=10`,
       body: 'm=3', approval_token: tokMid,
     }, 2013);
     check('mid-crash approval_token is permanently spent: crash=-32025, both retries=-32017, server hits strictly 1', [
@@ -547,6 +568,93 @@ function mcpSingleCall(sock, toolName, args) {
     check('--isolate-tabs reclaims dedicated worker process on evict', isoAfterEvict.worker_procs_live, 49);
   } finally {
     await stopDaemon(dIso);
+  }
+
+  // =========================================================================
+  // PART 4: Crash-Loop Protection, Culprit Isolation, Increasing Backoff & Quarantine
+  //   A page that ALWAYS crashes its worker ~400ms after loading MUST:
+  //   - Be loaded at most 3 times (stops after 2 crashes in 60s), NOT 12 times in 5s.
+  //   - Reopen in its OWN dedicated worker, away from neighbors.
+  //   - Restore innocent neighbors AT MOST ONCE (never reloaded on culprit's repeat crash!).
+  //   - Wait longer between retries (backoff >= 450ms) and tell the agent why auto-reopen stopped.
+  //   - Recover cleanly when the agent navigates to a different healthy URL.
+  // =========================================================================
+  const dLoop = await startDaemon('crashloop', ['--worker-procs', '2', '--max-workers', '16']);
+  try {
+    await rpc(dLoop.sock, 'profile.create', { count: 4 }, 4001);
+    // Open p1, p2, p3, p4 across 2 workers -> p1 & p3 share W0, p2 & p4 share W1!
+    await rpc(dLoop.sock, 'open', { profile: 'p1', url: `${site}/neighbor?n=1`, snapshot: false }, 4002);
+    await rpc(dLoop.sock, 'open', { profile: 'p2', url: `${site}/neighbor?n=2`, snapshot: false }, 4003);
+    await rpc(dLoop.sock, 'open', { profile: 'p3', url: `${site}/neighbor?n=3`, snapshot: false }, 4004);
+    const stPre = (await rpc(dLoop.sock, 'stats', {}, 4005)).result;
+    // Find which profile shares a worker with p1 so our crashing tab is guaranteed to have a neighbor!
+    const wWithP1 = stPre.workers.find(w => w.profiles.includes('p1'));
+    const culpritProf = wWithP1.profiles.find(pr => pr !== 'p1') || 'p3';
+    const neighborLoadBefore = hits.crashNeighbor1;
+    const crashLoadTimes = [];
+    let isolatedWorkerCheck = null;
+
+    // Every time /crash-loop loads, wait 400ms then SIGKILL whichever worker hosts culpritProf!
+    onCrashLoopLoad = (loadNum) => {
+      const now = Date.now();
+      crashLoadTimes.push(now);
+      setTimeout(async () => {
+        try {
+          const stNow = (await rpc(dLoop.sock, 'stats', {}, 4100 + loadNum, 3000)).result;
+          const wC = stNow.workers.find(w => w.profiles.includes(culpritProf));
+          const wN = stNow.workers.find(w => w.profiles.includes('p1'));
+          if (loadNum === 2 && wC && wN) {
+            isolatedWorkerCheck = {
+              distinctWorkers: wC.pid !== wN.pid,
+              culpritSolo: wC.profiles.length === 1 && wC.profiles[0] === culpritProf,
+            };
+          }
+          if (wC && wC.pid > 0) {
+            try { process.kill(wC.pid, 'SIGKILL'); } catch {}
+          }
+        } catch {}
+      }, 400);
+    };
+
+    // Trigger initial load of the always-crashing page on culpritProf!
+    await rpc(dLoop.sock, 'open', { profile: culpritProf, url: `${site}/crash-loop`, snapshot: false }, 4010);
+
+    // Wait 5 full seconds (where an unguarded crash loop previously loaded 12 times in 5s!).
+    await sleep(5000);
+    onCrashLoopLoad = null;
+
+    const neighborRestores = hits.crashNeighbor1 - neighborLoadBefore;
+    const retryGapMs = crashLoadTimes.length >= 2 ? (crashLoadTimes[1] - crashLoadTimes[0]) : 0;
+    check(`crash-loop page loaded at most 3 times in 5s (got ${hits.crashLoopPage})`, hits.crashLoopPage >= 2 && hits.crashLoopPage <= 3, true);
+    check(`innocent neighbor p1 restored at most once (restores=${neighborRestores})`, neighborRestores <= 1, true);
+    check('after 1st crash, culprit reopened in its own dedicated worker away from neighbor', [
+      Boolean(isolatedWorkerCheck && isolatedWorkerCheck.distinctWorkers),
+      Boolean(isolatedWorkerCheck && isolatedWorkerCheck.culpritSolo),
+    ], [true, true]);
+    check(`retry waited for backoff (>= 750ms after 400ms crash + 500ms backoff; got ${retryGapMs}ms)`, retryGapMs >= 750, true);
+
+    // Agent querying quarantined tab MUST get -32026 explaining why auto-reopen stopped!
+    const qSnap = await rpc(dLoop.sock, 'snapshot', { profile: culpritProf }, 4020);
+    const qSame = await rpc(dLoop.sock, 'open', { profile: culpritProf, url: `${site}/crash-loop`, snapshot: false }, 4021);
+    check('quarantined tab fails with -32026 and tells agent why auto-reopen stopped', [
+      qSnap.error && qSnap.error.code,
+      Boolean(qSnap.error && qSnap.error.data && qSnap.error.data.quarantined === true && qSnap.error.data.auto_reopen_stopped === true),
+      Boolean(qSnap.error && /2 times within 60s|crash loop/i.test(qSnap.error.message)),
+      qSame.error && qSame.error.code,
+    ], [-32026, true, true, -32026]);
+
+    // Neighbor p1 stayed healthy on its worker, and opening a DIFFERENT healthy URL on culpritProf recovers cleanly!
+    const p1Alive = await rpc(dLoop.sock, 'eval', { profile: 'p1', expression: 'document.getElementById("nh").textContent' }, 4022);
+    const recOpen = await rpc(dLoop.sock, 'open', { profile: culpritProf, url: `${site}/neighbor?n=99`, snapshot: false }, 4023);
+    const recEval = await rpc(dLoop.sock, 'eval', { profile: culpritProf, expression: 'document.getElementById("nh").textContent' }, 4024);
+    check('neighbor stays healthy and opening a different healthy URL clears quarantine', [
+      p1Alive.result && p1Alive.result.value,
+      Boolean(recOpen.result && recOpen.result.url && recOpen.result.url.includes('/neighbor?n=99')),
+      recEval.result && recEval.result.value,
+    ], ['Neighbor 1', true, 'Neighbor 99']);
+  } finally {
+    onCrashLoopLoad = null;
+    await stopDaemon(dLoop);
   }
 
   srv.close();
