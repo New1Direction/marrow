@@ -81,16 +81,16 @@ for arch, row in by_arch.items():
     sha = row.get("blood_sha256", "")
     assert re.fullmatch(r"[0-9a-f]{64}", sha), f"unpinned/invalid blood_sha256 for {arch}: {sha}"
 
-# Native macOS Apple Silicon (macos-15) release job check
+# Native macOS Apple Silicon release jobs + attach-macos job check
 macos_job = jobs["build-macos"]
-assert macos_job.get("runs-on") == "macos-15", f"expected macos-15 runner, got {macos_job.get('runs-on')}"
+assert macos_job.get("runs-on") in ("macos-26", "macos-15"), f"unexpected build-macos runner: {macos_job.get('runs-on')}"
 macos_txt = yaml.safe_dump(macos_job)
 assert "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566" in macos_txt, "missing macOS Blood 0.0.25 SHA-256 pin"
 assert "darwin-arm64" in macos_txt, "missing darwin-arm64 artifact check in build-macos"
-rel_needs = jobs["release"].get("needs", [])
-assert "build-macos" in rel_needs, f"release job must depend on build-macos: {rel_needs}"
-rel_txt = yaml.safe_dump(jobs["release"])
-assert "darwin-arm64" in rel_txt, "release job must merge darwin-arm64 tarball into SHA256SUMS"
+assert "attach-macos" in jobs, "missing attach-macos job"
+attach_txt = yaml.safe_dump(jobs["attach-macos"])
+assert "darwin-arm64" in attach_txt, "attach-macos must merge darwin-arm64 tarball into SHA256SUMS"
+assert "GITHUB_REPOSITORY" in attach_txt, "attach-macos must pass -R $GITHUB_REPOSITORY to gh release upload"
 
 # Docker GHCR permissions & platforms
 docker_job = jobs["docker"]

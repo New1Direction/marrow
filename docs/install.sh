@@ -12,6 +12,7 @@ REPO="New1Direction/marrow"
 VERSION="${MARROW_VERSION:-latest}"
 INSTALL_DIR="${MARROW_INSTALL_DIR:-${HOME}/.local/bin}"
 BASE_URL="${MARROW_BASE_URL:-}"
+RELEASES_API_URL="${MARROW_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases?per_page=25}"
 DRY_RUN=0
 SKIP_DOCTOR=0
 TMP_DIR=""
@@ -197,32 +198,105 @@ TMP_DIR="$(mktemp -d)"
 SUMS_PATH="${TMP_DIR}/SHA256SUMS"
 EXTRACT_DIR="${TMP_DIR}/extract"
 
+match_checksum_entry() {
+  local sums_file="$1"
+  local ver="$2"
+  awk -v os="${OS}" -v a1="${ARCH}" -v a2="${ALT_ARCH}" -v ver="${ver}" '
+    $0 ~ /^[0-9A-Fa-f]{64}[[:space:]]+\*?[^[:space:]]+$/ {
+      name = $2
+      sub(/^\*/, "", name)
+      sub(/^\.\//, "", name)
+      if (index(name, "/") > 0 || index(name, "..") > 0) next
+      if (name == "marrow-" os "-" a1 ".tar.gz" || name == "marrow-" os "-" a2 ".tar.gz") {
+        print tolower($1), name
+        exit 0
+      }
+      if (ver != "latest") {
+        if (name == "marrow-" ver "-" os "-" a1 ".tar.gz" || name == "marrow-" ver "-" os "-" a2 ".tar.gz") {
+          print tolower($1), name
+          exit 0
+        }
+      } else {
+        if (name ~ ("^marrow-v[0-9]+\\.[0-9]+\\.[0-9]+([-.][A-Za-z0-9.]+)?-" os "-(" a1 "|" a2 ")\\.tar\\.gz$")) {
+          print tolower($1), name
+          exit 0
+        }
+      }
+    }
+  ' "${sums_file}"
+}
+
+find_fallback_release() {
+  local api_json="$1"
+  # Parse GitHub /releases JSON array (pretty or compact) without requiring jq or python3.
+  # Outputs "<tag> <sums_download_url>" for the newest non-draft, non-prerelease release
+  # containing both SHA256SUMS and a matching tarball for OS/(ARCH|ALT_ARCH).
+  awk -v os="${OS}" -v a1="${ARCH}" -v a2="${ALT_ARCH}" '
+    function flush_rel() {
+      if (tag != "" && draft != "true" && prerelease != "true" && has_tar == 1 && sums_url != "") {
+        print tag, sums_url
+        found = 1
+      }
+    }
+    BEGIN { RS = ","; tag = ""; draft = ""; prerelease = ""; has_tar = 0; sums_url = ""; found = 0 }
+    {
+      if (found) next
+      rec = $0
+      if (match(rec, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+        flush_rel()
+        if (found) next
+        s = substr(rec, RSTART, RLENGTH)
+        sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", s)
+        sub(/"$/, "", s)
+        tag = s; draft = ""; prerelease = ""; has_tar = 0; sums_url = ""
+      }
+      if (match(rec, /"draft"[[:space:]]*:[[:space:]]*(true|false)/)) {
+        s = substr(rec, RSTART, RLENGTH)
+        sub(/^"draft"[[:space:]]*:[[:space:]]*/, "", s)
+        draft = s
+      }
+      if (match(rec, /"prerelease"[[:space:]]*:[[:space:]]*(true|false)/)) {
+        s = substr(rec, RSTART, RLENGTH)
+        sub(/^"prerelease"[[:space:]]*:[[:space:]]*/, "", s)
+        prerelease = s
+      }
+      if (match(rec, /"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+        s = substr(rec, RSTART, RLENGTH)
+        sub(/^"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", s)
+        sub(/"$/, "", s)
+        if (s ~ /\/SHA256SUMS$/) {
+          sums_url = s
+        } else if (s ~ ("/marrow-(v[0-9]+\\.[0-9]+\\.[0-9]+([-.][A-Za-z0-9.]+)?-)?" os "-(" a1 "|" a2 ")\\.tar\\.gz$")) {
+          has_tar = 1
+        }
+      }
+    }
+    END {
+      if (!found) flush_rel()
+    }
+  ' "${api_json}"
+}
+
 printf 'marrow install: fetching SHA256SUMS...\n' >&2
 fetch_to_file "${SUMS_URL}" "${SUMS_PATH}" || die "failed to download ${SUMS_URL}"
 
-MATCH="$(awk -v os="${OS}" -v a1="${ARCH}" -v a2="${ALT_ARCH}" -v ver="${VERSION}" '
-  $0 ~ /^[0-9A-Fa-f]{64}[[:space:]]+\*?[^[:space:]]+$/ {
-    name = $2
-    sub(/^\*/, "", name)
-    sub(/^\.\//, "", name)
-    if (index(name, "/") > 0 || index(name, "..") > 0) next
-    if (name == "marrow-" os "-" a1 ".tar.gz" || name == "marrow-" os "-" a2 ".tar.gz") {
-      print tolower($1), name
-      exit 0
-    }
-    if (ver != "latest") {
-      if (name == "marrow-" ver "-" os "-" a1 ".tar.gz" || name == "marrow-" ver "-" os "-" a2 ".tar.gz") {
-        print tolower($1), name
-        exit 0
-      }
-    } else {
-      if (name ~ ("^marrow-v[0-9]+\\.[0-9]+\\.[0-9]+([-.][A-Za-z0-9.]+)?-" os "-(" a1 "|" a2 ")\\.tar\\.gz$")) {
-        print tolower($1), name
-        exit 0
-      }
-    }
-  }
-' "${SUMS_PATH}")"
+MATCH="$(match_checksum_entry "${SUMS_PATH}" "${VERSION}")"
+
+if [ -z "${MATCH}" ] && [ "${VERSION}" = "latest" ] && { [ -z "${BASE_URL}" ] || [ -n "${MARROW_RELEASES_API_URL:-}" ]; }; then
+  RELEASES_PATH="${TMP_DIR}/releases.json"
+  if fetch_to_file "${RELEASES_API_URL}" "${RELEASES_PATH}"; then
+    FALLBACK="$(find_fallback_release "${RELEASES_PATH}")"
+    if [ -n "${FALLBACK}" ]; then
+      FALLBACK_TAG="${FALLBACK%% *}"
+      FALLBACK_SUMS_URL="${FALLBACK#* }"
+      RESOLVED_BASE="${FALLBACK_SUMS_URL%/SHA256SUMS}"
+      SUMS_URL="${FALLBACK_SUMS_URL}"
+      printf 'marrow install: newest release has no %s/%s binary yet; falling back to %s\n' "${OS}" "${ARCH}" "${FALLBACK_TAG}" >&2
+      fetch_to_file "${SUMS_URL}" "${SUMS_PATH}" || die "failed to download fallback ${SUMS_URL}"
+      MATCH="$(match_checksum_entry "${SUMS_PATH}" "${FALLBACK_TAG}")"
+    fi
+  fi
+fi
 
 if [ -z "${MATCH}" ]; then
   die "SHA256SUMS does not contain a valid checksum entry for ${OS}/${ARCH} (${VERSION}); aborting without extracting"
