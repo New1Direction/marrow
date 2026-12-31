@@ -54,7 +54,20 @@ docker run -d --name marrowd --read-only \
   ghcr.io/new1direction/marrow:latest
 ```
 
-**3. Zero-dependency SDKs & connectors:** TypeScript/JS [`@marrow/sdk`](sdk/js/README.md) · Python [`marrow-browser`](sdk/python/README.md) (sync + `asyncio`) · [MCP / Recodeing / Playwright / Puppeteer connectors](connectors/README.md) · 5 runnable starters in [`examples/`](examples/README.md).
+**3. Zero-dependency SDKs & connectors** *(installed directly from GitHub Releases — verified against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.7.0/SHA256SUMS), no npm registry required)*:
+
+```sh
+# TypeScript / JavaScript SDK (@marrow/sdk)
+npm install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-sdk-0.7.0.tgz
+
+# Playwright / Puppeteer / Recodeing connectors (@marrow/connectors)
+npm install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-connectors-0.7.0.tgz
+
+# Python SDK (marrow-browser, sync + asyncio)
+python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-browser-0.7.0.tar.gz
+```
+
+Docs: [`@marrow/sdk`](sdk/js/README.md) · [`marrow-browser`](sdk/python/README.md) · [MCP / Recodeing / Playwright / Puppeteer connectors](connectors/README.md) · 5 runnable starters in [`examples/`](examples/README.md).
 
 ## Quickstart
 

@@ -7,6 +7,16 @@ Zero-dependency native Python 3.10+ SDK (sync `Marrow` + async `AsyncMarrow`) fo
 - **Persistent multiplexed Unix socket** — thread-safe multiplexed socket in sync `Marrow` and true concurrent `asyncio.gather` multiplexing in `AsyncMarrow` over a single socket, with daemon `cancel` RPC propagation on timeout / task cancellation.
 - **AI framework tool adapters** — `as_openai_tools()`, `as_anthropic_tools()` (`core`, `standard`, `full` profiles), and `execute_tool(name, args)`.
 
+## Install
+
+Install directly from GitHub Releases (verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.7.0/SHA256SUMS)):
+
+```sh
+python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-browser-0.7.0.tar.gz
+```
+
+Requires `marrow` and `marrowd` installed on `PATH` (see [root Install](../../README.md#install)).
+
 ## Quickstart (Sync)
 
 ```python
@@ -20,7 +30,7 @@ with Marrow() as m:  # lazy — zero processes spawned yet
     print(page["markdown"])
 
     # Speculative dry-run preview (0 server POSTs, 0 live mutations)
-    preview = s.preview("click", 'role=button[name="Submit"]')
+    preview = s.preview("click", 'role=link[name="Learn more"]')
     print(preview["intercepted_requests"])
 ```
 

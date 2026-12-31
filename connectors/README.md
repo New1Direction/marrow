@@ -40,16 +40,22 @@ See [`recodeing/README.md`](recodeing/README.md) and [`recodeing/manifest.json`]
 
 ## Playwright & Puppeteer Drop-In Adapters
 
-Install only the lightweight JS protocol clients (no Chromium binary download required):
+Install `@marrow/connectors` directly from GitHub Releases (no npm registry required; verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.7.0/SHA256SUMS)):
+
+```sh
+npm install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-connectors-0.7.0.tgz
+```
+
+Then install whichever upstream JS protocol client you use (no Chromium binary download required):
 
 ```sh
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PUPPETEER_SKIP_DOWNLOAD=1 npm install playwright-core puppeteer-core
 ```
 
-### Playwright (`connectors/playwright`)
+### Playwright (`@marrow/connectors/playwright`)
 
 ```js
-import { connectMarrow, launchMarrow } from './connectors/playwright/index.mjs';
+import { connectMarrow, launchMarrow } from '@marrow/connectors/playwright';
 
 // Option A: attach to an existing `marrowd --cdp-port N` via `<socket>.cdp`
 const browser = await connectMarrow({ socket: '/tmp/marrowd.sock' });
@@ -63,10 +69,10 @@ console.log(await page.title());
 await managed.close();
 ```
 
-### Puppeteer (`connectors/puppeteer`)
+### Puppeteer (`@marrow/connectors/puppeteer`)
 
 ```js
-import { connectMarrow, launchMarrow } from './connectors/puppeteer/index.mjs';
+import { connectMarrow, launchMarrow } from '@marrow/connectors/puppeteer';
 
 const browser = await launchMarrow({ maxWorkers: 8, threads: 2 });
 const context = await browser.createBrowserContext();
