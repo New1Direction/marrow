@@ -71,8 +71,16 @@ const startDaemon = async () => {
     env: { ...process.env, MARROW_MASTER_KEY: KEY },
   });
   daemon.done = new Promise(r => daemon.on('exit', (c, s) => r(s || c)));
-  for (let i = 0; i < 150 && !fs.existsSync(sock); i++) await sleep(20);
-  await sleep(40);
+  for (let i = 0; i < 150; i++) {
+    if (fs.existsSync(sock)) {
+      try {
+        const pong = await rpcOnce({ jsonrpc: '2.0', id: 0, method: 'stats', params: {} }, 250);
+        if (pong && pong.result) return;
+      } catch {}
+    }
+    await sleep(25);
+  }
+  throw new Error('marrowd did not become ready on ' + sock);
 };
 const stopDaemon = async (sig = 'SIGTERM') => {
   if (!daemon) return;
