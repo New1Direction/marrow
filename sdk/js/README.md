@@ -7,6 +7,16 @@ Zero-dependency native TypeScript / JavaScript SDK (Node.js 20+ ESM) for [Marrow
 - **Persistent multiplexed Unix socket** — single connection shared across concurrent `Promise.all` calls and streaming `batch()` / `batchStream()`, with real `AbortSignal` -> daemon `cancel` RPC propagation.
 - **3-line AI framework tool adapters** — emit OpenAI, Anthropic, and Vercel AI SDK tool schemas (`core`, `standard`, `full` profiles) plus a ready-to-use `execute(name, args)`.
 
+## Install
+
+Install directly from GitHub Releases (no npm registry required; verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.7.0/SHA256SUMS)):
+
+```sh
+npm install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-sdk-0.7.0.tgz
+```
+
+Requires `marrow` and `marrowd` installed on `PATH` (see [root Install](../../README.md#install)).
+
 ## Quickstart
 
 ```js
@@ -26,7 +36,7 @@ try {
   console.log(page.markdown);
 
   // Speculative dry-run preview (zero live mutations or server POSTs)
-  const preview = await s.preview('click', 'role=button[name="Submit"]');
+  const preview = await s.preview('click', 'role=link[name="Learn more"]');
   console.log(preview.intercepted_requests);
 } finally {
   await marrow.close(); // shuts down managed daemon and cleans temp vault

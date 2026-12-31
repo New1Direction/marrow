@@ -39,12 +39,12 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== 1. Shell syntax & shellcheck ==="
-bash -n "$ROOT/tools/release.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh"
+bash -n "$ROOT/tools/release.sh" "$ROOT/tools/verify_release_packages.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh"
 sh -n "$ROOT/tools/vendor_boringssl.sh" "$ROOT/tools/build.sh"
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck "$ROOT/tools/release.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh" \
+  shellcheck "$ROOT/tools/release.sh" "$ROOT/tools/verify_release_packages.sh" "$ROOT/tools/distro_gate.sh" "$ROOT/docs/install.sh" \
     "$ROOT/tools/vendor_boringssl.sh" "$ROOT/tools/build.sh"
-  pass "bash/sh -n and shellcheck clean (release.sh, distro_gate.sh, install.sh, vendor_boringssl.sh, build.sh)"
+  pass "bash/sh -n and shellcheck clean (release.sh, verify_release_packages.sh, distro_gate.sh, install.sh, vendor_boringssl.sh, build.sh)"
 else
   pass "bash/sh -n clean (shellcheck not in PATH on this VM; run on host/CI)"
 fi
@@ -68,8 +68,9 @@ perms = doc.get("permissions", {})
 assert perms == {"contents": "read"}, f"expected top-level contents:read, got {perms}"
 
 jobs = doc.get("jobs", {})
-for req in ("prepare", "build-binaries", "build-macos", "release", "docker", "publish-npm", "publish-pypi"):
+for req in ("prepare", "build-binaries", "build-macos", "release", "verify-release-packages", "docker", "publish-pypi"):
     assert req in jobs, f"missing job: {req}"
+assert "publish-npm" not in jobs, "publish-npm job must be turned off (SDKs ship via GitHub Releases)"
 
 # Native multi-arch Linux matrix check
 matrix_inc = jobs["build-binaries"]["strategy"]["matrix"]["include"]
@@ -99,10 +100,13 @@ docker_txt = yaml.safe_dump(docker_job)
 assert "linux/amd64,linux/arm64" in docker_txt, "docker job must build linux/amd64,linux/arm64"
 assert "GITHUB_TOKEN" in docker_txt, "docker job must use GITHUB_TOKEN"
 
-# Guarded optional publish jobs must not reference secrets.* in job-level if:
-for pub in ("publish-npm", "publish-pypi"):
-    job_if = str(jobs[pub].get("if", ""))
-    assert "secrets." not in job_if, f"{pub} must not reference secrets in job-level if:"
+# Post-release package verifier & PyPI trusted-publisher gate checks
+verify_pkg_txt = yaml.safe_dump(jobs["verify-release-packages"])
+assert "tools/verify_release_packages.sh" in verify_pkg_txt, "verify-release-packages must run tools/verify_release_packages.sh"
+
+pypi_if = str(jobs["publish-pypi"].get("if", ""))
+assert "secrets." not in pypi_if, "publish-pypi must not reference secrets in job-level if:"
+assert "vars.PYPI_TRUSTED_PUBLISHER == 'true'" in pypi_if, f"publish-pypi must stay off unless trusted publisher is configured: {pypi_if}"
 
 # Action pin sanity: every `uses:` must be pinned to @vN, @release/vN, or 40-hex commit SHA
 pin_rx = re.compile(r"^[^@\s]+@(v[0-9]+(\.[0-9]+)*|release/v[0-9]+|[0-9a-f]{40})$")
@@ -257,6 +261,7 @@ distro_files = [
     ".dockerignore",
     ".github/workflows/release.yml",
     "tools/release.sh",
+    "tools/verify_release_packages.sh",
     "tools/distro_gate.sh",
     "sdk/js/package.json",
     "connectors/package.json",
