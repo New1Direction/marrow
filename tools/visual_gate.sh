@@ -435,10 +435,15 @@ const stopDaemon = async () => {
   // ---- 5. Verify 0 Tier-3 Escalations / 0 Chromium Processes Spawned ----
   const st = (await cli(['stats'])).json;
   const childProcs = spawnSync('pgrep', ['-P', String(daemon.pid)], { encoding: 'utf8' });
-  const daemonChildren = (childProcs.stdout || '').trim() ? childProcs.stdout.trim().split('\n').length : 0;
+  const childPids = (childProcs.stdout || '').trim() ? childProcs.stdout.trim().split('\n').filter(Boolean) : [];
+  let nonWorkerChildren = 0;
+  for (const cpid of childPids) {
+    const cmd = (spawnSync('ps', ['-o', 'args=', '-p', cpid], { encoding: 'utf8' }).stdout || '').trim();
+    if (!cmd.includes('--worker-child')) nonWorkerChildren++;
+  }
   check('0 Tier-3 escalations / 0 Chromium child processes spawned', [
     st && st.escalations,
-    daemonChildren,
+    nonWorkerChildren,
   ], [0, 0]);
 
   check('clean daemon stop', await stopDaemon(), 0);

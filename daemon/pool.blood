@@ -1,0 +1,3676 @@
+/// Multi-process crash-isolated worker pool (Option B):
+/// - Coordinator (`marrowd` parent) owns external listeners, SQLite WAL writer, Tier-1 fetcher,
+///   and global security/concurrency authorities (PolicyStore with atomic single-use approvals,
+///   FirewallStore, LeaseStore, IdemStore, OriginScheduler, ToolRegistry, WorkflowRegistry, CdpState).
+/// - Starts with 1 isolated worker child process (`worker 0`) and scales lazily up to `--worker-procs`
+///   (default 8) as tabs open, or 1 dedicated process per tab under `--isolate-tabs`.
+/// - Worker children boot `BootSnap` lazily on first work so idle Linux PSS stays < 16 MiB.
+/// - On worker crash (`SIGKILL`/panic), in-flight requests fail immediately with `-32025` (`replayed: false`,
+///   never auto-repeating clicks, submits, or purchases), the worker restarts cleanly, affected tabs
+///   reopen from the vault (URL, cookies, saved storage), and the agent receives an explicit notice.
+namespace marrow.daemon
+
+pub const WORKER_CRASH_CODE: i64 = -32025
+/// Sentinel `persisted_seq` returned inside worker children when Coordinator owns WAL+idem commit.
+pub const WORKER_WAL_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Commands sent from non-reactor threads (WAL writer, fetcher) or reactor helpers to `WorkerPool`.
+pub enum PoolCmd {
+    RunJob { job: Job, pin_same_as: u64 }
+    Evict { profile: u64 }
+    EvictAny { count: u64 }
+    Cancel { conn: u64, req_id: str }
+    MergeCookies { profile: u64, cookies: Vec<(str, marrow.vault.Target)> }
+    SyncFlags
+    CpDelete { cp_id: str }
+    SpecSync {
+        target_profile: u64
+        pin_same_as: u64
+        spec_entry: Option<SpecEntry>
+        fanout: Option<FanoutBatch>
+        discard: Option<DiscardAllBatch>
+    }
+    ReplayArm { path: str, seed: u64, base_unix_ms: i64, base_mono_ms: i64 }
+    RecordArm { mode: u8, seed: u64, base_unix_ms: i64, base_mono_ms: i64 }
+    PinSame { profile: u64, same_as: u64 }
+}
+
+pub struct PoolInbox {
+    pub cmds: Vec<PoolCmd>
+}
+
+pub fn PoolInbox.new() -> PoolInbox { PoolInbox { cmds: [] } }
+
+pub struct WorkerSummary {
+    pub id: u64
+    pub pid: i64
+    pub profiles: Vec<u64>
+    pub in_flight: u64
+}
+
+pub struct PoolStats {
+    pub enabled: bool
+    pub max_procs: u64
+    pub isolate_tabs: bool
+    pub crashes: u64
+    pub restores: u64
+    pub workers: Vec<WorkerSummary>
+}
+
+pub fn PoolStats.new() -> PoolStats {
+    PoolStats { enabled: false, max_procs: 0, isolate_tabs: false, crashes: 0, restores: 0, workers: [] }
+}
+
+pub enum BrokerCmd {
+    Add { worker_id: u64, fd: i32 }
+    Remove { worker_id: u64 }
+    Stop
+}
+
+pub struct BrokerInbox {
+    pub cmds: Vec<BrokerCmd>
+}
+
+pub fn BrokerInbox.new() -> BrokerInbox { BrokerInbox { cmds: [] } }
+
+/// Compact linear bundle stored inside `Hub` for multi-process worker coordination.
+pub linear struct PoolHub {
+    pub inbox: Shared<Mutex<PoolInbox>>
+    pub stats: Shared<Mutex<PoolStats>>
+    pub broker_inbox: Shared<Mutex<BrokerInbox>>
+    pub worker_out: Shared<Mutex<Vec<u8>>>
+    pub cp_meta: Shared<Mutex<Map<str, (CheckpointMeta, u64)>>>
+    pub cp_total_bytes: Shared<std.sync.Atomic<u64>>
+    pub cdp_active_mask: Shared<std.sync.Atomic<u64>>
+    pub cdp_sess_epoch: Shared<std.sync.Atomic<u64>>
+}
+
+pub fn PoolHub.new() -> PoolHub {
+    PoolHub {
+        inbox: Shared.new_mutex(PoolInbox.new()),
+        stats: Shared.new_mutex(PoolStats.new()),
+        broker_inbox: Shared.new_mutex(BrokerInbox.new()),
+        worker_out: Shared.new_mutex([]),
+        cp_meta: Shared.new_mutex(Map.new()),
+        cp_total_bytes: Shared.new_atomic(0u64),
+        cdp_active_mask: Shared.new_atomic(0u64),
+        cdp_sess_epoch: Shared.new_atomic(1u64),
+    }
+}
+
+pub fn PoolHub.share(p: PoolHub) -> PoolHub {
+    PoolHub {
+        inbox: p.inbox.share(),
+        stats: p.stats.share(),
+        broker_inbox: p.broker_inbox.share(),
+        worker_out: p.worker_out.share(),
+        cp_meta: p.cp_meta.share(),
+        cp_total_bytes: p.cp_total_bytes.share(),
+        cdp_active_mask: p.cdp_active_mask.share(),
+        cdp_sess_epoch: p.cdp_sess_epoch.share(),
+    }
+}
+
+pub fn PoolHub.release(move p: PoolHub) {
+    let PoolHub { inbox, stats, broker_inbox, worker_out, cp_meta, cp_total_bytes, cdp_active_mask, cdp_sess_epoch } = move p
+    Shared.release_mutex(move inbox)
+    Shared.release_mutex(move stats)
+    Shared.release_mutex(move broker_inbox)
+    Shared.release_mutex(move worker_out)
+    Shared.release_mutex(move cp_meta)
+    Shared.release_atomic(move cp_total_bytes)
+    Shared.release_atomic(move cdp_active_mask)
+    Shared.release_atomic(move cdp_sess_epoch)
+}
+
+pub linear struct BrokerArg {
+    pub hub: Hub
+    pub cfg: Config
+}
+
+pub fn BrokerArg.release(move b: BrokerArg) {
+    let BrokerArg { hub, .. } = move b
+    Hub.release(move hub)
+}
+
+// ---- Binary IPC Codecs for Daemon Structs ----
+
+pub fn enc_wal_write(mut e: marrow.net.IpcEnc, w: WalWrite) {
+    e.u64(w.id)
+    e.str(w.accept_language)
+    e.str(w.timezone)
+    e.u32(w.viewport_w)
+    e.u32(w.viewport_h)
+    e.i64(w.now)
+    e.bytes(w.sealed.view_of())
+    e.bool(w.sync_idb)
+    e.u32(w.idb_entries.len().to_u32())
+    for ent in w.idb_entries {
+        e.str(ent.entry_hash)
+        e.u64(ent.plain_bytes)
+        e.bytes(ent.sealed.view_of())
+    }
+}
+
+pub fn dec_wal_write_slice(mut d: marrow.net.IpcSlice, buf: [u8]) -> Option<WalWrite> {
+    let id: u64 = d.u64(buf)?
+    let accept_language: str = d.str(buf)?
+    let timezone: str = d.str(buf)?
+    let viewport_w: u32 = d.u32(buf)?
+    let viewport_h: u32 = d.u32(buf)?
+    let now: i64 = d.i64(buf)?
+    let sealed: Vec<u8> = d.bytes(buf)?
+    let sync_idb: bool = d.bool(buf)?
+    let n_idb: u64 = d.u32(buf)?.to_u64()
+    if n_idb > 65536 { return .None }
+    let idb_entries: Vec<marrow.vault.SealedIdbEntry> = if n_idb == 0 { [] } else { Vec.with_capacity(n_idb) }
+    for _i in 0..n_idb {
+        let entry_hash: str = d.str(buf)?
+        let plain_bytes: u64 = d.u64(buf)?
+        let s: Vec<u8> = d.bytes(buf)?
+        idb_entries.push(marrow.vault.SealedIdbEntry { entry_hash, plain_bytes, sealed: s })
+    }
+    .Some(WalWrite { id, accept_language, timezone, viewport_w, viewport_h, now, sealed, sync_idb, idb_entries })
+}
+
+pub fn dec_wal_write(mut d: marrow.net.IpcDec) -> Option<WalWrite> {
+    let id: u64 = d.u64()?
+    let accept_language: str = d.str()?
+    let timezone: str = d.str()?
+    let viewport_w: u32 = d.u32()?
+    let viewport_h: u32 = d.u32()?
+    let now: i64 = d.i64()?
+    let sealed: Vec<u8> = d.bytes()?
+    let sync_idb: bool = d.bool()?
+    let n_idb: u64 = d.u32()?.to_u64()
+    if n_idb > 65536 { return .None }
+    let idb_entries: Vec<marrow.vault.SealedIdbEntry> = if n_idb == 0 { [] } else { Vec.with_capacity(n_idb) }
+    for _i in 0..n_idb {
+        let entry_hash: str = d.str()?
+        let plain_bytes: u64 = d.u64()?
+        let s: Vec<u8> = d.bytes()?
+        idb_entries.push(marrow.vault.SealedIdbEntry { entry_hash, plain_bytes, sealed: s })
+    }
+    .Some(WalWrite { id, accept_language, timezone, viewport_w, viewport_h, now, sealed, sync_idb, idb_entries })
+}
+
+pub fn enc_profile_ipc(mut e: marrow.net.IpcEnc, p: marrow.vault.Profile) {
+    e.u64(p.id)
+    e.str(p.accept_language)
+    e.str(p.timezone)
+    e.u32(p.viewport_w)
+    e.u32(p.viewport_h)
+    let sec: Vec<u8> = marrow.vault.encode_secret(p)
+    e.bytes(sec.view_of())
+}
+
+pub fn dec_profile_ipc(mut d: marrow.net.IpcDec) -> Option<marrow.vault.Profile> {
+    let id: u64 = d.u64()?
+    let accept_language: str = d.str()?
+    let timezone: str = d.str()?
+    let viewport_w: u32 = d.u32()?
+    let viewport_h: u32 = d.u32()?
+    let sec: Vec<u8> = d.bytes()?
+    let p: marrow.vault.Profile = marrow.vault.Profile.new(id)
+    p.accept_language = accept_language
+    p.timezone = timezone
+    p.viewport_w = viewport_w
+    p.viewport_h = viewport_h
+    marrow.vault.decode_secret(mut p, move sec) catch { _ => return .None }
+    .Some(p)
+}
+
+priv fn enc_cookies_ipc(mut e: marrow.net.IpcEnc, cookies: Vec<(str, marrow.vault.Target)>) {
+    e.u32(cookies.len().to_u32())
+    for c in cookies {
+        e.str(c.0)
+        e.str(c.1.host)
+        e.str(c.1.path)
+        e.bool(c.1.secure)
+    }
+}
+
+priv fn dec_cookies_ipc(mut d: marrow.net.IpcDec) -> Option<Vec<(str, marrow.vault.Target)>> {
+    let n: u64 = d.u32()?.to_u64()
+    if n > 65536 { return .None }
+    let out: Vec<(str, marrow.vault.Target)> = if n == 0 { [] } else { Vec.with_capacity(n) }
+    for _i in 0..n {
+        let raw: str = d.str()?
+        let host: str = d.str()?
+        let path: str = d.str()?
+        let secure: bool = d.bool()?
+        out.push((raw, marrow.vault.Target { host, path, secure }))
+    }
+    .Some(out)
+}
+
+priv fn enc_cp_meta(mut e: marrow.net.IpcEnc, m: CheckpointMeta) {
+    e.str(m.checkpoint_id)
+    e.u64(m.profile_id)
+    e.str(m.profile)
+    e.str(m.label)
+    e.str(m.url)
+    e.u64(m.bytes)
+    e.i64(m.created_ms)
+    e.bool(m.durable)
+}
+
+priv fn dec_cp_meta(mut d: marrow.net.IpcDec) -> Option<CheckpointMeta> {
+    .Some(CheckpointMeta {
+        checkpoint_id: d.str()?,
+        profile_id: d.u64()?,
+        profile: d.str()?,
+        label: d.str()?,
+        url: d.str()?,
+        bytes: d.u64()?,
+        created_ms: d.i64()?,
+        durable: d.bool()?,
+    })
+}
+
+priv fn enc_init_frame(worker_id: u64, cfg: Config, hub: Hub) -> Vec<u8> {
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.WMSG_INIT, 512)
+    e.u64(worker_id)
+    e.str(cfg.vault)
+    e.bytes(cfg.vault_key.view_of())
+    e.u64(cfg.max_workers)
+    e.u64(cfg.threads)
+    e.u64(cfg.max_rss)
+    e.u64(cfg.max_tab_heap)
+    e.u32(cfg.cdp_port)
+    e.u32(cfg.metrics_port)
+    e.u64(cfg.limits.heap)
+    e.i64(cfg.limits.settle_ms)
+    e.bool(cfg.limits.wasm_enabled)
+    e.str(cfg.tier3_bin)
+    e.str(cfg.tier3_cdp)
+    e.bool(cfg.auto_escalate)
+    e.bool(cfg.auto_demote)
+    e.str_vec(cfg.escalate_domains)
+    e.u64(cfg.max_checkpoints)
+    e.u64(cfg.max_checkpoint_bytes)
+    e.u64(cfg.max_speculative)
+    e.bool(cfg.replay_locked)
+    e.str(cfg.replay_path)
+    e.str(cfg.record_path)
+    e.bool(cfg.sanitize_default)
+    e.u64(cfg.worker_procs)
+    e.bool(cfg.isolate_tabs)
+    e.u64(hub.policy_active.with { a => a.load(.Acquire) })
+    e.u64(hub.firewall_active.with { a => a.load(.Acquire) })
+    e.u64(hub.swarm.flags.with { a => a.load(.Acquire) })
+    e.u64(hub.tab_epoch.with { a => a.load(.Acquire) })
+    e.u64(hub.replay_noflush.with { a => a.load(.Acquire) })
+    e.u64(hub.record_active.with { a => a.load(.Acquire) })
+    e.u64(hub.live_count.with { a => a.load(.Acquire) })
+    e.u64(hub.wal_done.with { a => a.load(.Acquire) })
+    e.u64(hub.pool.cdp_active_mask.with { a => a.load(.Acquire) })
+    e.finish()
+}
+
+priv fn enc_sync_flags_frame(hub: Hub) -> Vec<u8> {
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.WMSG_SYNC_FLAGS, 80)
+    e.u64(hub.policy_active.with { a => a.load(.Acquire) })
+    e.u64(hub.firewall_active.with { a => a.load(.Acquire) })
+    e.u64(hub.swarm.flags.with { a => a.load(.Acquire) })
+    e.u64(hub.tab_epoch.with { a => a.load(.Acquire) })
+    e.u64(hub.replay_noflush.with { a => a.load(.Acquire) })
+    e.u64(hub.record_active.with { a => a.load(.Acquire) })
+    e.u64(hub.live_count.with { a => a.load(.Acquire) })
+    e.u64(hub.wal_done.with { a => a.load(.Acquire) })
+    e.u64(hub.pool.cdp_active_mask.with { a => a.load(.Acquire) })
+    e.finish()
+}
+
+priv fn enc_job_frame_into(mut dst: Vec<u8>, req_seq: u64, job: Job) {
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut dst), marrow.net.WMSG_JOB)
+    e.u64(req_seq)
+    e.u64(job.conn)
+    e.str(job.id)
+    e.str(job.method)
+    e.u64(job.profile)
+    if !job.raw_params.is_empty() { e.str(job.raw_params) } else { e.str(job.params.encode()) }
+    e.bool(job.cdp)
+    e.str(job.cdp_session)
+    e.str(job.idem_key)
+    e.bool(job.want_effects)
+    e.i64(job.started_ms)
+    e.str(job.secret)
+    dst = e.finish()
+}
+
+priv fn dec_job_payload(move payload: Vec<u8>) -> Option<(u64, Job)> {
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.take(move payload)
+    let req_seq: u64 = d.u64()?
+    let conn: u64 = d.u64()?
+    let id: str = d.str()?
+    let method: str = d.str()?
+    let profile: u64 = d.u64()?
+    let pjson: str = d.str()?
+    let cdp: bool = d.bool()?
+    let cdp_session: str = d.str()?
+    let idem_key: str = d.str()?
+    let want_effects: bool = d.bool()?
+    let started_ms: i64 = d.i64()?
+    let secret: str = d.str()?
+    let params: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(pjson), 128) catch { _ => std.json.Value.Null }
+    .Some((req_seq, Job {
+        conn, id, method, profile, params, cdp, cdp_session, idem_key, want_effects, started_ms, secret,
+    }))
+}
+
+priv fn enc_spec_sync_frame(
+    spec_entry: Option<SpecEntry>, fanout: Option<FanoutBatch>, discard: Option<DiscardAllBatch>,
+) -> Vec<u8> {
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_SPEC_SYNC)
+    match spec_entry {
+        .Some(se) => {
+            e.bool(true)
+            e.u64(se.id)
+            e.str(se.name)
+            e.u64(se.parent_id)
+            e.str(se.parent_name)
+            e.u64(se.lane)
+            e.str(se.net_policy.as_str())
+            e.i64(se.created_ms)
+            e.bool(se.pending)
+        },
+        .None => e.bool(false),
+    }
+    match fanout {
+        .Some(fb) => {
+            e.bool(true)
+            e.u64(fb.conn)
+            e.str(fb.id)
+            e.str(fb.parent_name)
+            e.str(fb.checkpoint_id)
+            e.str(fb.policy)
+            e.u32(fb.branches.len().to_u32())
+            for br in fb.branches { e.str(br.0); e.u64(br.1) }
+            e.u32(fb.spec_ids.len().to_u32())
+            for sid in fb.spec_ids { e.u64(sid) }
+            e.u64(fb.remaining)
+            e.i64(fb.started_ms)
+        },
+        .None => e.bool(false),
+    }
+    match discard {
+        .Some(db) => {
+            e.bool(true)
+            e.u64(db.conn)
+            e.str(db.id)
+            e.str(db.parent_name)
+            e.str_vec(db.branches)
+            e.u64(db.remaining)
+            e.i64(db.started_ms)
+        },
+        .None => e.bool(false),
+    }
+    e.finish()
+}
+
+/// Extracts the encoded `"id"` token from either JSON-RPC or CDP reply wire JSON.
+pub fn extract_wire_reply_id(text: str, cdp: bool) -> Option<str> {
+    let pfx: str = if cdp { "{\"id\":" } else { "{\"jsonrpc\":\"2.0\",\"id\":" }
+    if !text.starts_with(pfx) { return .None }
+    let b: [u8] = text
+    let i: u64 = pfx.len()
+    if i >= b.len() { return .None }
+    if b[i] == '"' {
+        let j: u64 = i + 1
+        let esc: bool = false
+        while j < b.len() {
+            if esc { esc = false }
+            else if b[j] == '\\' { esc = true }
+            else if b[j] == '"' { return .Some(text[i..j + 1].clone()) }
+            j += 1
+        }
+        return .None
+    }
+    let j: u64 = i
+    while j < b.len() && b[j] != ',' && b[j] != '}' { j += 1 }
+    if j > i { .Some(text[i..j].clone()) } else { .None }
+}
+
+/// Injects clear `tab_restored` + `unsaved_state_lost` + `recovery_notice` fields into a
+/// JSON-RPC result object (or appends a clear warning to an error message) after crash recovery.
+pub fn inject_restored_notice_wire(wire: str, pid: u64, url: str) -> str {
+    let safe_url: str = marrow.dom.scrub_origin_path(url)
+    let notice: str = "Worker process crashed and restarted. Tab p$pid was restored from vault (URL, cookies, saved storage), but unsaved page state (in-memory JS variables, unsaved form inputs, DOM edits) was lost. No in-flight click, form submit, or purchase was replayed."
+    let fields: str = "\"tab_restored\":true,\"unsaved_state_lost\":true,\"restored_url\":${quoted(safe_url)},\"recovery_notice\":${quoted(notice)}"
+    if (try wire.find("\"result\":{")).ok() is .Some(pos) {
+        let ins: u64 = pos + 10
+        let empty_obj: bool = ins < wire.len() && wire.byte(ins) == '}'
+        let sep: str = if empty_obj { "" } else { "," }
+        return "${wire[0..ins]}$fields$sep${wire[ins..]}"
+    }
+    if (try wire.find("\"error\":{")).ok() is .Some(_) {
+        if (try wire.find("\"message\":\"")).ok() is .Some(mpos) {
+            let ins: u64 = mpos + 11
+            let pfx: str = "[tab_restored: worker crashed and restored p$pid from vault; unsaved page state was lost] "
+            return "${wire[0..ins]}$pfx${wire[ins..]}"
+        }
+    }
+    wire.clone()
+}
+
+/// Injects `tab_restored` fields into a bare JSON result object (`{...}`) before WAL reply wrapping.
+pub fn inject_restored_notice_obj(obj: str, pid: u64, url: str) -> str {
+    if !obj.starts_with("{") { return obj.clone() }
+    let safe_url: str = marrow.dom.scrub_origin_path(url)
+    let notice: str = "Worker process crashed and restarted. Tab p$pid was restored from vault (URL, cookies, saved storage), but unsaved page state (in-memory JS variables, unsaved form inputs, DOM edits) was lost. No in-flight click, form submit, or purchase was replayed."
+    let fields: str = "\"tab_restored\":true,\"unsaved_state_lost\":true,\"restored_url\":${quoted(safe_url)},\"recovery_notice\":${quoted(notice)}"
+    let empty_obj: bool = obj.len() > 1 && obj.byte(1) == '}'
+    let sep: str = if empty_obj { "" } else { "," }
+    "{$fields$sep${obj[1..]}"
+}
+
+// ---- Coordinator Hub Dispatch Helpers (Works in Both Multi-Process & Legacy Mode) ----
+
+pub fn Hub.dispatch_job(h: Hub, cfg: Config, move job: Job) needs { marrow.net.Sys } {
+    h.dispatch_job_pinned(cfg, move job, 0)
+}
+
+/// Reactor-internal fast path: enqueues a job into `pool.inbox` without triggering a self-wakeup
+/// on `cfg.wake` (since `reactor` drains `pool.inbox` immediately after handling client sockets).
+pub fn Hub.dispatch_job_nowake(h: Hub, cfg: Config, move job: Job) needs { marrow.net.Sys } {
+    h.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.RunJob { job: move job, pin_same_as: 0 }) }
+        return
+    }
+    let lane_id: u64 = lane_for(job.profile, cfg.threads)
+    h.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(move job) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+}
+
+pub fn Hub.dispatch_job_pinned(h: Hub, cfg: Config, move job: Job, pin_same_as: u64) needs { marrow.net.Sys } {
+    h.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.RunJob { job: move job, pin_same_as }) }
+        marrow.net.Sys.event_set(cfg.wake)
+        return
+    }
+    let lane_id: u64 = lane_for(job.profile, cfg.threads)
+    h.lanes[lane_id].with_mutex { mut box => box.jobs.push_back(move job) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+}
+
+pub fn Hub.dispatch_evict(h: Hub, cfg: Config, pid: u64) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.Evict { profile: pid }) }
+        marrow.net.Sys.event_set(cfg.wake)
+        return
+    }
+    let lane_id: u64 = lane_for(pid, cfg.threads)
+    h.lanes[lane_id].with_mutex { mut box => box.evict_profiles.push(pid) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+}
+
+pub fn Hub.dispatch_cancel(h: Hub, cfg: Config, conn: u64, req_id: str, lane_hint: i64) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.Cancel { conn, req_id: req_id.clone() }) }
+        marrow.net.Sys.event_set(cfg.wake)
+        return
+    }
+    if lane_hint >= 0 {
+        let lid: u64 = lane_hint.to_u64()
+        if lid < cfg.threads {
+            h.lanes[lid].with_mutex { mut box => box.cancels.push((conn, req_id.clone())) }
+            marrow.net.Sys.lane_cancel_bump(lid.to_i32(), conn, cancel_id_hash(req_id))
+            marrow.net.Sys.event_set(cfg.lane_wakes[lid])
+        }
+    } else {
+        for lid in 0..cfg.threads {
+            h.lanes[lid].with_mutex { mut box => box.cancels.push((conn, req_id.clone())) }
+            marrow.net.Sys.lane_cancel_bump(lid.to_i32(), conn, cancel_id_hash(req_id))
+            marrow.net.Sys.event_set(cfg.lane_wakes[lid])
+        }
+    }
+}
+
+pub fn Hub.dispatch_merge_cookies(h: Hub, cfg: Config, pid: u64, cookies: Vec<(str, marrow.vault.Target)>) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.MergeCookies { profile: pid, cookies: cookies.clone() }) }
+        marrow.net.Sys.event_set(cfg.wake)
+        return
+    }
+    let lane_id: u64 = lane_for(pid, cfg.threads)
+    h.lanes[lane_id].with_mutex { mut box => box.merge_cookies.push((pid, cookies.clone())) }
+    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+}
+
+pub fn Hub.dispatch_sync_flags(h: Hub, cfg: Config) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.SyncFlags) }
+        marrow.net.Sys.event_set(cfg.wake)
+    } else if !cfg.worker_child {
+        for i in 0..cfg.threads { marrow.net.Sys.event_set(cfg.lane_wakes[i]) }
+    }
+}
+
+pub fn Hub.dispatch_cp_delete(h: Hub, cfg: Config, cp_id: str) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.CpDelete { cp_id: cp_id.clone() }) }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+}
+
+pub fn Hub.dispatch_spec_sync(
+    h: Hub, cfg: Config, target_profile: u64, pin_same_as: u64,
+    move spec_entry: Option<SpecEntry>, move fanout: Option<FanoutBatch>, move discard: Option<DiscardAllBatch>,
+) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.SpecSync {
+            target_profile, pin_same_as, spec_entry, fanout, discard,
+        }) }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+}
+
+pub fn Hub.dispatch_pin_same(h: Hub, cfg: Config, profile: u64, same_as: u64) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.PinSame { profile, same_as }) }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+}
+
+pub fn Hub.dispatch_replay_arm(h: Hub, cfg: Config, path: str, seed: u64, base_unix_ms: i64, base_mono_ms: i64) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.ReplayArm { path: path.clone(), seed, base_unix_ms, base_mono_ms }) }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+}
+
+pub fn Hub.dispatch_record_arm(h: Hub, cfg: Config, mode: u8, seed: u64, base_unix_ms: i64, base_mono_ms: i64) needs { marrow.net.Sys } {
+    if cfg.worker_procs > 0 && !cfg.worker_child {
+        h.pool.inbox.with_mutex { mut box => box.cmds.push(PoolCmd.RecordArm { mode, seed, base_unix_ms, base_mono_ms }) }
+        marrow.net.Sys.event_set(cfg.wake)
+    }
+}
+
+/// Flushes worker-local L1 cache counters (`unit_cache.hits`, `asset_fast_bypassed`, `asset_fast_misses`)
+/// and any recorded deterministic HTTP tape lines (`det_mode == 1`) to the Coordinator before a reply.
+pub fn Hub.worker_flush_caches_and_tape(h: Hub, cfg: Config) needs { marrow.net.Sys } {
+    h.worker_flush_caches_and_tape_ex(cfg, true)
+}
+
+pub fn Hub.worker_flush_caches_and_tape_ex(h: Hub, cfg: Config, force: bool) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let ab: u64 = h.swarm.asset_fast_bypassed.with { a => a.load(.Relaxed) }
+    let am: u64 = h.swarm.asset_fast_misses.with { a => a.load(.Relaxed) }
+    let t2: u64 = h.tier2.with { a => a.load(.Relaxed) }
+    let det_rec: bool = marrow.net.Sys.det_mode() == 1
+    if !force && ab == 0 && am == 0 && t2 < 32 && !det_rec { return }
+    let ab_v: u64 = if ab > 0 { h.swarm.asset_fast_bypassed.with { a => a.swap(0, .AcqRel) } } else { 0 }
+    let am_v: u64 = if am > 0 { h.swarm.asset_fast_misses.with { a => a.swap(0, .AcqRel) } } else { 0 }
+    let t2_v: u64 = if t2 > 0 { h.tier2.with { a => a.swap(0, .AcqRel) } } else { 0 }
+    let uh: u64 = if force || t2_v >= 32 {
+        h.swarm.unit_cache.with_mutex { mut uc => {
+            let v: u64 = uc.hits
+            uc.hits = 0
+            v
+        } }
+    } else { 0 }
+    if uh > 0 || ab_v > 0 || am_v > 0 || t2_v > 0 {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+        e.u8(8)
+        e.u64(uh)
+        e.u64(ab_v)
+        e.u64(am_v)
+        e.u64(t2_v)
+        h.worker_queue_frame(cfg, e.finish())
+    }
+    if det_rec {
+        let dc: Vec<u64> = [0, 0]
+        marrow.net.Sys.det_take_counters(mut dc)
+        if dc[0] > 0 || dc[1] > 0 {
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+            e.u8(9)
+            e.u64(dc[0])
+            e.u64(dc[1])
+            h.worker_queue_frame(cfg, e.finish())
+        }
+        let n: u64 = marrow.net.Sys.tape_rec_count()
+        if n > 0 {
+            for i in 0..n {
+                let ln: u64 = marrow.net.Sys.tape_rec_len(i)
+                if ln == 0 { continue }
+                let buf: Vec<u8> = Vec.filled(ln, 0)
+                let got: u64 = marrow.net.Sys.tape_rec_copy(i, mut buf)
+                if got > 0 {
+                    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.RMSG_TAPE_REC, got + 16)
+                    e.bytes(buf.view_of()[0..got])
+                    h.worker_queue_frame(cfg, e.finish())
+                }
+            }
+            marrow.net.Sys.tape_rec_clear()
+        }
+    }
+}
+
+pub fn Hub.asset_lookup_broker(h: Hub, cfg: Config, req: marrow.net.Request) -> Option<marrow.net.Response> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        return h.swarm.state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms) }
+    }
+    let bfd: i32 = cfg.broker_fd
+    if bfd < 0 { return .None }
+    h.swarm.state.with_mutex { mut _lk => marrow.dom.swarm_broker_asset_get(bfd, req) }
+}
+
+pub fn Hub.asset_store_broker(h: Hub, cfg: Config, req: marrow.net.Request, resp: marrow.net.Response) needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let next_fl: u64 = h.swarm.state.with_mutex { mut sw => {
+            let _ = sw.asset_cache.store(req, resp, now_ms)
+            sw.pack_flags()
+        } }
+        h.swarm.flags.with { a => a.store(next_fl, .Release) }
+        return
+    }
+    let bfd: i32 = cfg.broker_fd
+    if bfd < 0 { return }
+    let cur_fl: u64 = h.swarm.flags.with { a => a.load(.Acquire) }
+    let next_fl: u64 = h.swarm.state.with_mutex { mut _lk => marrow.dom.swarm_broker_asset_put(bfd, req, resp, cur_fl) }
+    h.swarm.flags.with { a => a.store(next_fl, .Release) }
+}
+
+// ---- Worker-Child Outbound Frame Emitter (Batched, Non-Blocking, Zero Deadlock) ----
+
+/// Buffers a non-terminal frame (`CDP_EMIT`, `META_UPDATE`, `TAPE_REC`) so it coalesces with the
+/// terminal reply into a single `send()` syscall.
+pub fn Hub.worker_queue_frame(h: Hub, cfg: Config, frame: Vec<u8>) {
+    if !cfg.worker_child || cfg.rpc_fd < 0 || frame.is_empty() { return }
+    h.pool.worker_out.with_mutex { mut out => out.push_bytes(frame.view_of()) }
+}
+
+/// Directly encodes an `RMSG_CDP_EMIT` frame into `worker_out` (zero intermediate Vec alloc).
+pub fn Hub.worker_queue_cdp_emit(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method: str, params: str) {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return }
+    h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_CDP_EMIT)
+        e.u64(profile)
+        e.u32(domain_mask)
+        e.str(method)
+        e.str(params)
+        out = e.finish()
+    } }
+}
+
+/// Directly encodes an `RMSG_CDP_SEND` frame into `worker_out` and flushes in one batched `send()`.
+pub fn Hub.worker_emit_cdp_send(h: Hub, cfg: Config, conn: u64, kind: u8, text: str) needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return }
+    let need_wake: bool = h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_CDP_SEND)
+        e.u64(conn)
+        e.u8(kind)
+        e.str(text)
+        out = e.finish()
+        let at: u64 = 0
+        while at < out.len() {
+            let chunk: [u8] = out.view_of()[at..std.num.min(at + 262144, out.len())]
+            let n: i64 = marrow.net.Sys.send(cfg.rpc_fd, chunk)
+            if n > 0 {
+                at += n.to_u64()
+                continue
+            }
+            if n == -4 { continue }
+            break
+        }
+        if at == out.len() {
+            out.clear()
+            false
+        } else {
+            if at > 0 { out.drop_front(at) }
+            true
+        }
+    } }
+    if need_wake && !cfg.lane_wakes.is_empty() {
+        marrow.net.Sys.event_set(cfg.lane_wakes[0])
+    }
+}
+
+/// Directly encodes an `RMSG_REPLY` frame into `worker_out` and flushes in one batched `send()`.
+pub fn Hub.worker_emit_reply(h: Hub, cfg: Config, conn: u64, text: str) needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return }
+    let need_wake: bool = h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_REPLY)
+        e.u64(conn)
+        e.str(text)
+        out = e.finish()
+        let at: u64 = 0
+        while at < out.len() {
+            let chunk: [u8] = out.view_of()[at..std.num.min(at + 262144, out.len())]
+            let n: i64 = marrow.net.Sys.send(cfg.rpc_fd, chunk)
+            if n > 0 { at += n.to_u64(); continue }
+            if n == -4 { continue }
+            break
+        }
+        if at == out.len() { out.clear(); false } else { if at > 0 { out.drop_front(at) }; true }
+    } }
+    if need_wake && !cfg.lane_wakes.is_empty() { marrow.net.Sys.event_set(cfg.lane_wakes[0]) }
+}
+
+/// Directly encodes an `RMSG_WAL_WRITE` frame into `worker_out` and flushes in one batched `send()`.
+pub fn Hub.worker_emit_wal_write(h: Hub, cfg: Config, write: Option<WalWrite>, conn: u64, reply: str, cdp: bool) needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return }
+    let need_wake: bool = h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_WAL_WRITE)
+        match write {
+            .Some(w) => { e.bool(true); enc_wal_write(mut e, w) },
+            .None => e.bool(false),
+        }
+        e.u64(conn)
+        e.str(reply)
+        e.bool(cdp)
+        out = e.finish()
+        let at: u64 = 0
+        while at < out.len() {
+            let chunk: [u8] = out.view_of()[at..std.num.min(at + 262144, out.len())]
+            let n: i64 = marrow.net.Sys.send(cfg.rpc_fd, chunk)
+            if n > 0 { at += n.to_u64(); continue }
+            if n == -4 { continue }
+            break
+        }
+        if at == out.len() { out.clear(); false } else { if at > 0 { out.drop_front(at) }; true }
+    } }
+    if need_wake && !cfg.lane_wakes.is_empty() { marrow.net.Sys.event_set(cfg.lane_wakes[0]) }
+}
+
+/// Directly encodes an `RMSG_WAL_WRITE_SPLIT` frame into `worker_out` and flushes in one batched `send()`.
+pub fn Hub.worker_emit_wal_split(
+    h: Hub, cfg: Config, write: Option<WalWrite>, conn: u64, req_id: str, cdp: bool, cdp_session: str,
+    result_head: str, result_tail: str, err_reply: str, idem_profile: u64, idem_key: str,
+    idem_key_h: str, idem_method: str, idem_params_h: str, idem_now_ms: i64,
+) needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return }
+    let need_wake: bool = h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_WAL_WRITE_SPLIT)
+        match write {
+            .Some(w) => { e.bool(true); enc_wal_write(mut e, w) },
+            .None => e.bool(false),
+        }
+        e.u64(conn)
+        e.str(req_id)
+        e.bool(cdp)
+        e.str(cdp_session)
+        e.str(result_head)
+        e.str(result_tail)
+        e.str(err_reply)
+        e.u64(idem_profile)
+        e.str(idem_key)
+        e.str(idem_key_h)
+        e.str(idem_method)
+        e.str(idem_params_h)
+        e.i64(idem_now_ms)
+        out = e.finish()
+        let at: u64 = 0
+        while at < out.len() {
+            let chunk: [u8] = out.view_of()[at..std.num.min(at + 262144, out.len())]
+            let n: i64 = marrow.net.Sys.send(cfg.rpc_fd, chunk)
+            if n > 0 { at += n.to_u64(); continue }
+            if n == -4 { continue }
+            break
+        }
+        if at == out.len() { out.clear(); false } else { if at > 0 { out.drop_front(at) }; true }
+    } }
+    if need_wake && !cfg.lane_wakes.is_empty() { marrow.net.Sys.event_set(cfg.lane_wakes[0]) }
+}
+
+/// Appends a terminal frame and flushes all buffered outbound frames in one batched `send()`.
+pub fn Hub.worker_emit_frame(h: Hub, cfg: Config, frame: Vec<u8>) needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 || frame.is_empty() { return }
+    let need_wake: bool = h.pool.worker_out.with_mutex { mut out => {
+        out.push_bytes(frame.view_of())
+        let at: u64 = 0
+        while at < out.len() {
+            let chunk: [u8] = out.view_of()[at..std.num.min(at + 262144, out.len())]
+            let n: i64 = marrow.net.Sys.send(cfg.rpc_fd, chunk)
+            if n > 0 {
+                at += n.to_u64()
+                continue
+            }
+            if n == -4 { continue }
+            break
+        }
+        if at == out.len() {
+            out.clear()
+            false
+        } else {
+            if at > 0 { out.drop_front(at) }
+            true
+        }
+    } }
+    if need_wake && !cfg.lane_wakes.is_empty() {
+        marrow.net.Sys.event_set(cfg.lane_wakes[0])
+    }
+}
+
+pub fn Hub.worker_flush_out(h: Hub, cfg: Config) -> bool needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return false }
+    h.pool.worker_out.with_mutex { mut out => {
+        let at: u64 = 0
+        while at < out.len() {
+            let chunk: [u8] = out.view_of()[at..std.num.min(at + 262144, out.len())]
+            let n: i64 = marrow.net.Sys.send(cfg.rpc_fd, chunk)
+            if n > 0 {
+                at += n.to_u64()
+                continue
+            }
+            if n == -4 { continue }
+            break
+        }
+        if at == out.len() {
+            out.clear()
+            false
+        } else {
+            if at > 0 { out.drop_front(at) }
+            true
+        }
+    } }
+}
+
+pub fn Hub.worker_has_out(h: Hub) -> bool {
+    h.pool.worker_out.with_mutex { mut out => !out.is_empty() }
+}
+
+// ---- Worker-Child Meta & Counter Sync Over `rpc_fd` ----
+
+pub fn Hub.worker_meta_mount(h: Hub, cfg: Config, pid: u64, url: str, swap_ns: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+    e.u8(0)
+    e.u64(pid)
+    e.str(url)
+    e.u64(swap_ns)
+    h.worker_queue_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_meta_url_title(h: Hub, cfg: Config, pid: u64, url: str, title: str, has_title: bool) needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.rpc_fd < 0 { return }
+    h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_META_UPDATE)
+        e.u8(1)
+        e.u64(pid)
+        e.str(url)
+        e.bool(has_title)
+        e.str(title)
+        out = e.finish()
+    } }
+}
+
+pub fn Hub.worker_meta_evict(h: Hub, cfg: Config, pid: u64, swap_ns: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+    e.u8(2)
+    e.u64(pid)
+    e.u64(swap_ns)
+    h.worker_queue_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_meta_cdp_active(h: Hub, cfg: Config, pid: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+    e.u8(3)
+    e.u64(pid)
+    h.worker_queue_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_meta_cdp_viewport(h: Hub, cfg: Config, pid: u64, vw: u32, vh: u32) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+    e.u8(4)
+    e.u64(pid)
+    e.u32(vw)
+    e.u32(vh)
+    h.worker_queue_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_meta_replay_prof(h: Hub, cfg: Config, pid: u64, nc: u64, nl: u64, url: str) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+    e.u8(6)
+    e.u64(pid)
+    e.u64(nc)
+    e.u64(nl)
+    e.str(url)
+    h.worker_queue_frame(cfg, e.finish())
+}
+
+/// Counter kinds: 0=tier2, 1=errors, 2=escalations, 3=demotions, 4=escalation_suggestions
+pub fn Hub.worker_meta_counter(h: Hub, cfg: Config, kind: u8, delta: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child || delta == 0 { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_META_UPDATE)
+    e.u8(7)
+    e.u8(kind)
+    e.u64(delta)
+    h.worker_queue_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_cp_meta_add(h: Hub, cfg: Config, meta: CheckpointMeta, total_bytes: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_CP_META)
+    e.u8(1)
+    e.u64(cfg.worker_id)
+    e.u64(total_bytes)
+    enc_cp_meta(mut e, meta)
+    h.worker_emit_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_cp_meta_del(h: Hub, cfg: Config, cp_id: str, total_bytes: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_CP_META)
+    e.u8(0)
+    e.u64(cfg.worker_id)
+    e.u64(total_bytes)
+    e.str(cp_id)
+    h.worker_emit_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_spec_unreg(h: Hub, cfg: Config, spec_id: u64) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_SPEC_META)
+    e.u8(0)
+    e.u64(spec_id)
+    h.worker_emit_frame(cfg, e.finish())
+}
+
+pub fn Hub.worker_wal_import(h: Hub, cfg: Config, move req: WalImportReq) needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        h.wal.with_mutex { mut w => w.imports.push(move req) }
+        marrow.net.Sys.event_set(cfg.wal_wake)
+        return
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_WAL_IMPORT)
+    e.u64(req.conn)
+    e.str(req.id)
+    match req.target_id {
+        .Some(tid) => { e.bool(true); e.u64(tid) },
+        .None => e.bool(false),
+    }
+    e.bool(req.overwrite)
+    enc_profile_ipc(mut e, req.profile)
+    e.u32(req.checkpoints.len().to_u32())
+    for cp in req.checkpoints {
+        e.str(cp.cp_id)
+        e.u64(cp.profile_id)
+        e.i64(cp.created_ms)
+        let raw_cp: Vec<u8> = marrow.vault.encode_durable_cp(cp)
+        e.bytes(raw_cp.view_of())
+    }
+    e.str(req.bundle_sha256)
+    e.bool(req.no_proxy)
+    e.i64(req.now_s)
+    e.i64(req.started_ms)
+    h.worker_emit_frame(cfg, e.finish())
+}
+
+// ---- Worker-Child Synchronous Broker Client Helpers (Zero IPC When Feature Disabled) ----
+
+priv fn Hub.broker_rpc(h: Hub, cfg: Config, frame: Vec<u8>) -> Option<(u8, Vec<u8>)> needs { marrow.net.Sys } {
+    if !cfg.worker_child || cfg.broker_fd < 0 { return .None }
+    // Serialize ALL `broker_fd` traffic across helper lanes using the exact same `swarm.state` lock as `dom/bridge.blood`.
+    h.swarm.state.with_mutex { mut _lk => marrow.net.ipc_broker_call(cfg.broker_fd, frame.view_of()) }
+}
+
+/// Atomically claims any matching HTTP single-use approval token (when `!dry_run`) and fetches
+/// the effective `TabPolicy` for `pid`. Runs locally in-process or over `broker_fd` in a worker.
+pub fn Hub.policy_arm_tab(h: Hub, cfg: Config, pid: u64, appr_tok: str, dry_run: bool) -> Option<marrow.dom.TabPolicy> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        return h.policy.with_mutex { mut st => {
+            let .Some(sp) = st.effective_for(pid) else { return .None }
+            let (ar, asig) = if !dry_run && !appr_tok.is_empty() {
+                st.take_http_approval(appr_tok, pid, now_ms) ?? ("", "")
+            } else { ("", "") }
+            .Some(sp.to_tab_policy(ar, asig))
+        } }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_POLICY_ARM)
+    e.u64(pid)
+    e.str(appr_tok)
+    e.bool(dry_run)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_POLICY_ARM { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let pol_json: str = d.str() ?? ""
+    let ar: str = d.str() ?? ""
+    let asig: str = d.str() ?? ""
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(pol_json), 64) catch { _ => return .None }
+    let sp: SessionPolicy = parse_session_policy(v) catch { _ => return .None }
+    .Some(sp.to_tab_policy(ar, asig))
+}
+
+pub fn Hub.policy_get_eff(h: Hub, cfg: Config, pid: u64) -> Option<SessionPolicy> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.policy.with_mutex { mut st => st.effective_for(pid) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_POLICY_GET)
+    e.u64(pid)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_POLICY_GET { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let pol_json: str = d.str() ?? ""
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(pol_json), 64) catch { _ => return .None }
+    let sp: SessionPolicy = parse_session_policy(v) catch { _ => return .None }
+    .Some(sp)
+}
+
+pub fn Hub.policy_consume(h: Hub, cfg: Config, pid: u64, tok: str, rule: str, sig: str) -> bool needs { marrow.net.Sys } {
+    if tok.is_empty() { return false }
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        return h.policy.with_mutex { mut st => st.consume_approval(tok, pid, rule, sig, now_ms) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_POLICY_CONSUME)
+    e.u64(pid)
+    e.str(tok)
+    e.str(rule)
+    e.str(sig)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return false }
+    if tag != marrow.net.BRK_POLICY_CONSUME { return false }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    d.bool() ?? false
+}
+
+pub fn Hub.policy_mint(h: Hub, cfg: Config, pid: u64, rule: str, sig: str) -> str needs { marrow.net.Sys, marrow.vault.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        return h.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_POLICY_MINT)
+    e.u64(pid)
+    e.str(rule)
+    e.str(sig)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return "" }
+    if tag != marrow.net.BRK_POLICY_MINT { return "" }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    d.str() ?? ""
+}
+
+pub fn Hub.policy_drop(h: Hub, cfg: Config, tok: str) needs { marrow.net.Sys } {
+    if tok.is_empty() { return }
+    if !cfg.worker_child {
+        h.policy.with_mutex { mut st => st.drop_approval(tok) }
+        return
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_POLICY_DROP)
+    e.str(tok)
+    let _ = h.broker_rpc(cfg, e.finish())
+}
+
+pub fn Hub.fw_get_eff(h: Hub, cfg: Config, pid: u64) -> Option<marrow.net.CapabilityPolicy> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.firewall.with_mutex { mut st => st.effective_for(pid) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FW_GET)
+    e.u64(pid)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_FW_GET { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let fw_json: str = d.str() ?? ""
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(fw_json), 64) catch { _ => return .None }
+    match marrow.net.parse_capability_policy(v) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Hub.fw_record_block(h: Hub, cfg: Config, pid: u64, method: str, url: str, rule: str, channel: str) needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        h.firewall.with_mutex { mut st => st.record_block(pid, method, url, rule, channel, now_ms) }
+        return
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FW_BLOCK)
+    e.u64(pid)
+    e.str(method)
+    e.str(url)
+    e.str(rule)
+    e.str(channel)
+    let _ = h.broker_rpc(cfg, e.finish())
+}
+
+/// Stages a Swarm Firewall mutation and returns `(is_in_flight, json_reply)`.
+pub fn Hub.fw_stage(
+    h: Hub, cfg: Config, pid: u64, method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>, channel: str,
+) -> (bool, str) needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let ikey: str = marrow.net.firewall_idempotency_key("p$pid", method, url, body)
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let staged: marrow.net.StageResult = h.firewall.with_mutex { mut st =>
+            st.stage_mutation(pid, method, url, headers, body, ikey, channel, now_ms)
+        }
+        return match staged {
+            .Staged(pm) => (false, marrow.net.blocked_for_approval_json(pm, false)),
+            .DuplicatePending(pm) => (false, marrow.net.blocked_for_approval_json(pm, true)),
+            .AlreadyCommitted(rec) => (false, marrow.net.deduplicated_receipt_json(rec, false)),
+            .InFlight(_) => (true, ""),
+        }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FW_STAGE)
+    e.u64(pid)
+    e.str(method)
+    e.str(url)
+    e.u32(headers.len().to_u32())
+    for kv in headers { e.str(kv.0); e.str(kv.1) }
+    e.bytes(body.view_of())
+    e.str(channel)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return (true, "") }
+    if tag != marrow.net.BRK_FW_STAGE { return (true, "") }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    let in_fl: bool = d.bool() ?? true
+    let txt: str = d.str() ?? ""
+    (in_fl, txt)
+}
+
+pub fn Hub.rl_check(h: Hub, cfg: Config, url: str) -> i64 needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        return h.swarm.state.with_mutex { mut sw => sw.origin_sched.reserve_or_acquire(url, now_ms) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_RL_CHECK)
+    e.str(url)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return 0 }
+    if tag != marrow.net.BRK_RL_CHECK { return 0 }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    d.i64() ?? 0
+}
+
+pub fn Hub.rl_observe(h: Hub, cfg: Config, url: str, status: u32, retry_after: Option<str>) needs { marrow.net.Sys, marrow.vault.Sys } {
+    if !cfg.worker_child {
+        let now_ms: i64 = marrow.net.Sys.now_ms()
+        let now_unix: i64 = marrow.net.Sys.unix_ms()
+        let rb: Vec<u8> = Vec.filled(8, 0)
+        let _ = marrow.vault.Sys.random(mut rb)
+        let ent: u64 = 0
+        for b in rb { ent = (ent << 8) | b.to_u64() }
+        let next_fl: u64 = h.swarm.state.with_mutex { mut sw => {
+            let _ = sw.origin_sched.on_response(url, status, retry_after, now_ms, now_unix, ent)
+            sw.pack_flags()
+        } }
+        h.swarm.flags.with { a => a.store(next_fl, .Release) }
+        return
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_RL_RESP)
+    e.str(url)
+    e.u32(status)
+    match retry_after {
+        .Some(ra) => { e.bool(true); e.str(ra) },
+        .None => e.bool(false),
+    }
+    if h.broker_rpc(cfg, e.finish()) is .Some((tag, payload)) {
+        if tag == marrow.net.BRK_RL_RESP {
+            let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+            if d.u64() is .Some(nfl) { h.swarm.flags.with { a => a.store(nfl, .Release) } }
+        }
+    }
+}
+
+pub fn Hub.cow_materialize(h: Hub, cfg: Config, pid: u64, now_s: i64) -> Option<(marrow.vault.Profile, marrow.vault.VerbScope, Vec<str>, str)> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.swarm.state.with_mutex { mut sw => sw.sessions.materialize_worker(pid, now_s) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_COW_MAT)
+    e.u8(0)
+    e.u64(pid)
+    e.i64(now_s)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_COW_MAT { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let prof: marrow.vault.Profile = dec_profile_ipc(mut d)?
+    let vs_b: u8 = d.u8() ?? 0
+    let vs: marrow.vault.VerbScope = if vs_b == 1 { .WriteAllowed } else { .ReadOnly }
+    let os: Vec<str> = d.str_vec() ?? []
+    let nm: str = d.str() ?? ""
+    .Some((prof, vs, os, nm))
+}
+
+pub fn Hub.cow_check_req(h: Hub, cfg: Config, pid: u64, method: str, url: str) -> Result<(), str> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(pid, method, url) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_COW_MAT)
+    e.u8(1)
+    e.u64(pid)
+    e.str(method)
+    e.str(url)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .Err("broker unavailable") }
+    if tag != marrow.net.BRK_COW_MAT { return .Err("broker protocol error") }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if d.bool() ?? false { .Ok(()) } else { .Err(d.str() ?? "CoW request blocked") }
+}
+
+pub fn Hub.session_freeze_broker(h: Hub, cfg: Config, prof: marrow.vault.Profile, params: std.json.Value, t0: u64) -> Result<str, Failure> needs { marrow.net.Sys, marrow.vault.Sys } {
+    if !cfg.worker_child {
+        return execute_session_freeze(h, cfg, prof, params, t0)
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_SESSION_FREEZE)
+    enc_profile_ipc(mut e, prof)
+    e.str(params.encode())
+    e.u64(t0)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else {
+        return .Err(Failure { code: -32603, message: "session.freeze broker unavailable" })
+    }
+    if tag != marrow.net.BRK_SESSION_FREEZE {
+        return .Err(Failure { code: -32603, message: "session.freeze broker error" })
+    }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if d.bool() ?? false {
+        .Ok(d.str() ?? "{}")
+    } else {
+        let code: i64 = d.i64() ?? -32014
+        let msg: str = d.str() ?? "session.freeze failed"
+        let data: str = d.str() ?? ""
+        .Err(Failure { code, message: msg, data })
+    }
+}
+
+pub fn Hub.idem_peek_inflight(h: Hub, cfg: Config, pid: u64, key: str) -> Option<(str, str)> needs { marrow.net.Sys } {
+    if key.is_empty() { return .None }
+    if !cfg.worker_child {
+        return h.idem.with_mutex { mut st => st.peek_inflight(pid, key) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_IDEM_PEEK)
+    e.u64(pid)
+    e.str(key)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_IDEM_PEEK { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    .Some((d.str() ?? "", d.str() ?? ""))
+}
+
+pub fn Hub.replay_cookies_for(h: Hub, cfg: Config, pid: u64) -> Vec<(str, marrow.vault.Target)> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.replay_cookies.with_mutex { mut m => {
+            let out: Vec<(str, marrow.vault.Target)> = []
+            if m.get_view(pid) is .Some(v) { for x in v { out.push((x.0.clone(), x.1.clone())) } }
+            out
+        } }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_REPLAY_COOKIES)
+    e.u64(pid)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return [] }
+    if tag != marrow.net.BRK_REPLAY_COOKIES { return [] }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    dec_cookies_ipc(mut d) ?? []
+}
+
+// ---- Shared Toolsmith & Workflow Broker Helpers ----
+
+pub fn Hub.tool_lookup(h: Hub, cfg: Config, origin: str, norm_path: str) -> Vec<marrow.vault.DomainTool> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.swarm.state.with_mutex { mut sw => sw.tools.lookup_candidates(origin, norm_path, true) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_TOOL_LOOKUP)
+    e.str(origin)
+    e.str(norm_path)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return [] }
+    if tag != marrow.net.BRK_TOOL_LOOKUP { return [] }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    let n: u64 = (d.u32() ?? 0).to_u64()
+    let out: Vec<marrow.vault.DomainTool> = []
+    for _i in 0..n {
+        let raw: Vec<u8> = d.bytes() ?? break
+        if (try marrow.vault.decode_domain_tool(move raw)).ok() is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+pub fn Hub.tool_get(h: Hub, cfg: Config, tid: str) -> Option<marrow.vault.DomainTool> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.swarm.state.with_mutex { mut sw => sw.tools.get(tid) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_TOOL_FIND_ID)
+    e.str(tid)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_TOOL_FIND_ID { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let raw: Vec<u8> = d.bytes()?
+    (try marrow.vault.decode_domain_tool(move raw)).ok()
+}
+
+pub fn Hub.tool_upsert(h: Hub, cfg: Config, tool: marrow.vault.DomainTool) -> Result<u64, str> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        let up_res: Result<u64, str> = h.swarm.state.with_mutex { mut sw => {
+            match sw.tools.upsert(tool) {
+                .Ok(_) => .Ok(sw.pack_flags()),
+                .Err(e) => .Err(e),
+            }
+        } }
+        if up_res is .Ok(nfl) { h.swarm.flags.with { a => a.store(nfl, .Release) } }
+        return up_res
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_TOOL_PUT)
+    let raw: Vec<u8> = marrow.vault.encode_domain_tool(tool)
+    e.bytes(raw.view_of())
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .Err("broker unavailable") }
+    if tag != marrow.net.BRK_TOOL_PUT { return .Err("broker error") }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if d.bool() ?? false {
+        let nfl: u64 = d.u64() ?? 0
+        h.swarm.flags.with { a => a.store(nfl, .Release) }
+        .Ok(nfl)
+    } else {
+        .Err(d.str() ?? "tool upsert failed")
+    }
+}
+
+pub fn Hub.tool_record_pass(h: Hub, cfg: Config, tid: str, now_ms: u64) -> Option<marrow.vault.DomainTool> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.swarm.state.with_mutex { mut sw => sw.tools.record_pass(tid, now_ms) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_TOOL_RECORD)
+    e.bool(true)
+    e.str(tid)
+    e.u64(now_ms)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_TOOL_RECORD { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let raw: Vec<u8> = d.bytes()?
+    (try marrow.vault.decode_domain_tool(move raw)).ok()
+}
+
+pub fn Hub.tool_record_fail(h: Hub, cfg: Config, tid: str) -> Option<marrow.vault.DomainTool> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.swarm.state.with_mutex { mut sw => sw.tools.record_fail(tid) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_TOOL_RECORD)
+    e.bool(false)
+    e.str(tid)
+    e.u64(0)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_TOOL_RECORD { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let raw: Vec<u8> = d.bytes()?
+    (try marrow.vault.decode_domain_tool(move raw)).ok()
+}
+
+pub fn Hub.flow_resolve(h: Hub, cfg: Config, fid: str, origin: str, kind: str) -> Option<marrow.vault.WorkflowRecipe> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.checkpoints.with_mutex { mut st => st.workflows.resolve(fid, origin, kind) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FLOW_FIND)
+    e.str(fid)
+    e.str(origin)
+    e.str(kind)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_FLOW_FIND { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let raw: Vec<u8> = d.bytes()?
+    (try marrow.vault.decode_workflow_recipe(move raw)).ok()
+}
+
+pub fn Hub.flow_upsert(h: Hub, cfg: Config, recipe: marrow.vault.WorkflowRecipe) -> Result<Vec<str>, str> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.checkpoints.with_mutex { mut st => st.workflows.upsert(recipe) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FLOW_PUT)
+    e.u8(0)
+    let raw: Vec<u8> = marrow.vault.encode_workflow_recipe(recipe)
+    e.bytes(raw.view_of())
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .Err("broker unavailable") }
+    if tag != marrow.net.BRK_FLOW_PUT { return .Err("broker error") }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if d.bool() ?? false { .Ok(d.str_vec() ?? []) } else { .Err(d.str() ?? "workflow upsert failed") }
+}
+
+pub fn Hub.flow_record_pass(h: Hub, cfg: Config, fid: str, now_ms: u64) -> Option<marrow.vault.WorkflowRecipe> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.checkpoints.with_mutex { mut st => st.workflows.record_pass(fid, now_ms) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FLOW_PUT)
+    e.u8(1)
+    e.str(fid)
+    e.u64(now_ms)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_FLOW_PUT { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let raw: Vec<u8> = d.bytes()?
+    (try marrow.vault.decode_workflow_recipe(move raw)).ok()
+}
+
+pub fn Hub.flow_record_fail(h: Hub, cfg: Config, fid: str) -> Option<marrow.vault.WorkflowRecipe> needs { marrow.net.Sys } {
+    if !cfg.worker_child {
+        return h.checkpoints.with_mutex { mut st => st.workflows.record_fail(fid) }
+    }
+    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.BRK_FLOW_PUT)
+    e.u8(2)
+    e.str(fid)
+    let .Some((tag, payload)) = h.broker_rpc(cfg, e.finish()) else { return .None }
+    if tag != marrow.net.BRK_FLOW_PUT { return .None }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    if !(d.bool() ?? false) { return .None }
+    let raw: Vec<u8> = d.bytes()?
+    (try marrow.vault.decode_workflow_recipe(move raw)).ok()
+}
+
+// ---- Coordinator Broker Thread (Services All Workers' Synchronous Authority Requests) ----
+
+priv struct BrokerPeer {
+    worker_id: u64
+    fd: i32
+    inp: Vec<u8>
+    inp_at: u64
+}
+
+pub fn broker_thread(move arg: BrokerArg) needs { marrow.net.Sys, marrow.vault.Sys } {
+    let hub: view Hub = arg.hub
+    let cfg: view Config = arg.cfg
+    let wake: i32 = cfg.broker_wake
+    let peers: Vec<BrokerPeer> = []
+    let fds: Vec<i32> = Vec.with_capacity(64)
+    let events: Vec<u8> = Vec.with_capacity(64)
+    let rbuf: Vec<u8> = Vec.filled(16384, 0)
+    let stopping: bool = false
+    loop {
+        let cmds: Vec<BrokerCmd> = hub.pool.broker_inbox.with_mutex { mut box => std.mem.take(mut box.cmds) }
+        for cmd in cmds {
+            match cmd {
+                .Add { worker_id, fd } => {
+                    let _ = marrow.net.Sys.set_nonblock(fd)
+                    let replaced: bool = false
+                    for p in mut peers {
+                        if p.worker_id == worker_id {
+                            if p.fd >= 0 { marrow.net.Sys.close(p.fd) }
+                            p.fd = fd
+                            p.inp.clear()
+                            p.inp_at = 0
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced {
+                        peers.push(BrokerPeer { worker_id, fd, inp: [], inp_at: 0 })
+                    }
+                },
+                .Remove { worker_id } => {
+                    let idx: u64 = 0
+                    while idx < peers.len() {
+                        if peers[idx].worker_id == worker_id {
+                            if peers[idx].fd >= 0 { marrow.net.Sys.close(peers[idx].fd) }
+                            let _ = try peers.remove(idx)
+                        } else {
+                            idx += 1
+                        }
+                    }
+                },
+                .Stop => { stopping = true },
+            }
+        }
+        if stopping { break }
+        fds.clear()
+        events.clear()
+        fds.push(wake)
+        events.push(1)
+        for p in peers {
+            fds.push(p.fd)
+            events.push(1)
+        }
+        let _ = marrow.net.Sys.poll(fds, mut events, 60_000)
+        if events[0] != 0 { marrow.net.Sys.event_clear(wake) }
+        let idx: u64 = 0
+        while idx < peers.len() {
+            let ev: u8 = events[idx + 1]
+            if ev == 0 {
+                idx += 1
+                continue
+            }
+            let dead: bool = false
+            loop {
+                let n: i64 = marrow.net.Sys.recv(peers[idx].fd, mut rbuf)
+                if n > 0 {
+                    peers[idx].inp.push_bytes(rbuf.view_of()[0..n.to_u64()])
+                    continue
+                }
+                if n == -4 { continue }
+                if n == -11 { break }
+                dead = true
+                break
+            }
+            loop {
+                let popped: Option<(u8, Vec<u8>, u64)> = marrow.net.ipc_try_pop_frame(peers[idx].inp, peers[idx].inp_at)
+                let .Some((tag, payload, next_at)) = popped else { break }
+                peers[idx].inp_at = next_at
+                let resp: Vec<u8> = handle_broker_req(hub, cfg, tag, payload)
+                if !marrow.net.ipc_send_all(peers[idx].fd, resp.view_of()) {
+                    dead = true
+                    break
+                }
+            }
+            if peers[idx].inp_at > 0 {
+                if peers[idx].inp_at >= peers[idx].inp.len() {
+                    peers[idx].inp.clear()
+                    peers[idx].inp_at = 0
+                } else if peers[idx].inp_at > 65536 {
+                    peers[idx].inp.drop_front(peers[idx].inp_at)
+                    peers[idx].inp_at = 0
+                }
+            }
+            if dead {
+                if peers[idx].fd >= 0 { marrow.net.Sys.close(peers[idx].fd) }
+                let _ = try peers.remove(idx)
+            } else {
+                idx += 1
+            }
+        }
+    }
+    for p in mut peers {
+        if p.fd >= 0 { marrow.net.Sys.close(p.fd); p.fd = -1 }
+    }
+    arg.release()
+}
+
+priv fn handle_broker_req(hub: Hub, cfg: Config, tag: u8, payload: Vec<u8>) -> Vec<u8> needs { marrow.net.Sys, marrow.vault.Sys } {
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    match tag {
+        marrow.net.BRK_POLICY_ARM => {
+            let pid: u64 = d.u64() ?? 0
+            let appr_tok: str = d.str() ?? ""
+            let dry_run: bool = d.bool() ?? false
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let res: Option<(str, str, str)> = hub.policy.with_mutex { mut st => {
+                let .Some(sp) = st.effective_for(pid) else { return .None }
+                let (ar, asig) = if !dry_run && !appr_tok.is_empty() {
+                    st.take_http_approval(appr_tok, pid, now_ms) ?? ("", "")
+                } else { ("", "") }
+                .Some((sp.to_json(), ar, asig))
+            } }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match res {
+                .Some((pj, ar, asig)) => { e.bool(true); e.str(pj); e.str(ar); e.str(asig) },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_POLICY_GET => {
+            let pid: u64 = d.u64() ?? 0
+            let pj: Option<str> = hub.policy.with_mutex { mut st => {
+                if st.effective_for(pid) is .Some(sp) { .Some(sp.to_json()) } else { .None }
+            } }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match pj {
+                .Some(s) => { e.bool(true); e.str(s) },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_POLICY_CONSUME => {
+            let pid: u64 = d.u64() ?? 0
+            let tok: str = d.str() ?? ""
+            let rule: str = d.str() ?? ""
+            let sig: str = d.str() ?? ""
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let ok: bool = hub.policy.with_mutex { mut st => st.consume_approval(tok, pid, rule, sig, now_ms) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.bool(ok)
+            e.finish()
+        },
+        marrow.net.BRK_POLICY_MINT => {
+            let pid: u64 = d.u64() ?? 0
+            let rule: str = d.str() ?? ""
+            let sig: str = d.str() ?? ""
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let tok: str = hub.policy.with_mutex { mut st => st.mint_approval(pid, rule, sig, now_ms) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.str(tok)
+            e.finish()
+        },
+        marrow.net.BRK_POLICY_DROP => {
+            let tok: str = d.str() ?? ""
+            if !tok.is_empty() { hub.policy.with_mutex { mut st => st.drop_approval(tok) } }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.bool(true)
+            e.finish()
+        },
+        marrow.net.BRK_FW_GET => {
+            let pid: u64 = d.u64() ?? 0
+            let fj: Option<str> = hub.firewall.with_mutex { mut st => {
+                if st.effective_for(pid) is .Some(fw) { .Some(fw.to_json()) } else { .None }
+            } }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match fj {
+                .Some(s) => { e.bool(true); e.str(s) },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_FW_BLOCK => {
+            let pid: u64 = d.u64() ?? 0
+            let method: str = d.str() ?? ""
+            let url: str = d.str() ?? ""
+            let rule: str = d.str() ?? ""
+            let channel: str = d.str() ?? ""
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            hub.firewall.with_mutex { mut st => st.record_block(pid, method, url, rule, channel, now_ms) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.bool(true)
+            e.finish()
+        },
+        marrow.net.BRK_FW_STAGE => {
+            let pid: u64 = d.u64() ?? 0
+            let method: str = d.str() ?? ""
+            let url: str = d.str() ?? ""
+            let nh: u64 = (d.u32() ?? 0).to_u64()
+            let headers: Vec<(str, str)> = []
+            for _i in 0..nh {
+                let k: str = d.str() ?? break
+                let v: str = d.str() ?? break
+                headers.push((k, v))
+            }
+            let body: Vec<u8> = d.bytes() ?? []
+            let channel: str = d.str() ?? ""
+            let ikey: str = marrow.net.firewall_idempotency_key("p$pid", method, url, body)
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let staged: marrow.net.StageResult = hub.firewall.with_mutex { mut st =>
+                st.stage_mutation(pid, method, url, headers, body, ikey, channel, now_ms)
+            }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match staged {
+                .Staged(pm) => { e.bool(false); e.str(marrow.net.blocked_for_approval_json(pm, false)) },
+                .DuplicatePending(pm) => { e.bool(false); e.str(marrow.net.blocked_for_approval_json(pm, true)) },
+                .AlreadyCommitted(rec) => { e.bool(false); e.str(marrow.net.deduplicated_receipt_json(rec, false)) },
+                .InFlight(_) => { e.bool(true); e.str("") },
+            }
+            e.finish()
+        },
+        marrow.net.BRK_RL_CHECK => {
+            let url: str = d.str() ?? ""
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let wait_ms: i64 = hub.swarm.state.with_mutex { mut sw => sw.origin_sched.reserve_or_acquire(url, now_ms) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.i64(wait_ms)
+            e.finish()
+        },
+        marrow.net.BRK_RL_RESP => {
+            let url: str = d.str() ?? ""
+            let status: u32 = d.u32() ?? 200
+            let has_ra: bool = d.bool() ?? false
+            let ra: Option<str> = if has_ra { .Some(d.str() ?? "") } else { .None }
+            let now_ms: i64 = marrow.net.Sys.now_ms()
+            let now_unix: i64 = marrow.net.Sys.unix_ms()
+            let rb: Vec<u8> = Vec.filled(8, 0)
+            let _ = marrow.vault.Sys.random(mut rb)
+            let ent: u64 = 0
+            for b in rb { ent = (ent << 8) | b.to_u64() }
+            let prev_fl: u64 = hub.swarm.flags.with { a => a.load(.Acquire) }
+            let next_fl: u64 = hub.swarm.state.with_mutex { mut sw => {
+                let _ = sw.origin_sched.on_response(url, status, ra, now_ms, now_unix, ent)
+                sw.pack_flags()
+            } }
+            hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+            if next_fl != prev_fl { hub.dispatch_sync_flags(cfg) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.u64(next_fl)
+            e.finish()
+        },
+        marrow.net.BRK_COW_MAT => {
+            let op: u8 = d.u8() ?? 0
+            let pid: u64 = d.u64() ?? 0
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            if op == 0 {
+                let now_s: i64 = d.i64() ?? 0
+                let mat: Option<(marrow.vault.Profile, marrow.vault.VerbScope, Vec<str>, str)> =
+                    hub.swarm.state.with_mutex { mut sw => sw.sessions.materialize_worker(pid, now_s) }
+                match mat {
+                    .Some((wp, vs, os, nm)) => {
+                        e.bool(true)
+                        enc_profile_ipc(mut e, wp)
+                        e.u8(if vs == marrow.vault.VerbScope.WriteAllowed { 1u8 } else { 0u8 })
+                        e.str_vec(os)
+                        e.str(nm)
+                    },
+                    .None => e.bool(false),
+                }
+            } else {
+                let method: str = d.str() ?? "GET"
+                let url: str = d.str() ?? ""
+                match (hub.swarm.state.with_mutex { mut sw => sw.sessions.check_worker_request(pid, method, url) }) {
+                    .Ok(_) => e.bool(true),
+                    .Err(m) => { e.bool(false); e.str(m) },
+                }
+            }
+            e.finish()
+        },
+        marrow.net.BRK_SESSION_FREEZE => {
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            let .Some(prof) = dec_profile_ipc(mut d) else {
+                e.bool(false); e.i64(-32602); e.str("corrupt profile in session.freeze"); e.str("")
+                return e.finish()
+            }
+            let pjson: str = d.str() ?? "{}"
+            let t0: u64 = d.u64() ?? 0
+            let pv: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(pjson), 32) catch { _ => std.json.Value.Null }
+            match execute_session_freeze(hub, cfg, prof, pv, t0) {
+                .Ok(body) => { e.bool(true); e.str(body) },
+                .Err(f) => { e.bool(false); e.i64(f.code); e.str(f.message); e.str(f.data) },
+            }
+            e.finish()
+        },
+        marrow.net.BRK_IDEM_PEEK => {
+            let pid: u64 = d.u64() ?? 0
+            let key: str = d.str() ?? ""
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match (hub.idem.with_mutex { mut st => st.peek_inflight(pid, key) }) {
+                .Some((m, h)) => { e.bool(true); e.str(m); e.str(h) },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_REPLAY_COOKIES => {
+            let pid: u64 = d.u64() ?? 0
+            let list: Vec<(str, marrow.vault.Target)> = hub.replay_cookies.with_mutex { mut m => {
+                let out: Vec<(str, marrow.vault.Target)> = []
+                if m.get_view(pid) is .Some(v) { for x in v { out.push((x.0.clone(), x.1.clone())) } }
+                out
+            } }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            enc_cookies_ipc(mut e, list)
+            e.finish()
+        },
+        marrow.net.BRK_TOOL_LOOKUP => {
+            let origin: str = d.str() ?? ""
+            let norm_path: str = d.str() ?? ""
+            let cands: Vec<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.lookup_candidates(origin, norm_path, true) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.u32(cands.len().to_u32())
+            for c in cands {
+                let raw: Vec<u8> = marrow.vault.encode_domain_tool(c)
+                e.bytes(raw.view_of())
+            }
+            e.finish()
+        },
+        marrow.net.BRK_TOOL_FIND_ID => {
+            let tid: str = d.str() ?? ""
+            let found: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.get(tid) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match found {
+                .Some(t) => {
+                    e.bool(true)
+                    let raw: Vec<u8> = marrow.vault.encode_domain_tool(t)
+                    e.bytes(raw.view_of())
+                },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_TOOL_PUT => {
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            let raw: Vec<u8> = d.bytes() ?? []
+            match try marrow.vault.decode_domain_tool(move raw) {
+                .Err(_) => { e.bool(false); e.str("corrupt domain tool") },
+                .Ok(t) => {
+                    let up_res: Result<u64, str> = hub.swarm.state.with_mutex { mut sw => {
+                        match sw.tools.upsert(t) {
+                            .Ok(_) => .Ok(sw.pack_flags()),
+                            .Err(m) => .Err(m),
+                        }
+                    } }
+                    match up_res {
+                        .Ok(nfl) => {
+                            hub.swarm.flags.with { a => a.store(nfl, .Release) }
+                            hub.dispatch_sync_flags(cfg)
+                            e.bool(true); e.u64(nfl)
+                        },
+                        .Err(m) => { e.bool(false); e.str(m) },
+                    }
+                },
+            }
+            e.finish()
+        },
+        marrow.net.BRK_TOOL_RECORD => {
+            let is_pass: bool = d.bool() ?? true
+            let tid: str = d.str() ?? ""
+            let now_ms: u64 = d.u64() ?? 0
+            let updated: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => {
+                if is_pass { sw.tools.record_pass(tid, now_ms) } else { sw.tools.record_fail(tid) }
+            } }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match updated {
+                .Some(t) => {
+                    e.bool(true)
+                    let raw: Vec<u8> = marrow.vault.encode_domain_tool(t)
+                    e.bytes(raw.view_of())
+                },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_FLOW_FIND => {
+            let fid: str = d.str() ?? ""
+            let origin: str = d.str() ?? ""
+            let kind: str = d.str() ?? ""
+            let found: Option<marrow.vault.WorkflowRecipe> = hub.checkpoints.with_mutex { mut st => st.workflows.resolve(fid, origin, kind) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match found {
+                .Some(r) => {
+                    e.bool(true)
+                    let raw: Vec<u8> = marrow.vault.encode_workflow_recipe(r)
+                    e.bytes(raw.view_of())
+                },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_ASSET_GET => {
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            if marrow.dom.dec_http_req_ipc(mut d) is .Some(req) {
+                let now_ms: i64 = marrow.net.Sys.now_ms()
+                let hit: Option<marrow.net.Response> = hub.swarm.state.with_mutex { mut sw => sw.asset_cache.lookup(req, now_ms) }
+                match hit {
+                    .Some(resp) => {
+                        e.bool(true)
+                        marrow.dom.enc_http_resp_ipc(mut e, resp)
+                    },
+                    .None => e.bool(false),
+                }
+            } else {
+                e.bool(false)
+            }
+            e.finish()
+        },
+        marrow.net.BRK_ASSET_PUT => {
+            let prev_fl: u64 = hub.swarm.flags.with { a => a.load(.Acquire) }
+            let next_fl: u64 = prev_fl
+            if marrow.dom.dec_http_req_ipc(mut d) is .Some(req) {
+                if marrow.dom.dec_http_resp_ipc(mut d) is .Some(resp) {
+                    let now_ms: i64 = marrow.net.Sys.now_ms()
+                    next_fl = hub.swarm.state.with_mutex { mut sw => {
+                        let _ = sw.asset_cache.store(req, resp, now_ms)
+                        sw.pack_flags()
+                    } }
+                    hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+                    if next_fl != prev_fl { hub.dispatch_sync_flags(cfg) }
+                }
+            }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.u64(next_fl)
+            e.finish()
+        },
+        marrow.net.BRK_UNIT_GET => {
+            let key: str = d.str() ?? ""
+            let hit: Option<Shared<marrow.js.Unit>> = hub.swarm.unit_cache.with_mutex { mut uc => uc.get_shared(key) }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            match move hit {
+                .Some(su) => {
+                    e.bool(true)
+                    su.with { u => marrow.dom.enc_unit_ipc(mut e, u) }
+                    Shared.release(move su)
+                },
+                .None => e.bool(false),
+            }
+            e.finish()
+        },
+        marrow.net.BRK_UNIT_PUT => {
+            let key: str = d.str() ?? ""
+            let src_len: u64 = d.u64() ?? 0
+            let strict_mode: bool = d.bool() ?? false
+            let is_module: bool = d.bool() ?? false
+            let approx: u64 = d.u64() ?? 0
+            if !key.is_empty() {
+                if marrow.dom.dec_unit_ipc(mut d) is .Some(u) {
+                    let su: Shared<marrow.js.Unit> = Shared.new(move u)
+                    let _ = hub.swarm.unit_cache.with_mutex { mut uc => uc.put_shared(key, src_len, strict_mode, is_module, approx, move su) }
+                }
+            }
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.bool(true)
+            e.finish()
+        },
+        marrow.net.BRK_FLOW_PUT => {
+            let op: u8 = d.u8() ?? 0
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            if op == 0 {
+                let raw: Vec<u8> = d.bytes() ?? []
+                match try marrow.vault.decode_workflow_recipe(move raw) {
+                    .Err(_) => { e.bool(false); e.str("corrupt workflow recipe") },
+                    .Ok(r) => {
+                        match (hub.checkpoints.with_mutex { mut st => st.workflows.upsert(r) }) {
+                            .Ok(evicted) => { e.bool(true); e.str_vec(evicted) },
+                            .Err(m) => { e.bool(false); e.str(m) },
+                        }
+                    },
+                }
+            } else {
+                let fid: str = d.str() ?? ""
+                let now_ms: u64 = if op == 1 { d.u64() ?? 0 } else { 0 }
+                let updated: Option<marrow.vault.WorkflowRecipe> = hub.checkpoints.with_mutex { mut st => {
+                    if op == 1 { st.workflows.record_pass(fid, now_ms) } else { st.workflows.record_fail(fid) }
+                } }
+                match updated {
+                    .Some(r) => {
+                        e.bool(true)
+                        let raw: Vec<u8> = marrow.vault.encode_workflow_recipe(r)
+                        e.bytes(raw.view_of())
+                    },
+                    .None => e.bool(false),
+                }
+            }
+            e.finish()
+        },
+        _ => {
+            let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(tag)
+            e.bool(false)
+            e.finish()
+        },
+    }
+}
+
+// ---- Coordinator WorkerPool Supervisor (Owned Directly by `reactor`) ----
+
+pub struct InFlightReq {
+    pub req_seq: u64
+    pub conn: u64
+    pub id: str
+    pub profile: u64
+    pub method: str
+    pub cdp: bool
+    pub cdp_session: str
+    pub idem_key: str
+    pub started_ms: i64
+}
+
+pub struct RestoredNotice {
+    pub url: str
+    pub crash_count: u64
+}
+
+pub struct WorkerSlot {
+    pub id: u64
+    pub pid: i64
+    pub rpc_fd: i32
+    pub inp: Vec<u8>
+    pub inp_at: u64
+    pub out: Vec<u8>
+    pub out_at: u64
+    pub profiles: Vec<u64>
+    pub in_flight: Vec<InFlightReq>
+    pub dead: bool
+}
+
+pub struct WorkerPool {
+    pub enabled: bool
+    pub exe_path: str
+    pub next_worker_id: u64
+    pub next_req_seq: u64
+    pub workers: Vec<WorkerSlot>
+    pub profile_to_worker: Map<u64, u64>
+    pub profile_lru: Map<u64, u64>
+    pub lru_tick: u64
+    pub restored_notices: Map<u64, RestoredNotice>
+    pub last_wal_seq: Map<u64, u64>
+    pub crashes: u64
+    pub restores: u64
+    pub replay_armed: Option<(str, u64, i64, i64)>
+    pub record_armed: Option<(u8, u64, i64, i64)>
+    pub cdp_emit_ep: u64
+    pub cdp_emit_cache: Map<u64, (u64, str, u32)>
+}
+
+pub fn WorkerPool.disabled() -> WorkerPool {
+    WorkerPool {
+        enabled: false, exe_path: "", next_worker_id: 0, next_req_seq: 1,
+        workers: [], profile_to_worker: Map.new(), profile_lru: Map.new(), lru_tick: 0,
+        restored_notices: Map.new(), last_wal_seq: Map.new(), crashes: 0, restores: 0,
+        replay_armed: .None, record_armed: .None, cdp_emit_ep: 0, cdp_emit_cache: Map.new(),
+    }
+}
+
+priv fn self_exe_path() -> str needs { marrow.net.Sys } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n: u64 = marrow.net.Sys.exe_path(mut buf)
+    if n == 0 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+pub fn WorkerPool.start(hub: Hub, cfg: Config) -> WorkerPool needs { std.sys.Stdio, marrow.net.Sys } {
+    if cfg.worker_procs == 0 || cfg.worker_child {
+        return WorkerPool.disabled()
+    }
+    let exe: str = self_exe_path()
+    let init_rec: Option<(u8, u64, i64, i64)> = if marrow.net.Sys.det_mode() == 1 {
+        .Some((1u8, marrow.net.Sys.det_seed(), marrow.net.Sys.det_base_unix_ms(), marrow.net.Sys.det_base_mono_ms()))
+    } else { .None }
+    let pool: WorkerPool = WorkerPool {
+        enabled: true,
+        exe_path: exe,
+        next_worker_id: 0,
+        next_req_seq: 1,
+        workers: [],
+        profile_to_worker: Map.new(),
+        profile_lru: Map.new(),
+        lru_tick: 0,
+        restored_notices: Map.new(),
+        last_wal_seq: Map.new(),
+        crashes: 0,
+        restores: 0,
+        replay_armed: .None,
+        record_armed: init_rec,
+        cdp_emit_ep: 0,
+        cdp_emit_cache: Map.new(),
+    }
+    // Option B: start with strictly 1 idle worker process (`worker 0`), scaling lazily as tabs open.
+    let _ = pool.spawn_worker(hub, cfg)
+    pool.sync_stats(hub, cfg)
+    pool
+}
+
+priv fn WorkerPool.find_slot(p: WorkerPool, wid: u64) -> Option<u64> {
+    for i in 0..p.workers.len() {
+        if p.workers[i].id == wid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn WorkerPool.spawn_worker(mut p: WorkerPool, hub: Hub, cfg: Config) -> Option<u64> needs { std.sys.Stdio, marrow.net.Sys } {
+    if p.exe_path.is_empty() { return .None }
+    let wid: u64 = p.next_worker_id
+    p.next_worker_id += 1
+    let rpc_fds: Vec<i32> = [-1, -1]
+    let brk_fds: Vec<i32> = [-1, -1]
+    if marrow.net.Sys.socketpair(mut rpc_fds) != 0 { return .None }
+    if marrow.net.Sys.socketpair(mut brk_fds) != 0 {
+        marrow.net.Sys.close(rpc_fds[0]); marrow.net.Sys.close(rpc_fds[1])
+        return .None
+    }
+    let args_buf: Vec<u8> = Vec.with_capacity(64)
+    args_buf.push_str("--worker-child")
+    args_buf.push(0)
+    args_buf.push_str("$wid")
+    args_buf.push(0)
+    let cpid: i64 = marrow.net.Sys.worker_spawn(
+        std.bytes.of_str(p.exe_path), args_buf.view_of(), rpc_fds[1], brk_fds[1],
+    )
+    // Always close child ends in coordinator immediately after fork/exec.
+    marrow.net.Sys.close(rpc_fds[1])
+    marrow.net.Sys.close(brk_fds[1])
+    if cpid < 0 {
+        marrow.net.Sys.close(rpc_fds[0])
+        marrow.net.Sys.close(brk_fds[0])
+        std.sys.Stdio.eprintln("marrowd: failed spawning worker $wid (errno ${-cpid})")
+        return .None
+    }
+    let _ = marrow.net.Sys.set_nonblock(rpc_fds[0])
+    // Hand parent end of broker socketpair to Coordinator's Broker thread.
+    hub.pool.broker_inbox.with_mutex { mut box => box.cmds.push(BrokerCmd.Add { worker_id: wid, fd: brk_fds[0] }) }
+    marrow.net.Sys.event_set(cfg.broker_wake)
+    let init_wire: Vec<u8> = enc_init_frame(wid, cfg, hub)
+    let slot: WorkerSlot = WorkerSlot {
+        id: wid, pid: cpid, rpc_fd: rpc_fds[0],
+        inp: [], inp_at: 0, out: init_wire, out_at: 0,
+        profiles: [], in_flight: [], dead: false,
+    }
+    if p.replay_armed is .Some((rp, rseed, rbu, rbm)) {
+        let re: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_REPLAY_ARM)
+        re.str(rp); re.u64(rseed); re.i64(rbu); re.i64(rbm)
+        re.append_to(mut slot.out)
+    }
+    if p.record_armed is .Some((rmode, rseed, rbu, rbm)) {
+        let re: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RECORD_ARM)
+        re.u8(rmode); re.u64(rseed); re.i64(rbu); re.i64(rbm)
+        re.append_to(mut slot.out)
+    }
+    let idx: u64 = p.workers.len()
+    p.workers.push(slot)
+    p.flush_slot(idx)
+    .Some(wid)
+}
+
+priv fn WorkerPool.flush_slot(mut p: WorkerPool, idx: u64) needs { marrow.net.Sys } {
+    if idx >= p.workers.len() || p.workers[idx].dead || p.workers[idx].rpc_fd < 0 { return }
+    while p.workers[idx].out_at < p.workers[idx].out.len() {
+        let end: u64 = std.num.min(p.workers[idx].out_at + 262144, p.workers[idx].out.len())
+        let slice: [u8] = p.workers[idx].out.view_of()[p.workers[idx].out_at..end]
+        let n: i64 = marrow.net.Sys.send(p.workers[idx].rpc_fd, slice)
+        if n > 0 {
+            p.workers[idx].out_at += n.to_u64()
+            continue
+        }
+        if n == -4 { continue }
+        if n == -11 { return }
+        p.workers[idx].dead = true
+        return
+    }
+    if !p.workers[idx].out.is_empty() {
+        p.workers[idx].out.clear()
+        p.workers[idx].out_at = 0
+    }
+}
+
+priv fn WorkerPool.queue_to_slot(mut p: WorkerPool, idx: u64, frame: Vec<u8>) {
+    if idx >= p.workers.len() || p.workers[idx].dead { return }
+    p.workers[idx].out.push_bytes(frame.view_of())
+}
+
+priv fn WorkerPool.send_to_slot(mut p: WorkerPool, idx: u64, frame: Vec<u8>) needs { marrow.net.Sys } {
+    if idx >= p.workers.len() || p.workers[idx].dead { return }
+    p.workers[idx].out.push_bytes(frame.view_of())
+    p.flush_slot(idx)
+}
+
+priv fn WorkerPool.assign_profile(mut p: WorkerPool, pid: u64, pin_same_as: u64, hub: Hub, cfg: Config) -> Option<u64> needs { std.sys.Stdio, marrow.net.Sys } {
+    if pid == 0 {
+        if p.workers.is_empty() { let _ = p.spawn_worker(hub, cfg) }
+        return if p.workers.is_empty() { .None } else { .Some(0) }
+    }
+    if p.profile_to_worker.lookup(pid) is .Some(wid) {
+        if p.find_slot(wid) is .Some(idx) {
+            if !p.workers[idx].dead { return .Some(idx) }
+        }
+    }
+    // Pin speculative/forked profiles to the exact same worker as their parent when requested.
+    if pin_same_as != 0 {
+        if p.profile_to_worker.lookup(pin_same_as) is .Some(pwid) {
+            if p.find_slot(pwid) is .Some(pidx) {
+                if !p.workers[pidx].dead {
+                    p.profile_to_worker.insert(pid, pwid)
+                    if !p.workers[pidx].profiles.contains(pid) { p.workers[pidx].profiles.push(pid) }
+                    p.sync_stats(hub, cfg)
+                    return .Some(pidx)
+                }
+            }
+        }
+    }
+    // Enforce global `--max-workers` live-tab cap across all worker processes via LRU eviction.
+    if !is_ephemeral_id(pid) && cfg.max_workers > 0 {
+        loop {
+            let vaulted_live: u64 = 0
+            let oldest_pid: u64 = 0
+            let oldest_wid: u64 = 0
+            let oldest_tick: u64 = std.u64.MAX
+            for k in p.profile_to_worker.keys_view() {
+                if is_ephemeral_id(k) || k == pid { continue }
+                vaulted_live += 1
+                let kwid: u64 = p.profile_to_worker.lookup(k) ?? 0
+                let busy_k: bool = false
+                if p.find_slot(kwid) is .Some(widx) {
+                    for f in p.workers[widx].in_flight { if f.profile == k { busy_k = true; break } }
+                }
+                if busy_k { continue }
+                let tk: u64 = p.profile_lru.lookup(k) ?? 0
+                if tk < oldest_tick {
+                    oldest_tick = tk
+                    oldest_pid = k
+                    oldest_wid = kwid
+                }
+            }
+            if vaulted_live < cfg.max_workers || oldest_pid == 0 { break }
+            if p.find_slot(oldest_wid) is .Some(vidx) {
+                let ev: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_EVICT)
+                ev.u64(oldest_pid)
+                p.send_to_slot(vidx, ev.finish())
+                let kept: Vec<u64> = []
+                for x in p.workers[vidx].profiles { if x != oldest_pid { kept.push(x) } }
+                p.workers[vidx].profiles = kept
+            }
+            let _ = p.profile_to_worker.remove(oldest_pid)
+            let _ = p.profile_lru.remove(oldest_pid)
+        }
+    }
+    let chosen_idx: Option<u64> = .None
+    let max_pool_procs: u64 = std.num.max(std.num.min(cfg.worker_procs, cfg.max_workers), 1u64)
+    if cfg.isolate_tabs {
+        // Reuse any idle worker with 0 assigned profiles first (such as initial worker 0),
+        // then spawn a dedicated worker process per tab up to `cfg.max_workers`.
+        for i in 0..p.workers.len() {
+            if !p.workers[i].dead && p.workers[i].profiles.is_empty() {
+                chosen_idx = .Some(i)
+                break
+            }
+        }
+        if chosen_idx.is_none() && p.workers.len() < cfg.max_workers {
+            if p.spawn_worker(hub, cfg) is .Some(nwid) {
+                chosen_idx = p.find_slot(nwid)
+            }
+        }
+    } else {
+        // Default pool (`1 -> min(worker_procs, max_workers)`, default 8):
+        // Scale up lazily whenever every live worker already holds >= 1 profile and we are below cap.
+        let min_load: u64 = std.u64.MAX
+        let min_idx: Option<u64> = .None
+        for i in 0..p.workers.len() {
+            if p.workers[i].dead { continue }
+            let load: u64 = p.workers[i].profiles.len()
+            if load < min_load {
+                min_load = load
+                min_idx = .Some(i)
+            }
+        }
+        if min_load > 0 && p.workers.len() < max_pool_procs {
+            if p.spawn_worker(hub, cfg) is .Some(nwid) {
+                chosen_idx = p.find_slot(nwid)
+            }
+        }
+        if chosen_idx.is_none() { chosen_idx = min_idx }
+    }
+    if chosen_idx.is_none() {
+        // Fallback: pick least-loaded live worker or spawn one.
+        if p.workers.is_empty() { let _ = p.spawn_worker(hub, cfg) }
+        let best_load: u64 = std.u64.MAX
+        for i in 0..p.workers.len() {
+            if !p.workers[i].dead && p.workers[i].profiles.len() < best_load {
+                best_load = p.workers[i].profiles.len()
+                chosen_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = chosen_idx else { return .None }
+    let wid: u64 = p.workers[idx].id
+    p.profile_to_worker.insert(pid, wid)
+    p.lru_tick += 1
+    p.profile_lru.insert(pid, p.lru_tick)
+    if !p.workers[idx].profiles.contains(pid) { p.workers[idx].profiles.push(pid) }
+    p.sync_stats(hub, cfg)
+    .Some(idx)
+}
+
+priv fn WorkerPool.reclaim_empty_isolated(mut p: WorkerPool, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
+    if !cfg.isolate_tabs || p.workers.len() <= 1 { return }
+    let removed_any: bool = false
+    let i: u64 = p.workers.len()
+    while i > 0 && p.workers.len() > 1 {
+        i -= 1
+        if p.workers[i].dead { continue }
+        if !p.workers[i].profiles.is_empty() || !p.workers[i].in_flight.is_empty() { continue }
+        let shut: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_SHUTDOWN)
+        p.send_to_slot(i, shut.finish())
+        let cpid: i64 = p.workers[i].pid
+        let rfd: i32 = p.workers[i].rpc_fd
+        let dead_wid: u64 = p.workers[i].id
+        hub.pool.broker_inbox.with_mutex { mut box => box.cmds.push(BrokerCmd.Remove { worker_id: dead_wid }) }
+        marrow.net.Sys.event_set(cfg.broker_wake)
+        if rfd >= 0 { marrow.net.Sys.close(rfd) }
+        let st: Vec<i32> = [0]
+        let _ = marrow.net.Sys.worker_wait(cpid, mut st)
+        let _ = try p.workers.remove(i)
+        removed_any = true
+    }
+    if removed_any { p.sync_stats(hub, cfg) }
+}
+
+priv fn WorkerPool.unassign_profile(mut p: WorkerPool, pid: u64, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
+    let .Some(wid) = p.profile_to_worker.remove(pid) else { return }
+    let .Some(idx) = p.find_slot(wid) else { return }
+    let kept: Vec<u64> = []
+    for x in p.workers[idx].profiles { if x != pid { kept.push(x) } }
+    p.workers[idx].profiles = kept
+    p.reclaim_empty_isolated(hub, cfg)
+    p.sync_stats(hub, cfg)
+}
+
+pub fn WorkerPool.sync_stats(p: WorkerPool, hub: Hub, cfg: Config) {
+    let sums: Vec<WorkerSummary> = []
+    for w in p.workers {
+        if w.dead { continue }
+        sums.push(WorkerSummary {
+            id: w.id, pid: w.pid, profiles: w.profiles.clone(), in_flight: w.in_flight.len(),
+        })
+    }
+    hub.pool.stats.with_mutex { mut st => {
+        st.enabled = p.enabled
+        st.max_procs = if cfg.isolate_tabs { cfg.max_workers } else { cfg.worker_procs }
+        st.isolate_tabs = cfg.isolate_tabs
+        st.crashes = p.crashes
+        st.restores = p.restores
+        st.workers = sums
+    } }
+}
+
+/// Ultra-fast reactor-direct CDP dispatch: writes `WMSG_JOB` straight from raw WebSocket bytes
+/// into `p.workers[idx].out` with zero `PoolInbox` mutex, zero `PoolCmd`, and zero `from_utf8_lossy` copy.
+pub fn WorkerPool.dispatch_cdp_fast(
+    mut p: WorkerPool, hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, cdp_session: str, raw_bytes: [u8],
+) needs { std.sys.Stdio, marrow.net.Sys } {
+    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    let .Some(idx) = p.assign_profile(profile, 0, hub, cfg) else {
+        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        let err: Failure = Failure { code: -32603, message: "no worker process available" }
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        if conn != 0 { hub.cdp_send(cfg, conn, 0, cdp_reply_err(id, cdp_session, err)) }
+        return
+    }
+    let rseq: u64 = p.next_req_seq
+    p.next_req_seq += 1
+    if profile > 0 && (rseq & 15) == 0 {
+        p.lru_tick += 1
+        p.profile_lru.insert(profile, p.lru_tick)
+    }
+    if conn != 0 {
+        p.workers[idx].in_flight.push(InFlightReq {
+            req_seq: rseq, conn, id: id.clone(), profile,
+            method: "cdp", cdp: true, cdp_session: cdp_session.clone(),
+            idem_key: "", started_ms: 0,
+        })
+    }
+    if !p.workers[idx].dead {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut p.workers[idx].out), marrow.net.WMSG_JOB)
+        e.u64(rseq)
+        e.u64(conn)
+        e.str(id)
+        e.str("cdp")
+        e.u64(profile)
+        e.bytes(raw_bytes)
+        e.bool(true)
+        e.str(cdp_session)
+        e.str("")
+        e.bool(false)
+        e.i64(0)
+        e.str("")
+        p.workers[idx].out = e.finish()
+    }
+}
+
+pub fn WorkerPool.flush_all(mut p: WorkerPool) needs { marrow.net.Sys } {
+    if !p.enabled { return }
+    for i in 0..p.workers.len() {
+        if !p.workers[i].dead && p.workers[i].out_at < p.workers[i].out.len() {
+            p.flush_slot(i)
+        }
+    }
+}
+
+pub fn WorkerPool.drain_inbox(mut p: WorkerPool, hub: Hub, cfg: Config) needs { std.sys.Stdio, marrow.net.Sys } {
+    if !p.enabled { return }
+    let cmds: Vec<PoolCmd> = hub.pool.inbox.with_mutex { mut box => std.mem.take(mut box.cmds) }
+    if cmds.is_empty() { return }
+    for cmd in cmds {
+        match cmd {
+            .SyncFlags => {
+                // Flush flag updates in strict FIFO order so subsequent jobs see updated policy/firewall/rate-limit flags.
+                let sf: Vec<u8> = enc_sync_flags_frame(hub)
+                for i in 0..p.workers.len() {
+                    if !p.workers[i].dead { p.send_to_slot(i, sf.clone()) }
+                }
+            },
+            .PinSame { profile, same_as } => {
+                if p.profile_to_worker.lookup(same_as) is .Some(swid) {
+                    if p.profile_to_worker.lookup(profile) is .Some(old_wid) {
+                        if old_wid != swid {
+                            if p.find_slot(old_wid) is .Some(oidx) {
+                                let ev: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_EVICT)
+                                ev.u64(profile)
+                                p.send_to_slot(oidx, ev.finish())
+                                let kept: Vec<u64> = []
+                                for x in p.workers[oidx].profiles { if x != profile { kept.push(x) } }
+                                p.workers[oidx].profiles = kept
+                            }
+                            let _ = p.profile_to_worker.remove(profile)
+                        }
+                    }
+                    let _ = p.assign_profile(profile, same_as, hub, cfg)
+                }
+            },
+            .RunJob { job, pin_same_as } => {
+                let .Some(idx) = p.assign_profile(job.profile, pin_same_as, hub, cfg) else {
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    let err: Failure = Failure { code: -32603, message: "no worker process available" }
+                    hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                    hub.idem_finish_err(cfg, job.profile, job.idem_key, err)
+                    if job.conn != 0 {
+                        let msg: str = reply_error(job, err)
+                        if job.cdp { hub.cdp_send(cfg, job.conn, 0, move msg) } else { hub.reply(cfg, job.conn, move msg) }
+                    }
+                    continue
+                }
+                let rseq: u64 = p.next_req_seq
+                p.next_req_seq += 1
+                if job.profile > 0 {
+                    p.lru_tick += 1
+                    p.profile_lru.insert(job.profile, p.lru_tick)
+                }
+                if job.conn != 0 {
+                    p.workers[idx].in_flight.push(InFlightReq {
+                        req_seq: rseq, conn: job.conn, id: job.id.clone(), profile: job.profile,
+                        method: job.method.clone(), cdp: job.cdp, cdp_session: job.cdp_session.clone(),
+                        idem_key: job.idem_key.clone(), started_ms: job.started_ms,
+                    })
+                }
+                if !p.workers[idx].dead {
+                    enc_job_frame_into(mut p.workers[idx].out, rseq, job)
+                }
+            },
+            .Evict { profile } => {
+                if p.profile_to_worker.lookup(profile) is .Some(wid) {
+                    if p.find_slot(wid) is .Some(idx) {
+                        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_EVICT)
+                        e.u64(profile)
+                        p.send_to_slot(idx, e.finish())
+                    }
+                }
+                p.unassign_profile(profile, hub, cfg)
+            },
+            .EvictAny { count } => {
+                for i in 0..p.workers.len() {
+                    if p.workers[i].dead { continue }
+                    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_EVICT)
+                    e.u64(0)
+                    e.u64(count)
+                    p.send_to_slot(i, e.finish())
+                }
+            },
+            .Cancel { conn, req_id } => {
+                let e_wire: Vec<u8> = {
+                    let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_CANCEL)
+                    e.u64(conn)
+                    e.str(req_id)
+                    e.finish()
+                }
+                let sent_any: bool = false
+                for i in 0..p.workers.len() {
+                    if p.workers[i].dead { continue }
+                    let hit: bool = false
+                    for f in p.workers[i].in_flight {
+                        if f.conn == conn && (req_id.is_empty() || f.id == req_id) { hit = true; break }
+                    }
+                    if hit {
+                        p.send_to_slot(i, e_wire.clone())
+                        let _ = marrow.net.Sys.worker_cancel_signal(p.workers[i].pid)
+                        sent_any = true
+                    }
+                }
+                if !sent_any {
+                    for i in 0..p.workers.len() {
+                        if !p.workers[i].dead {
+                            p.send_to_slot(i, e_wire.clone())
+                            if !p.workers[i].in_flight.is_empty() {
+                                let _ = marrow.net.Sys.worker_cancel_signal(p.workers[i].pid)
+                            }
+                        }
+                    }
+                }
+            },
+            .MergeCookies { profile, cookies } => {
+                if p.profile_to_worker.lookup(profile) is .Some(wid) {
+                    if p.find_slot(wid) is .Some(idx) {
+                        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_MERGE_COOKIES)
+                        e.u64(profile)
+                        enc_cookies_ipc(mut e, cookies)
+                        p.send_to_slot(idx, e.finish())
+                    }
+                }
+            },
+            .CpDelete { cp_id } => {
+                let owner_wid: Option<u64> = hub.pool.cp_meta.with_mutex { mut m => {
+                    if m.remove(cp_id) is .Some((meta, wid)) {
+                        let cur: u64 = hub.pool.cp_total_bytes.with { a => a.load(.Relaxed) }
+                        let nxt: u64 = if cur >= meta.bytes { cur - meta.bytes } else { 0 }
+                        hub.pool.cp_total_bytes.with { a => a.store(nxt, .Release) }
+                        .Some(wid)
+                    } else { .None }
+                } }
+                if owner_wid is .Some(wid) {
+                    if p.find_slot(wid) is .Some(idx) {
+                        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_CP_DELETE)
+                        e.str(cp_id)
+                        p.send_to_slot(idx, e.finish())
+                    }
+                }
+            },
+            .SpecSync { target_profile, pin_same_as, spec_entry, fanout, discard } => {
+                if p.assign_profile(target_profile, pin_same_as, hub, cfg) is .Some(idx) {
+                    let frame: Vec<u8> = enc_spec_sync_frame(spec_entry, fanout, discard)
+                    p.send_to_slot(idx, frame)
+                }
+            },
+            .ReplayArm { path, seed, base_unix_ms, base_mono_ms } => {
+                p.replay_armed = .Some((path.clone(), seed, base_unix_ms, base_mono_ms))
+                p.record_armed = .None
+                let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_REPLAY_ARM)
+                e.str(path); e.u64(seed); e.i64(base_unix_ms); e.i64(base_mono_ms)
+                let wire: Vec<u8> = e.finish()
+                for i in 0..p.workers.len() {
+                    if !p.workers[i].dead { p.send_to_slot(i, wire.clone()) }
+                }
+            },
+            .RecordArm { mode, seed, base_unix_ms, base_mono_ms } => {
+                p.record_armed = if mode == 1 { .Some((mode, seed, base_unix_ms, base_mono_ms)) } else { .None }
+                if mode == 0 { p.replay_armed = .None }
+                let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RECORD_ARM)
+                e.u8(mode); e.u64(seed); e.i64(base_unix_ms); e.i64(base_mono_ms)
+                let wire: Vec<u8> = e.finish()
+                for i in 0..p.workers.len() {
+                    if !p.workers[i].dead { p.queue_to_slot(i, wire.clone()) }
+                }
+            },
+        }
+    }
+    // Batch-flush every worker slot that received queued commands in one send() per worker.
+    for i in 0..p.workers.len() {
+        if !p.workers[i].dead && p.workers[i].out_at < p.workers[i].out.len() {
+            p.flush_slot(i)
+        }
+    }
+}
+
+pub fn WorkerPool.append_poll_fds(p: WorkerPool, mut fds: Vec<i32>, mut events: Vec<u8>) {
+    if !p.enabled { return }
+    for w in p.workers {
+        fds.push(w.rpc_fd)
+        let ev: u8 = if w.dead { 0 } else { 1 | (if w.out_at < w.out.len() { 2 } else { 0 }) }
+        events.push(ev)
+    }
+}
+
+priv fn wire_reply_id_span(text: str, cdp: bool) -> (u64, u64) {
+    let pfx: str = if cdp { "{\"id\":" } else { "{\"jsonrpc\":\"2.0\",\"id\":" }
+    if !text.starts_with(pfx) { return (0, 0) }
+    let b: [u8] = text
+    let i: u64 = pfx.len()
+    if i >= b.len() { return (0, 0) }
+    if b[i] == '"' {
+        let j: u64 = i + 1
+        let esc: bool = false
+        while j < b.len() {
+            if esc { esc = false }
+            else if b[j] == '\\' { esc = true }
+            else if b[j] == '"' { return (i, j + 1) }
+            j += 1
+        }
+        return (0, 0)
+    }
+    let j: u64 = i
+    while j < b.len() && b[j] != ',' && b[j] != '}' { j += 1 }
+    if j > i { (i, j) } else { (0, 0) }
+}
+
+priv fn WorkerPool.pop_inflight_wire(mut p: WorkerPool, idx: u64, conn: u64, text: str, cdp: bool) -> Option<InFlightReq> {
+    if conn == 0 || idx >= p.workers.len() { return .None }
+    let (s0, s1) = wire_reply_id_span(text, cdp)
+    let id_len: u64 = s1 - s0
+    let tb: [u8] = text
+    for i in 0..p.workers[idx].in_flight.len() {
+        let f: view InFlightReq = p.workers[idx].in_flight[i]
+        if f.conn != conn { continue }
+        if id_len == 0 {
+            return (try p.workers[idx].in_flight.remove(i)).ok()
+        }
+        let fb: [u8] = f.id
+        if fb.len() != id_len { continue }
+        let eq: bool = true
+        for k in 0..id_len {
+            if fb[k] != tb[s0 + k] { eq = false; break }
+        }
+        if eq { return (try p.workers[idx].in_flight.remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn WorkerPool.pop_inflight(mut p: WorkerPool, idx: u64, conn: u64, req_id: str) -> Option<InFlightReq> {
+    if conn == 0 || idx >= p.workers.len() { return .None }
+    for i in 0..p.workers[idx].in_flight.len() {
+        let f: view InFlightReq = p.workers[idx].in_flight[i]
+        if f.conn == conn && (req_id.is_empty() || f.id == req_id) {
+            return (try p.workers[idx].in_flight.remove(i)).ok()
+        }
+    }
+    .None
+}
+
+priv fn WorkerPool.take_restored_notice(mut p: WorkerPool, pid: u64) -> Option<RestoredNotice> {
+    if pid == 0 || p.restored_notices.is_empty() { return .None }
+    p.restored_notices.remove(pid)
+}
+
+pub fn WorkerPool.handle_io(
+    mut p: WorkerPool,
+    base_idx: u64,
+    events: Vec<u8>,
+    mut rbuf: Vec<u8>,
+    reader: marrow.vault.Vault,
+    hub: Hub,
+    cfg: Config,
+    mut rpc_out: Vec<(u64, str)>,
+    mut cdp_out: Vec<OutMsg>,
+) needs { std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
+    if !p.enabled { return }
+    let crashed: Vec<u64> = []
+    let need_wal_wake: bool = false
+    let n_w: u64 = p.workers.len()
+    for i in 0..n_w {
+        if base_idx + i >= events.len() { break }
+        let ev: u8 = events[base_idx + i]
+        if p.workers[i].dead {
+            crashed.push(i)
+            continue
+        }
+        if ev == 0 { continue }
+        if (ev & 2) != 0 { p.flush_slot(i) }
+        if (ev & (1 | 4)) != 0 {
+            let inp_buf: Vec<u8> = std.mem.take(mut p.workers[i].inp)
+            let inp_at: u64 = p.workers[i].inp_at
+            for _r in 0..64u32 {
+                let n: i64 = marrow.net.Sys.recv(p.workers[i].rpc_fd, mut rbuf)
+                if n > 0 {
+                    inp_buf.push_bytes(rbuf.view_of()[0..n.to_u64()])
+                    if n.to_u64() < rbuf.len() { break }
+                    continue
+                }
+                if n == -4 { continue }
+                if n == -11 { break }
+                p.workers[i].dead = true
+                break
+            }
+            loop {
+                let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp_buf.view_of(), inp_at)
+                let .Some((tag, pstart, pend, next_at)) = peeked else { break }
+                inp_at = next_at
+                p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut rpc_out, mut cdp_out, mut need_wal_wake)
+            }
+            if inp_at > 0 {
+                if inp_at >= inp_buf.len() {
+                    inp_buf.clear()
+                    inp_at = 0
+                } else if inp_at > 65536 {
+                    inp_buf.drop_front(inp_at)
+                    inp_at = 0
+                }
+            }
+            p.workers[i].inp = inp_buf
+            p.workers[i].inp_at = inp_at
+        }
+        if p.workers[i].dead { crashed.push(i) }
+    }
+    if need_wal_wake { marrow.net.Sys.event_set(cfg.wal_wake) }
+    for i in 0..p.workers.len() {
+        if !p.workers[i].dead && p.workers[i].out_at < p.workers[i].out.len() {
+            p.flush_slot(i)
+        }
+    }
+    if !crashed.is_empty() {
+        for idx in crashed {
+            p.handle_worker_crash(idx, reader, hub, cfg)
+        }
+        p.sync_stats(hub, cfg)
+    }
+    if cfg.isolate_tabs {
+        p.reclaim_empty_isolated(hub, cfg)
+    }
+}
+
+priv fn WorkerPool.handle_worker_msg_slice(
+    mut p: WorkerPool,
+    idx: u64,
+    tag: u8,
+    buf: [u8],
+    pstart: u64,
+    pend: u64,
+    hub: Hub,
+    cfg: Config,
+    mut rpc_out: Vec<(u64, str)>,
+    mut cdp_out: Vec<OutMsg>,
+    mut need_wal_wake: bool,
+) needs { marrow.net.Sys } {
+    let d: marrow.net.IpcSlice = marrow.net.IpcSlice.new(pstart, pend)
+    match tag {
+        marrow.net.RMSG_REPLY => {
+            let conn: u64 = d.u64(buf) ?? return
+            let text: str = d.str(buf) ?? return
+            let pid: u64 = 0
+            if p.pop_inflight_wire(idx, conn, text, false) is .Some(inf) {
+                pid = inf.profile
+                hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                hub.observe_duration(cfg, inf.started_ms)
+            }
+            let out_text: str = if pid > 0 {
+                if p.take_restored_notice(pid) is .Some(rn) {
+                    inject_restored_notice_wire(text, pid, rn.url)
+                } else { text }
+            } else { text }
+            let last_seq: u64 = if pid > 0 { p.last_wal_seq.lookup(pid) ?? 0 } else { 0 }
+            let done: u64 = if last_seq > 0 { hub.wal_done.with { a => a.load(.Acquire) } } else { 0 }
+            if last_seq > done {
+                let _ = hub.enqueue_wal_ex_nowake(.None, conn, move out_text, false)
+                need_wal_wake = true
+            } else {
+                rpc_out.push((conn, move out_text))
+            }
+        },
+        marrow.net.RMSG_CDP_SEND => {
+            let conn: u64 = d.u64(buf) ?? return
+            let kind: u8 = d.u8(buf) ?? 0
+            let text: str = d.str(buf) ?? return
+            let pid: u64 = 0
+            if kind == 0 {
+                if p.pop_inflight_wire(idx, conn, text, true) is .Some(inf) {
+                    pid = inf.profile
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    hub.observe_duration(cfg, inf.started_ms)
+                }
+            }
+            let last_seq: u64 = if kind == 0 && pid > 0 { p.last_wal_seq.lookup(pid) ?? 0 } else { 0 }
+            let done: u64 = if last_seq > 0 { hub.wal_done.with { a => a.load(.Acquire) } } else { 0 }
+            if last_seq > done {
+                let _ = hub.enqueue_wal_ex_nowake(.None, conn, move text, true)
+                need_wal_wake = true
+            } else {
+                cdp_out.push(OutMsg { conn, kind, text: move text })
+            }
+        },
+        marrow.net.RMSG_CDP_EMIT => {
+            let pid: u64 = d.u64(buf) ?? return
+            let mask: u32 = d.u32(buf) ?? 0
+            let method: str = d.str(buf) ?? return
+            let params: str = d.str(buf) ?? return
+            let cur_ep: u64 = hub.pool.cdp_sess_epoch.with { a => a.load(.Acquire) }
+            if p.cdp_emit_ep != cur_ep {
+                p.cdp_emit_cache.clear()
+                p.cdp_emit_ep = cur_ep
+            }
+            if p.cdp_emit_cache.get_view(pid) is .Some(ent) {
+                if mask == 0 || (ent.2 & mask) == mask {
+                    cdp_out.push(OutMsg { conn: ent.0, kind: 1, text: cdp_event_json(method, params, ent.1) })
+                }
+            } else if hub.emit_cdp_into_cache(cfg, pid, mask, method, params, mut cdp_out) is .Some(single) {
+                p.cdp_emit_cache.insert(pid, single)
+            }
+        },
+        marrow.net.RMSG_CDP_EMIT_TO => {
+            let conn: u64 = d.u64(buf) ?? return
+            let sid: str = d.str(buf) ?? return
+            let method: str = d.str(buf) ?? return
+            let params: str = d.str(buf) ?? return
+            if conn != 0 { cdp_out.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, sid) }) }
+        },
+        marrow.net.RMSG_CDP_CLOSE_TARGET => {
+            let pid: u64 = d.u64(buf) ?? return
+            let _ = hub.cdp_close_target(cfg, pid)
+        },
+        marrow.net.RMSG_WAL_WRITE => {
+            let has_w: bool = d.bool(buf) ?? return
+            let write_opt: Option<WalWrite> = if has_w { dec_wal_write_slice(mut d, buf) } else { .None }
+            let conn: u64 = d.u64(buf) ?? return
+            let reply: str = d.str(buf) ?? return
+            let cdp: bool = d.bool(buf) ?? false
+            let pid: u64 = if write_opt is .Some(w) { w.id } else { 0 }
+            if conn != 0 && !reply.is_empty() {
+                let rid: str = extract_wire_reply_id(reply, cdp) ?? ""
+                if p.pop_inflight(idx, conn, rid) is .Some(inf) {
+                    if pid == 0 { pid = inf.profile }
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    hub.observe_duration(cfg, inf.started_ms)
+                }
+            }
+            let out_reply: str = if !cdp && pid > 0 && !reply.is_empty() {
+                if p.take_restored_notice(pid) is .Some(rn) {
+                    inject_restored_notice_wire(reply, pid, rn.url)
+                } else { reply }
+            } else { reply }
+            let seq: u64 = hub.enqueue_wal_ex_nowake(move write_opt, conn, move out_reply, cdp)
+            need_wal_wake = true
+            if pid > 0 {
+                p.last_wal_seq.insert(pid, seq)
+                if !cdp {
+                    let we: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_WAL_SEQ)
+                    we.u64(pid); we.u64(seq)
+                    p.queue_to_slot(idx, we.finish())
+                }
+            }
+        },
+        marrow.net.RMSG_WAL_WRITE_SPLIT => {
+            let has_w: bool = d.bool(buf) ?? return
+            let write_opt: Option<WalWrite> = if has_w { dec_wal_write_slice(mut d, buf) } else { .None }
+            let conn: u64 = d.u64(buf) ?? return
+            let req_id: str = d.str(buf) ?? return
+            let cdp: bool = d.bool(buf) ?? false
+            let cdp_session: str = d.str(buf) ?? return
+            let res_head: str = d.str(buf) ?? return
+            let res_tail: str = d.str(buf) ?? return
+            let err_reply: str = d.str(buf) ?? return
+            let idem_profile: u64 = d.u64(buf) ?? 0
+            let idem_key: str = d.str(buf) ?? ""
+            let idem_key_h: str = d.str(buf) ?? ""
+            let idem_method: str = d.str(buf) ?? ""
+            let idem_params_h: str = d.str(buf) ?? ""
+            let idem_now_ms: i64 = d.i64(buf) ?? 0
+            let pid: u64 = if write_opt is .Some(w) { w.id } else { idem_profile }
+            if conn != 0 {
+                if p.pop_inflight(idx, conn, req_id) is .Some(inf) {
+                    if pid == 0 { pid = inf.profile }
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    hub.observe_duration(cfg, inf.started_ms)
+                }
+            }
+            let head_out: str = if !cdp && pid > 0 && !res_head.is_empty() {
+                if p.take_restored_notice(pid) is .Some(rn) {
+                    inject_restored_notice_obj(res_head, pid, rn.url)
+                } else { res_head }
+            } else { res_head }
+            let (seq, final_res) = hub.enqueue_wal_split_idem_nowake(
+                move write_opt, conn, req_id, cdp, cdp_session, head_out, res_tail, err_reply,
+                idem_profile, idem_key, idem_key_h, idem_method, idem_params_h, idem_now_ms,
+            )
+            need_wal_wake = true
+            if pid > 0 {
+                p.last_wal_seq.insert(pid, seq)
+                if !cdp {
+                    let we: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_WAL_SEQ)
+                    we.u64(pid); we.u64(seq)
+                    p.queue_to_slot(idx, we.finish())
+                }
+            }
+            if !idem_key.is_empty() {
+                hub.idem_finish_ok(cfg, idem_profile, idem_key, final_res, seq)
+            }
+        },
+        marrow.net.RMSG_META_UPDATE => {
+            let kind: u8 = d.u8(buf) ?? return
+            if kind == 1 {
+                let pid: u64 = d.u64(buf) ?? return
+                let url: str = d.str(buf) ?? ""
+                let has_t: bool = d.bool(buf) ?? false
+                let title: str = d.str(buf) ?? ""
+                let was_live: bool = hub.meta.with_mutex { mut m => {
+                    if m.live.remove(pid) is .Some(e0) {
+                        let e: LiveEntry = e0
+                        m.tick += 1
+                        e.used = m.tick
+                        if !url.is_empty() { e.url = url.clone() }
+                        m.live.insert(pid, e)
+                        true
+                    } else { false }
+                } }
+                if was_live && cfg.cdp_port != 0 && (has_t || !url.is_empty()) {
+                    hub.cdp.with_mutex { mut st => {
+                        if !url.is_empty() { st.target_urls.insert(pid, url) }
+                        if has_t { st.target_titles.insert(pid, title) }
+                    } }
+                }
+                return
+            }
+            let pl: Vec<u8> = Vec.with_capacity(pend - pstart)
+            pl.push_bytes(buf[pstart..pend])
+            p.handle_worker_msg_cold(idx, tag, move pl, hub, cfg)
+        },
+        _ => {
+            let pl: Vec<u8> = if pend > pstart {
+                let v: Vec<u8> = Vec.with_capacity(pend - pstart)
+                v.push_bytes(buf[pstart..pend])
+                v
+            } else { [] }
+            p.handle_worker_msg_cold(idx, tag, move pl, hub, cfg)
+        },
+    }
+}
+
+priv fn WorkerPool.handle_worker_msg_cold(mut p: WorkerPool, idx: u64, tag: u8, move payload: Vec<u8>, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.take(move payload)
+    match tag {
+        marrow.net.RMSG_WAL_CP => {
+            let cp_id: str = d.str() ?? return
+            let profile_id: u64 = d.u64() ?? return
+            let created_ms: i64 = d.i64() ?? return
+            let plain_bytes: u64 = d.u64() ?? return
+            let meta_sealed: Vec<u8> = d.bytes() ?? return
+            let blob_sealed: Vec<u8> = d.bytes() ?? return
+            let conn: u64 = d.u64() ?? return
+            let reply: str = d.str() ?? return
+            let err_reply: str = d.str() ?? return
+            if conn != 0 {
+                let rid: str = extract_wire_reply_id(reply, false) ?? ""
+                if p.pop_inflight(idx, conn, rid) is .Some(inf) {
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    hub.observe_duration(cfg, inf.started_ms)
+                }
+            }
+            let cpw: WalCpWrite = WalCpWrite {
+                seq: 0, cp_id, profile_id, created_ms, plain_bytes, meta_sealed, blob_sealed,
+            }
+            let seq: u64 = hub.enqueue_wal_cp(cfg, move cpw, conn, move reply, move err_reply)
+            if profile_id > 0 { p.last_wal_seq.insert(profile_id, seq) }
+        },
+        marrow.net.RMSG_WAL_TOOL => {
+            let updated_ms: i64 = d.i64() ?? return
+            let stats_only: bool = d.bool() ?? false
+            let tool_hash: str = d.str() ?? return
+            let tool_id: str = d.str() ?? return
+            let plain_bytes: u64 = d.u64() ?? return
+            let sealed: Vec<u8> = d.bytes() ?? return
+            let conn: u64 = d.u64() ?? return
+            let reply: str = d.str() ?? return
+            let err_reply: str = d.str() ?? return
+            let idem_profile: u64 = d.u64() ?? 0
+            let idem_key: str = d.str() ?? ""
+            let idem_key_h: str = d.str() ?? ""
+            let idem_method: str = d.str() ?? ""
+            let idem_params_h: str = d.str() ?? ""
+            let idem_reply_json: str = d.str() ?? ""
+            let idem_now_ms: i64 = d.i64() ?? 0
+            if conn != 0 && !reply.is_empty() {
+                let rid: str = extract_wire_reply_id(reply, false) ?? ""
+                if p.pop_inflight(idx, conn, rid) is .Some(inf) {
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    hub.observe_duration(cfg, inf.started_ms)
+                }
+            }
+            let tw: WalToolWrite = WalToolWrite {
+                seq: 0, updated_ms, stats_only,
+                entry: marrow.vault.SealedDomainTool { tool_hash, tool_id, plain_bytes, sealed },
+            }
+            let seq: u64 = hub.enqueue_wal_tool_write_idem(
+                cfg, move tw, conn, move reply, move err_reply,
+                idem_profile, idem_key, idem_key_h, idem_method, idem_params_h, idem_reply_json, idem_now_ms,
+            )
+            if !idem_key.is_empty() { hub.idem_finish_ok(cfg, idem_profile, idem_key, idem_reply_json, seq) }
+        },
+        marrow.net.RMSG_WAL_FLOW => {
+            let updated_ms: i64 = d.i64() ?? return
+            let stats_only: bool = d.bool() ?? false
+            let flow_hash: str = d.str() ?? return
+            let flow_id: str = d.str() ?? return
+            let plain_bytes: u64 = d.u64() ?? return
+            let sealed: Vec<u8> = d.bytes() ?? return
+            let has_pw: bool = d.bool() ?? false
+            let prof_write: Option<WalWrite> = if has_pw { dec_wal_write(mut d) } else { .None }
+            let conn: u64 = d.u64() ?? return
+            let reply: str = d.str() ?? return
+            let err_reply: str = d.str() ?? return
+            let idem_profile: u64 = d.u64() ?? 0
+            let idem_key: str = d.str() ?? ""
+            let idem_key_h: str = d.str() ?? ""
+            let idem_method: str = d.str() ?? ""
+            let idem_params_h: str = d.str() ?? ""
+            let idem_reply_json: str = d.str() ?? ""
+            let idem_now_ms: i64 = d.i64() ?? 0
+            if conn != 0 && !reply.is_empty() {
+                let rid: str = extract_wire_reply_id(reply, false) ?? ""
+                if p.pop_inflight(idx, conn, rid) is .Some(inf) {
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                    hub.observe_duration(cfg, inf.started_ms)
+                }
+            }
+            let fw: WalFlowWrite = WalFlowWrite {
+                seq: 0, updated_ms, stats_only,
+                entry: marrow.vault.SealedWorkflowRecipe { flow_hash, flow_id, plain_bytes, sealed },
+            }
+            let seq: u64 = hub.enqueue_wal_flow_bundle(
+                cfg, move fw, move prof_write, conn, move reply, move err_reply,
+                idem_profile, idem_key, idem_key_h, idem_method, idem_params_h, idem_reply_json, idem_now_ms,
+            )
+            if !idem_key.is_empty() { hub.idem_finish_ok(cfg, idem_profile, idem_key, idem_reply_json, seq) }
+        },
+        marrow.net.RMSG_WAL_IMPORT => {
+            let conn: u64 = d.u64() ?? return
+            let id: str = d.str() ?? return
+            let has_tid: bool = d.bool() ?? false
+            let target_id: Option<u64> = if has_tid { .Some(d.u64() ?? 0) } else { .None }
+            let overwrite: bool = d.bool() ?? false
+            let .Some(profile) = dec_profile_ipc(mut d) else { return }
+            let ncp: u64 = (d.u32() ?? 0).to_u64()
+            let checkpoints: Vec<marrow.vault.DurableCheckpoint> = []
+            for _i in 0..ncp {
+                let cid: str = d.str() ?? break
+                let cpid: u64 = d.u64() ?? break
+                let cms: i64 = d.i64() ?? break
+                let raw_cp: Vec<u8> = d.bytes() ?? break
+                if (try marrow.vault.decode_durable_cp(cid, cpid, cms, move raw_cp)).ok() is .Some(dcp) {
+                    checkpoints.push(dcp)
+                }
+            }
+            let bundle_sha256: str = d.str() ?? ""
+            let no_proxy: bool = d.bool() ?? false
+            let now_s: i64 = d.i64() ?? 0
+            let started_ms: i64 = d.i64() ?? 0
+            if conn != 0 {
+                if p.pop_inflight(idx, conn, id) is .Some(_) {
+                    hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                }
+            }
+            hub.wal.with_mutex { mut w => w.imports.push(WalImportReq {
+                conn, id, target_id, overwrite, profile, checkpoints, bundle_sha256, no_proxy, now_s, started_ms,
+            }) }
+            marrow.net.Sys.event_set(cfg.wal_wake)
+        },
+        marrow.net.RMSG_IDEM_OK => {
+            let pid: u64 = d.u64() ?? return
+            let key: str = d.str() ?? return
+            let res: str = d.str() ?? return
+            let pseq: u64 = d.u64() ?? 0
+            let eff_seq: u64 = if pseq == 0 { p.last_wal_seq.lookup(pid) ?? 0 } else { pseq }
+            hub.idem_finish_ok(cfg, pid, key, res, eff_seq)
+        },
+        marrow.net.RMSG_IDEM_ERR => {
+            let pid: u64 = d.u64() ?? return
+            let key: str = d.str() ?? return
+            let code: i64 = d.i64() ?? -32603
+            let message: str = d.str() ?? ""
+            let data: str = d.str() ?? ""
+            hub.idem_finish_err(cfg, pid, key, Failure { code, message, data })
+        },
+        marrow.net.RMSG_META_UPDATE => {
+            let kind: u8 = d.u8() ?? return
+            match kind {
+                0 => {
+                    let pid: u64 = d.u64() ?? return
+                    let url: str = d.str() ?? ""
+                    let swap_ns: u64 = d.u64() ?? 0
+                    let wid: u64 = p.workers[idx].id
+                    let live_n: u64 = hub.meta.with_mutex { mut m => {
+                        m.tick += 1
+                        let t: u64 = m.tick
+                        m.live.insert(pid, LiveEntry { lane: wid, used: t, url })
+                        m.mounts += 1
+                        if swap_ns > 0 { m.swapped(swap_ns) }
+                        m.live.len()
+                    } }
+                    let prev_n: u64 = hub.live_count.with { a => a.swap(live_n, .AcqRel) }
+                    if live_n != prev_n {
+                        let sf: Vec<u8> = enc_sync_flags_frame(hub)
+                        for i in 0..p.workers.len() { if !p.workers[i].dead { p.send_to_slot(i, sf.clone()) } }
+                    }
+                },
+                1 => {
+                    let pid: u64 = d.u64() ?? return
+                    let url: str = d.str() ?? ""
+                    let has_t: bool = d.bool() ?? false
+                    let title: str = d.str() ?? ""
+                    let was_live: bool = hub.meta.with_mutex { mut m => {
+                        if m.live.remove(pid) is .Some(e0) {
+                            let e: LiveEntry = e0
+                            m.tick += 1
+                            e.used = m.tick
+                            if !url.is_empty() { e.url = url.clone() }
+                            m.live.insert(pid, e)
+                            true
+                        } else { false }
+                    } }
+                    if was_live && cfg.cdp_port != 0 && (has_t || !url.is_empty()) {
+                        hub.cdp.with_mutex { mut st => {
+                            if !url.is_empty() { st.target_urls.insert(pid, url) }
+                            if has_t { st.target_titles.insert(pid, title) }
+                        } }
+                    }
+                },
+                2 => {
+                    let pid: u64 = d.u64() ?? return
+                    let swap_ns: u64 = d.u64() ?? 0
+                    let live_n: u64 = hub.meta.with_mutex { mut m => {
+                        let _ = m.live.remove(pid)
+                        m.evictions += 1
+                        if swap_ns > 0 { m.swapped(swap_ns) }
+                        m.live.len()
+                    } }
+                    hub.live_count.with { a => a.store(live_n, .Release) }
+                    if p.profile_to_worker.lookup(pid) == .Some(p.workers[idx].id) {
+                        let _ = p.profile_to_worker.remove(pid)
+                    }
+                    let kept: Vec<u64> = []
+                    for x in p.workers[idx].profiles { if x != pid { kept.push(x) } }
+                    p.workers[idx].profiles = kept
+                    p.sync_stats(hub, cfg)
+                },
+                3 => {
+                    let pid: u64 = d.u64() ?? return
+                    hub.cdp.with_mutex { mut st => st.active_target = pid }
+                },
+                4 => {
+                    let pid: u64 = d.u64() ?? return
+                    let vw: u32 = d.u32() ?? 1280
+                    let vh: u32 = d.u32() ?? 800
+                    hub.cdp.with_mutex { mut st => st.target_viewports.insert(pid, (vw, vh)) }
+                },
+                6 => {
+                    let pid: u64 = d.u64() ?? return
+                    let nc: u64 = d.u64() ?? 0
+                    let nl: u64 = d.u64() ?? 0
+                    let url: str = d.str() ?? ""
+                    hub.replay_profiles.with_mutex { mut m => m.insert(pid, (nc, nl, url)) }
+                },
+                7 => {
+                    let ck: u8 = d.u8() ?? 0
+                    let delta: u64 = d.u64() ?? 0
+                    match ck {
+                        0 => hub.tier2.with { a => { let _ = a.fetch_add(delta, .Relaxed) } },
+                        1 => hub.errors.with { a => { let _ = a.fetch_add(delta, .Relaxed) } },
+                        2 => hub.escalations.with { a => { let _ = a.fetch_add(delta, .Relaxed) } },
+                        3 => hub.demotions.with { a => { let _ = a.fetch_add(delta, .Relaxed) } },
+                        4 => hub.escalation_suggestions.with { a => { let _ = a.fetch_add(delta, .Relaxed) } },
+                        _ => {},
+                    }
+                },
+                8 => {
+                    let uh: u64 = d.u64() ?? 0
+                    let ab: u64 = d.u64() ?? 0
+                    let am: u64 = d.u64() ?? 0
+                    let t2: u64 = d.u64() ?? 0
+                    if uh > 0 { hub.swarm.unit_cache.with_mutex { mut uc => uc.hits += uh } }
+                    if ab > 0 { hub.swarm.asset_fast_bypassed.with { a => { let _ = a.fetch_add(ab, .Relaxed) } } }
+                    if am > 0 { hub.swarm.asset_fast_misses.with { a => { let _ = a.fetch_add(am, .Relaxed) } } }
+                    if t2 > 0 { hub.tier2.with { a => { let _ = a.fetch_add(t2, .Relaxed) } } }
+                },
+                9 => {
+                    let nd: u64 = d.u64() ?? 0
+                    let rd: u64 = d.u64() ?? 0
+                    if nd > 0 || rd > 0 { marrow.net.Sys.det_add_counters(nd, rd) }
+                },
+                _ => {},
+            }
+        },
+        marrow.net.RMSG_CP_META => {
+            let op: u8 = d.u8() ?? return
+            let wid: u64 = d.u64() ?? 0
+            let tot_b: u64 = d.u64() ?? 0
+            if op == 1 {
+                let .Some(meta) = dec_cp_meta(mut d) else { return }
+                hub.pool.cp_meta.with_mutex { mut m => {
+                    m.insert(meta.checkpoint_id.clone(), (meta, wid))
+                } }
+                let _ = tot_b
+                let sum_b: u64 = hub.pool.cp_meta.with_mutex { mut m => {
+                    let s: u64 = 0
+                    for k in m.keys_view() {
+                        if m.get_view(k) is .Some(v) { s += v.0.bytes }
+                    }
+                    s
+                } }
+                hub.pool.cp_total_bytes.with { a => a.store(sum_b, .Release) }
+            } else {
+                let cid: str = d.str() ?? ""
+                let sum_b: u64 = hub.pool.cp_meta.with_mutex { mut m => {
+                    let _ = m.remove(cid)
+                    let s: u64 = 0
+                    for k in m.keys_view() {
+                        if m.get_view(k) is .Some(v) { s += v.0.bytes }
+                    }
+                    s
+                } }
+                hub.pool.cp_total_bytes.with { a => a.store(sum_b, .Release) }
+            }
+        },
+        marrow.net.RMSG_SPEC_META => {
+            let op: u8 = d.u8() ?? return
+            let sid: u64 = d.u64() ?? return
+            if op == 0 {
+                unregister_spec(hub, sid)
+                let _ = p.profile_to_worker.remove(sid)
+                let kept: Vec<u64> = []
+                for x in p.workers[idx].profiles { if x != sid { kept.push(x) } }
+                p.workers[idx].profiles = kept
+            }
+        },
+        marrow.net.RMSG_TAPE_REC => {
+            if d.bytes() is .Some(raw) {
+                if !raw.is_empty() { let _ = marrow.net.Sys.tape_rec_push(raw.view_of()) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Handles a real worker process crash (`SIGKILL`/panic/OOM):
+/// 1. Reaps dead child process cleanly.
+/// 2. Immediately fails EVERY in-flight request with structured `-32025` (`replayed: false`) — NEVER repeats
+///    any click, form submit, or purchase!
+/// 3. Spawns a replacement worker process.
+/// 4. Reopens every vaulted tab from that worker from the vault (URL, cookies, saved storage) via GET-only
+///    `WMSG_RESTORE_TAB` and records a clear `RestoredNotice` delivered on the agent's next command.
+priv fn WorkerPool.handle_worker_crash(
+    mut p: WorkerPool,
+    idx: u64,
+    reader: marrow.vault.Vault,
+    hub: Hub,
+    cfg: Config,
+) needs { std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
+    if idx >= p.workers.len() { return }
+    let dead_wid: u64 = p.workers[idx].id
+    let dead_pid: i64 = p.workers[idx].pid
+    let dead_fd: i32 = p.workers[idx].rpc_fd
+    let affected: Vec<u64> = std.mem.take(mut p.workers[idx].profiles)
+    let inflight: Vec<InFlightReq> = std.mem.take(mut p.workers[idx].in_flight)
+    if dead_fd >= 0 {
+        marrow.net.Sys.close(dead_fd)
+        p.workers[idx].rpc_fd = -1
+    }
+    hub.pool.broker_inbox.with_mutex { mut box => box.cmds.push(BrokerCmd.Remove { worker_id: dead_wid }) }
+    marrow.net.Sys.event_set(cfg.broker_wake)
+    let wstat: Vec<i32> = [0]
+    let _ = marrow.net.Sys.worker_wait(dead_pid, mut wstat)
+    p.crashes += 1
+    let crash_n: u64 = p.crashes
+    std.sys.Stdio.eprintln("marrowd: worker $dead_wid (pid $dead_pid) crashed (wait_status=${wstat[0]}); failing ${inflight.len()} in-flight req(s), recovering ${affected.len()} tab(s)")
+
+    // Remove dead worker's in-memory checkpoints from Coordinator mirror.
+    hub.pool.cp_meta.with_mutex { mut m => {
+        let drop_k: Vec<str> = []
+        for k in m.keys_view() {
+            if m.get_view(k) is .Some(v) {
+                if v.1 == dead_wid { drop_k.push(k.clone()) }
+            }
+        }
+        for k in drop_k { let _ = m.remove(k) }
+    } }
+
+    // 1. Fail EVERY in-flight request immediately — NEVER replay clicks, form submits, or purchases!
+    for inf in inflight {
+        hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+        hub.observe_duration(cfg, inf.started_ms)
+        let data: str = "{\"reason\":\"worker_crashed\",\"worker_crashed\":true,\"replayed\":false,\"tab_restoring\":true,\"unsaved_state_lost\":true,\"profile\":\"p${inf.profile}\",\"method\":${quoted(inf.method)}}"
+        let err: Failure = Failure {
+            code: WORKER_CRASH_CODE,
+            message: "worker process crashed while executing '${inf.method}' on profile p${inf.profile}; action was NOT replayed and tab is being restored from vault (unsaved page state lost)",
+            data,
+        }
+        hub.idem_finish_err(cfg, inf.profile, inf.idem_key, err)
+        if inf.conn != 0 {
+            let wire: str = if inf.cdp {
+                cdp_reply_err(inf.id, inf.cdp_session, err)
+            } else {
+                error_text(inf.id, err, false)
+            }
+            if inf.cdp { hub.cdp_send(cfg, inf.conn, 0, move wire) } else { hub.reply(cfg, inf.conn, move wire) }
+        }
+    }
+
+    // 2. Separate vaulted profiles (to restore from vault) from ephemeral speculative/CoW profiles (to clean up).
+    let vaulted_restore: Vec<(u64, str, bool, u32, u32)> = []
+    for pid in affected {
+        let _ = p.profile_to_worker.remove(pid)
+        if is_spec_id(pid) {
+            unregister_spec(hub, pid)
+            let _ = hub.meta.with_mutex { mut m => m.live.remove(pid) }
+            continue
+        }
+        if is_cow_id(pid) {
+            let _ = hub.meta.with_mutex { mut m => m.live.remove(pid) }
+            continue
+        }
+        let live_url: str = hub.meta.with_mutex { mut m => {
+            if m.live.get_view(pid) is .Some(e) { e.url.clone() } else { "" }
+        } }
+        let restore_url: str = if !live_url.is_empty() && live_url != "about:blank" {
+            live_url
+        } else if (try reader.load(pid)).ok() is .Some(vp) {
+            vp.last_url
+        } else {
+            ""
+        }
+        let (cdp_on, vw, vh) = if cfg.cdp_port != 0 {
+            hub.cdp.with_mutex { mut st => {
+                let on: bool = if st.profile_sessions.get_view(pid) is .Some(l) { !l.is_empty() } else { false }
+                let (w0, h0) = st.target_viewports.lookup(pid) ?? (1280u32, 800u32)
+                (on, w0, h0)
+            } }
+        } else { (false, 1280u32, 800u32) }
+        vaulted_restore.push((pid, restore_url.clone(), cdp_on, vw, vh))
+        p.restored_notices.insert(pid, RestoredNotice { url: restore_url.clone(), crash_count: crash_n })
+        p.restores += 1
+        if cfg.cdp_port != 0 && cdp_on {
+            let msg: str = "Marrow worker crashed and restarted: tab p$pid was restored from vault (URL, cookies, saved storage); unsaved in-page state was lost and no actions were replayed."
+            let ev_params: str = "{\"type\":\"warning\",\"args\":[{\"type\":\"string\",\"value\":${quoted(msg)}}],\"executionContextId\":1}"
+            hub.emit_cdp(cfg, pid, marrow.dom.CDP_RUNTIME, "Runtime.consoleAPICalled", ev_params)
+        }
+    }
+
+    // 3. Remove dead slot and spawn a fresh replacement worker process.
+    let _ = try p.workers.remove(idx)
+    if p.spawn_worker(hub, cfg) is .Some(new_wid) {
+        if p.find_slot(new_wid) is .Some(nidx) {
+            for item in vaulted_restore {
+                let pid: u64 = item.0
+                p.profile_to_worker.insert(pid, new_wid)
+                p.workers[nidx].profiles.push(pid)
+                let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_RESTORE_TAB)
+                e.u64(pid)
+                e.str(item.1)
+                e.bool(item.2)
+                e.u32(item.3)
+                e.u32(item.4)
+                p.send_to_slot(nidx, e.finish())
+            }
+        }
+    }
+}
+
+pub fn WorkerPool.shutdown(mut p: WorkerPool, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
+    if !p.enabled { return }
+    let shut_enc: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.WMSG_SHUTDOWN)
+    let shut_wire: Vec<u8> = shut_enc.finish()
+    for i in 0..p.workers.len() {
+        if !p.workers[i].dead && p.workers[i].rpc_fd >= 0 {
+            p.send_to_slot(i, shut_wire.clone())
+        }
+    }
+    // Briefly drain final dirty WAL flush frames from exiting workers (up to 1500 ms).
+    let deadline: i64 = marrow.net.Sys.now_ms() + 1500
+    let rbuf: Vec<u8> = Vec.filled(16384, 0)
+    let fds: Vec<i32> = Vec.with_capacity(p.workers.len())
+    let events: Vec<u8> = Vec.with_capacity(p.workers.len())
+    loop {
+        fds.clear()
+        events.clear()
+        let alive_n: u64 = 0
+        for w in p.workers {
+            if !w.dead && w.rpc_fd >= 0 {
+                fds.push(w.rpc_fd)
+                events.push(1 | (if w.out_at < w.out.len() { 2 } else { 0 }))
+                alive_n += 1
+            }
+        }
+        if alive_n == 0 { break }
+        let rem: i64 = deadline - marrow.net.Sys.now_ms()
+        if rem <= 0 { break }
+        let pr: i32 = marrow.net.Sys.poll(fds, mut events, std.num.min(rem, 100).to_i32())
+        if pr <= 0 { continue }
+        let fi: u64 = 0
+        for i in 0..p.workers.len() {
+            if p.workers[i].dead || p.workers[i].rpc_fd < 0 { continue }
+            let ev: u8 = events[fi]
+            fi += 1
+            if ev == 0 { continue }
+            if (ev & 2) != 0 { p.flush_slot(i) }
+            if (ev & (1 | 4)) != 0 {
+                loop {
+                    let n: i64 = marrow.net.Sys.recv(p.workers[i].rpc_fd, mut rbuf)
+                    if n > 0 { p.workers[i].inp.push_bytes(rbuf.view_of()[0..n.to_u64()]); continue }
+                    if n == -4 { continue }
+                    if n == -11 { break }
+                    p.workers[i].dead = true
+                    break
+                }
+                let shut_rpc: Vec<(u64, str)> = []
+                let shut_cdp: Vec<OutMsg> = []
+                let shut_wal: bool = false
+                let inp_buf: Vec<u8> = std.mem.take(mut p.workers[i].inp)
+                let inp_at: u64 = p.workers[i].inp_at
+                loop {
+                    let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp_buf.view_of(), inp_at)
+                    let .Some((tag, pstart, pend, next_at)) = peeked else { break }
+                    inp_at = next_at
+                    p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut shut_rpc, mut shut_cdp, mut shut_wal)
+                }
+                p.workers[i].inp = inp_buf
+                p.workers[i].inp_at = inp_at
+                if shut_wal { marrow.net.Sys.event_set(cfg.wal_wake) }
+            }
+        }
+    }
+    let st: Vec<i32> = [0]
+    for w in mut p.workers {
+        if w.rpc_fd >= 0 { marrow.net.Sys.close(w.rpc_fd); w.rpc_fd = -1 }
+        if !w.dead { let _ = marrow.net.Sys.worker_kill(w.pid, 9) }
+        let _ = marrow.net.Sys.worker_wait(w.pid, mut st)
+    }
+    p.workers.clear()
+    hub.pool.broker_inbox.with_mutex { mut box => box.cmds.push(BrokerCmd.Stop) }
+    marrow.net.Sys.event_set(cfg.broker_wake)
+}
+
+// ---- Worker Child Entry Point (`marrowd --worker-child <id>`) ----
+
+priv fn apply_worker_sync_flags(hub: Hub, payload: Vec<u8>) {
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    let pa: u64 = d.u64() ?? return
+    let fa: u64 = d.u64() ?? return
+    let sf: u64 = d.u64() ?? return
+    let te: u64 = d.u64() ?? return
+    let rn: u64 = d.u64() ?? return
+    let ra: u64 = d.u64() ?? return
+    let lc: u64 = d.u64() ?? return
+    let wd: u64 = d.u64() ?? return
+    let cm: u64 = d.u64() ?? 0
+    hub.policy_active.with { a => a.store(pa, .Release) }
+    hub.firewall_active.with { a => a.store(fa, .Release) }
+    hub.swarm.flags.with { a => a.store(sf, .Release) }
+    hub.tab_epoch.with { a => a.store(te, .Release) }
+    hub.replay_noflush.with { a => a.store(rn, .Release) }
+    hub.record_active.with { a => a.store(ra, .Release) }
+    hub.live_count.with { a => a.store(lc, .Release) }
+    hub.wal_done.with { a => a.store(wd, .Release) }
+    hub.pool.cdp_active_mask.with { a => a.store(cm, .Release) }
+}
+
+priv fn apply_worker_spec_sync(hub: Hub, payload: Vec<u8>) {
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+    let has_se: bool = d.bool() ?? false
+    if has_se {
+        let id: u64 = d.u64() ?? return
+        let name: str = d.str() ?? return
+        let parent_id: u64 = d.u64() ?? return
+        let parent_name: str = d.str() ?? return
+        let lane: u64 = d.u64() ?? return
+        let pol_s: str = d.str() ?? "readonly"
+        let created_ms: i64 = d.i64() ?? 0
+        let pending: bool = d.bool() ?? false
+        let np: marrow.dom.NetPolicy = marrow.dom.NetPolicy.parse(pol_s) ?? .ReadOnly
+        hub.checkpoints.with_mutex { mut st => {
+            st.spec_by_name.insert(name.clone(), id)
+            st.spec_by_id.insert(id, SpecEntry { id, name, parent_id, parent_name, lane, net_policy: np, created_ms, pending })
+        } }
+    }
+    let has_fb: bool = d.bool() ?? false
+    if has_fb {
+        let conn: u64 = d.u64() ?? return
+        let id: str = d.str() ?? return
+        let parent_name: str = d.str() ?? return
+        let checkpoint_id: str = d.str() ?? return
+        let policy: str = d.str() ?? return
+        let nb: u64 = (d.u32() ?? 0).to_u64()
+        let branches: Vec<(str, u64)> = []
+        for _i in 0..nb {
+            let bn: str = d.str() ?? break
+            let bl: u64 = d.u64() ?? break
+            branches.push((bn, bl))
+        }
+        let ns: u64 = (d.u32() ?? 0).to_u64()
+        let spec_ids: Vec<u64> = []
+        for _i in 0..ns { spec_ids.push(d.u64() ?? break) }
+        let remaining: u64 = d.u64() ?? 0
+        let started_ms: i64 = d.i64() ?? 0
+        hub.checkpoints.with_mutex { mut st => {
+            let fid: u64 = st.next_fanout_id
+            st.next_fanout_id += 1
+            st.fanouts.insert(fid, FanoutBatch {
+                conn, id, parent_name, checkpoint_id, policy, branches, spec_ids, remaining, started_ms,
+            })
+        } }
+    }
+    let has_db: bool = d.bool() ?? false
+    if has_db {
+        let conn: u64 = d.u64() ?? return
+        let id: str = d.str() ?? return
+        let parent_name: str = d.str() ?? return
+        let branches: Vec<str> = d.str_vec() ?? []
+        let remaining: u64 = d.u64() ?? 0
+        let started_ms: i64 = d.i64() ?? 0
+        hub.checkpoints.with_mutex { mut st => {
+            let did: u64 = st.next_discard_id
+            st.next_discard_id += 1
+            st.discards.insert(did, DiscardAllBatch { conn, id, parent_name, branches, remaining, started_ms })
+        } }
+    }
+}
+
+priv fn host_worker_child_lane(
+    hub: Hub, cfg: Config, unit: marrow.dom.BootSnap, prelude: Shared<marrow.dom.BootSnap>,
+    pre_frames: Vec<(u8, Vec<u8>)>, rem_inp: Vec<u8>,
+) needs { std.sys.Threads, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } {
+    let pf_own: Vec<(u8, Vec<u8>)> = []
+    for f in pre_frames { pf_own.push((f.0, f.1.clone())) }
+    provide { marrow.dom.SwarmPageHost(unit, hub.swarm.state, hub.swarm.unit_cache, hub.swarm.flags, hub.swarm.asset_fast_misses, hub.swarm.asset_fast_bypassed, hub.swarm.intl, hub.swarm.enc) } {
+        serve_worker_child_lane(hub, cfg, prelude.share(), move pf_own, rem_inp.clone())
+    }
+}
+/// Stays completely idle (NO `BootSnap`, NO SQLite, 1 thread) until the first real job or restore arrives,
+/// keeping idle Linux PSS comfortably under 16 MiB.
+pub fn run_worker_child(worker_id: u64) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Threads, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } fails { Failure } {
+    marrow.net.Sys.init()
+    let _ = marrow.vault.Sys.umask_private()
+    if std.sys.Env.var("MARROW_CA_FILE") is .Some(ca) {
+        let _ = marrow.net.Sys.tls_trust(std.bytes.of_str(ca))
+    }
+    let rpc_fd: i32 = 3
+    let broker_fd: i32 = 4
+    let .Some((init_tag, init_payload)) = marrow.net.ipc_recv_frame(rpc_fd) else { return }
+    if init_tag != marrow.net.WMSG_INIT { return }
+    let d: marrow.net.IpcDec = marrow.net.IpcDec.new(init_payload)
+    let wid: u64 = d.u64() ?? worker_id
+    let vault_path: str = d.str() ?? ""
+    let vault_key: Vec<u8> = d.bytes() ?? []
+    let max_workers: u64 = d.u64() ?? 64
+    let threads: u64 = std.num.clamp(d.u64() ?? 4, 1, 64)
+    let max_rss: u64 = d.u64() ?? (450 * 1_048_576)
+    let max_tab_heap: u64 = d.u64() ?? (96 * 1_048_576)
+    let cdp_port: u32 = d.u32() ?? 0
+    let metrics_port: u32 = d.u32() ?? 0
+    let lim_heap: u64 = d.u64() ?? (32 * 1_048_576)
+    let lim_settle: i64 = d.i64() ?? 1500
+    let lim_wasm: bool = d.bool() ?? true
+    let tier3_bin: str = d.str() ?? ""
+    let tier3_cdp: str = d.str() ?? ""
+    let auto_escalate: bool = d.bool() ?? false
+    let auto_demote: bool = d.bool() ?? true
+    let escalate_domains: Vec<str> = d.str_vec() ?? []
+    let max_checkpoints: u64 = d.u64() ?? 64
+    let max_checkpoint_bytes: u64 = d.u64() ?? 134_217_728
+    let max_speculative: u64 = d.u64() ?? 64
+    let replay_locked: bool = d.bool() ?? false
+    let replay_path: str = d.str() ?? ""
+    let record_path: str = d.str() ?? ""
+    let sanitize_default: bool = d.bool() ?? false
+    let worker_procs: u64 = d.u64() ?? 8
+    let isolate_tabs: bool = d.bool() ?? false
+    let init_pa: u64 = d.u64() ?? 0
+    let init_fa: u64 = d.u64() ?? 0
+    let init_sf: u64 = d.u64() ?? 0
+    let init_te: u64 = d.u64() ?? 0
+    let init_rn: u64 = d.u64() ?? 0
+    let init_ra: u64 = d.u64() ?? 0
+    let init_lc: u64 = d.u64() ?? 0
+    let init_wd: u64 = d.u64() ?? 0
+    let init_cm: u64 = d.u64() ?? 0
+
+    if replay_locked && !replay_path.is_empty() {
+        let _ = try marrow.net.replay_load_and_arm(replay_path)
+    }
+
+    let lane_wakes: Vec<i32> = []
+    for _i in 0..threads { lane_wakes.push(marrow.net.Sys.event_new()) }
+    let cfg: Config = Config {
+        socket: "", vault: vault_path, max_workers, threads, max_rss, max_tab_heap,
+        cdp_port, metrics_port,
+        limits: marrow.dom.Limits { heap: lim_heap, settle_ms: lim_settle, wasm_enabled: lim_wasm },
+        wake: -1, fetch_wake: -1, wal_wake: -1, lane_wakes,
+        token: "", vault_key, tier3_bin, tier3_cdp, auto_escalate, auto_demote, escalate_domains,
+        max_checkpoints, max_checkpoint_bytes, max_speculative,
+        replay_locked, replay_path, record_path, sanitize_default,
+        worker_procs, isolate_tabs, worker_child: true, worker_id: wid, rpc_fd, broker_fd, broker_wake: -1,
+    }
+    let hub: Hub = Hub.new(threads, 0, max_checkpoints, max_checkpoint_bytes, max_speculative)
+    hub.policy_active.with { a => a.store(init_pa, .Release) }
+    hub.firewall_active.with { a => a.store(init_fa, .Release) }
+    hub.swarm.flags.with { a => a.store(init_sf, .Release) }
+    hub.tab_epoch.with { a => a.store(init_te, .Release) }
+    hub.replay_noflush.with { a => a.store(init_rn, .Release) }
+    hub.record_active.with { a => a.store(init_ra, .Release) }
+    hub.live_count.with { a => a.store(init_lc, .Release) }
+    hub.wal_done.with { a => a.store(init_wd, .Release) }
+    hub.pool.cdp_active_mask.with { a => a.store(init_cm, .Release) }
+    hub.swarm.state.with_mutex { mut sw => sw.broker_fd = broker_fd }
+
+    let _ = marrow.net.Sys.set_nonblock(rpc_fd)
+    let _ = marrow.net.Sys.set_nonblock(broker_fd)
+
+    // LAZY BOOTSNAP IDLE LOOP: sleep in poll([rpc_fd]) with 0 JS VM & 0 SQLite until real work arrives!
+    let pre_frames: Vec<(u8, Vec<u8>)> = []
+    let inp: Vec<u8> = []
+    let inp_at: u64 = 0
+    let rbuf: Vec<u8> = Vec.filled(16384, 0)
+    let pfds: Vec<i32> = [rpc_fd]
+    let pevs: Vec<u8> = [1]
+    let shut_early: bool = false
+    let need_boot: bool = false
+    while !need_boot && !shut_early {
+        pevs[0] = 1
+        let pr: i32 = marrow.net.Sys.poll(pfds, mut pevs, 60_000)
+        if pr <= 0 { continue }
+        let eof: bool = false
+        loop {
+            let n: i64 = marrow.net.Sys.recv(rpc_fd, mut rbuf)
+            if n > 0 { inp.push_bytes(rbuf.view_of()[0..n.to_u64()]); continue }
+            if n == -4 { continue }
+            if n == -11 { break }
+            eof = true
+            break
+        }
+        loop {
+            let popped: Option<(u8, Vec<u8>, u64)> = marrow.net.ipc_try_pop_frame(inp, inp_at)
+            let .Some((tag, payload, next_at)) = popped else { break }
+            inp_at = next_at
+            match tag {
+                marrow.net.WMSG_SHUTDOWN => { shut_early = true; break },
+                marrow.net.WMSG_SYNC_FLAGS => apply_worker_sync_flags(hub, payload),
+                marrow.net.WMSG_REPLAY_ARM => {
+                    let rd: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+                    let rp: str = rd.str() ?? ""
+                    if !rp.is_empty() { let _ = try marrow.net.replay_load_and_arm(rp) }
+                },
+                marrow.net.WMSG_RECORD_ARM => {
+                    let rd: marrow.net.IpcDec = marrow.net.IpcDec.new(payload)
+                    let rmode: u8 = rd.u8() ?? 0
+                    let rseed: u64 = rd.u64() ?? 0
+                    let rbu: i64 = rd.i64() ?? 0
+                    let rbm: i64 = rd.i64() ?? 0
+                    if rmode == 0 {
+                        marrow.net.replay_disarm()
+                    } else if rmode == 1 {
+                        marrow.net.Sys.tape_rec_clear()
+                        marrow.net.Sys.det_configure(1, rseed, rbu, rbm)
+                    } else if rmode == 2 {
+                        marrow.net.Sys.tape_rpl_reset()
+                        marrow.net.Sys.det_configure(2, rseed, rbu, rbm)
+                    }
+                },
+                marrow.net.WMSG_SPEC_SYNC => {
+                    apply_worker_spec_sync(hub, payload)
+                    pre_frames.push((tag, payload))
+                },
+                marrow.net.WMSG_JOB | marrow.net.WMSG_RESTORE_TAB => {
+                    pre_frames.push((tag, payload))
+                    need_boot = true
+                },
+                _ => pre_frames.push((tag, payload)),
+            }
+        }
+        if inp_at > 0 {
+            if inp_at >= inp.len() { inp.clear(); inp_at = 0 }
+            else if inp_at > 65536 { inp.drop_front(inp_at); inp_at = 0 }
+        }
+        if eof && !need_boot { shut_early = true }
+    }
+    if shut_early {
+        Hub.release(move hub)
+        marrow.net.Sys.close(rpc_fd)
+        marrow.net.Sys.close(broker_fd)
+        return
+    }
+
+    // First real work arrived: build BootSnap once, release transient parser arenas, and run worker lane!
+    let empty_boot: marrow.dom.BootSnap = marrow.dom.BootSnap { unit: marrow.js.Unit { protos: [], strs: [] }, vm: .None, hooks: marrow.js.UNDEF }
+    let boot_snap: marrow.dom.BootSnap = provide { marrow.dom.SwarmPageHost(empty_boot, hub.swarm.state, hub.swarm.unit_cache, hub.swarm.flags, hub.swarm.asset_fast_misses, hub.swarm.asset_fast_bypassed, hub.swarm.intl, hub.swarm.enc) } {
+        marrow.dom.prelude_boot_with_host()
+    }
+    marrow.net.Sys.trim()
+    let prelude: Shared<marrow.dom.BootSnap> = Shared.new(boot_snap)
+    let rem_inp: Vec<u8> = if inp_at < inp.len() {
+        let v: Vec<u8> = Vec.with_capacity(inp.len() - inp_at)
+        v.push_bytes(inp.view_of()[inp_at..])
+        v
+    } else { [] }
+    prelude.with { unit => host_worker_child_lane(hub, cfg, unit, prelude, pre_frames, rem_inp) }
+    hub.checkpoints.with_mutex { mut st => st.clear_all() }
+    Shared.release(move prelude)
+    Hub.release(move hub)
+    marrow.net.Sys.close(rpc_fd)
+    marrow.net.Sys.close(broker_fd)
+}

@@ -3,6 +3,7 @@ namespace marrow.daemon
 
 const USAGE: str = """
     usage: marrowd [--socket PATH] [--vault PATH] [--max-workers N] [--threads N]
+                   [--worker-procs N] [--isolate-tabs]
                    [--max-rss-mb N] [--js-heap-mb N] [--max-tab-heap-mb N] [--settle-ms N] [--cdp-port N]
                    [--metrics-port N] [--max-checkpoints N] [--max-checkpoint-mb N] [--max-speculative N]
                    [--listen HOST:PORT --tls-cert FILE --tls-key FILE [--tls-client-ca FILE]
@@ -65,6 +66,7 @@ priv fn known(args: Vec<str>) fails { Failure } {
     let i: u64 = 0
     while i < args.len() {
         if args[i] == "--no-wasm" || args[i] == "--sanitize-default" || args[i] == "--auto-escalate"
+            || args[i] == "--isolate-tabs"
             || args[i] == "--no-auto-demote" || args[i] == "--auto-demote=true" || args[i] == "--auto-demote=false"
             || args[i] == "--auto-demote=1" || args[i] == "--auto-demote=0" {
             i += 1
@@ -74,7 +76,7 @@ priv fn known(args: Vec<str>) fails { Failure } {
             if i + 1 < args.len() && is_bool_token(args[i + 1]) { i += 2 } else { i += 1 }
             continue
         }
-        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--max-rss-mb", "--js-heap-mb", "--max-tab-heap-mb", "--settle-ms", "--cdp-port", "--metrics-port", "--max-checkpoints", "--max-checkpoint-mb", "--max-speculative", "--listen", "--tls-cert", "--tls-key", "--tls-client-ca", "--auth-token-file", "--tier3-bin", "--tier3-cdp", "--escalate-domains", "--policy", "--record", "--replay", "--replay-seed"]
+        let names: Vec<str> = ["--socket", "--vault", "--max-workers", "--threads", "--worker-procs", "--worker-child", "--max-rss-mb", "--js-heap-mb", "--max-tab-heap-mb", "--settle-ms", "--cdp-port", "--metrics-port", "--max-checkpoints", "--max-checkpoint-mb", "--max-speculative", "--listen", "--tls-cert", "--tls-key", "--tls-client-ca", "--auth-token-file", "--tier3-bin", "--tier3-cdp", "--escalate-domains", "--policy", "--record", "--replay", "--replay-seed"]
         if !names.contains(args[i]) { fail Failure { code: 2, message: "unknown option: ${args[i]}" } }
         if i + 1 >= args.len() { fail Failure { code: 2, message: "${args[i]} needs a value" } }
         i += 2
@@ -102,6 +104,11 @@ priv fn validate_auth_token(tok: str) fails { Failure } {
 
 priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Threads, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } fails { Failure } {
     known(args)?
+    if args.contains("--worker-child") {
+        let wid: u64 = flag(args, "--worker-child", 0)?
+        run_worker_child(wid)?
+        return
+    }
     let listen_addr: str = option(args, "--listen", "").trim().clone()
     let tls_cert: str = option(args, "--tls-cert", "")
     let tls_key: str = option(args, "--tls-key", "")
@@ -243,6 +250,9 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     if !saw_cli_domains {
         append_escalate_domains(mut escalate_domains, std.sys.Env.var("MARROW_ESCALATE_DOMAINS") ?? "")
     }
+    let isolate_tabs: bool = args.contains("--isolate-tabs")
+    let raw_worker_procs: u64 = flag(args, "--worker-procs", 8)?
+    let worker_procs: u64 = if isolate_tabs && raw_worker_procs == 0 { 1 } else { std.num.clamp(raw_worker_procs, 0, 4096) }
     let has_js_heap: bool = args.contains("--js-heap-mb")
     let has_max_tab_heap: bool = args.contains("--max-tab-heap-mb")
     let base_heap_mb: u64 = std.num.clamp(flag(args, "--js-heap-mb", 32)?, 4, 512)
@@ -262,6 +272,9 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         max_checkpoints, max_checkpoint_bytes, max_speculative,
         replay_locked, record_path: record_path.clone(), sanitize_default, policy_path: policy_path.clone(),
         listen_addr: listen_addr.clone(), auth_token: auth_token.clone(), mtls_enabled,
+        worker_procs, isolate_tabs, worker_child: false, worker_id: 0, rpc_fd: -1, broker_fd: -1,
+        broker_wake: if worker_procs > 0 { marrow.net.Sys.event_new() } else { -1 },
+        replay_path: replay_path.clone(),
     }
     let tls_ctx: u64 = 0
     let tls_listener: i32 = -1
@@ -367,11 +380,18 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     if replay_locked { hub.replay_noflush.with { a => a.store(1, .Release) } }
     if !record_path.is_empty() { hub.record_active.with { a => a.store(1, .Release) } }
     let empty_boot: marrow.dom.BootSnap = marrow.dom.BootSnap { unit: marrow.js.Unit { protos: [], strs: [] }, vm: .None, hooks: marrow.js.UNDEF }
-    let boot_snap: marrow.dom.BootSnap = provide { marrow.dom.SwarmPageHost(empty_boot, hub.swarm.state, hub.swarm.unit_cache, hub.swarm.flags, hub.swarm.asset_fast_misses, hub.swarm.asset_fast_bypassed, hub.swarm.intl, hub.swarm.enc) } {
-        marrow.dom.prelude_boot_with_host()
+    // In multi-process mode (`worker_procs > 0`), Coordinator never hosts JS tabs so it skips
+    // `prelude_boot_with_host()` completely (~2 MiB private dirty saved at idle!).
+    let boot_snap: marrow.dom.BootSnap = if cfg.worker_procs > 0 {
+        empty_boot
+    } else {
+        let bs: marrow.dom.BootSnap = provide { marrow.dom.SwarmPageHost(empty_boot, hub.swarm.state, hub.swarm.unit_cache, hub.swarm.flags, hub.swarm.asset_fast_misses, hub.swarm.asset_fast_bypassed, hub.swarm.intl, hub.swarm.enc) } {
+            marrow.dom.prelude_boot_with_host()
+        }
+        // Release transient JS parser/compiler heap pages from BootSnap construction before serving.
+        marrow.net.Sys.trim()
+        bs
     }
-    // Release transient JS parser/compiler heap pages from BootSnap construction before serving.
-    marrow.net.Sys.trim()
     let prelude: Shared<marrow.dom.BootSnap> = Shared.new(boot_snap)
     let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(8_388_608) }
 
@@ -402,25 +422,41 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
             back.release()
         },
     }
-    for i in 0..n_lanes {
-        let arg: LaneArg = LaneArg { lane: i, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }
-        match std.sys.Thread.spawn(move arg, opts, { move a => work_lane(move a) }) {
+    if cfg.worker_procs > 0 {
+        let b_arg: BrokerArg = BrokerArg { hub: hub.share(), cfg: cfg.clone() }
+        match std.sys.Thread.spawn(move b_arg, opts, { move a => broker_thread(move a) }) {
             .Ok(t) => workers.push_linear(move t),
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg: back, .. } = move e
                 back.release()
             },
         }
+    } else {
+        for i in 0..n_lanes {
+            let arg: LaneArg = LaneArg { lane: i, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }
+            match std.sys.Thread.spawn(move arg, opts, { move a => work_lane(move a) }) {
+                .Ok(t) => workers.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg: back, .. } = move e
+                    back.release()
+                },
+            }
+        }
     }
 
     reactor(LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, metrics_fd, tls_listener, tls_ctx, stop)
 
-    // Shut down lanes and fetcher first so every live dirty tab is flushed to the WAL writer.
+    // Shut down lanes/broker and fetcher first so every live dirty tab is flushed to the WAL writer.
     hub.fetches.with_mutex { mut box => box.stopping = true }
     marrow.net.Sys.event_set(cfg.fetch_wake)
-    for i in 0..n_lanes {
-        hub.lanes[i].with_mutex { mut box => box.stopping = true }
-        marrow.net.Sys.event_set(cfg.lane_wakes[i])
+    if cfg.worker_procs > 0 {
+        hub.pool.broker_inbox.with_mutex { mut box => box.cmds.push(BrokerCmd.Stop) }
+        marrow.net.Sys.event_set(cfg.broker_wake)
+    } else {
+        for i in 0..n_lanes {
+            hub.lanes[i].with_mutex { mut box => box.stopping = true }
+            marrow.net.Sys.event_set(cfg.lane_wakes[i])
+        }
     }
     Vec.drain_with(move workers) { move t => std.sys.Thread.join(move t) }
 
