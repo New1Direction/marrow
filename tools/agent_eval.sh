@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Reproducible Real Autonomous Frontier-LLM Agent Benchmark Runner:
+# Reproducible Real Autonomous Frontier-LLM Agent Race:
 #   Marrow Native MCP (`marrow mcp --profile core`)
+#   vs. Blood Browser MCP (`blood-browser mcp --allow-private-networks`, pinned release + SHA-256)
 #   vs. Headless Chrome / Chromium via official `@playwright/mcp`
 #
 # Usage:
-#   bash tools/agent_eval.sh          # Full 15-task autonomous LLM benchmark -> eval/agent-eval/
-#   bash tools/agent_eval.sh --smoke  # Fast 2-task smoke run -> /tmp output
+#   bash tools/agent_eval.sh                   # Full 15-task × 5-repeat 3-engine race -> eval/agent-eval/
+#   bash tools/agent_eval.sh --dry-run-cost    # Print estimated API cost without calling Claude
+#   bash tools/agent-eval.sh --verify-harness  # Zero-cost MCP + live DOM check on all 3 engines
+#   bash tools/agent_eval.sh --smoke           # Fast 2-task × 1-repeat smoke run -> /tmp output
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
