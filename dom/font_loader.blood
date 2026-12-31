@@ -1,0 +1,989 @@
+/// Native `@font-face` web font loader (WOFF2 / WOFF1 / TTF / OTF / `data:` URIs) with strict
+/// Marrow security enforcement (firewall, metadata & private-IP SSRF on initial request AND every
+/// redirect hop, `require_approval`, anonymous-only `SharedAssetCache` isolation, decompression
+/// bomb caps), plus low-memory macOS/Linux/`MARROW_FONTS_DIR` lazy system font discovery.
+namespace marrow.dom
+
+pub const MAX_WEB_FONTS_PER_PAGE: u64 = 16
+pub const MAX_FONT_COMPRESSED_BYTES: u64 = 4_194_304   // 4 MiB
+pub const MAX_FONT_DECOMPRESSED_BYTES: u64 = 16_777_216 // 16 MiB
+pub const MAX_FONT_REDIRECT_HOPS: u32 = 10
+
+/// One parsed `@font-face` rule ready to fetch or decode.
+pub struct FontFaceRule {
+    pub family_lower: str
+    pub weight_min: u16
+    pub weight_max: u16
+    pub italic: bool
+    pub url: str
+}
+
+/// One in-flight web font HTTP(S) fetch managed cooperatively by `Tab`.
+pub struct FontFlight {
+    pub net_id: u64
+    pub family_lower: str
+    pub weight_min: u16
+    pub weight_max: u16
+    pub italic: bool
+    pub orig_url: str
+    pub req: marrow.net.Request
+    pub hops: u32
+    pub allow_shared_cache: bool
+    pub send_creds: bool
+    pub started_ms: i64
+}
+
+// ---- `@font-face` CSS Parser ----
+
+priv fn font_format_supported(fmt_low: str) -> bool {
+    fmt_low.is_empty() || fmt_low == "woff2" || fmt_low == "truetype" || fmt_low == "opentype"
+        || fmt_low == "woff" || fmt_low == "ttf" || fmt_low == "otf"
+        || fmt_low == "truetype-variations" || fmt_low == "opentype-variations"
+        || fmt_low == "woff2-variations"
+}
+
+/// Resolves a CSS `@font-face` `src` URL against `base_url`. Allows `http(s):` and `data:`.
+pub fn resolve_font_url(base_url: str, raw: str) -> Option<str> {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return .None }
+    let low: str = marrow.vault.ascii_lower(s)
+    if low.starts_with("data:") { return .Some("data:${s[5..]}") }
+    if low.starts_with("javascript:") || low.starts_with("blob:") || low.starts_with("about:") || low.starts_with("file:") {
+        return .None
+    }
+    let .Some(u) = (try std.url.resolve(base_url, s)).ok() else { return .None }
+    let sc: str = marrow.vault.ascii_lower(u.scheme)
+    if sc != "http" && sc != "https" { return .None }
+    .Some(u.text.clone())
+}
+
+/// Extracts the first supported `url(...)` candidate from a CSS `@font-face` `src:` value.
+priv fn extract_font_src_url(src_val: str, base_url: str) -> Option<str> {
+    for cand in css_split_top(src_val, ',') {
+        let c: str = cand.trim().clone()
+        let clow: str = marrow.vault.ascii_lower(c)
+        let .Some(upos) = (try clow.find("url(")).ok() else { continue }
+        // Optional `format(...)` check
+        let fmt_ok: bool = true
+        if (try clow.find_from("format(", upos + 4)).ok() is .Some(fpos) {
+            let b: [u8] = c
+            let fend: u64 = css_find_matching_paren(b, fpos + 6)
+            if fend > fpos + 7 && fend <= b.len() {
+                let raw_fmt: str = normalize_font_family(c[fpos + 7..fend])
+                fmt_ok = font_format_supported(raw_fmt)
+            }
+        }
+        if !fmt_ok { continue }
+        if extract_css_bg_url(c[upos..].clone()) is .Some(raw_u) {
+            if resolve_font_url(base_url, raw_u) is .Some(res) {
+                return .Some(res)
+            }
+        }
+    }
+    .None
+}
+
+/// Parses `@font-face { ... }` rules from a CSS stylesheet string, resolving URLs relative to `base_url`.
+pub fn parse_css_font_faces(css_raw: str, base_url: str) -> Vec<FontFaceRule> {
+    let out: Vec<FontFaceRule> = []
+    let low_check: str = marrow.vault.ascii_lower(css_raw)
+    if !low_check.contains("@font-face") { return out }
+    let css: str = css_strip_comments_clean(css_raw)
+    let low: str = marrow.vault.ascii_lower(css)
+    let b: [u8] = css
+    let n: u64 = b.len()
+    let scan: u64 = 0
+    while scan < n && out.len() < MAX_WEB_FONTS_PER_PAGE * 2 {
+        let .Some(at) = (try low.find_from("@font-face", scan)).ok() else { break }
+        // Find opening `{`
+        let ob: u64 = at + 10
+        while ob < n && b[ob] != '{' && b[ob] != ';' { ob += 1 }
+        if ob >= n || b[ob] != '{' {
+            scan = ob + 1
+            continue
+        }
+        let cb: u64 = css_find_matching_brace(b, ob)
+        let body: str = css[ob + 1..std.num.min(cb, n)].clone()
+        scan = if cb < n { cb + 1 } else { n }
+
+        let fam: str = ""
+        let wmin: u16 = 400
+        let wmax: u16 = 400
+        let italic: bool = false
+        let src_url: str = ""
+
+        for decl in css_split_top(body, ';') {
+            let d: str = decl.trim().clone()
+            if d.is_empty() { continue }
+            let .Some(col) = (try d.find(":")).ok() else { continue }
+            let prop: str = marrow.vault.ascii_lower(d[0..col].trim())
+            let val: str = d[col + 1..].trim().clone()
+            if prop == "font-family" {
+                fam = normalize_font_family(val)
+            } else if prop == "font-weight" {
+                let (a, b2) = parse_css_font_weight_range(val)
+                wmin = a; wmax = b2
+            } else if prop == "font-style" {
+                let sl: str = marrow.vault.ascii_lower(val)
+                italic = sl.starts_with("italic") || sl.starts_with("oblique")
+            } else if prop == "src" {
+                if extract_font_src_url(val, base_url) is .Some(u) {
+                    src_url = u
+                }
+            }
+        }
+        if !fam.is_empty() && !src_url.is_empty() {
+            out.push(FontFaceRule { family_lower: fam, weight_min: wmin, weight_max: wmax, italic, url: src_url })
+        }
+    }
+    out
+}
+
+/// Decodes a `data:` font URI into raw font bytes, enforcing `MAX_FONT_COMPRESSED_BYTES`.
+pub fn decode_data_font_uri(uri: str) -> Result<Vec<u8>, str> {
+    if uri.len() > MAX_FONT_COMPRESSED_BYTES * 2 { return .Err("data font URI exceeds size cap") }
+    let .Some(comma) = (try uri.find(",")).ok() else { return .Err("malformed data font URI") }
+    let meta: str = marrow.vault.ascii_lower(uri[5..comma])
+    let payload: str = uri[comma + 1..].clone()
+    let raw: Vec<u8> = if meta.ends_with(";base64") || meta == "base64" {
+        decode_b64_bytes(payload)
+    } else {
+        std.bytes.of_str(decode_pct(payload))
+    }
+    if raw.is_empty() || raw.len() > MAX_FONT_COMPRESSED_BYTES {
+        return .Err("data font payload empty or exceeds 4 MiB cap")
+    }
+    .Ok(raw)
+}
+
+priv fn font_rule_key(r: FontFaceRule) -> str {
+    let it_s: str = if r.italic { "1" } else { "0" }
+    "${r.family_lower}|${r.weight_min}-${r.weight_max}|$it_s|${r.url}"
+}
+
+priv fn page_has_loaded_font(fonts: Vec<LoadedFont>, fam: str, wmin: u16, wmax: u16, italic: bool, url: str) -> bool {
+    for lf in fonts {
+        if lf.is_system || !lf.active { continue }
+        if lf.family_lower == fam && lf.weight_min == wmin && lf.weight_max == wmax && lf.italic == italic {
+            if lf.source_url == url || lf.source_url.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn page_web_font_count(fonts: Vec<LoadedFont>) -> u64 {
+    let n: u64 = 0
+    for lf in fonts {
+        if !lf.is_system { n += 1 }
+    }
+    n
+}
+
+priv fn register_web_font_on_page(
+    mut p: Page,
+    family_lower: str,
+    weight_min: u16,
+    weight_max: u16,
+    italic: bool,
+    source_url: str,
+    move parsed: marrow_shape.Font,
+) {
+    if p.fonts.len() >= MAX_PAGE_FONTS { return }
+    let id: u32 = (p.fonts.len() + 1).to_u32()
+    p.fonts.push(LoadedFont {
+        id,
+        family_lower: family_lower.clone(),
+        weight: weight_min,
+        weight_min,
+        weight_max,
+        italic,
+        active: true,
+        is_system: false,
+        is_fallback: false,
+        source_url: source_url.clone(),
+        swarm_id: 0,
+        local_font: [move parsed],
+    })
+    p.font_epoch += 1
+    p.layout = .None
+}
+
+// ---- Cooperative Security-Enforced `@font-face` Fetcher on `Tab` ----
+
+/// Resets in-flight `@font-face` requests and per-page deduplication state on navigation.
+pub fn Tab.reset_font_loader(mut t: Tab) needs { marrow.net.Sys } {
+    for ff in move std.mem.take(mut t.font_flights) {
+        t.client.cancel(ff.net_id)
+    }
+    t.font_seen_keys.clear()
+}
+
+/// Scans all active inline `<style>` elements, loaded external `ext_sheets`, and CSSOM adopted
+/// stylesheets for `@font-face` rules and launches guarded fetches (or decodes `data:` URIs).
+pub fn Tab.scan_and_fetch_web_fonts(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    let base: str = css_doc_base_url(t.vm.page)
+    let vw: f64 = if t.vm.page.viewport.0 > 0 { t.vm.page.viewport.0.to_f64() } else { 1280.0 }
+    let vh: f64 = if t.vm.page.viewport.1 > 0 { t.vm.page.viewport.1.to_f64() } else { 720.0 }
+    let rules: Vec<FontFaceRule> = []
+
+    // 1. External stylesheets (resolved relative to each stylesheet's own URL!)
+    for es in t.vm.page.ext_sheets {
+        let sbase: str = if !es.url.is_empty() && !es.url.starts_with("data:") { es.url.clone() } else { base.clone() }
+        for r in parse_css_font_faces(es.css_text, sbase) { rules.push(r.clone()) }
+    }
+    // 2. Inline `<style>` elements (resolved relative to document base URL)
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "style") && !t.vm.page.dom.has_attr(n, "disabled") {
+            let media: str = (t.vm.page.dom.attr(n, "media") ?? "").trim().clone()
+            if media.is_empty() || eval_css_media_query(media, vw, vh) {
+                let txt: str = t.vm.page.dom.text_of(n)
+                for r in parse_css_font_faces(txt, base) { rules.push(r.clone()) }
+            }
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
+    // 3. Adopted CSSOM stylesheets
+    for adopted in cssom_adopted_css_texts(t.vm.page.cssom, 0, vw, vh) {
+        for r in parse_css_font_faces(adopted, base) { rules.push(r.clone()) }
+    }
+
+    for rule in rules {
+        if page_web_font_count(t.vm.page.fonts) + t.font_flights.len() >= MAX_WEB_FONTS_PER_PAGE {
+            break
+        }
+        let key: str = font_rule_key(rule)
+        if t.font_seen_keys.contains(key) { continue }
+        if page_has_loaded_font(t.vm.page.fonts, rule.family_lower, rule.weight_min, rule.weight_max, rule.italic, rule.url) {
+            t.font_seen_keys.push(key)
+            continue
+        }
+        t.font_seen_keys.push(key)
+
+        if marrow.vault.ascii_lower(rule.url).starts_with("data:") {
+            if decode_data_font_uri(rule.url) is .Ok(raw) {
+                if decode_font_bytes_bounded(raw) is .Ok(sfnt) {
+                    if (try marrow_shape.Font.parse(sfnt)).ok() is .Some(parsed) {
+                        register_web_font_on_page(
+                            mut t.vm.page, rule.family_lower, rule.weight_min, rule.weight_max,
+                            rule.italic, rule.url, move parsed,
+                        )
+                    }
+                }
+            }
+            continue
+        }
+        t.launch_font_fetch(rule.family_lower, rule.weight_min, rule.weight_max, rule.italic, rule.url.clone(), rule.url, 0, true, false)
+    }
+}
+
+/// Launches one `@font-face` HTTP(S) fetch with STRICT security ordering:
+/// scheme -> mixed-content -> Tab guard (`CapabilityPolicy` + `TabPolicy` + `require_approval` + CoW scope)
+/// -> `Client.check_metadata_ssrf` -> `Client.check_firewall` -> `Client.check_ssrf`
+/// -> anonymous-only `SharedAssetCache` lookup -> network dispatch.
+priv fn Tab.launch_font_fetch(
+    mut t: Tab,
+    family_lower: str,
+    weight_min: u16,
+    weight_max: u16,
+    italic: bool,
+    orig_url: str,
+    url: str,
+    hops: u32,
+    send_creds: bool,
+    is_redirect: bool,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    let low_u: str = marrow.vault.ascii_lower(url)
+    if !low_u.starts_with("http://") && !low_u.starts_with("https://") {
+        return
+    }
+    // Block mixed-content HTTP font on HTTPS pages.
+    if marrow.vault.ascii_lower(t.vm.page.url).starts_with("https://") && low_u.starts_with("http://") {
+        t.vm.log.push("MixedContentBlocked: refusing insecure font ${scrub_origin_path(url)}")
+        t.vm.page.effects.record_net_blocked("GET", url, "mixed_content")
+        return
+    }
+
+    // 1. Tab-level policy guard (`CapabilityPolicy`, `TabPolicy`, `require_approval`, dry-run, NetPolicy, CoW scope).
+    //    Runs STRICTLY BEFORE cache lookup or DNS/TCP!
+    let chan: str = if is_redirect { "redirect" } else { "font" }
+    if t.check_guard_subreq_chan("GET", url, false, chan).is_some() {
+        return
+    }
+
+    // 2. Build & dress HTTP request so Cookie/Authorization headers are known for cache isolation.
+    let req: marrow.net.Request = marrow.net.Request {
+        method: "GET",
+        url: url.clone(),
+        headers: [("Accept", "font/woff2,font/woff,font/ttf,font/otf,*/*;q=0.1")],
+        body: [],
+    }
+    let own: str = t.vm.page.origin()
+    let cross: bool = origin_of(url) != own
+    if !t.vm.page.url.is_empty() && t.vm.page.url != "about:blank" {
+        let ref_u: str = if cross {
+            "$own/"
+        } else {
+            let cut: u64 = t.vm.page.url.find("#") ?? t.vm.page.url.len()
+            t.vm.page.url[0..cut].clone()
+        }
+        if !ref_u.is_empty() && ref_u != "null/" {
+            req.headers.push(("Referer", ref_u))
+        }
+    }
+    let site: marrow.vault.Site = if site_between(t.vm.page.url, url) { .Same } else { .CrossResource }
+    t.apply_extra_headers(mut req)
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, send_creds)
+
+    // 3. Defense-in-depth client security checks (Metadata SSRF + Firewall DNS-SSRF + TabPolicy SSRF).
+    //    MUST run STRICTLY BEFORE SharedAssetCache lookup or socket dial!
+    let block_priv: bool = false
+    let allow_priv: Vec<str> = []
+    let has_fw: bool = false
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), own.clone())
+            has_fw = fw.active
+        }
+        if t.guard[0].policy is .Some(pol) {
+            if pol.block_private_ips {
+                block_priv = true
+                allow_priv = pol.allow_domains.clone()
+            }
+        }
+    }
+    if (try t.client.check_metadata_ssrf(req, t.who.proxy)) is .Err(e) {
+        if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "cloud metadata IP blocked by SSRF policy")
+        }
+        return
+    }
+    if has_fw {
+        if (try t.client.check_firewall(req, t.who.proxy, false)) is .Err(e) {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_fw_block(pm, pu, rule, chan)
+            }
+            return
+        }
+    }
+    if block_priv {
+        if (try t.client.check_ssrf(req, t.who.proxy, true, allow_priv)) is .Err(e) {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
+            return
+        }
+    }
+
+    // 4. Anonymous-only cross-tab `SharedAssetCache` lookup (NEVER leaks credentialed fonts!).
+    let allow_shared_cache: bool = css_req_is_anonymous(req)
+    if allow_shared_cache && marrow.net.Sys.det_mode() == 0 {
+        if marrow.js.Host.net_cache_lookup(req) is .Some(cached) {
+            let f_tmp: FontFlight = FontFlight {
+                net_id: 0, family_lower: family_lower.clone(), weight_min, weight_max, italic,
+                orig_url: orig_url.clone(), req, hops, allow_shared_cache: true, send_creds: false,
+                started_ms: marrow.net.Sys.det_now_ms(),
+            }
+            t.process_font_response(move f_tmp, move cached, true)
+            return
+        }
+    }
+
+    // 5. Dispatch cooperatively via `t.client`.
+    let wait_ms: i64 = marrow.js.Host.net_rate_check(req.url)
+    let net_res: Result<u64, marrow.net.NetError> = if wait_ms > 0 {
+        .Ok(t.client.send_delayed(wait_ms, req.clone(), t.who.proxy, t.subresource_timeout(), block_priv, allow_priv))
+    } else if block_priv {
+        try t.client.send_checked(req.clone(), t.who.proxy, t.subresource_timeout(), true, allow_priv)
+    } else {
+        try t.client.send(req.clone(), t.who.proxy, t.subresource_timeout())
+    }
+    let net_id: u64 = match net_res {
+        .Ok(id) => id,
+        .Err(e) => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                if has_fw && !block_priv {
+                    t.record_fw_block(pm, pu, rule, chan)
+                } else {
+                    t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+                }
+            } else {
+                t.vm.page.effects.record_net(req.method, req.url, 0, true)
+                t.vm.log.push("Font request failed (${scrub_origin_path(req.url)}): $e")
+            }
+            return
+        },
+    }
+    t.font_flights.push(FontFlight {
+        net_id, family_lower: family_lower.clone(), weight_min, weight_max, italic,
+        orig_url: orig_url.clone(), req, hops, allow_shared_cache, send_creds,
+        started_ms: marrow.net.Sys.det_now_ms(),
+    })
+}
+
+/// Lands ready `@font-face` flights on `t.client`. Returns true if any flight completed.
+pub fn Tab.land_font_flights(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    if t.font_flights.is_empty() { return false }
+    let landed: bool = false
+    for id in t.client.ready() {
+        let .Some(fi) = t.font_flights.find_index({ f => f.net_id == id }) else { continue }
+        let f: FontFlight = t.font_flights.remove(fi) catch { _ => continue }
+        landed = true
+        let (r, from_cache) = t.client.take_ex(id) catch { e => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            } else {
+                t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
+                t.vm.log.push("Font request failed (${scrub_origin_path(f.req.url)}): $e")
+            }
+            continue
+        } }
+        t.process_font_response(move f, move r, from_cache)
+    }
+    landed
+}
+
+priv fn Tab.process_font_response(mut t: Tab, move f: FontFlight, move r0: marrow.net.Response, from_cache: bool) needs { marrow.js.Host, marrow.net.Sys } {
+    let r: marrow.net.Response = r0
+    if !from_cache {
+        marrow.js.Host.net_rate_observe(f.req.url, r.status, marrow.net.header(r.headers, "retry-after"))
+        if f.send_creds {
+            t.absorb_cookies(r, marrow.net.Sys.det_unix_ms() / 1000)
+        }
+    }
+
+    // Handle HTTP redirects with FULL security re-checks on every hop!
+    if marrow.net.redirect(r, f.req) is .Some(next) {
+        t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
+        if f.hops >= MAX_FONT_REDIRECT_HOPS {
+            t.vm.log.push("Font redirect limit exceeded (${scrub_origin_path(f.req.url)})")
+            return
+        }
+        let cross_after: bool = origin_of(next.url) != t.vm.page.origin()
+        let next_creds: bool = f.send_creds && !cross_after
+        t.launch_font_fetch(f.family_lower, f.weight_min, f.weight_max, f.italic, f.orig_url, next.url, f.hops + 1, next_creds, true)
+        return
+    }
+
+    t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
+    if r.status < 200 || r.status >= 300 { return }
+
+    // Strict size cap BEFORE HTTP decompression (4 MiB for compressed WOFF/WOFF2, 16 MiB max for raw SFNT).
+    let ct_low: str = marrow.vault.ascii_lower(marrow.net.header(r.headers, "content-type") ?? "")
+    let url_low: str = marrow.vault.ascii_lower(f.req.url)
+    let expect_comp: bool = ct_low.contains("woff") || url_low.ends_with(".woff2") || url_low.ends_with(".woff")
+    let raw_cap: u64 = if expect_comp { MAX_FONT_COMPRESSED_BYTES } else { MAX_FONT_DECOMPRESSED_BYTES }
+    let cl_too_big: bool = match css_parse_content_length(r.headers) {
+        .Some(cl) => cl > raw_cap,
+        .None => false,
+    }
+    if cl_too_big || r.body.len() > raw_cap {
+        r.body.clear()
+        t.vm.log.push("Font rejected (exceeds size limit): ${scrub_origin_path(f.req.url)}")
+        return
+    }
+
+    if (try marrow.net.decompress(mut r)) is .Err(_) {
+        r.body.clear()
+        t.vm.log.push("Font HTTP decompression failed: ${scrub_origin_path(f.req.url)}")
+        return
+    }
+
+    if r.body.is_empty() || r.body.len() > MAX_FONT_DECOMPRESSED_BYTES {
+        r.body.clear()
+        t.vm.log.push("Font rejected (exceeds size limit after transport decode): ${scrub_origin_path(f.req.url)}")
+        return
+    }
+
+    // Decode WOFF2/WOFF1/SFNT with strict 16 MiB decompressed bomb cap & parse BEFORE caching!
+    let sfnt: Vec<u8> = match decode_font_bytes_bounded(r.body) {
+        .Ok(b) => b,
+        .Err(msg) => {
+            t.vm.log.push("Font rejected ($msg): ${scrub_origin_path(f.req.url)}")
+            return
+        },
+    }
+    let parsed: marrow_shape.Font = marrow_shape.Font.parse(sfnt) catch { e => {
+        t.vm.log.push("Font parse failed (${e.message}): ${scrub_origin_path(f.req.url)}")
+        return
+    } }
+
+    // Store validated response into `SharedAssetCache` ONLY when strictly anonymous & cacheable!
+    if !from_cache && f.allow_shared_cache && marrow.net.Sys.det_mode() == 0 && r.status == 200 && !css_resp_forbids_cache(r.headers) {
+        let store_hdrs: Vec<(str, str)> = r.headers.clone()
+        if !css_resp_has_explicit_cache_signal(store_hdrs) {
+            store_hdrs.push(("cache-control", "max-age=60"))
+        }
+        let store_resp: marrow.net.Response = marrow.net.Response {
+            status: r.status,
+            headers: store_hdrs,
+            body: r.body.clone(),
+            url: r.url.clone(),
+            http2: r.http2,
+        }
+        marrow.js.Host.net_cache_store(f.req, store_resp)
+    }
+
+    register_web_font_on_page(
+        mut t.vm.page, f.family_lower, f.weight_min, f.weight_max,
+        f.italic, f.orig_url, move parsed,
+    )
+    if t.vm.page.perf_resources.len() < 256 {
+        let now_ms: i64 = marrow.net.Sys.det_now_ms()
+        t.vm.page.perf_resources.push(PerfResource {
+            name: r.url.clone(),
+            initiator_type: "font",
+            start_ms: std.num.max(f.started_ms - t.vm.page.started, 0).to_f64(),
+            duration_ms: std.num.max(now_ms - f.started_ms, 0).to_f64(),
+            transfer_size: r.body.len(),
+            status: r.status,
+        })
+    }
+}
+
+/// Ensures any discovered `@font-face` web fonts finish loading before painting.
+pub fn Tab.ensure_web_fonts_loaded(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    t.scan_and_fetch_web_fonts()
+    if t.font_flights.is_empty() { return }
+    let until: i64 = marrow.net.Sys.now_ms() + t.subresource_timeout()
+    while !t.font_flights.is_empty() && marrow.net.Sys.now_ms() < until {
+        let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 100)
+        t.quiesce_pump_all(left)
+        let _ = t.land_font_flights()
+    }
+    if !t.font_flights.is_empty() {
+        for ff in move std.mem.take(mut t.font_flights) {
+            t.client.cancel(ff.net_id)
+        }
+    }
+}
+
+// ---- Low-Memory Lazy System Font Discovery & Transient Paint-Time Attachment ----
+
+priv fn sysfont_extract_face(path: str, face_idx: u32, cps: Vec<u32>, target_ppem: u32) -> Option<marrow_shape.Font> needs { marrow.net.Sys } {
+    let h: u64 = marrow.net.Sys.sysfont_extract(path, face_idx, cps, target_ppem)
+    if h == 0 { return .None }
+    let sz: u64 = marrow.net.Sys.font_buf_len(h)
+    if sz < 12 || sz > MAX_FONT_DECOMPRESSED_BYTES {
+        marrow.net.Sys.font_buf_free(h)
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled(sz, 0u8)
+    let copied: u64 = marrow.net.Sys.font_buf_copy(h, mut buf)
+    marrow.net.Sys.font_buf_free(h)
+    if copied != sz { return .None }
+    (try marrow_shape.Font.parse(buf)).ok()
+}
+
+priv fn push_sys_font(
+    mut p: Page,
+    family_lower: str,
+    weight: u16,
+    italic: bool,
+    is_fallback: bool,
+    move f: marrow_shape.Font,
+) {
+    let id: u32 = (p.fonts.len() + 1).to_u32()
+    let f2: marrow_shape.Font = move f
+    f2.is_fallback = is_fallback
+    p.fonts.push(LoadedFont {
+        id,
+        family_lower: family_lower.clone(),
+        weight,
+        weight_min: weight,
+        weight_max: weight,
+        italic,
+        active: true,
+        is_system: true,
+        is_fallback,
+        source_url: "",
+        swarm_id: 0,
+        local_font: [move f2],
+    })
+}
+
+priv struct PageFontNeeds {
+    pub has_text: bool = false
+    pub need_serif: bool = false
+    pub need_mono: bool = false
+    pub need_bold: bool = false
+    pub need_italic: bool = false
+    pub need_cjk: bool = false
+    pub need_arabic: bool = false
+    pub need_hebrew: bool = false
+    pub need_deva: bool = false
+    pub need_thai: bool = false
+    pub need_emoji: bool = false
+    pub need_symbols: bool = false
+    pub cjk_cps: Vec<u32> = []
+    pub emoji_cps: Vec<u32> = []
+    pub sym_cps: Vec<u32> = []
+}
+
+priv fn push_uniq_cp(mut v: Vec<u32>, cp: u32, cap: u64) {
+    if v.len() >= cap { return }
+    for x in v { if x == cp { return } }
+    v.push(cp)
+}
+
+priv fn css_mentions_serif(low: str) -> bool {
+    if low.contains("times") || low.contains("georgia") || low.contains("palatino") || low.contains("garamond") || low.contains("cambria") {
+        return true
+    }
+    let pos: u64 = 0
+    while pos < low.len() {
+        let .Some(at) = (try low.find_from("serif", pos)).ok() else { break }
+        if at < 5 || low[at - 5..at] != "sans-" { return true }
+        pos = at + 5
+    }
+    false
+}
+
+priv fn scan_css_font_needs(css: str, mut needs: PageFontNeeds) {
+    let low: str = marrow.vault.ascii_lower(css)
+    if low.contains("bold") || low.contains("600") || low.contains("700") || low.contains("800") || low.contains("900") {
+        needs.need_bold = true
+    }
+    if low.contains("italic") || low.contains("oblique") {
+        needs.need_italic = true
+    }
+    if !needs.need_serif && css_mentions_serif(low) {
+        needs.need_serif = true
+    }
+    if !needs.need_mono && (low.contains("mono") || low.contains("courier") || low.contains("menlo") || low.contains("consolas") || low.contains("code")) {
+        needs.need_mono = true
+    }
+    if low.contains("content:") || low.contains("content :") {
+        needs.has_text = true
+    }
+}
+
+priv fn scan_page_font_needs(p: Page) -> PageFontNeeds {
+    let needs: PageFontNeeds = PageFontNeeds {}
+    for es in p.ext_sheets { scan_css_font_needs(es.css_text, mut needs) }
+
+    let n: u32 = p.dom.following(0, 0)
+    while n != NIL {
+        let nd: view Node = p.dom.at(n)
+        if nd.kind == ELEMENT {
+            if nd.ns == NS_HTML {
+                match nd.name {
+                    "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th" => needs.need_bold = true,
+                    "i" | "em" | "cite" | "var" => needs.need_italic = true,
+                    "code" | "pre" | "kbd" | "samp" | "tt" => needs.need_mono = true,
+                    "input" | "textarea" | "select" | "button" | "li" => needs.has_text = true,
+                    "style" => scan_css_font_needs(p.dom.text_of(n), mut needs),
+                    _ => {},
+                }
+                if p.dom.attr(n, "style") is .Some(st_s) { scan_css_font_needs(st_s, mut needs) }
+            }
+        } else if nd.kind == TEXT {
+            let parent_id: u32 = nd.parent
+            if parent_id != NIL && (p.dom.is(parent_id, "script") || p.dom.is(parent_id, "style")) {
+                n = p.dom.following(n, 0)
+                continue
+            }
+            if !needs.has_text && !ascii_is_ws_only(nd.text) {
+                needs.has_text = true
+            }
+            for ch in marrow_shape.decode_text_chars(nd.text) {
+                let cp: u32 = ch.cp
+                if cp < 0x80 { continue }
+                if (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF) || cp == 0xFE0F {
+                    needs.need_emoji = true
+                    if cp != 0xFE0F { push_uniq_cp(mut needs.emoji_cps, cp, 512) }
+                } else if (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+                    || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF00 && cp <= 0xFFEF)
+                    || (cp >= 0x20000 && cp <= 0x2FA1F)
+                {
+                    needs.need_cjk = true
+                    push_uniq_cp(mut needs.cjk_cps, cp, 1024)
+                } else if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF) {
+                    needs.need_arabic = true
+                } else if cp >= 0x0590 && cp <= 0x05FF {
+                    needs.need_hebrew = true
+                } else if cp >= 0x0900 && cp <= 0x097F {
+                    needs.need_deva = true
+                } else if cp >= 0x0E00 && cp <= 0x0E7F {
+                    needs.need_thai = true
+                } else if (cp >= 0x2190 && cp <= 0x25FF) || (cp >= 0x27C0 && cp <= 0x2BFF) {
+                    needs.need_symbols = true
+                    push_uniq_cp(mut needs.sym_cps, cp, 512)
+                }
+            }
+        }
+        n = p.dom.following(n, 0)
+    }
+    needs
+}
+
+priv fn sysfont_list_paths(dir: str) -> Vec<str> needs { marrow.net.Sys } {
+    let out: Vec<str> = []
+    if dir.is_empty() { return out }
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let n: u64 = marrow.net.Sys.sysfont_list_dir(dir, mut buf)
+    if n == 0 { return out }
+    let s: str = std.text.from_utf8_lossy(buf[0..n])
+    for line in s.split("\n") {
+        let t: str = line.trim().clone()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn sysfont_get_env_dir() -> str needs { marrow.net.Sys } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n: u64 = marrow.net.Sys.sysfont_env_dir(mut buf)
+    if n == 0 { return "" }
+    std.text.from_utf8_lossy(buf[0..n]).trim().clone()
+}
+
+priv fn find_path_matching(paths: Vec<str>, must1: str, must2: str, forbid1: str, forbid2: str) -> str {
+    for p in paths {
+        let low: str = marrow.vault.ascii_lower(p)
+        if !must1.is_empty() && !low.contains(must1) { continue }
+        if !must2.is_empty() && !low.contains(must2) { continue }
+        if !forbid1.is_empty() && low.contains(forbid1) { continue }
+        if !forbid2.is_empty() && low.contains(forbid2) { continue }
+        return p.clone()
+    }
+    ""
+}
+
+priv fn try_attach_ttc_family(
+    mut p: Page,
+    path: str,
+    fam: str,
+    want_bold: bool,
+    want_italic: bool,
+) -> bool needs { marrow.net.Sys } {
+    let empty_cps: Vec<u32> = []
+    let .Some(f0) = sysfont_extract_face(path, 0, empty_cps, 0) else { return false }
+    push_sys_font(mut p, fam, 400, false, false, move f0)
+    if want_bold {
+        if sysfont_extract_face(path, 1, empty_cps, 0) is .Some(f1) {
+            let w: u16 = if f1.metrics.weight_class >= 600 { f1.metrics.weight_class } else { 700 }
+            push_sys_font(mut p, fam, w, f1.metrics.is_italic, false, move f1)
+        }
+    }
+    if want_italic {
+        if sysfont_extract_face(path, 2, empty_cps, 0) is .Some(f2) {
+            push_sys_font(mut p, fam, 400, true, false, move f2)
+        }
+    }
+    if want_bold && want_italic {
+        if sysfont_extract_face(path, 3, empty_cps, 0) is .Some(f3) {
+            push_sys_font(mut p, fam, 700, true, false, move f3)
+        }
+    }
+    true
+}
+
+priv fn try_attach_single_face(
+    mut p: Page,
+    path: str,
+    fam: str,
+    weight: u16,
+    italic: bool,
+    is_fallback: bool,
+    cps: Vec<u32>,
+    target_ppem: u32,
+) -> bool needs { marrow.net.Sys } {
+    if path.is_empty() { return false }
+    let .Some(f) = sysfont_extract_face(path, 0, cps, target_ppem) else { return false }
+    push_sys_font(mut p, fam, weight, italic, is_fallback, move f)
+    true
+}
+
+/// Lazily discovers and transiently attaches macOS / Linux / `MARROW_FONTS_DIR` system fonts
+/// (subsetting giant CJK and Color Emoji fonts to ONLY the codepoints on this page!) for the
+/// duration of a single `paint_page_png` call. Returns `(prev_fonts_len, sys_font_sig)` for
+/// warm `LayoutCache` reuse and zero-retention cleanup.
+pub fn attach_page_system_fonts(mut p: Page) -> (u64, u64) needs { marrow.net.Sys } {
+    let prev_len: u64 = p.fonts.len()
+    let needs: PageFontNeeds = scan_page_font_needs(p)
+    if !needs.has_text { return (prev_len, 0u64) }
+    let empty_cps: Vec<u32> = []
+    let env_dir: str = sysfont_get_env_dir()
+    let env_paths: Vec<str> = sysfont_list_paths(env_dir)
+
+    // 1. Core generic families: `sans-serif`, plus `serif` / `monospace` on demand
+    let has_sans: bool = try_attach_ttc_family(mut p, "/System/Library/Fonts/Helvetica.ttc", "sans-serif", needs.need_bold, needs.need_italic)
+    let has_serif: bool = !needs.need_serif || try_attach_ttc_family(mut p, "/System/Library/Fonts/Times.ttc", "serif", needs.need_bold, needs.need_italic)
+    let has_mono: bool = !needs.need_mono || try_attach_ttc_family(mut p, "/System/Library/Fonts/Menlo.ttc", "monospace", needs.need_bold, needs.need_italic)
+
+    // macOS Supplemental backups if core TTCs absent
+    if !has_sans {
+        has_sans = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial.ttf", "sans-serif", 400, false, false, empty_cps, 0)
+        if has_sans && needs.need_bold {
+            let _ = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "sans-serif", 700, false, false, empty_cps, 0)
+        }
+        if has_sans && needs.need_italic {
+            let _ = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial Italic.ttf", "sans-serif", 400, true, false, empty_cps, 0)
+        }
+        if has_sans && needs.need_bold && needs.need_italic {
+            let _ = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf", "sans-serif", 700, true, false, empty_cps, 0)
+        }
+    }
+    if !has_serif {
+        has_serif = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Times New Roman.ttf", "serif", 400, false, false, empty_cps, 0)
+    }
+    if !has_mono {
+        has_mono = try_attach_ttc_family(mut p, "/System/Library/Fonts/Courier.ttc", "monospace", needs.need_bold, needs.need_italic)
+    }
+
+    // Linux & `MARROW_FONTS_DIR` discovery when macOS system fonts are absent
+    let linux_paths: Vec<str> = []
+    if !has_sans || !has_serif || !has_mono || needs.need_cjk || needs.need_arabic || needs.need_emoji {
+        for lp in sysfont_list_paths("/usr/share/fonts") { linux_paths.push(lp.clone()) }
+        for lp in sysfont_list_paths("/usr/local/share/fonts") { linux_paths.push(lp.clone()) }
+    }
+    let all_extra: Vec<str> = env_paths.clone()
+    for lp in linux_paths { all_extra.push(lp.clone()) }
+
+    if !has_sans {
+        let p_reg: str = find_path_matching(all_extra, "liberationsans-regular", "", "", "")
+        if p_reg.is_empty() { p_reg = find_path_matching(all_extra, "dejavusans.ttf", "", "", "") }
+        if p_reg.is_empty() { p_reg = find_path_matching(all_extra, "notosans-regular", "", "mono", "arabic") }
+        let _ = try_attach_single_face(mut p, p_reg, "sans-serif", 400, false, false, empty_cps, 0)
+        if needs.need_bold {
+            let p_b: str = find_path_matching(all_extra, "liberationsans-bold", "", "italic", "")
+            if p_b.is_empty() { p_b = find_path_matching(all_extra, "dejavusans-bold.ttf", "", "", "") }
+            if p_b.is_empty() { p_b = find_path_matching(all_extra, "notosans-bold", "", "mono", "") }
+            let _ = try_attach_single_face(mut p, p_b, "sans-serif", 700, false, false, empty_cps, 0)
+        }
+        if needs.need_italic {
+            let p_i: str = find_path_matching(all_extra, "liberationsans-italic", "", "bold", "")
+            if p_i.is_empty() { p_i = find_path_matching(all_extra, "dejavusans-oblique", "", "bold", "") }
+            let _ = try_attach_single_face(mut p, p_i, "sans-serif", 400, true, false, empty_cps, 0)
+        }
+        if needs.need_bold && needs.need_italic {
+            let p_bi: str = find_path_matching(all_extra, "liberationsans-bolditalic", "", "", "")
+            if p_bi.is_empty() { p_bi = find_path_matching(all_extra, "dejavusans-boldoblique", "", "", "") }
+            let _ = try_attach_single_face(mut p, p_bi, "sans-serif", 700, true, false, empty_cps, 0)
+        }
+    }
+    if !has_serif {
+        let p_reg: str = find_path_matching(all_extra, "liberationserif-regular", "", "", "")
+        if p_reg.is_empty() { p_reg = find_path_matching(all_extra, "dejavuserif.ttf", "", "", "") }
+        if p_reg.is_empty() { p_reg = find_path_matching(all_extra, "notoserif-regular", "", "", "") }
+        let _ = try_attach_single_face(mut p, p_reg, "serif", 400, false, false, empty_cps, 0)
+        if needs.need_bold {
+            let p_b: str = find_path_matching(all_extra, "liberationserif-bold", "", "italic", "")
+            if p_b.is_empty() { p_b = find_path_matching(all_extra, "dejavuserif-bold.ttf", "", "", "") }
+            let _ = try_attach_single_face(mut p, p_b, "serif", 700, false, false, empty_cps, 0)
+        }
+        if needs.need_italic {
+            let p_i: str = find_path_matching(all_extra, "liberationserif-italic", "", "bold", "")
+            if p_i.is_empty() { p_i = find_path_matching(all_extra, "dejavuserif-italic", "", "bold", "") }
+            let _ = try_attach_single_face(mut p, p_i, "serif", 400, true, false, empty_cps, 0)
+        }
+    }
+    if !has_mono {
+        let p_reg: str = find_path_matching(all_extra, "liberationmono-regular", "", "", "")
+        if p_reg.is_empty() { p_reg = find_path_matching(all_extra, "dejavusansmono.ttf", "", "", "") }
+        if p_reg.is_empty() { p_reg = find_path_matching(all_extra, "notosansmono-regular", "", "", "") }
+        let _ = try_attach_single_face(mut p, p_reg, "monospace", 400, false, false, empty_cps, 0)
+        if needs.need_bold {
+            let p_b: str = find_path_matching(all_extra, "liberationmono-bold", "", "italic", "")
+            if p_b.is_empty() { p_b = find_path_matching(all_extra, "dejavusansmono-bold.ttf", "", "", "") }
+            let _ = try_attach_single_face(mut p, p_b, "monospace", 700, false, false, empty_cps, 0)
+        }
+    }
+
+    // 2. On-demand script, symbol, and color-emoji fallback fonts (ONLY loaded when page uses them!)
+    if needs.need_emoji && !needs.emoji_cps.is_empty() {
+        let ok: bool = try_attach_single_face(mut p, "/System/Library/Fonts/Apple Color Emoji.ttc", "apple color emoji", 400, false, true, needs.emoji_cps, 96)
+        if !ok {
+            let pe: str = find_path_matching(all_extra, "notocoloremoji", "", "", "")
+            if pe.is_empty() { pe = find_path_matching(all_extra, "emoji", "", "", "") }
+            let _ = try_attach_single_face(mut p, pe, "color emoji", 400, false, true, needs.emoji_cps, 96)
+        }
+    }
+    if needs.need_arabic {
+        let ok: bool = try_attach_single_face(mut p, "/System/Library/Fonts/GeezaPro.ttc", "arabic fallback", 400, false, true, empty_cps, 0)
+        if !ok { ok = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial.ttf", "arabic fallback", 400, false, true, empty_cps, 0) }
+        if !ok { ok = try_attach_single_face(mut p, "/System/Library/Fonts/SFArabic.ttf", "arabic fallback", 400, false, true, empty_cps, 0) }
+        if !ok {
+            let pa: str = find_path_matching(all_extra, "arabic", "", "", "")
+            let _ = try_attach_single_face(mut p, pa, "arabic fallback", 400, false, true, empty_cps, 0)
+        }
+    }
+    if needs.need_hebrew {
+        let ok: bool = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial.ttf", "hebrew fallback", 400, false, true, empty_cps, 0)
+        if !ok {
+            let ph: str = find_path_matching(all_extra, "hebrew", "", "", "")
+            let _ = try_attach_single_face(mut p, ph, "hebrew fallback", 400, false, true, empty_cps, 0)
+        }
+    }
+    if needs.need_deva {
+        let pd: str = find_path_matching(all_extra, "devanagari", "", "", "")
+        if pd.is_empty() { pd = "/System/Library/Fonts/Supplemental/DevanagariMT.ttc" }
+        let _ = try_attach_single_face(mut p, pd, "devanagari fallback", 400, false, true, empty_cps, 0)
+    }
+    if needs.need_thai {
+        let pt: str = find_path_matching(all_extra, "thai", "", "", "")
+        if pt.is_empty() { pt = "/System/Library/Fonts/Thonburi.ttc" }
+        let _ = try_attach_single_face(mut p, pt, "thai fallback", 400, false, true, empty_cps, 0)
+    }
+    if needs.need_cjk && !needs.cjk_cps.is_empty() {
+        let ok: bool = try_attach_single_face(mut p, "/System/Library/Fonts/Hiragino Sans GB.ttc", "cjk fallback", 400, false, true, needs.cjk_cps, 0)
+        if !ok {
+            let pe_cjk: str = find_path_matching(env_paths, "notosansjp", "", "", "")
+            if pe_cjk.is_empty() { pe_cjk = find_path_matching(env_paths, "notosanscjk", "", "", "") }
+            ok = try_attach_single_face(mut p, pe_cjk, "cjk fallback", 400, false, true, needs.cjk_cps, 0)
+        }
+        if !ok { ok = try_attach_single_face(mut p, "/System/Library/Fonts/STHeiti Light.ttc", "cjk fallback", 400, false, true, needs.cjk_cps, 0) }
+        if !ok { ok = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "cjk fallback", 400, false, true, needs.cjk_cps, 0) }
+        if !ok {
+            let pc: str = find_path_matching(all_extra, "notosansjp", "", "", "")
+            if pc.is_empty() { pc = find_path_matching(all_extra, "notosanscjk", "", "", "") }
+            if pc.is_empty() { pc = find_path_matching(all_extra, "wqy", "", "", "") }
+            if pc.is_empty() { pc = find_path_matching(all_extra, "droidsansfallback", "", "", "") }
+            let _ = try_attach_single_face(mut p, pc, "cjk fallback", 400, false, true, needs.cjk_cps, 0)
+        }
+    }
+    if needs.need_symbols {
+        let ok: bool = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial.ttf", "symbol fallback", 400, false, true, empty_cps, 0)
+        if !ok && !needs.sym_cps.is_empty() {
+            let _ = try_attach_single_face(mut p, "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "symbol fallback", 400, false, true, needs.sym_cps, 0)
+        }
+        if !ok {
+            let ps: str = find_path_matching(all_extra, "dejavusans.ttf", "", "", "")
+            let _ = try_attach_single_face(mut p, ps, "symbol fallback", 400, false, true, empty_cps, 0)
+        }
+    }
+
+    let sys_sig: u64 = 0u64
+    if p.fonts.len() > prev_len {
+        let h: u64 = 0x9E37_79B9_7F4A_7C15u64
+        for i in prev_len..p.fonts.len() {
+            let lf: view LoadedFont = p.fonts[i]
+            for b in std.bytes.of_str(lf.family_lower) {
+                h = ((h << 5u64) ^ (h >> 2u64)) ^ b.to_u64()
+            }
+            h = ((h << 5u64) ^ (h >> 2u64)) ^ lf.weight.to_u64()
+            h = ((h << 5u64) ^ (h >> 2u64)) ^ (if lf.italic { 1u64 } else { 0u64 })
+            let dlen: u64 = if !lf.local_font.is_empty() { lf.local_font[0].data.len() } else { 0u64 }
+            h = ((h << 5u64) ^ (h >> 2u64)) ^ dlen
+        }
+        sys_sig = if h == 0u64 { 1u64 } else { h }
+    }
+    let need_inval: bool = match p.layout {
+        .Some(lc) => lc.sys_font_sig != sys_sig,
+        .None => false,
+    }
+    if need_inval {
+        p.layout = .None
+    }
+    (prev_len, sys_sig)
+}
+
+/// Immediately drops transient system fonts from `p.fonts` after `paint_page_png` so idle tabs
+/// retain 0 bytes of system font data while keeping the warm `LayoutCache` reusable!
+pub fn detach_page_system_fonts(mut p: Page, prev_len: u64) {
+    if p.fonts.len() <= prev_len { return }
+    while p.fonts.len() > prev_len {
+        let _ = p.fonts.pop() catch { _ => break }
+    }
+}

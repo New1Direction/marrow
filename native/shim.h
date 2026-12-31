@@ -270,4 +270,14 @@ int32_t  mw_img_probe(const uint8_t *data, size_t len, uint32_t *out_meta, size_
 int32_t  mw_img_decode(const uint8_t *data, size_t len,
                        uint8_t *rgba_out, size_t rgba_cap,
                        uint32_t *out_meta, size_t meta_cap);
+
+/* Bounded C11 WOFF2/WOFF1/Brotli decoder & low-memory system font extractor (native/woff2.c). */
+uint64_t mw_font_buf_decode(const uint8_t *in, size_t in_len, int32_t *err_out, size_t err_cap);
+size_t   mw_font_buf_len(uint64_t h);
+size_t   mw_font_buf_copy(uint64_t h, uint8_t *out, size_t cap);
+void     mw_font_buf_free(uint64_t h);
+size_t   mw_sysfont_env_dir(uint8_t *out, size_t cap);
+size_t   mw_sysfont_list_dir(const uint8_t *dir, size_t dir_len, uint8_t *out, size_t cap);
+uint64_t mw_sysfont_extract(const uint8_t *path, size_t path_len, uint32_t face_idx,
+                            const uint32_t *cps, size_t n_cps, uint32_t target_ppem);
 #endif
