@@ -379,7 +379,7 @@ const stopDaemon = async () => {
   check('mcp concurrent multiplexing without HOL blocking', [
     fastMs < 400,
     Boolean(pingFast && pingFast.result),
-    Boolean(snapFast && !snapFast.result.isError && JSON.parse(snapFast.result.content[0].text).title === 'Second Page'),
+    Boolean(snapFast && !snapFast.result.isError && snapFast.result.content[0].text.includes('Second Page') && !snapFast.result.content[0].text.includes('snap-ref:')),
     Boolean(resFast && resFast.result.contents[0].uri === 'marrow://stats'),
     Boolean(slowWaitDone && JSON.parse(slowWaitDone.result.content[0].text).ok === false),
   ], [true, true, true, true, true]);
@@ -514,25 +514,42 @@ const stopDaemon = async () => {
   const mcpErg = new StdioClient(path.join(root, 'build/marrow'), ['--socket', sock, 'mcp', '--profile', 'core']);
   mcpErg.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
   await mcpErg.waitMsg(m => m.id === 1);
-  // Open with omitted `profile` (defaults to p1) and omitted `interactive` (defaults to true in MCP).
+  // Open with omitted `profile` (defaults to p1) and omitted `interactive` (defaults to compact text lines without safe_ref in MCP).
   mcpErg.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'open', arguments: { url: site + '/batch-app' } } });
   const bOpen = await mcpErg.waitMsg(m => m.id === 2);
-  const bOpenJson = JSON.parse(bOpen.result.content[0].text);
-  const findRef = (snap, nm) => (snap.nodes || []).find(n => n.name === nm)?.ref;
-  const findSafe = (snap, nm) => (snap.nodes || []).find(n => n.name === nm)?.safe_ref;
-  const rName = findRef(bOpenJson, 'Customer Name');
-  const rPlan = findSafe(bOpenJson, 'Plan');
-  const rGo = findRef(bOpenJson, 'Apply Batch');
-  const rPost = findRef(bOpenJson, 'Send Order');
-  const rAfter = findRef(bOpenJson, 'Mark After');
-  const rCov = findRef(bOpenJson, 'Covered Button');
-  check('mcp open defaults to interactive:true and default profile p1', [
+  const bOpenText = bOpen.result.content[0].text;
+  const findCompactRef = (txt, nm) => {
+    for (const ln of txt.split('\n')) {
+      const m = ln.match(/^(@e\d+)\s+\S+\s+"([^"]+)"/);
+      if (m && m[2] === nm) return m[1];
+    }
+    return null;
+  };
+  const rName = findCompactRef(bOpenText, 'Customer Name');
+  const rGo = findCompactRef(bOpenText, 'Apply Batch');
+  const rPost = findCompactRef(bOpenText, 'Send Order');
+  const rAfter = findCompactRef(bOpenText, 'Mark After');
+  const rCov = findCompactRef(bOpenText, 'Covered Button');
+  check('mcp open defaults to compact interactive text without safe_ref and default profile p1', [
     !bOpen.result.isError,
-    bOpenJson.interactive,
-    Boolean(rName && rPlan && rGo && rPost && rAfter && rCov),
+    !bOpenText.trim().startsWith('{'),
+    !bOpenText.includes('snap-ref:'),
+    bOpenText.includes('Batch App | '),
+    Boolean(rName && rGo && rPost && rAfter && rCov),
+  ], [true, true, true, true, true]);
+
+  // Explicit format:"json" + safe_refs:true opts into structured JSON with cryptographic safe_ref!
+  mcpErg.send({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'snapshot', arguments: { interactive: true, format: 'json', safe_refs: true } } });
+  const bJsonSnap = await mcpErg.waitMsg(m => m.id === 22);
+  const bJsonObj = JSON.parse(bJsonSnap.result.content[0].text);
+  const rPlan = (bJsonObj.nodes || []).find(n => n.name === 'Plan')?.safe_ref;
+  check('mcp explicit format:json + safe_refs:true returns JSON with snap-ref', [
+    !bJsonSnap.result.isError,
+    bJsonObj.interactive,
+    Boolean(rPlan && rPlan.startsWith('snap-ref:')),
   ], [true, true, true]);
 
-  // Multi-step batch using both @eN and safe_ref, omitted profile + default diff:true!
+  // Multi-step batch using both @eN and opt-in safe_ref, omitted profile + default compact diff lines!
   mcpErg.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: {
     name: 'act',
     arguments: {
@@ -544,16 +561,16 @@ const stopDaemon = async () => {
     },
   } });
   const bRun = await mcpErg.waitMsg(m => m.id === 3);
-  const bRunJson = JSON.parse(bRun.result.content[0].text);
-  check('mcp act steps executes 3 actions atomically with default diff showing new status', [
+  const bRunText = bRun.result.content[0].text;
+  check('mcp act steps executes 3 actions atomically with compact diff showing new status', [
     !bRun.result.isError,
-    bRunJson.diff,
-    bRunJson.changed,
-    bRunJson.steps_executed,
-    JSON.stringify(bRunJson.delta.added).includes('saved:Ada:pro'),
-  ], [true, true, true, 3, true]);
+    !bRunText.trim().startsWith('{'),
+    !bRunText.includes('snap-ref:'),
+    bRunText.includes('[steps:3]'),
+    bRunText.includes('+ saved:Ada:pro'),
+  ], [true, true, true, true, true]);
 
-  // Multi-step batch with settled:true runs quiesce and returns steps_executed + settled diff!
+  // Multi-step batch with settled:true runs quiesce and returns compact [steps:2] [settled] diff!
   mcpErg.send({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: {
     name: 'act',
     arguments: {
@@ -565,13 +582,13 @@ const stopDaemon = async () => {
     },
   } });
   const bSettled = await mcpErg.waitMsg(m => m.id === 30);
-  const bSettledJson = JSON.parse(bSettled.result.content[0].text);
-  check('mcp act steps with settled:true completes quiesce with steps_executed and diff', [
+  const bSettledText = bSettled.result.content[0].text;
+  check('mcp act steps with settled:true completes quiesce with compact steps and diff', [
     !bSettled.result.isError,
-    bSettledJson.settled,
-    bSettledJson.steps_executed,
-    JSON.stringify(bSettledJson.delta || bSettledJson).includes('saved:SettledAda:pro'),
-  ], [true, true, 2, true]);
+    bSettledText.includes('[settled]'),
+    bSettledText.includes('[steps:2]'),
+    bSettledText.includes('saved:SettledAda:pro'),
+  ], [true, true, true, true]);
 
   // Mid-batch stale_ref stops cleanly at failed_step_index=1 and does NOT execute step 2!
   mcpErg.send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: {
@@ -653,14 +670,14 @@ const stopDaemon = async () => {
     ],
   };
   mcpErg.send({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'act', arguments: idemBatch } });
-  const bIdem1 = JSON.parse((await mcpErg.waitMsg(m => m.id === 10)).result.content[0].text);
+  const bIdem1 = (await mcpErg.waitMsg(m => m.id === 10)).result.content[0].text;
   mcpErg.send({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'act', arguments: idemBatch } });
-  const bIdem2 = JSON.parse((await mcpErg.waitMsg(m => m.id === 11)).result.content[0].text);
+  const bIdem2 = (await mcpErg.waitMsg(m => m.id === 11)).result.content[0].text;
   check('act steps preserves idempotency_key deduplication (exact 1 server POST)', [
-    bIdem1.steps_executed,
+    bIdem1.includes('[steps:2]'),
     batchSubmitHits - hitsBeforeIdem,
-    bIdem2.deduplicated,
-  ], [2, 1, true]);
+    bIdem2.includes('[dedup]'),
+  ], [true, 1, true]);
 
   // Swarm Firewall approval hold stops mid-batch without executing step 2 and sends 0 POSTs!
   const hitsBeforeFw = batchSubmitHits;
@@ -694,13 +711,13 @@ const stopDaemon = async () => {
 
   // Explicit profile:"p2" updates active_profile for subsequent omitted-profile MCP calls!
   mcpErg.send({ jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'snapshot', arguments: { profile: 'p2' } } });
-  const p2Explicit = JSON.parse((await mcpErg.waitMsg(m => m.id === 16)).result.content[0].text);
+  const p2Explicit = (await mcpErg.waitMsg(m => m.id === 16)).result.content[0].text;
   mcpErg.send({ jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'snapshot', arguments: {} } });
-  const p2Sticky = JSON.parse((await mcpErg.waitMsg(m => m.id === 17)).result.content[0].text);
+  const p2Sticky = (await mcpErg.waitMsg(m => m.id === 17)).result.content[0].text;
   check('mcp explicit profile updates active_profile for omitted-profile follow-ups', [
-    p2Explicit.title,
-    p2Sticky.title,
-  ], ['Second Page', 'Second Page']);
+    p2Explicit.startsWith('Second Page | '),
+    p2Sticky.startsWith('Second Page | '),
+  ], [true, true]);
   check('mcp ergonomics session closes cleanly', (await mcpErg.close()).code, 0);
 
   // ---- 4. REAL Playwright via `connectors/playwright/index.mjs` ----
