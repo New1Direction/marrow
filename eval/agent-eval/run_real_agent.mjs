@@ -1,19 +1,18 @@
 #!/usr/bin/env node
-// Real Autonomous Frontier-LLM Agent Benchmark (Target #5):
-//   Marrow Native MCP (`marrow mcp --profile core`)
-//   vs. Headless Chrome / Chromium via official `@playwright/mcp`
+// Real Autonomous Frontier-LLM Agent Race (3 Engines, 15 Tasks × 5 Rotated Repeats):
+//   1. Marrow Native MCP (`marrow mcp --profile core`)
+//   2. Blood Browser MCP (`blood-browser mcp --allow-private-networks`, pinned release + SHA-256)
+//   3. Headless Chrome + `@playwright/mcp`
 //
-// Runs a real autonomous frontier LLM (`claude-sonnet-5-6` via Claude Code CLI in strict
-// MCP-only mode: `--tools ""`, `--strict-mcp-config`, `--setting-sources ""`) across all 15
-// WebArena/Mind2Web-modeled workflows in `eval/agent-eval/server.mjs`.
-//
-// Zero fabricated metrics, zero scripted tool calls, zero engine-specific selector cheating:
-//   - Identical model ID, system prompt, task prompts, turn cap, and timeout for both engines.
-//   - Fresh isolated browser state + `server.stats.reset()` before EVERY task.
+// Zero fabricated metrics, zero scripted tool calls, zero engine-specific hints:
+//   - Identical model ID, engine-neutral system prompt, task prompts, turn cap, and timeout.
+//   - Each browser uses its own normal MCP tools unmodified.
+//   - Rotated engine order `(repeat + taskIdx) % engines.length` across all repeats.
+//   - Fresh isolated browser state + `server.stats.reset()` before EVERY run.
 //   - Independent ground-truth verification (live DOM/storage/IDB eval + server stats + answer check).
-//   - Exact provider-reported token usage (`input_tokens`, `cache_creation_input_tokens`,
-//     `cache_read_input_tokens`, `output_tokens`) and `total_cost_usd` directly from the LLM CLI.
-//   - Live full process-tree browser + MCP server memory (`phys_footprint` / `PSS` + `RSS`).
+//   - Every failure and retry is counted in `cost_per_completed_task` (cached & uncached).
+//   - Reports median and min-max range for pass rate, cost/completed task, input/output tokens,
+//     turns, wall time, and peak memory across all processes.
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -25,6 +24,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { startEvalServers } from './server.mjs';
+import { BLOOD_BROWSER_LATEST, ensureBloodBrowser } from './blood_browser_pin.mjs';
+import { measureBloodProxyOverhead } from './measure_proxy_overhead.mjs';
 import { CdpClient } from '../../bench/compare/lib/cdp.mjs';
 import {
   collectTreePids,
@@ -32,15 +33,15 @@ import {
   round2,
   sampleMemory,
   sha256,
-  summarize,
 } from '../../bench/compare/lib/metrics.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const IS_DARWIN = os.platform() === 'darwin';
+const BLOOD_PROXY_PATH = path.join(__dirname, 'blood_mcp_proxy.mjs');
 
-// Published Anthropic list pricing (USD per 1M tokens) for transparent cost formulas.
+// Published Anthropic list pricing (USD per 1M tokens) for transparent uncached cost formulas.
 const MODEL_PRICING = Object.freeze({
   'claude-sonnet-5-6': {
     input_per_1m: 2.0,
@@ -65,13 +66,11 @@ const MODEL_PRICING = Object.freeze({
   },
 });
 
-// Identical word-for-word system prompt passed to BOTH engines (zero engine-specific coaching).
+// Strictly engine-neutral system prompt passed verbatim to ALL THREE engines (zero hints).
 const SYSTEM_PROMPT = [
   'You are an autonomous browser agent executing a reproducible web workflow benchmark.',
   'Complete the requested web workflow using ONLY the available browser MCP tools.',
   'Do not ask clarifying questions. Perform every required browser action, verify the final state on the page, and reply with a concise final answer containing every requested value or confirmation.',
-  'Be efficient with tokens and tool calls: use compact/interactive/diff/markdown/tables/no-snapshot options when your tools support them, and avoid unnecessary extra clicks.',
-  'If a browser tool requires a "profile" parameter, use "p1".',
 ].join(' ');
 
 const activeProcs = new Set();
@@ -154,13 +153,21 @@ function resolveExecutable(explicit, envKey, candidates, whichName) {
 
 function parseArgs(argv) {
   const smoke = argv.includes('--smoke');
+  const dryRunCost = argv.includes('--dry-run-cost');
+  const verifyHarness = argv.includes('--verify-harness');
   const args = {
     smoke,
+    dryRunCost,
+    verifyHarness,
     model: process.env.AGENT_EVAL_MODEL || 'claude-sonnet-5-6',
     maxTurns: Number(process.env.AGENT_EVAL_MAX_TURNS || 15),
     timeoutMs: Number(process.env.AGENT_EVAL_TIMEOUT_MS || 90000),
+    maxBudgetUsd: Number(process.env.AGENT_EVAL_MAX_BUDGET_USD || 30.0),
+    repeats: smoke ? 1 : Number(process.env.AGENT_EVAL_REPEATS || 5),
     marrowProfile: process.env.AGENT_EVAL_MARROW_PROFILE || 'core',
-    engines: ['marrow-mcp', 'chromium-pw-mcp'],
+    bloodBrowserTag: process.env.BLOOD_BROWSER_TAG || BLOOD_BROWSER_LATEST,
+    bloodBrowserBin: process.env.BLOOD_BROWSER_BIN || '',
+    engines: ['marrow-mcp', 'blood-browser-mcp', 'chromium-pw-mcp'],
     only: smoke ? new Set(['T01_ecom_search_filter_sort', 'T15_iframe_same_origin_payment']) : null,
     claude: '',
     marrow: '',
@@ -172,11 +179,15 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--smoke') continue;
+    if (a === '--smoke' || a === '--dry-run-cost' || a === '--verify-harness') continue;
     else if (a === '--model') args.model = argv[++i];
     else if (a === '--max-turns') args.maxTurns = Number(argv[++i]);
     else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i]);
+    else if (a === '--max-budget-usd') args.maxBudgetUsd = Number(argv[++i]);
+    else if (a === '--repeats') args.repeats = Math.max(1, Number(argv[++i]));
     else if (a === '--marrow-profile') args.marrowProfile = argv[++i];
+    else if (a === '--blood-browser-tag') args.bloodBrowserTag = argv[++i];
+    else if (a === '--blood-browser') args.bloodBrowserBin = argv[++i];
     else if (a === '--engines') args.engines = argv[++i].split(',').map(s => s.trim()).filter(Boolean);
     else if (a === '--only') args.only = new Set(argv[++i].split(',').map(s => s.trim()).filter(Boolean));
     else if (a === '--claude') args.claude = argv[++i];
@@ -214,13 +225,21 @@ function parseArgs(argv) {
   if (!args.outMd) {
     args.outMd = path.join(__dirname, smoke ? 'AGENT_EVAL_SMOKE_REPORT.md' : 'AGENT_EVAL_REPORT.md');
   }
-  for (const [label, binPath] of [
-    ['claude CLI', args.claude],
-    ['marrow', args.marrow],
-    ['marrowd', args.marrowd],
-    ['chromium/chrome', args.chromium],
-    ['@playwright/mcp', args.playwrightMcp],
-  ]) {
+
+  if (args.engines.includes('blood-browser-mcp')) {
+    args.bloodBrowser = ensureBloodBrowser({
+      tag: args.bloodBrowserTag,
+      explicitPath: args.bloodBrowserBin,
+    });
+  } else {
+    args.bloodBrowser = null;
+  }
+
+  const required = [];
+  if (!args.verifyHarness && !args.dryRunCost) required.push(['claude CLI', args.claude]);
+  if (args.engines.includes('marrow-mcp')) required.push(['marrow', args.marrow], ['marrowd', args.marrowd]);
+  if (args.engines.includes('chromium-pw-mcp')) required.push(['chromium/chrome', args.chromium], ['@playwright/mcp', args.playwrightMcp]);
+  for (const [label, binPath] of required) {
     if (!binPath || !fs.existsSync(binPath)) {
       throw new Error(`Missing required executable for ${label}: ${binPath || '(not found)'}`);
     }
@@ -300,9 +319,16 @@ async function killTree(procs, timeoutMs = 3000) {
   await sleep(120);
 }
 
-// Find MCP server child processes spawned by claude (excluding claude itself) so memory reflects
-// the complete Browser + MCP Server process tree without charging Claude CLI's own memory.
-function findMcpChildPids(claudePid) {
+// Find exact browser/MCP server child processes spawned by claude (excluding claude itself
+// and excluding benchmark Node relay shims like blood_mcp_proxy.mjs or swarm_mcp_bridge.mjs).
+// Matches argv[0] / exact binary path rather than substring-matching full paths (which would
+// falsely match worktree directory names containing "marrow" or "blood-browser").
+function findMcpChildPids(claudePid, engineId, args) {
+  if (engineId === 'blood-browser-mcp') {
+    // daemonPid already tracks the exact blood-browser PID (and its __cdp-page children).
+    // Never include blood_mcp_proxy.mjs Node processes!
+    return [];
+  }
   if (!Number.isInteger(claudePid) || claudePid <= 0) return [];
   const tree = collectTreePids([claudePid]);
   tree.delete(claudePid);
@@ -317,9 +343,28 @@ function findMcpChildPids(claudePid) {
       const m = line.trim().match(/^(\d+)\s+(.*)$/);
       if (!m) continue;
       const pid = Number(m[1]);
-      const cmd = m[2];
-      if (cmd.includes('marrow') || cmd.includes('playwright-mcp') || cmd.includes('chrome') || cmd.includes('Chrome')) {
-        matched.push(pid);
+      const cmd = m[2].trim();
+      const toks = cmd.split(/\s+/);
+      const argv0 = toks[0] || '';
+      const base0 = path.basename(argv0);
+      if (engineId === 'marrow-mcp') {
+        if (argv0 === args.marrow || base0 === 'marrow' || argv0 === args.marrowd || base0 === 'marrowd') {
+          matched.push(pid);
+        }
+      } else if (engineId === 'chromium-pw-mcp') {
+        const argv1 = toks[1] || '';
+        const isPwMcp =
+          argv0 === args.playwrightMcp ||
+          argv1 === args.playwrightMcp ||
+          base0 === 'playwright-mcp' ||
+          path.basename(argv1) === 'playwright-mcp' ||
+          argv1.includes('@playwright/mcp');
+        const isChrome =
+          argv0 === args.chromium ||
+          base0 === 'Google Chrome' ||
+          base0 === 'Chromium' ||
+          base0 === 'chrome-headless-shell';
+        if (isPwMcp || isChrome) matched.push(pid);
       }
     }
     return matched;
@@ -333,9 +378,9 @@ function safeExec(bin, argv, timeout = 8000) {
   catch (e) { return String(e.stdout || e.stderr || '').trim(); }
 }
 
-function probeMcpSchema(bin, argv) {
+function probeMcpSchema(bin, argv, cwd = undefined) {
   return new Promise(resolve => {
-    const proc = spawn(bin, argv, { stdio: ['pipe', 'pipe', 'ignore'] });
+    const proc = spawn(bin, argv, { cwd, stdio: ['pipe', 'pipe', 'ignore'] });
     let buf = '';
     const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} resolve({ tools: 0, bytes: 0 }); }, 10000);
     proc.stdout.on('data', d => {
@@ -358,6 +403,37 @@ function probeMcpSchema(bin, argv) {
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n' +
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n'
     );
+  });
+}
+
+function bloodProxyCtrl(sockPath, payload, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(sockPath, () => {
+      conn.write('CTRL\n' + JSON.stringify(payload) + '\n');
+    });
+    let buf = '';
+    const timer = setTimeout(() => {
+      try { conn.destroy(); } catch {}
+      reject(new Error(`blood proxy CTRL timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+    conn.setEncoding('utf8');
+    conn.on('data', chunk => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl >= 0) {
+        clearTimeout(timer);
+        const line = buf.slice(0, nl);
+        conn.end();
+        try {
+          const resp = JSON.parse(line);
+          if (!resp.ok) return reject(new Error(resp.error || 'blood proxy CTRL failed'));
+          resolve(resp.value);
+        } catch (e) {
+          reject(e);
+        }
+      }
+    });
+    conn.on('error', err => { clearTimeout(timer); reject(err); });
   });
 }
 
@@ -462,7 +538,7 @@ function buildAutonomousTasks(mainOrigin) {
         const navCount = toolCalls.filter(tc => {
           const n = tc.name;
           const inp = JSON.stringify(tc.input || '');
-          return (n === 'open' || n === 'browser_navigate') && inp.includes('/saas/workspace');
+          return (n === 'open' || n === 'browser_navigate' || n === 'goto') && inp.includes('/saas/workspace');
         }).length;
         const evalReload = toolCalls.some(tc => /reload|\.goto\(|location\.(href|assign|replace)/i.test(JSON.stringify(tc.input || '')));
         return Boolean(
@@ -610,7 +686,7 @@ function buildAutonomousTasks(mainOrigin) {
 // =============================================================================
 // Autonomous Claude CLI Task Runner + Live Browser Process-Tree Memory Sampler
 // =============================================================================
-async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, maxTurns, timeoutMs, daemonPid }) {
+async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, maxTurns, timeoutMs, daemonPid, engineId, args }) {
   return new Promise(resolve => {
     const argv = [
       '-p', prompt,
@@ -636,7 +712,7 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
     const memSamples = [];
     const sampleOnce = () => {
       try {
-        const mcpPids = findMcpChildPids(proc.pid);
+        const mcpPids = findMcpChildPids(proc.pid, engineId, args);
         const roots = [daemonPid, ...mcpPids].filter(Boolean);
         if (roots.length) {
           const m = sampleMemory(roots);
@@ -644,8 +720,8 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
         }
       } catch {}
     };
-    const memTimer = setInterval(sampleOnce, 1500);
-    setTimeout(sampleOnce, 1000);
+    const memTimer = setInterval(sampleOnce, 1000);
+    setTimeout(sampleOnce, 700);
 
     let timedOut = false;
     const killTimer = setTimeout(() => {
@@ -744,144 +820,198 @@ async function runClaudeTask({ claudeBin, cwd, mcpConfigPath, prompt, model, max
 }
 
 // =============================================================================
+// Per-Engine Setup Helper (Shared by Autonomous Runs & Zero-Cost Harness Check)
+// =============================================================================
+async function startEngineInstance(engineId, workDir, srv, args) {
+  const procs = [];
+  const mcpConfigPath = path.join(workDir, 'mcp.json');
+  let daemonPid = 0;
+  let verifyLiveDom;
+  let cleanupExtra = async () => {};
+
+  if (engineId === 'marrow-mcp') {
+    const sock = path.join(workDir, 'm.sock');
+    const vault = path.join(workDir, 'v.db');
+    const daemonEnv = {
+      PATH: process.env.PATH,
+      HOME: workDir,
+      LANG: 'C.UTF-8',
+      TZ: 'UTC',
+      MARROW_MASTER_KEY: crypto.randomBytes(24).toString('hex'),
+    };
+    const daemon = spawnTracked(
+      args.marrowd,
+      ['--socket', sock, '--vault', vault, '--threads', '2', '--max-workers', '8'],
+      { env: daemonEnv, stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    procs.push(daemon);
+    for (let i = 0; i < 300 && !fs.existsSync(sock) && daemon.exitCode === null; i++) {
+      await sleep(15);
+    }
+    if (!fs.existsSync(sock)) {
+      throw new Error(`marrowd failed to bind socket: ${sanitizeText(daemon.errBuf)}`);
+    }
+    daemonPid = daemon.pid;
+    fs.writeFileSync(mcpConfigPath, JSON.stringify({
+      mcpServers: {
+        browser: {
+          command: args.marrow,
+          args: ['--socket', sock, 'mcp', '--profile', args.marrowProfile],
+        },
+      },
+    }));
+    verifyLiveDom = async (expr, toolCalls = []) => {
+      // Detect active profile used by the agent (defaulting to Marrow's built-in "default").
+      let prof = 'default';
+      for (const tc of toolCalls) {
+        const p = tc?.input?.profile;
+        if (typeof p === 'string' && p.trim()) prof = p.trim();
+        else if (typeof p === 'number' && p > 0) prof = `p${p}`;
+      }
+      const raw = execFileSync(
+        args.marrow,
+        ['--socket', sock, 'act', prof, 'eval', expr],
+        { env: daemonEnv, encoding: 'utf8', timeout: 10000 },
+      );
+      return JSON.parse(raw).value;
+    };
+  } else if (engineId === 'blood-browser-mcp') {
+    const proxySock = path.join(workDir, 'bb.sock');
+    const bbEnv = { PATH: process.env.PATH, HOME: workDir, LANG: 'C.UTF-8', TZ: 'UTC' };
+    const proxyServer = spawnTracked(
+      process.execPath,
+      [BLOOD_PROXY_PATH, '--server', proxySock, '--', args.bloodBrowser.binPath, 'mcp', '--allow-private-networks'],
+      { cwd: workDir, env: bbEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    procs.push(proxyServer);
+
+    // Wait for `READY <blood_browser_pid>`
+    daemonPid = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error(`blood-browser proxy startup timeout: ${sanitizeText(proxyServer.errBuf)}`)), 10000);
+      proxyServer.stdout.on('data', d => {
+        buf += d.toString('utf8');
+        const m = buf.match(/READY\s+(\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+      proxyServer.finished.then(({ code }) => {
+        clearTimeout(timer);
+        reject(new Error(`blood-browser proxy exited early (${code}): ${sanitizeText(proxyServer.errBuf)}`));
+      });
+    });
+
+    fs.writeFileSync(mcpConfigPath, JSON.stringify({
+      mcpServers: {
+        browser: {
+          command: process.execPath,
+          args: [BLOOD_PROXY_PATH, '--client', proxySock],
+        },
+      },
+    }));
+    verifyLiveDom = async (expr) => bloodProxyCtrl(proxySock, { op: 'eval', expression: expr }, 15000);
+    cleanupExtra = async () => {
+      try { await bloodProxyCtrl(proxySock, { op: 'shutdown' }, 2000); } catch {}
+    };
+  } else if (engineId === 'chromium-pw-mcp') {
+    const port = await getFreePort();
+    const needsHeadlessNew = !path.basename(args.chromium).includes('headless-shell');
+    const chromeArgs = [
+      ...(needsHeadlessNew ? ['--headless=new'] : []),
+      '--no-sandbox',
+      '--disable-gpu',
+      '--no-first-run',
+      '--use-mock-keychain',
+      '--remote-debugging-address=127.0.0.1',
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${path.join(workDir, 'prof')}`,
+      'about:blank',
+    ];
+    const chrome = spawnTracked(args.chromium, chromeArgs, {
+      env: IS_DARWIN ? process.env : { PATH: process.env.PATH, HOME: workDir, LANG: 'C.UTF-8', TZ: 'UTC' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    procs.push(chrome);
+    let ver = null;
+    for (let i = 0; i < 300 && chrome.exitCode === null; i++) {
+      try { ver = await getJson(`http://127.0.0.1:${port}/json/version`); break; }
+      catch { await sleep(20); }
+    }
+    if (!ver) {
+      throw new Error(`Chromium CDP failed to start: ${sanitizeText(chrome.errBuf)}`);
+    }
+    daemonPid = chrome.pid;
+    fs.writeFileSync(mcpConfigPath, JSON.stringify({
+      mcpServers: {
+        browser: {
+          command: args.playwrightMcp,
+          args: [
+            '--cdp-endpoint', `http://127.0.0.1:${port}`,
+            '--timeout-action', '5000',
+            '--timeout-navigation', '10000',
+          ],
+        },
+      },
+    }));
+    verifyLiveDom = async (expr) => {
+      const list = await getJson(`http://127.0.0.1:${port}/json/list`);
+      const pages = list.filter(t => t.type === 'page' && t.webSocketDebuggerUrl);
+      const target =
+        pages.find(t => t.url && srv && t.url.startsWith(srv.mainOrigin)) ||
+        pages[pages.length - 1];
+      if (!target) throw new Error('no active Chrome page target for verification');
+      const cdp = await CdpClient.connect(target.webSocketDebuggerUrl, 10000);
+      try {
+        return await cdp.evalJson(expr);
+      } finally {
+        cdp.close();
+      }
+    };
+  } else {
+    throw new Error(`Unknown engine: ${engineId}`);
+  }
+
+  return { procs, daemonPid, mcpConfigPath, verifyLiveDom, cleanupExtra };
+}
+
+// =============================================================================
 // Per-Engine Isolated Task Execution + Independent Ground-Truth Verification
 // =============================================================================
-async function executeTaskOnEngine(engineId, task, srv, args) {
+async function executeTaskOnEngine(engineId, repeatIdx, task, srv, args, pricing) {
   srv.stats.reset();
-  // Short /tmp prefix so macOS Unix sockets stay well under the 104-byte sun_path limit.
-  const workDir = fs.mkdtempSync(`/tmp/mae-${engineId === 'marrow-mcp' ? 'm' : 'c'}-`);
+  const tagMap = { 'marrow-mcp': 'm', 'blood-browser-mcp': 'b', 'chromium-pw-mcp': 'c' };
+  const workDir = fs.mkdtempSync(`/tmp/mae-${tagMap[engineId] || 'x'}-`);
   fs.chmodSync(workDir, 0o700);
-  const procs = [];
+  let inst = null;
 
   try {
-    let daemonPid = 0;
-    let mcpConfigPath = path.join(workDir, 'mcp.json');
-    let verifyLiveDom;
-
-    if (engineId === 'marrow-mcp') {
-      const sock = path.join(workDir, 'm.sock');
-      const vault = path.join(workDir, 'v.db');
-      const daemonEnv = {
-        PATH: process.env.PATH,
-        HOME: workDir,
-        LANG: 'C.UTF-8',
-        TZ: 'UTC',
-        MARROW_MASTER_KEY: crypto.randomBytes(24).toString('hex'),
-      };
-      const daemon = spawnTracked(
-        args.marrowd,
-        ['--socket', sock, '--vault', vault, '--threads', '2', '--max-workers', '8'],
-        { env: daemonEnv, stdio: ['ignore', 'ignore', 'pipe'] },
-      );
-      procs.push(daemon);
-      for (let i = 0; i < 300 && !fs.existsSync(sock) && daemon.exitCode === null; i++) {
-        await sleep(15);
-      }
-      if (!fs.existsSync(sock)) {
-        throw new Error(`marrowd failed to bind socket: ${sanitizeText(daemon.errBuf)}`);
-      }
-      execFileSync(args.marrow, ['--socket', sock, 'profile', 'create', '--count', '1'], {
-        env: daemonEnv,
-        timeout: 10000,
-      });
-      daemonPid = daemon.pid;
-      fs.writeFileSync(mcpConfigPath, JSON.stringify({
-        mcpServers: {
-          browser: {
-            command: args.marrow,
-            args: ['--socket', sock, 'mcp', '--profile', args.marrowProfile],
-          },
-        },
-      }));
-      verifyLiveDom = async () => {
-        const raw = execFileSync(
-          args.marrow,
-          ['--socket', sock, 'act', 'p1', 'eval', task.verifyExpr],
-          { env: daemonEnv, encoding: 'utf8', timeout: 10000 },
-        );
-        return JSON.parse(raw).value;
-      };
-    } else if (engineId === 'chromium-pw-mcp') {
-      const port = await getFreePort();
-      const needsHeadlessNew = !path.basename(args.chromium).includes('headless-shell');
-      const chromeArgs = [
-        ...(needsHeadlessNew ? ['--headless=new'] : []),
-        '--no-sandbox',
-        '--disable-gpu',
-        '--no-first-run',
-        '--remote-debugging-address=127.0.0.1',
-        `--remote-debugging-port=${port}`,
-        `--user-data-dir=${path.join(workDir, 'prof')}`,
-        'about:blank',
-      ];
-      // Preserve host process.env on macOS so Chrome's Mach/Keychain/TMPDIR bootstrap never stalls.
-      const chrome = spawnTracked(args.chromium, chromeArgs, {
-        env: IS_DARWIN ? process.env : { PATH: process.env.PATH, HOME: workDir, LANG: 'C.UTF-8', TZ: 'UTC' },
-        stdio: ['ignore', 'ignore', 'pipe'],
-      });
-      procs.push(chrome);
-      let ver = null;
-      for (let i = 0; i < 300 && chrome.exitCode === null; i++) {
-        try { ver = await getJson(`http://127.0.0.1:${port}/json/version`); break; }
-        catch { await sleep(20); }
-      }
-      if (!ver) {
-        throw new Error(`Chromium CDP failed to start: ${sanitizeText(chrome.errBuf)}`);
-      }
-      daemonPid = chrome.pid;
-      fs.writeFileSync(mcpConfigPath, JSON.stringify({
-        mcpServers: {
-          browser: {
-            command: args.playwrightMcp,
-            args: [
-              '--cdp-endpoint', `http://127.0.0.1:${port}`,
-              '--timeout-action', '5000',
-              '--timeout-navigation', '10000',
-            ],
-          },
-        },
-      }));
-      verifyLiveDom = async () => {
-        const list = await getJson(`http://127.0.0.1:${port}/json/list`);
-        const pages = list.filter(t => t.type === 'page' && t.webSocketDebuggerUrl);
-        const target =
-          pages.find(t => t.url && t.url.startsWith(srv.mainOrigin)) ||
-          pages[pages.length - 1];
-        if (!target) throw new Error('no active Chrome page target for verification');
-        const cdp = await CdpClient.connect(target.webSocketDebuggerUrl, 10000);
-        try {
-          return await cdp.evalJson(task.verifyExpr);
-        } finally {
-          cdp.close();
-        }
-      };
-    } else {
-      throw new Error(`Unknown engine: ${engineId}`);
-    }
+    inst = await startEngineInstance(engineId, workDir, srv, args);
 
     const run = await runClaudeTask({
       claudeBin: args.claude,
       cwd: workDir,
-      mcpConfigPath,
+      mcpConfigPath: inst.mcpConfigPath,
       prompt: task.prompt,
       model: args.model,
       maxTurns: args.maxTurns,
       timeoutMs: args.timeoutMs,
-      daemonPid,
+      daemonPid: inst.daemonPid,
+      engineId,
+      args,
     });
 
-    // Capture one final daemon memory sample while active page/profile is still mounted
-    const finalDaemonMem = sampleMemory([daemonPid]);
+    const finalDaemonMem = sampleMemory([inst.daemonPid]);
     if (run.memSamples.length === 0 && finalDaemonMem.processes > 0) {
       run.memSamples.push(finalDaemonMem);
     }
 
-    // Independent live DOM + server-side ground-truth check (NEVER trusts LLM self-report!)
     let domVal = null;
     let domError = null;
     let domVerified = false;
     try {
-      domVal = await verifyLiveDom();
+      domVal = await inst.verifyLiveDom(task.verifyExpr, run.toolCalls);
       domVerified = Boolean(task.verifyDom(domVal, srv.stats, run.toolCalls));
     } catch (e) {
       domError = sanitizeText(e.message || e).slice(0, 240);
@@ -915,9 +1045,12 @@ async function executeTaskOnEngine(engineId, task, srv, args) {
       metric: IS_DARWIN ? 'phys_footprint' : 'pss',
     };
 
-    const localOverheadMs = Math.max(0, round2(run.durationMs - run.durationApiMs));
+    const uncachedUsd =
+      (run.usage.total_effective_input_tokens / 1_000_000) * pricing.input_per_1m +
+      (run.usage.output_tokens / 1_000_000) * pricing.output_per_1m;
 
     return {
+      repeat: repeatIdx + 1,
       id: task.id,
       category: task.category,
       title: task.title,
@@ -935,235 +1068,318 @@ async function executeTaskOnEngine(engineId, task, srv, args) {
       mcp_tool_result_bytes: run.mcpToolResultBytes,
       duration_ms: round2(run.durationMs),
       duration_api_ms: round2(run.durationApiMs),
-      local_overhead_ms: localOverheadMs,
+      local_overhead_ms: Math.max(0, round2(run.durationMs - run.durationApiMs)),
       usage: run.usage,
       total_cost_usd: Number(run.totalCostUsd.toFixed(7)),
+      uncached_cost_usd: Number(uncachedUsd.toFixed(7)),
       memory: memSummary,
     };
   } finally {
-    await killTree(procs);
+    if (inst) {
+      await inst.cleanupExtra();
+      await killTree(inst.procs);
+    }
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
   }
 }
 
 // =============================================================================
-// Aggregation & Markdown Report Generator
+// Zero-Cost Harness Verification (NO Claude API Calls!)
 // =============================================================================
-function aggregateSubset(tasks, pricing) {
-  const n = tasks.length;
-  const passed = tasks.filter(t => t.passed).length;
-  const sum = fn => tasks.reduce((acc, t) => acc + fn(t), 0);
-  const inputTokens = sum(t => t.usage.input_tokens);
-  const cacheCreate = sum(t => t.usage.cache_creation_input_tokens);
-  const cacheRead = sum(t => t.usage.cache_read_input_tokens);
-  const effInput = sum(t => t.usage.total_effective_input_tokens);
-  const outputTokens = sum(t => t.usage.output_tokens);
-  const thinkingTokens = sum(t => t.usage.thinking_tokens);
-  const totalTokens = sum(t => t.usage.total_tokens);
-  const providerCostUsd = sum(t => t.total_cost_usd);
-  const uncachedFormulaUsd =
-    (effInput / 1_000_000) * pricing.input_per_1m +
-    (outputTokens / 1_000_000) * pricing.output_per_1m;
-  const totalTurns = sum(t => t.num_turns);
-  const totalToolCalls = sum(t => t.tool_calls);
-  const totalToolErrors = sum(t => t.tool_errors);
-  const totalMcpBytes = sum(t => t.mcp_tool_result_bytes);
-  const totalDurationMs = round2(sum(t => t.duration_ms));
-  const totalApiMs = round2(sum(t => t.duration_api_ms));
-  const totalLocalOverheadMs = round2(sum(t => t.local_overhead_ms));
+async function runHarnessVerification(args) {
+  const srv = await startEvalServers({ mainPort: 0, partnerPort: 0 });
+  const shopUrl = `${srv.mainOrigin}/shop`;
+  const verifyExpr = "({ title: document.title, count: document.querySelectorAll('#product-list li').length })";
+  try {
+    for (const eng of args.engines) {
+      const workDir = fs.mkdtempSync(`/tmp/mae-v-${eng.slice(0, 1)}-`);
+      fs.chmodSync(workDir, 0o700);
+      let inst = null;
+      let mcpClientProc = null;
+      try {
+        inst = await startEngineInstance(eng, workDir, srv, args);
+        const cfg = JSON.parse(fs.readFileSync(inst.mcpConfigPath, 'utf8')).mcpServers.browser;
+        mcpClientProc = spawnTracked(cfg.command, cfg.args, { cwd: workDir, stdio: ['pipe', 'pipe', 'pipe'] });
+        let buf = '';
+        let nextId = 1;
+        const pending = new Map();
+        mcpClientProc.stdout.setEncoding('utf8');
+        mcpClientProc.stdout.on('data', chunk => {
+          buf += chunk;
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const l = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (!l.trim()) continue;
+            try {
+              const m = JSON.parse(l);
+              if (m.id !== undefined && pending.has(m.id)) {
+                pending.get(m.id)(m);
+                pending.delete(m.id);
+              }
+            } catch {}
+          }
+        });
+        const req = (method, params) => new Promise((res, rej) => {
+          const id = nextId++;
+          const t = setTimeout(() => rej(new Error(`timeout on ${method}`)), 15000);
+          pending.set(id, m => { clearTimeout(t); res(m); });
+          mcpClientProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        });
+        await req('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'verify', version: '1' } });
+        mcpClientProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
+        const tl = await req('tools/list', {});
+        const navTool = eng === 'marrow-mcp' ? 'open' : (eng === 'blood-browser-mcp' ? 'goto' : 'browser_navigate');
+        const navRes = await req('tools/call', { name: navTool, arguments: { url: shopUrl } });
+        if (navRes.error || navRes.result?.isError) {
+          throw new Error(`${eng} ${navTool} failed: ${JSON.stringify(navRes)}`);
+        }
+        const memRoots = eng === 'blood-browser-mcp' ? [inst.daemonPid] : [inst.daemonPid, mcpClientProc.pid];
+        const mem = sampleMemory(memRoots);
+        // Simulate Claude exiting before verifyLiveDom!
+        await killTree([mcpClientProc]);
+        mcpClientProc = null;
+        const dom = await inst.verifyLiveDom(verifyExpr, []);
+        if (!dom || dom.count < 5) {
+          throw new Error(`${eng} verifyLiveDom failed: ${JSON.stringify(dom)}`);
+        }
+        console.log(`HARNESS OK  ${eng.padEnd(18)} | tools=${tl.result.tools.length} | dom=${JSON.stringify(dom)} | mem=${mem.pss_mib} MiB (${mem.processes}p)`);
+      } finally {
+        if (mcpClientProc) await killTree([mcpClientProc]);
+        if (inst) {
+          await inst.cleanupExtra();
+          await killTree(inst.procs);
+        }
+        try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  } finally {
+    await srv.close();
+  }
+}
 
-  // Steady-state warm-cache cost (tasks index 1..N-1 where one-time schema cache write is amortized)
-  const warmTasks = tasks.length > 1 ? tasks.slice(1) : tasks;
-  const warmAvgCostUsd = warmTasks.length
-    ? warmTasks.reduce((a, t) => a + t.total_cost_usd, 0) / warmTasks.length
-    : 0;
-  const allAvgCostUsd = n ? providerCostUsd / n : 0;
-  const uncachedAvgCostUsd = n ? uncachedFormulaUsd / n : 0;
+// =============================================================================
+// Statistical Helpers (Median + Min-Max Range) & Aggregation
+// =============================================================================
+function medRange(values, digits = 2) {
+  const nums = values.filter(v => typeof v === 'number' && Number.isFinite(v));
+  if (!nums.length) return { median: null, min: null, max: null, count: 0 };
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const med = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const r = v => Number(v.toFixed(digits));
+  return { median: r(med), min: r(sorted[0]), max: r(sorted[sorted.length - 1]), count: sorted.length };
+}
+
+function aggregateEngineRuns(runs, repeats, pricing) {
+  const n = runs.length;
+  const passed = runs.filter(r => r.passed).length;
+  const sum = fn => runs.reduce((a, r) => a + fn(r), 0);
+
+  const totalProviderUsd = sum(r => r.total_cost_usd);
+  const totalEffInput = sum(r => r.usage.total_effective_input_tokens);
+  const totalOutput = sum(r => r.usage.output_tokens);
+  const totalUncachedUsd =
+    (totalEffInput / 1_000_000) * pricing.input_per_1m +
+    (totalOutput / 1_000_000) * pricing.output_per_1m;
+
+  const costPerCompletedCached = passed > 0 ? Number((totalProviderUsd / passed).toFixed(6)) : null;
+  const costPerCompletedUncached = passed > 0 ? Number((totalUncachedUsd / passed).toFixed(6)) : null;
+
+  // Group by repeat (1..repeats) so we report median & range across the 5 repeats!
+  const byRepeat = [];
+  for (let rep = 1; rep <= repeats; rep++) {
+    const sub = runs.filter(r => r.repeat === rep);
+    if (!sub.length) continue;
+    const subPass = sub.filter(r => r.passed).length;
+    const subCachedUsd = sub.reduce((a, r) => a + r.total_cost_usd, 0);
+    const subEffIn = sub.reduce((a, r) => a + r.usage.total_effective_input_tokens, 0);
+    const subOut = sub.reduce((a, r) => a + r.usage.output_tokens, 0);
+    const subUncachedUsd =
+      (subEffIn / 1_000_000) * pricing.input_per_1m +
+      (subOut / 1_000_000) * pricing.output_per_1m;
+    byRepeat.push({
+      repeat: rep,
+      tasks: sub.length,
+      passed: subPass,
+      pass_rate_pct: round2((subPass / sub.length) * 100),
+      total_cached_usd: Number(subCachedUsd.toFixed(6)),
+      total_uncached_usd: Number(subUncachedUsd.toFixed(6)),
+      cost_per_completed_cached_usd: subPass > 0 ? Number((subCachedUsd / subPass).toFixed(6)) : null,
+      cost_per_completed_uncached_usd: subPass > 0 ? Number((subUncachedUsd / subPass).toFixed(6)) : null,
+      total_effective_input_tokens: subEffIn,
+      total_output_tokens: subOut,
+      total_turns: sub.reduce((a, r) => a + r.num_turns, 0),
+      total_tool_calls: sub.reduce((a, r) => a + r.tool_calls, 0),
+      total_wall_ms: round2(sub.reduce((a, r) => a + r.duration_ms, 0)),
+      peak_memory_mib: round2(Math.max(...sub.map(r => r.memory.peak_mib), 0)),
+      peak_rss_mib: round2(Math.max(...sub.map(r => r.memory.peak_rss_mib), 0)),
+    });
+  }
 
   return {
-    tasks_count: n,
-    passed,
+    total_runs: n,
+    passed_runs: passed,
+    failed_runs: n - passed,
     pass_rate_pct: n ? round2((passed / n) * 100) : 0,
-    total_turns: totalTurns,
-    avg_turns: n ? round2(totalTurns / n) : 0,
-    total_tool_calls: totalToolCalls,
-    avg_tool_calls: n ? round2(totalToolCalls / n) : 0,
-    total_tool_errors: totalToolErrors,
-    total_mcp_result_bytes: totalMcpBytes,
-    avg_mcp_result_bytes: n ? Math.round(totalMcpBytes / n) : 0,
-    total_duration_ms: totalDurationMs,
-    median_duration_ms: round2(median(tasks.map(t => t.duration_ms)) ?? 0),
-    total_api_ms: totalApiMs,
-    total_local_overhead_ms: totalLocalOverheadMs,
-    tokens: {
-      input_tokens: inputTokens,
-      cache_creation_input_tokens: cacheCreate,
-      cache_read_input_tokens: cacheRead,
-      total_effective_input_tokens: effInput,
-      output_tokens: outputTokens,
-      thinking_tokens: thinkingTokens,
-      total_tokens: totalTokens,
-      avg_effective_input_per_task: n ? Math.round(effInput / n) : 0,
-      avg_output_per_task: n ? Math.round(outputTokens / n) : 0,
-      avg_total_per_task: n ? Math.round(totalTokens / n) : 0,
+    total_cached_usd: Number(totalProviderUsd.toFixed(6)),
+    total_uncached_usd: Number(totalUncachedUsd.toFixed(6)),
+    cost_per_completed_task_cached_usd: costPerCompletedCached,
+    cost_per_completed_task_uncached_usd: costPerCompletedUncached,
+    totals: {
+      input_tokens: sum(r => r.usage.input_tokens),
+      cache_creation_input_tokens: sum(r => r.usage.cache_creation_input_tokens),
+      cache_read_input_tokens: sum(r => r.usage.cache_read_input_tokens),
+      effective_input_tokens: totalEffInput,
+      output_tokens: totalOutput,
+      thinking_tokens: sum(r => r.usage.thinking_tokens),
+      turns: sum(r => r.num_turns),
+      tool_calls: sum(r => r.tool_calls),
+      tool_errors: sum(r => r.tool_errors),
+      wall_ms: round2(sum(r => r.duration_ms)),
     },
-    cost_usd: {
-      provider_total_usd: Number(providerCostUsd.toFixed(6)),
-      provider_avg_per_task_usd: Number(allAvgCostUsd.toFixed(6)),
-      provider_warm_avg_per_task_usd: Number(warmAvgCostUsd.toFixed(6)),
-      provider_per_1k_tasks_usd: round2(allAvgCostUsd * 1000),
-      provider_warm_per_1k_tasks_usd: round2(warmAvgCostUsd * 1000),
-      provider_warm_per_100k_tasks_usd: round2(warmAvgCostUsd * 100_000),
-      uncached_total_usd: Number(uncachedFormulaUsd.toFixed(6)),
-      uncached_avg_per_task_usd: Number(uncachedAvgCostUsd.toFixed(6)),
-      uncached_per_1k_tasks_usd: round2(uncachedAvgCostUsd * 1000),
-      uncached_per_100k_tasks_usd: round2(uncachedAvgCostUsd * 100_000),
+    per_run_stats: {
+      effective_input_tokens: medRange(runs.map(r => r.usage.total_effective_input_tokens), 0),
+      output_tokens: medRange(runs.map(r => r.usage.output_tokens), 0),
+      turns: medRange(runs.map(r => r.num_turns), 1),
+      tool_calls: medRange(runs.map(r => r.tool_calls), 1),
+      wall_s: medRange(runs.map(r => r.duration_ms / 1000), 2),
+      cached_usd: medRange(runs.map(r => r.total_cost_usd), 5),
+      uncached_usd: medRange(runs.map(r => r.uncached_cost_usd), 5),
+      peak_memory_mib: medRange(runs.map(r => r.memory.peak_mib), 2),
+      peak_rss_mib: medRange(runs.map(r => r.memory.peak_rss_mib), 2),
+      max_processes: Math.max(...runs.map(r => r.memory.max_processes), 0),
+      memory_metric: IS_DARWIN ? 'phys_footprint' : 'pss',
     },
-    memory: {
-      active_med_mib: round2(median(tasks.map(t => t.memory.active_med_mib)) ?? 0),
-      peak_mib: round2(Math.max(...tasks.map(t => t.memory.peak_mib), 0)),
-      active_med_rss_mib: round2(median(tasks.map(t => t.memory.active_med_rss_mib)) ?? 0),
-      peak_rss_mib: round2(Math.max(...tasks.map(t => t.memory.peak_rss_mib), 0)),
-      max_processes: Math.max(...tasks.map(t => t.memory.max_processes), 0),
-      metric: IS_DARWIN ? 'phys_footprint' : 'pss',
+    per_repeat_stats: {
+      repeats: byRepeat.length,
+      passed: medRange(byRepeat.map(x => x.passed), 1),
+      pass_rate_pct: medRange(byRepeat.map(x => x.pass_rate_pct), 2),
+      cost_per_completed_cached_usd: medRange(byRepeat.map(x => x.cost_per_completed_cached_usd), 5),
+      cost_per_completed_uncached_usd: medRange(byRepeat.map(x => x.cost_per_completed_uncached_usd), 5),
+      total_effective_input_tokens: medRange(byRepeat.map(x => x.total_effective_input_tokens), 0),
+      total_output_tokens: medRange(byRepeat.map(x => x.total_output_tokens), 0),
+      total_turns: medRange(byRepeat.map(x => x.total_turns), 1),
+      total_wall_s: medRange(byRepeat.map(x => x.total_wall_ms / 1000), 1),
+      peak_memory_mib: medRange(byRepeat.map(x => x.peak_memory_mib), 2),
+      peak_rss_mib: medRange(byRepeat.map(x => x.peak_rss_mib), 2),
     },
+    by_repeat: byRepeat,
   };
 }
 
-function fmtInt(n) {
-  return Math.round(Number(n || 0)).toLocaleString('en-US');
-}
-function fmtUsd(n, digits = 4) {
-  return `$${Number(n || 0).toFixed(digits)}`;
-}
-function fmtUsd2(n) {
-  return `$${Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
-function ratioStr(num, den) {
-  if (!den || den <= 0) return '—';
-  return `${(num / den).toFixed(2)}x`;
+function fmtInt(n) { return n === null || n === undefined ? '—' : Math.round(Number(n)).toLocaleString('en-US'); }
+function fmtUsd(n, d = 4) { return n === null || n === undefined ? '∞' : `$${Number(n).toFixed(d)}`; }
+function fmtMR(mr, fmt) {
+  if (!mr || mr.median === null) return '—';
+  return `${fmt(mr.median)} (${fmt(mr.min)}–${fmt(mr.max)})`;
 }
 
 function generateMarkdownReport(data) {
-  const m = data.summary['marrow-mcp'];
-  const c = data.summary['chromium-pw-mcp'];
-  const mc = data.common_passing_summary['marrow-mcp'];
-  const cc = data.common_passing_summary['chromium-pw-mcp'];
-  const p = data.pricing;
+  const engines = data.engines;
   const memLabel = data.environment.memory_metric === 'phys_footprint' ? 'Phys Footprint' : 'PSS';
-  const lines = [];
+  const labels = {
+    'marrow-mcp': `Marrow (\`--profile ${data.config.marrow_profile}\`)`,
+    'blood-browser-mcp': `Blood Browser (\`${data.binaries.blood_browser?.tag || 'v0.1.14'}\`)`,
+    'chromium-pw-mcp': 'Chrome (`@playwright/mcp`)',
+  };
 
-  lines.push('# Real Autonomous Frontier-LLM Agent Benchmark: Marrow Native MCP vs. Chrome `@playwright/mcp`');
-  lines.push('');
-  lines.push(`> Generated directly from [\`agent_eval_results.json\`](./agent_eval_results.json) · Model: \`${data.model}\` · CLI: \`${data.environment.claude_cli}\` · Recorded: \`${data.started_at}\` -> \`${data.finished_at}\``);
-  lines.push('');
-  lines.push('## 1. Environment, Model & Binary Provenance');
-  lines.push('');
-  lines.push('| Property | Value |');
-  lines.push('|---|---|');
-  lines.push(`| Frontier LLM Model | \`${data.model}\` (100% autonomous tool calling, identical system & task prompts, \`--tools ""\`, \`--strict-mcp-config\`, \`--max-turns ${data.config.max_turns}\`, \`${Math.round(data.config.timeout_ms / 1000)}s\` cap) |`);
-  lines.push(`| Agent Harness CLI | ${data.environment.claude_cli} (exact first-party \`usage\` & \`total_cost_usd\` JSON telemetry) |`);
-  lines.push(`| Published List Pricing | Input \`$${p.input_per_1m.toFixed(2)}/1M\` · 1h Cache Write \`$${p.cache_write_1h_per_1m.toFixed(2)}/1M\` · Cache Read \`$${p.cache_read_per_1m.toFixed(2)}/1M\` · Output \`$${p.output_per_1m.toFixed(2)}/1M\` |`);
-  lines.push(`| Host Silicon / OS | ${data.environment.host_desc} |`);
-  lines.push(`| Memory Metric | ${data.environment.memory_desc} (Browser + MCP server process tree; excludes \`claude\` CLI itself) |`);
-  lines.push(`| Marrow Native MCP | \`${data.binaries.marrow.version}\` (\`marrow mcp --profile ${data.config.marrow_profile}\`: **${data.mcp_schemas['marrow-mcp'].tools} tools**, **${fmtInt(data.mcp_schemas['marrow-mcp'].bytes)} B** \`tools/list\`) · \`marrow\` \`${data.binaries.marrow.sha256.slice(0, 12)}\` · \`marrowd\` \`${data.binaries.marrowd.sha256.slice(0, 12)}\` |`);
-  lines.push(`| Chrome \`@playwright/mcp\` | \`${data.binaries.chromium.version}\` + \`${data.binaries.playwright_mcp.version}\` (**${data.mcp_schemas['chromium-pw-mcp'].tools} tools**, **${fmtInt(data.mcp_schemas['chromium-pw-mcp'].bytes)} B** \`tools/list\`) · Chrome SHA-256 \`${data.binaries.chromium.sha256.slice(0, 12)}\` |`);
-  lines.push(`| Lightpanda \`1.0.11\` Note | Excluded from live MCP LLM run because Lightpanda fails **0/15** under \`@playwright/mcp --cdp-endpoint\` (\`Protocol error (Page.navigate): No page on the STARTUP session\`) and ships no native MCP server (documented in [\`COMPARE_REPORT.md\`](./COMPARE_REPORT.md) & [\`M4_AIR_RESULTS.md\`](../../bench/compare/M4_AIR_RESULTS.md)). |`);
-  lines.push(`| Verification Standard | Independent ground-truth live DOM / \`localStorage\` / \`IndexedDB\` eval + \`server.mjs\` POST state check + final answer accuracy check after EVERY task (never trusting LLM self-report). |`);
-  lines.push('');
+  const lines = [
+    '# Real Autonomous Agent Race: Marrow vs. Blood Browser vs. Chrome (`@playwright/mcp`)',
+    '',
+    `> Generated directly from [\`${path.basename(data.reproduce_json || 'agent_eval_results.json')}\`](./${path.basename(data.reproduce_json || 'agent_eval_results.json')}) · Model: \`${data.model}\` · ${data.task_count} tasks × ${data.config.repeats} rotated repeats (${data.task_count * data.config.repeats} runs/engine) · Recorded: \`${data.started_at}\` -> \`${data.finished_at}\``,
+    '',
+    '## 1. Environment, Binary Pinning & Fairness',
+    '',
+    '| Property | Value |',
+    '|---|---|',
+    `| Model / CLI | \`${data.model}\` via \`${data.environment.claude_cli}\` (\`--tools ""\`, \`--strict-mcp-config\`, \`--setting-sources ""\`, \`--max-turns ${data.config.max_turns}\`, \`${Math.round(data.config.timeout_ms / 1000)}s\` timeout) |`,
+    `| System Prompt | Strictly engine-neutral (0 engine hints), identical word-for-word for all engines |`,
+    `| Execution Order | Rotated across all ${data.config.repeats} repeats: \`(repeat + taskIndex) % engines.length\` |`,
+    `| Host Silicon / OS | ${data.environment.host_desc} |`,
+    `| Memory Metric | ${data.environment.memory_desc} (complete browser + MCP server process tree; excludes \`claude\` CLI) |`,
+  ];
+  if (data.binaries.marrow) {
+    lines.push(`| Marrow MCP | \`${data.binaries.marrow.version}\` · **${data.mcp_schemas['marrow-mcp']?.tools} tools / ${fmtInt(data.mcp_schemas['marrow-mcp']?.bytes)} B** · \`marrow\` \`${data.binaries.marrow.sha256.slice(0, 12)}\` · \`marrowd\` \`${data.binaries.marrowd.sha256.slice(0, 12)}\` |`);
+  }
+  if (data.binaries.blood_browser) {
+    lines.push(`| Blood Browser MCP | \`${data.binaries.blood_browser.version}\` (\`${data.binaries.blood_browser.tag}\`, \`--allow-private-networks\`) · **${data.mcp_schemas['blood-browser-mcp']?.tools} tools / ${fmtInt(data.mcp_schemas['blood-browser-mcp']?.bytes)} B** · archive \`${data.binaries.blood_browser.archive_sha256.slice(0, 12)}\` · bin \`${data.binaries.blood_browser.binary_sha256.slice(0, 12)}\` |`);
+  }
+  if (data.blood_proxy_overhead) {
+    const ov = data.blood_proxy_overhead;
+    lines.push(`| \`blood_mcp_proxy.mjs\` Overhead | Direct median \`${ov.direct_median_ms} ms\` vs proxied \`${ov.proxied_median_ms} ms\` (added \`${ov.added_median_overhead_ms_per_call} ms/call\` over ${ov.calls} calls); proxy Node processes excluded from Blood Browser memory |`);
+  }
+  if (data.binaries.chromium) {
+    lines.push(`| Chrome \`@playwright/mcp\` | \`${data.binaries.chromium.version}\` + \`${data.binaries.playwright_mcp.version}\` · **${data.mcp_schemas['chromium-pw-mcp']?.tools} tools / ${fmtInt(data.mcp_schemas['chromium-pw-mcp']?.bytes)} B** · Chrome \`${data.binaries.chromium.sha256.slice(0, 12)}\` |`);
+  }
 
-  lines.push(`## 2. Headline Results — All ${data.task_count} Autonomous WebArena-Style Tasks`);
   lines.push('');
-  lines.push('| Metric | Marrow Native MCP (`--profile ' + data.config.marrow_profile + '`) | Headless Chrome (`@playwright/mcp`) | Marrow Advantage |');
-  lines.push('|---|---:|---:|---:|');
-  lines.push(`| **Verified Autonomous Pass Rate** | **${m.passed}/${m.tasks_count} (${m.pass_rate_pct}%)** | **${c.passed}/${c.tasks_count} (${c.pass_rate_pct}%)** | ${m.passed >= c.passed ? 'Parity / Ahead' : 'Chrome Ahead'} |`);
-  lines.push(`| MCP Tool Schema (\`tools/list\`) | **${data.mcp_schemas['marrow-mcp'].tools} tools / ${fmtInt(data.mcp_schemas['marrow-mcp'].bytes)} B** | ${data.mcp_schemas['chromium-pw-mcp'].tools} tools / ${fmtInt(data.mcp_schemas['chromium-pw-mcp'].bytes)} B | **${ratioStr(data.mcp_schemas['chromium-pw-mcp'].bytes, data.mcp_schemas['marrow-mcp'].bytes)} smaller schema** |`);
-  lines.push(`| Total LLM Turns / Tool Calls | **${m.total_turns}** turns / **${m.total_tool_calls}** calls (${m.total_tool_errors} errs) | ${c.total_turns} turns / ${c.total_tool_calls} calls (${c.total_tool_errors} errs) | ${ratioStr(c.total_turns, m.total_turns)} fewer turns |`);
-  lines.push(`| Total Effective Input Tokens (\`in+cw+cr\`) | **${fmtInt(m.tokens.total_effective_input_tokens)}** | ${fmtInt(c.tokens.total_effective_input_tokens)} | **${ratioStr(c.tokens.total_effective_input_tokens, m.tokens.total_effective_input_tokens)} fewer input tok** |`);
-  lines.push(`| ├─ Uncached Input Tokens | ${fmtInt(m.tokens.input_tokens)} | ${fmtInt(c.tokens.input_tokens)} | — |`);
-  lines.push(`| ├─ Cache Creation Tokens (1h write) | **${fmtInt(m.tokens.cache_creation_input_tokens)}** | ${fmtInt(c.tokens.cache_creation_input_tokens)} | ${ratioStr(c.tokens.cache_creation_input_tokens, m.tokens.cache_creation_input_tokens)} fewer writes |`);
-  lines.push(`| └─ Cache Read Tokens | **${fmtInt(m.tokens.cache_read_input_tokens)}** | ${fmtInt(c.tokens.cache_read_input_tokens)} | ${ratioStr(c.tokens.cache_read_input_tokens, m.tokens.cache_read_input_tokens)} fewer reads |`);
-  lines.push(`| Total Output Tokens (incl. thinking) | **${fmtInt(m.tokens.output_tokens)}** (${fmtInt(m.tokens.thinking_tokens)} thinking) | ${fmtInt(c.tokens.output_tokens)} (${fmtInt(c.tokens.thinking_tokens)} thinking) | ${ratioStr(c.tokens.output_tokens, m.tokens.output_tokens)} |`);
-  lines.push(`| **Total Effective Tokens (Input + Output)** | **${fmtInt(m.tokens.total_tokens)}** | ${fmtInt(c.tokens.total_tokens)} | **${ratioStr(c.tokens.total_tokens, m.tokens.total_tokens)} fewer tokens** |`);
-  lines.push(`| **Exact Provider-Billed USD (${data.task_count} Tasks, Cached)** | **${fmtUsd(m.cost_usd.provider_total_usd, 4)}** | ${fmtUsd(c.cost_usd.provider_total_usd, 4)} | **${ratioStr(c.cost_usd.provider_total_usd, m.cost_usd.provider_total_usd)} cheaper** |`);
-  lines.push(`| Uncached API List-Price USD (${data.task_count} Tasks) | **${fmtUsd(m.cost_usd.uncached_total_usd, 4)}** | ${fmtUsd(c.cost_usd.uncached_total_usd, 4)} | **${ratioStr(c.cost_usd.uncached_total_usd, m.cost_usd.uncached_total_usd)} cheaper** |`);
-  lines.push(`| Total Wall-Clock Time (All ${data.task_count} Tasks) | **${(m.total_duration_ms / 1000).toFixed(1)} s** (med ${(m.median_duration_ms / 1000).toFixed(2)} s) | ${(c.total_duration_ms / 1000).toFixed(1)} s (med ${(c.median_duration_ms / 1000).toFixed(2)} s) | **${ratioStr(c.total_duration_ms, m.total_duration_ms)} faster** |`);
-  lines.push(`| Local Browser + MCP Overhead (Non-API Time) | **${(m.total_local_overhead_ms / 1000).toFixed(2)} s** | ${(c.total_local_overhead_ms / 1000).toFixed(2)} s | **${ratioStr(c.total_local_overhead_ms, m.total_local_overhead_ms)} lower overhead** |`);
-  lines.push(`| Browser + MCP Memory (Active Med / Peak ${memLabel}) | **${m.memory.active_med_mib} / ${m.memory.peak_mib} MiB** (${m.memory.max_processes} procs) | ${c.memory.active_med_mib} / ${c.memory.peak_mib} MiB (${c.memory.max_processes} procs) | **${ratioStr(c.memory.active_med_mib, m.memory.active_med_mib)} less RAM** |`);
-  lines.push(`| Browser + MCP RSS (Active Med / Peak RSS) | **${m.memory.active_med_rss_mib} / ${m.memory.peak_rss_mib} MiB** | ${c.memory.active_med_rss_mib} / ${c.memory.peak_rss_mib} MiB | **${ratioStr(c.memory.active_med_rss_mib, m.memory.active_med_rss_mib)} less RSS** |`);
+  lines.push(`## 2. Headline Scorecard (${data.task_count} Local Workflows × ${data.config.repeats} Repeats — Median & Range)`);
   lines.push('');
+  lines.push('Every failed run is included in total spend and in `Cost / Completed Task`. Values show **median (min–max)** across the repeats or per run as labeled.');
+  lines.push('');
+  lines.push(`| Metric | ${engines.map(e => labels[e] || e).join(' | ')} |`);
+  lines.push(`|---|${engines.map(() => '---:').join('|')}|`);
 
-  lines.push(`## 3. Strict Apples-to-Apples Common-Passing Subset (${data.common_passing_ids.length}/${data.task_count} Tasks Passed by Both)`);
-  lines.push('');
-  lines.push('| Engine | Common Tasks | Turns / Calls | Effective Input Tok | Output Tok | Provider USD | Uncached List USD | Wall Time | Active Med ' + memLabel + ' |');
-  lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
-  lines.push(`| **Marrow Native MCP** (\`--profile ${data.config.marrow_profile}\`) | **${mc.tasks_count}/${data.task_count}** | ${mc.total_turns} / ${mc.total_tool_calls} | **${fmtInt(mc.tokens.total_effective_input_tokens)}** | ${fmtInt(mc.tokens.output_tokens)} | **${fmtUsd(mc.cost_usd.provider_total_usd, 4)}** | **${fmtUsd(mc.cost_usd.uncached_total_usd, 4)}** | **${(mc.total_duration_ms / 1000).toFixed(1)} s** | **${mc.memory.active_med_mib} MiB** |`);
-  lines.push(`| **Headless Chrome** (\`@playwright/mcp\`) | **${cc.tasks_count}/${data.task_count}** | ${cc.total_turns} / ${cc.total_tool_calls} | ${fmtInt(cc.tokens.total_effective_input_tokens)} | ${fmtInt(cc.tokens.output_tokens)} | ${fmtUsd(cc.cost_usd.provider_total_usd, 4)} | ${fmtUsd(cc.cost_usd.uncached_total_usd, 4)} | ${(cc.total_duration_ms / 1000).toFixed(1)} s | ${cc.memory.active_med_mib} MiB |`);
-  lines.push('');
+  const S = eng => data.summary[eng];
+  lines.push(`| **Verified Pass Rate (All Runs)** | ${engines.map(e => `**${S(e).passed_runs}/${S(e).total_runs} (${S(e).pass_rate_pct}%)**`).join(' | ')} |`);
+  lines.push(`| Per-Repeat Passes (med, range / ${data.task_count}) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.passed, v => String(v))).join(' | ')} |`);
+  lines.push(`| **Cost / Completed Task — Cached USD** (overall) | ${engines.map(e => `**${fmtUsd(S(e).cost_per_completed_task_cached_usd, 5)}**`).join(' | ')} |`);
+  lines.push(`| ├─ Per-Repeat Cost/Completed — Cached (med, range) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.cost_per_completed_cached_usd, v => fmtUsd(v, 5))).join(' | ')} |`);
+  lines.push(`| **Cost / Completed Task — Uncached USD** (overall) | ${engines.map(e => `**${fmtUsd(S(e).cost_per_completed_task_uncached_usd, 5)}**`).join(' | ')} |`);
+  lines.push(`| ├─ Per-Repeat Cost/Completed — Uncached (med, range) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.cost_per_completed_uncached_usd, v => fmtUsd(v, 5))).join(' | ')} |`);
+  lines.push(`| Total Spend Across All ${data.task_count * data.config.repeats} Runs (Cached / Uncached) | ${engines.map(e => `${fmtUsd(S(e).total_cached_usd, 4)} / ${fmtUsd(S(e).total_uncached_usd, 4)}`).join(' | ')} |`);
+  lines.push(`| Effective Input Tokens / Run (med, range) | ${engines.map(e => fmtMR(S(e).per_run_stats.effective_input_tokens, fmtInt)).join(' | ')} |`);
+  lines.push(`| Effective Input Tokens / 15-Task Repeat (med, range) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.total_effective_input_tokens, fmtInt)).join(' | ')} |`);
+  lines.push(`| Output Tokens / Run (med, range) | ${engines.map(e => fmtMR(S(e).per_run_stats.output_tokens, fmtInt)).join(' | ')} |`);
+  lines.push(`| Output Tokens / 15-Task Repeat (med, range) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.total_output_tokens, fmtInt)).join(' | ')} |`);
+  lines.push(`| Turns / Run (med, range) | ${engines.map(e => fmtMR(S(e).per_run_stats.turns, v => String(v))).join(' | ')} |`);
+  lines.push(`| Turns / 15-Task Repeat (med, range) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.total_turns, v => String(v))).join(' | ')} |`);
+  lines.push(`| Wall Time / Run (med, range) | ${engines.map(e => fmtMR(S(e).per_run_stats.wall_s, v => `${v}s`)).join(' | ')} |`);
+  lines.push(`| Wall Time / 15-Task Repeat (med, range) | ${engines.map(e => fmtMR(S(e).per_repeat_stats.total_wall_s, v => `${v}s`)).join(' | ')} |`);
+  lines.push(`| **Peak Memory (${memLabel}) / Run (med, range)** | ${engines.map(e => fmtMR(S(e).per_run_stats.peak_memory_mib, v => `${v} MiB`)).join(' | ')} |`);
+  lines.push(`| Peak RSS / Run (med, range; max procs) | ${engines.map(e => `${fmtMR(S(e).per_run_stats.peak_rss_mib, v => `${v} MiB`)} (${S(e).per_run_stats.max_processes}p)`).join(' | ')} |`);
 
-  lines.push('## 4. Projected Real Autonomous Dollar Cost at Scale');
   lines.push('');
-  lines.push(`> Computed directly from measured per-task \`${data.model}\` usage above: **Warm-Cache Provider** uses the steady-state per-task average across Tasks 2..N (where the 1-time MCP schema cache write is amortized across a real agent fleet), while **Uncached API** applies published list pricing (\`$${p.input_per_1m.toFixed(2)}/1M\` input + \`$${p.output_per_1m.toFixed(2)}/1M\` output) for stateless/non-cached callers.`);
+  lines.push(`## 3. Per-Task Breakdown (Across ${data.config.repeats} Repeats per Task)`);
   lines.push('');
-  lines.push('| Engine | Avg Provider USD / Task (All) | Steady-State Warm USD / Task | Cost / 1,000 Tasks (Warm Cached) | Cost / 100,000 Tasks (Warm Cached) | Cost / 1,000 Tasks (Uncached API) | Cost / 100,000 Tasks (Uncached API) |');
-  lines.push('|---|---:|---:|---:|---:|---:|---:|');
-  lines.push(`| **Marrow Native MCP** | **${fmtUsd(m.cost_usd.provider_avg_per_task_usd, 5)}** | **${fmtUsd(m.cost_usd.provider_warm_avg_per_task_usd, 5)}** | **${fmtUsd2(m.cost_usd.provider_warm_per_1k_tasks_usd)}** | **${fmtUsd2(m.cost_usd.provider_warm_per_100k_tasks_usd)}** | **${fmtUsd2(m.cost_usd.uncached_per_1k_tasks_usd)}** | **${fmtUsd2(m.cost_usd.uncached_per_100k_tasks_usd)}** |`);
-  lines.push(`| **Headless Chrome (\`@playwright/mcp\`)** | ${fmtUsd(c.cost_usd.provider_avg_per_task_usd, 5)} | ${fmtUsd(c.cost_usd.provider_warm_avg_per_task_usd, 5)} | ${fmtUsd2(c.cost_usd.provider_warm_per_1k_tasks_usd)} | ${fmtUsd2(c.cost_usd.provider_warm_per_100k_tasks_usd)} | ${fmtUsd2(c.cost_usd.uncached_per_1k_tasks_usd)} | ${fmtUsd2(c.cost_usd.uncached_per_100k_tasks_usd)} |`);
-  const warmSave100k = round2(c.cost_usd.provider_warm_per_100k_tasks_usd - m.cost_usd.provider_warm_per_100k_tasks_usd);
-  const uncachedSave100k = round2(c.cost_usd.uncached_per_100k_tasks_usd - m.cost_usd.uncached_per_100k_tasks_usd);
-  lines.push(`| **Net Marrow Savings** | — | — | **${fmtUsd2(round2(c.cost_usd.provider_warm_per_1k_tasks_usd - m.cost_usd.provider_warm_per_1k_tasks_usd))}** | **${fmtUsd2(warmSave100k)}** | **${fmtUsd2(round2(c.cost_usd.uncached_per_1k_tasks_usd - m.cost_usd.uncached_per_1k_tasks_usd))}** | **${fmtUsd2(uncachedSave100k)}** |`);
-  lines.push('');
-
-  lines.push(`## 5. Per-Task Breakdown (All ${data.task_count} Autonomous Tasks)`);
-  lines.push('');
-  lines.push(`| Task ID | Domain | Marrow MCP (Result · Turns/Calls · Eff In / Out · USD · Wall · ${memLabel}) | Chrome \`@playwright/mcp\` (Result · Turns/Calls · Eff In / Out · USD · Wall · ${memLabel}) |`);
-  lines.push('|---|---|---|---|');
-  const mMap = new Map(data.results['marrow-mcp'].map(t => [t.id, t]));
-  const cMap = new Map(data.results['chromium-pw-mcp'].map(t => [t.id, t]));
+  lines.push(`| Task ID | ${engines.map(e => `${labels[e] || e} (Pass · Med Cached USD · Med Turns · Med Wall · Med Peak ${memLabel})`).join(' | ')} |`);
+  lines.push(`|---|${engines.map(() => '---').join('|')}|`);
   for (const tid of data.task_ids) {
-    const mt = mMap.get(tid);
-    const ct = cMap.get(tid);
-    const fmtCell = t => {
-      if (!t) return '—';
-      const badge = t.passed ? '**PASS**' : '**FAIL**';
-      return `${badge} · ${t.num_turns}t/${t.tool_calls}c · ${fmtInt(t.usage.total_effective_input_tokens)} / ${fmtInt(t.usage.output_tokens)} · ${fmtUsd(t.total_cost_usd, 4)} · ${(t.duration_ms / 1000).toFixed(1)}s · ${t.memory.active_med_mib} MiB`;
-    };
-    lines.push(`| \`${tid}\` | ${mt?.category || ct?.category} | ${fmtCell(mt)} | ${fmtCell(ct)} |`);
+    const cells = engines.map(eng => {
+      const sub = data.results[eng].filter(r => r.id === tid);
+      const p = sub.filter(r => r.passed).length;
+      const usd = medRange(sub.map(r => r.total_cost_usd), 4);
+      const trn = medRange(sub.map(r => r.num_turns), 1);
+      const w = medRange(sub.map(r => r.duration_ms / 1000), 1);
+      const mem = medRange(sub.map(r => r.memory.peak_mib), 1);
+      return `**${p}/${sub.length}** · ${fmtUsd(usd.median, 4)} · ${trn.median}t · ${w.median}s · ${mem.median} MiB`;
+    });
+    lines.push(`| \`${tid}\` | ${cells.join(' | ')} |`);
   }
-  lines.push('');
 
-  lines.push('## 6. Honest Failure Diagnostics');
   lines.push('');
-  const failures = [];
-  for (const eng of data.engines) {
-    for (const t of data.results[eng]) {
-      if (!t.passed) failures.push({ engine: eng, task: t.id, reason: t.failure_reason });
+  lines.push('## 4. Honest Failure Log');
+  lines.push('');
+  const fails = [];
+  for (const eng of engines) {
+    for (const r of data.results[eng]) {
+      if (!r.passed) fails.push({ eng, repeat: r.repeat, id: r.id, reason: r.failure_reason });
     }
   }
-  if (failures.length === 0) {
-    lines.push(`- **Zero failures on either engine**: both Marrow Native MCP and Headless Chrome \`@playwright/mcp\` achieved **${data.task_count}/${data.task_count} (100%)** independently verified autonomous completion on \`${data.model}\`.`);
+  if (!fails.length) {
+    lines.push('- Zero failed runs across all engines and repeats.');
   } else {
-    for (const f of failures) {
-      lines.push(`- **\`${f.engine}\` / \`${f.task}\`**: ${f.reason}`);
+    for (const f of fails) {
+      lines.push(`- **\`${f.eng}\` / rep ${f.repeat} / \`${f.id}\`**: ${f.reason}`);
     }
   }
-  lines.push('');
 
-  lines.push('## 7. Methodology & Reproducibility');
   lines.push('');
-  lines.push('- **Strictly Autonomous, Zero Cheating**: Both engines receive the identical frontier LLM model (`' + data.model + '`), identical system prompt, identical concise task goal prompts (URL + objective only; zero CSS selectors, zero `@eN` refs, zero scripted steps), identical `--max-turns ' + data.config.max_turns + '` cap, and identical `' + Math.round(data.config.timeout_ms / 1000) + 's` timeout. All built-in Claude Code tools (`Bash`, `Read`, `WebFetch`, etc.) are disabled (`--tools ""`) and user/project settings are disabled (`--setting-sources ""`, `--disable-slash-commands`, `--strict-mcp-config`), forcing 100% browser-only MCP execution.');
-  lines.push('- **Interleaved Execution & Fresh State**: Before every single task run, `server.mjs` resets server state and a brand-new isolated browser instance starts (`marrowd` with fresh AES-256-GCM vault + profile `p1`, or fresh Headless Chrome with fresh `--user-data-dir`). Execution order alternates per task (`T01: Marrow -> Chrome`, `T02: Chrome -> Marrow`, ...) to prevent API latency bias.');
-  lines.push('- **Independent Ground-Truth Verification**: After `claude -p` exits while the browser remains live, the harness independently evaluates each task\'s live DOM / `localStorage` / `IndexedDB` state (via `marrow act p1 eval` on Marrow and direct CDP `Runtime.evaluate` on Chrome), checks server-side POST persistence (`T10`) and reload execution (`T06`), and verifies the LLM\'s final answer includes the exact requested facts.');
-  lines.push('- **Zero Fabricated Metrics**: Every token count, USD figure, wall-clock duration, and memory sample is recorded directly from live `claude` CLI JSON output and OS kernel `proc_pid_rusage` / `/proc` process-tree measurements.');
-  lines.push('');
-  lines.push('### Reproduce');
+  lines.push('## 5. Reproduce');
   lines.push('');
   lines.push('```sh');
-  lines.push('# Fast 2-task smoke run (writes to /tmp):');
-  lines.push('bash tools/agent_eval.sh --smoke');
-  lines.push('');
-  lines.push('# Full 15-task real autonomous LLM benchmark regenerating agent_eval_results.json & AGENT_EVAL_REPORT.md:');
-  lines.push('bash tools/agent_eval.sh');
+  lines.push(`node eval/agent-eval/run_real_agent.mjs --repeats ${data.config.repeats} --model ${data.model}`);
   lines.push('```');
   lines.push('');
   return lines.join('\n');
@@ -1175,23 +1391,69 @@ function generateMarkdownReport(data) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const pricing = MODEL_PRICING[args.model] || MODEL_PRICING['claude-sonnet-5-6'];
+
+  if (args.verifyHarness) {
+    await runHarnessVerification(args);
+    process.exit(0);
+  }
+
+  const dummyTasks = buildAutonomousTasks('http://127.0.0.1:0');
+  const selectedTasks = args.only ? dummyTasks.filter(t => args.only.has(t.id)) : dummyTasks;
+  if (args.dryRunCost) {
+    const runsPerEngine = selectedTasks.length * args.repeats;
+    const totalRuns = runsPerEngine * args.engines.length;
+    // Prior measured claude-sonnet-5-6 baselines from eval/agent-eval/agent_eval_results.json
+    const estCachedPerRun = { 'marrow-mcp': 0.017, 'blood-browser-mcp': 0.024, 'chromium-pw-mcp': 0.026 };
+    const estUncachedPerRun = { 'marrow-mcp': 0.033, 'blood-browser-mcp': 0.075, 'chromium-pw-mcp': 0.096 };
+    let totalCached = 0;
+    let totalUncached = 0;
+    for (const eng of args.engines) {
+      totalCached += (estCachedPerRun[eng] || 0.025) * runsPerEngine;
+      totalUncached += (estUncachedPerRun[eng] || 0.07) * runsPerEngine;
+    }
+    console.log(JSON.stringify({
+      suite: '15-task local autonomous agent race',
+      model: args.model,
+      engines: args.engines,
+      tasks: selectedTasks.length,
+      repeats: args.repeats,
+      runs_per_engine: runsPerEngine,
+      total_runs: totalRuns,
+      estimated_cached_usd: round2(totalCached),
+      estimated_uncached_upper_bound_usd: round2(totalUncached),
+    }, null, 2));
+    process.exit(0);
+  }
+
   const startedAt = new Date().toISOString();
+  const bloodProxyOverhead = args.engines.includes('blood-browser-mcp')
+    ? await measureBloodProxyOverhead(30)
+    : null;
+  if (bloodProxyOverhead) {
+    console.error(`Blood Browser proxy overhead (${bloodProxyOverhead.calls} calls): direct=${bloodProxyOverhead.direct_median_ms}ms proxied=${bloodProxyOverhead.proxied_median_ms}ms delta=${bloodProxyOverhead.added_median_overhead_ms_per_call}ms/call (memory excluded)`);
+  }
 
   // Probe MCP schemas up front (for transparent provenance)
   const tmpProbe = fs.mkdtempSync('/tmp/mae-sch-');
-  let marrowSchema = { tools: 0, bytes: 0 };
-  let pwSchema = { tools: 0, bytes: 0 };
+  const mcpSchemas = {};
   const probeProcs = [];
   try {
-    const pSock = path.join(tmpProbe, 'm.sock');
-    const pDaemon = spawnTracked(args.marrowd, ['--socket', pSock, '--vault', path.join(tmpProbe, 'v.db'), '--threads', '1', '--max-workers', '2'], {
-      env: { PATH: process.env.PATH, HOME: tmpProbe, MARROW_MASTER_KEY: crypto.randomBytes(24).toString('hex') },
-      stdio: 'ignore',
-    });
-    probeProcs.push(pDaemon);
-    for (let i = 0; i < 200 && !fs.existsSync(pSock); i++) await sleep(15);
-    marrowSchema = await probeMcpSchema(args.marrow, ['--socket', pSock, 'mcp', '--profile', args.marrowProfile]);
-    pwSchema = await probeMcpSchema(args.playwrightMcp, ['--executable-path', args.chromium, '--headless', '--no-sandbox', '--isolated']);
+    if (args.engines.includes('marrow-mcp')) {
+      const pSock = path.join(tmpProbe, 'm.sock');
+      const pDaemon = spawnTracked(args.marrowd, ['--socket', pSock, '--vault', path.join(tmpProbe, 'v.db'), '--threads', '1', '--max-workers', '2'], {
+        env: { PATH: process.env.PATH, HOME: tmpProbe, MARROW_MASTER_KEY: crypto.randomBytes(24).toString('hex') },
+        stdio: 'ignore',
+      });
+      probeProcs.push(pDaemon);
+      for (let i = 0; i < 200 && !fs.existsSync(pSock); i++) await sleep(15);
+      mcpSchemas['marrow-mcp'] = await probeMcpSchema(args.marrow, ['--socket', pSock, 'mcp', '--profile', args.marrowProfile], tmpProbe);
+    }
+    if (args.engines.includes('blood-browser-mcp')) {
+      mcpSchemas['blood-browser-mcp'] = await probeMcpSchema(args.bloodBrowser.binPath, ['mcp', '--allow-private-networks'], tmpProbe);
+    }
+    if (args.engines.includes('chromium-pw-mcp')) {
+      mcpSchemas['chromium-pw-mcp'] = await probeMcpSchema(args.playwrightMcp, ['--executable-path', args.chromium, '--headless', '--no-sandbox', '--isolated'], tmpProbe);
+    }
   } finally {
     await killTree(probeProcs);
     try { fs.rmSync(tmpProbe, { recursive: true, force: true }); } catch {}
@@ -1202,136 +1464,150 @@ async function main() {
   const tasks = args.only ? allTasks.filter(t => args.only.has(t.id)) : allTasks;
   if (!tasks.length) throw new Error('No tasks matched --only filter');
 
-  console.error(`=== Real Autonomous LLM Agent Benchmark (${args.model}, ${tasks.length} tasks) ===`);
-  console.error(`Marrow MCP (--profile ${args.marrowProfile}): ${marrowSchema.tools} tools, ${marrowSchema.bytes} B`);
-  console.error(`Chrome @playwright/mcp: ${pwSchema.tools} tools, ${pwSchema.bytes} B`);
+  console.error(`=== 3-Engine Autonomous Agent Race (${args.model}, ${tasks.length} tasks × ${args.repeats} repeats = ${tasks.length * args.repeats} runs/engine) ===`);
+  for (const eng of args.engines) {
+    console.error(`  ${eng.padEnd(18)}: ${mcpSchemas[eng]?.tools || 0} tools, ${mcpSchemas[eng]?.bytes || 0} B`);
+  }
 
   const results = {};
   for (const eng of args.engines) results[eng] = [];
 
+  const buildOutput = (finishedAt) => {
+    const engineCommit = safeExec('git', ['-C', REPO_ROOT, 'rev-list', '-n', '1', '--abbrev-commit', 'HEAD', '--', '*.blood', 'native/']) || safeExec('git', ['-C', REPO_ROOT, 'rev-parse', '--short', 'HEAD']) || 'unknown';
+    const hostDesc = IS_DARWIN
+      ? `${safeExec('sysctl', ['-n', 'machdep.cpu.brand_string'])} · ${safeExec('sysctl', ['-n', 'hw.model'])} · ${os.cpus().length} cores · ${Math.round(os.totalmem() / (1024 ** 3))} GiB RAM · ${safeExec('sysctl', ['-n', 'hw.pagesize'])}B pages · macOS ${safeExec('sw_vers', ['-productVersion'])} (\`darwin/arm64\`)`
+      : `${os.platform()} ${os.arch()} · ${os.cpus().length} cores · ${(os.totalmem() / (1024 ** 3)).toFixed(2)} GiB RAM · kernel ${os.release()}`;
+    const summary = {};
+    for (const eng of args.engines) {
+      summary[eng] = aggregateEngineRuns(results[eng], args.repeats, pricing);
+    }
+    return {
+      schema_version: 'marrow.real_agent_eval.v2',
+      mode: args.smoke ? 'smoke' : 'final',
+      started_at: startedAt,
+      finished_at: finishedAt,
+      reproduce: `node eval/agent-eval/run_real_agent.mjs --repeats ${args.repeats} --model ${args.model}`,
+      reproduce_json: path.basename(args.outJson),
+      model: args.model,
+      pricing,
+      config: {
+        repeats: args.repeats,
+        max_turns: args.maxTurns,
+        timeout_ms: args.timeoutMs,
+        marrow_profile: args.marrowProfile,
+        system_prompt: SYSTEM_PROMPT,
+        rotated_order: '(repeat + taskIndex) % engines.length',
+      },
+      environment: {
+        platform: os.platform(),
+        arch: os.arch(),
+        node_version: process.version,
+        claude_cli: safeExec(args.claude, ['--version']),
+        host_desc: hostDesc,
+        memory_metric: IS_DARWIN ? 'phys_footprint' : 'pss',
+        memory_desc: IS_DARWIN
+          ? 'macOS kernel `proc_pid_rusage(RUSAGE_INFO_V4)` `ri_phys_footprint` + `ri_resident_size`'
+          : 'Linux `/proc/<pid>/smaps_rollup` `Pss` + `Rss`',
+      },
+      binaries: {
+        git_commit: engineCommit,
+        ...(args.engines.includes('marrow-mcp') ? {
+          marrow: {
+            path: portablePath(args.marrow),
+            version: `${safeExec(args.marrow, ['--version'])} (${engineCommit})`,
+            sha256: sha256(fs.readFileSync(args.marrow)),
+          },
+          marrowd: {
+            path: portablePath(args.marrowd),
+            sha256: sha256(fs.readFileSync(args.marrowd)),
+          },
+        } : {}),
+        ...(args.bloodBrowser ? {
+          blood_browser: {
+            tag: args.bloodBrowser.tag,
+            version: args.bloodBrowser.version,
+            release_url: args.bloodBrowser.releaseUrl,
+            archive_sha256: args.bloodBrowser.archiveSha256,
+            binary_sha256: args.bloodBrowser.binarySha256,
+          },
+        } : {}),
+        ...(args.engines.includes('chromium-pw-mcp') ? {
+          chromium: {
+            path: portablePath(args.chromium),
+            version: safeExec(args.chromium, ['--version']),
+            sha256: sha256(fs.readFileSync(args.chromium)),
+          },
+          playwright_mcp: {
+            path: portablePath(args.playwrightMcp),
+            version: `@playwright/mcp ${safeExec(args.playwrightMcp, ['--version'])}`,
+          },
+        } : {}),
+      },
+      mcp_schemas: mcpSchemas,
+      blood_proxy_overhead: bloodProxyOverhead,
+      engines: args.engines,
+      task_count: tasks.length,
+      task_ids: tasks.map(t => t.id),
+      summary,
+      results,
+    };
+  };
+
+  let cumulativeSpendUsd = 0;
+  let budgetStopped = false;
   try {
-    for (let i = 0; i < tasks.length; i++) {
-      const task = tasks[i];
-      // Alternate engine order each task for zero time-of-day API bias
-      const order = (i % 2 === 0) ? [...args.engines] : [...args.engines].reverse();
-      for (const eng of order) {
-        const res = await executeTaskOnEngine(eng, task, srv, args);
-        results[eng].push(res);
-        const tag = res.passed ? 'PASS' : 'FAIL';
-        console.error(
-          `[${String(i + 1).padStart(2, '0')}/${tasks.length}] ${eng.padEnd(16)} ${task.id.padEnd(32)} ${tag}` +
-          ` | ${res.num_turns}t/${res.tool_calls}c | effIn=${res.usage.total_effective_input_tokens} out=${res.usage.output_tokens}` +
-          ` | $${res.total_cost_usd.toFixed(5)} | ${(res.duration_ms / 1000).toFixed(1)}s | mem=${res.memory.active_med_mib}MiB(${res.memory.max_processes}p)` +
-          (res.failure_reason ? ` | ${res.failure_reason}` : '')
-        );
+    for (let rep = 0; rep < args.repeats && !budgetStopped; rep++) {
+      console.error(`\n--- Repeat ${rep + 1}/${args.repeats} (cumulative spend: $${cumulativeSpendUsd.toFixed(4)} / $${args.maxBudgetUsd.toFixed(2)} cap) ---`);
+      for (let i = 0; i < tasks.length && !budgetStopped; i++) {
+        const task = tasks[i];
+        const rot = (rep + i) % args.engines.length;
+        const order = [...args.engines.slice(rot), ...args.engines.slice(0, rot)];
+        for (const eng of order) {
+          if (args.maxBudgetUsd > 0 && cumulativeSpendUsd >= args.maxBudgetUsd) {
+            console.error(`BUDGET CAP REACHED ($${cumulativeSpendUsd.toFixed(4)} >= $${args.maxBudgetUsd.toFixed(2)}): stopping cleanly before next API call.`);
+            budgetStopped = true;
+            break;
+          }
+          const res = await executeTaskOnEngine(eng, rep, task, srv, args, pricing);
+          results[eng].push(res);
+          cumulativeSpendUsd += res.total_cost_usd;
+          const tag = res.passed ? 'PASS' : 'FAIL';
+          console.error(
+            `[r${rep + 1}/${args.repeats} ${String(i + 1).padStart(2, '0')}/${tasks.length}] ${eng.padEnd(18)} ${task.id.padEnd(32)} ${tag}` +
+            ` | ${res.num_turns}t/${res.tool_calls}c | in=${res.usage.total_effective_input_tokens} out=${res.usage.output_tokens}` +
+            ` | $${res.total_cost_usd.toFixed(5)} (sum $${cumulativeSpendUsd.toFixed(3)}) | ${(res.duration_ms / 1000).toFixed(1)}s | peak=${res.memory.peak_mib}MiB(${res.memory.max_processes}p)` +
+            (res.failure_reason ? ` | ${res.failure_reason}` : '')
+          );
+        }
       }
+      // Checkpoint JSON after every completed repeat
+      const partial = buildOutput(new Date().toISOString());
+      fs.mkdirSync(path.dirname(args.outJson), { recursive: true });
+      fs.writeFileSync(args.outJson, JSON.stringify(partial, null, 2) + '\n');
     }
   } finally {
     await srv.close();
   }
-
-  // Re-sort each engine's results into canonical task order
-  const orderIndex = new Map(tasks.map((t, idx) => [t.id, idx]));
-  for (const eng of args.engines) {
-    results[eng].sort((a, b) => orderIndex.get(a.id) - orderIndex.get(b.id));
+  if (budgetStopped) {
+    console.error(`STOPPED DUE TO BUDGET CAP: spent $${cumulativeSpendUsd.toFixed(4)} of $${args.maxBudgetUsd.toFixed(2)} cap.`);
+    process.exit(2);
   }
 
-  const commonPassIds = tasks
-    .map(t => t.id)
-    .filter(id => args.engines.every(eng => results[eng].find(r => r.id === id)?.passed));
-
-  const summary = {};
-  const commonPassingSummary = {};
-  for (const eng of args.engines) {
-    summary[eng] = aggregateSubset(results[eng], pricing);
-    commonPassingSummary[eng] = aggregateSubset(
-      results[eng].filter(r => commonPassIds.includes(r.id)),
-      pricing,
-    );
-  }
-
-  const engineCommit = safeExec('git', ['-C', REPO_ROOT, 'rev-list', '-n', '1', '--abbrev-commit', 'HEAD', '--', '*.blood', 'native/']) || safeExec('git', ['-C', REPO_ROOT, 'rev-parse', '--short', 'HEAD']) || 'unknown';
-  const gitCommit = engineCommit;
-  const hostDesc = IS_DARWIN
-    ? `${safeExec('sysctl', ['-n', 'machdep.cpu.brand_string'])} · ${safeExec('sysctl', ['-n', 'hw.model'])} · ${os.cpus().length} cores · ${Math.round(os.totalmem() / (1024 ** 3))} GiB RAM · ${safeExec('sysctl', ['-n', 'hw.pagesize'])}B pages · macOS ${safeExec('sw_vers', ['-productVersion'])} (\`darwin/arm64\`)`
-    : `${os.platform()} ${os.arch()} · ${os.cpus().length} cores · ${(os.totalmem() / (1024 ** 3)).toFixed(2)} GiB RAM · kernel ${os.release()}`;
-
-  const output = {
-    schema_version: 'marrow.real_agent_eval.v1',
-    mode: args.smoke ? 'smoke' : 'final',
-    started_at: startedAt,
-    finished_at: new Date().toISOString(),
-    model: args.model,
-    pricing,
-    config: {
-      max_turns: args.maxTurns,
-      timeout_ms: args.timeoutMs,
-      marrow_profile: args.marrowProfile,
-      system_prompt: SYSTEM_PROMPT,
-      interleaved_order: true,
-    },
-    environment: {
-      platform: os.platform(),
-      arch: os.arch(),
-      node_version: process.version,
-      claude_cli: safeExec(args.claude, ['--version']),
-      host_desc: hostDesc,
-      memory_metric: IS_DARWIN ? 'phys_footprint' : 'pss',
-      memory_desc: IS_DARWIN
-        ? 'macOS kernel `proc_pid_rusage(RUSAGE_INFO_V4)` `ri_phys_footprint` + `ri_resident_size`'
-        : 'Linux `/proc/<pid>/smaps_rollup` `Pss` + `Rss`',
-    },
-    binaries: {
-      git_commit: gitCommit,
-      marrow: {
-        path: portablePath(args.marrow),
-        version: `${safeExec(args.marrow, ['--version'])} (${gitCommit})`,
-        sha256: sha256(fs.readFileSync(args.marrow)),
-      },
-      marrowd: {
-        path: portablePath(args.marrowd),
-        sha256: sha256(fs.readFileSync(args.marrowd)),
-      },
-      chromium: {
-        path: portablePath(args.chromium),
-        version: safeExec(args.chromium, ['--version']),
-        sha256: sha256(fs.readFileSync(args.chromium)),
-      },
-      playwright_mcp: {
-        path: portablePath(args.playwrightMcp),
-        version: `@playwright/mcp ${safeExec(args.playwrightMcp, ['--version'])}`,
-      },
-    },
-    mcp_schemas: {
-      'marrow-mcp': marrowSchema,
-      'chromium-pw-mcp': pwSchema,
-    },
-    engines: args.engines,
-    task_count: tasks.length,
-    task_ids: tasks.map(t => t.id),
-    common_passing_ids: commonPassIds,
-    summary,
-    common_passing_summary: commonPassingSummary,
-    results,
-  };
-
+  const output = buildOutput(new Date().toISOString());
   fs.mkdirSync(path.dirname(args.outJson), { recursive: true });
   fs.writeFileSync(args.outJson, JSON.stringify(output, null, 2) + '\n');
-  if (args.engines.includes('marrow-mcp') && args.engines.includes('chromium-pw-mcp')) {
-    const md = generateMarkdownReport(output);
-    fs.mkdirSync(path.dirname(args.outMd), { recursive: true });
-    fs.writeFileSync(args.outMd, md);
-  }
+  const md = generateMarkdownReport(output);
+  fs.mkdirSync(path.dirname(args.outMd), { recursive: true });
+  fs.writeFileSync(args.outMd, md);
 
   console.error(`\nWrote JSON: ${args.outJson}`);
   console.error(`Wrote MD:   ${args.outMd}`);
   for (const eng of args.engines) {
-    const s = summary[eng];
+    const s = output.summary[eng];
     console.error(
-      `SUMMARY ${eng.padEnd(16)}: ${s.passed}/${s.tasks_count} PASS | turns=${s.total_turns} calls=${s.total_tool_calls}` +
-      ` | effIn=${s.tokens.total_effective_input_tokens} out=${s.tokens.output_tokens}` +
-      ` | provider=$${s.cost_usd.provider_total_usd.toFixed(4)} uncached=$${s.cost_usd.uncached_total_usd.toFixed(4)}` +
-      ` | wall=${(s.total_duration_ms / 1000).toFixed(1)}s | mem=${s.memory.active_med_mib}MiB`
+      `SUMMARY ${eng.padEnd(18)}: ${s.passed_runs}/${s.total_runs} (${s.pass_rate_pct}%)` +
+      ` | $/pass cached=${fmtUsd(s.cost_per_completed_task_cached_usd, 5)} uncached=${fmtUsd(s.cost_per_completed_task_uncached_usd, 5)}` +
+      ` | total=$${s.total_cached_usd.toFixed(4)} | medPeak=${s.per_run_stats.peak_memory_mib.median}MiB`
     );
   }
   process.exit(0);
