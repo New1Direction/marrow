@@ -58,6 +58,11 @@ pub struct FrameSlot {
     /// Deterministic Tier-2 iframe wall markers (updated on child document commit).
     pub has_nested_iframe: bool = false
     pub has_module_script: bool = false
+    /// Loaded external CSS stylesheets and Stage-1 images for this iframe (0 heap when empty).
+    pub ext_sheets: Vec<ExtStylesheet> = []
+    pub images: Vec<PageImage> = []
+    pub css_scanned_ver: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    pub img_scanned_ver: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 }
 
 /// An in-flight HTTP request belonging to an iframe, multiplexed on `Tab.client`.
@@ -973,6 +978,10 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
     t.frames[idx].import_map = .None
     t.frames[idx].has_nested_iframe = false
     t.frames[idx].has_module_script = false
+    t.frames[idx].ext_sheets.clear()
+    t.frames[idx].images.clear()
+    t.frames[idx].css_scanned_ver = 0xFFFF_FFFF_FFFF_FFFFu64
+    t.frames[idx].img_scanned_ver = 0xFFFF_FFFF_FFFF_FFFFu64
 
     if same && owner_host == 0 {
         // Release any prior isolated child_vm (e.g., if frame navigated from cross-origin to same-origin).
@@ -2814,4 +2823,421 @@ pub fn Tab.sync_broadcast_bus(mut t: Tab, mut bus: BroadcastBus) -> bool needs {
         t.settle()
     }
     worked
+}
+
+// ---- Guarded Iframe Subresource Loading (CSS + Images) & Paint Lookup ----
+
+/// Finds the `t.frames` index matching `(owner_host_frame_id, owner_node)` for composited painting.
+pub fn Tab.find_frame_slot_for_paint(t: Tab, host_fid: u32, owner_packed: u32) -> Option<u64> {
+    t.frame_index_for_host_node(host_fid, owner_packed)
+}
+
+/// Ensures any connected `<iframe>` elements are scanned, deferred inline commits applied,
+/// and pending iframe document loads settled (bounded) before painting.
+/// Fast O(1) no-op on pages with zero `<iframe>` elements.
+pub fn Tab.ensure_frames_ready_for_paint(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if t.frames.is_empty() && !has_iframes(t.vm.page.dom) { return }
+    t.scan_iframes(false)
+    t.finish_deferred_iframes()
+    if !t.frame_flights.is_empty() {
+        let until: i64 = marrow.net.Sys.now_ms() + t.subresource_timeout()
+        while !t.frame_flights.is_empty() && marrow.net.Sys.now_ms() < until {
+            let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 100)
+            t.client.pump(left, -1)
+            t.land_frame_flights()
+            t.finish_deferred_iframes()
+        }
+    }
+    let _ = t.pump_frames()
+}
+
+/// Fetches a single iframe subresource (CSS stylesheet or image) strictly through Marrow's guarded
+/// firewall / SSRF / `require_approval` / mixed-content / redirect / size-limit pipeline.
+/// Returns `.Some((final_url, content_type, body))` on success, `.None` if blocked or failed.
+priv fn Tab.fetch_frame_guarded_resource(
+    mut t: Tab,
+    raw_url: str,
+    accept: str,
+    frame_url: str,
+    frame_orig: str,
+    max_bytes: u64,
+    is_css: bool,
+    send_creds: bool,
+) -> Option<(str, str, Vec<u8>)> needs { marrow.js.Host, marrow.net.Sys } {
+    let cur_url: str = raw_url.clone()
+    let cur_creds: bool = send_creds
+    let hops: u32 = 0
+    while hops <= MAX_CSS_REDIRECT_HOPS {
+        let low_u: str = marrow.vault.ascii_lower(cur_url)
+        if !low_u.starts_with("http://") && !low_u.starts_with("https://") { return .None }
+
+        // 1. Tab-level security guard (`CapabilityPolicy`, `TabPolicy`, `require_approval`, `NetPolicy`, CoW scope).
+        //    Runs BEFORE mixed-content drop so firewall audit records every blocked subresource load!
+        let chan: str = if hops > 0 { "redirect" } else if is_css { "stylesheet" } else { "img" }
+        if t.check_guard_subreq_chan("GET", cur_url, false, chan).is_some() { return .None }
+
+        // Mixed-content check: HTTPS iframe or HTTPS parent refuses insecure non-loopback HTTP subresource.
+        let parent_https: bool = marrow.vault.ascii_lower(t.vm.page.url).starts_with("https://")
+        let frame_https: bool = marrow.vault.ascii_lower(frame_url).starts_with("https://") || ((frame_url == "about:srcdoc" || frame_url == "about:blank") && parent_https)
+        if frame_https && low_u.starts_with("http://") {
+            let allow_local: bool = match (try std.url.parse(cur_url)).ok() {
+                .Some(u) => is_loopback_host(u.host),
+                .None => false,
+            }
+            if !allow_local {
+                t.vm.log.push("MixedContentBlocked: refusing insecure iframe subresource ${scrub_origin_path(cur_url)}")
+                t.vm.page.effects.record_net_blocked("GET", cur_url, "mixed_content")
+                return .None
+            }
+        }
+
+        // 2. Build & dress request.
+        let req: marrow.net.Request = marrow.net.Request {
+            method: "GET",
+            url: cur_url.clone(),
+            headers: [("Accept", accept.clone())],
+            body: [],
+        }
+        let cross: bool = origin_of(cur_url) != frame_orig
+        let ref_base: str = if frame_url == "about:srcdoc" || frame_url == "about:blank" { t.vm.page.url.clone() } else { frame_url.clone() }
+        if !ref_base.is_empty() && ref_base != "about:blank" && !ref_base.starts_with("data:") {
+            let secure_down: bool = marrow.vault.ascii_lower(ref_base).starts_with("https://") && !low_u.starts_with("https://")
+            if !secure_down {
+                let ref_v: str = if cross {
+                    if frame_orig != "null" && !frame_orig.is_empty() { "$frame_orig/" } else { "" }
+                } else {
+                    let cut: u64 = ref_base.find("#") ?? ref_base.len()
+                    ref_base[0..cut].clone()
+                }
+                if !ref_v.is_empty() { req.headers.push(("Referer", ref_v)) }
+            }
+        }
+        let site: marrow.vault.Site = if site_between(ref_base, cur_url) { .Same } else { .CrossResource }
+        t.apply_extra_headers(mut req)
+        let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+        marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, site, cur_creds)
+
+        // 3. Defense-in-depth metadata SSRF check BEFORE `send_client_req` (which runs firewall + DNS-SSRF + TabPolicy SSRF!).
+        if (try t.client.check_metadata_ssrf(req, t.who.proxy)) is .Err(e) {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_subreq_policy_block(rule, pm, pu, "cloud metadata IP blocked by SSRF policy")
+            }
+            return .None
+        }
+
+        let net_id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
+                    t.record_fw_block(pm, pu, rule, chan)
+                } else {
+                    t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+                }
+            }
+            return .None
+        } }
+
+        // Bounded synchronous pump waiting for this specific subresource `net_id`.
+        let until: i64 = marrow.net.Sys.now_ms() + t.subresource_timeout()
+        let ready: bool = false
+        while marrow.net.Sys.now_ms() < until {
+            for rid in t.client.ready() {
+                if rid == net_id { ready = true; break }
+            }
+            if ready { break }
+            let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 100)
+            t.client.pump(left, -1)
+        }
+        if !ready {
+            t.client.cancel(net_id)
+            return .None
+        }
+        let (r, from_cache) = t.client.take_ex(net_id) catch { e => {
+            if e is .PolicyBlocked(rule, pm, pu) {
+                t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            }
+            return .None
+        } }
+        if !from_cache {
+            marrow.js.Host.net_rate_observe(req.url, r.status, marrow.net.header(r.headers, "retry-after"))
+        }
+
+        // Redirect handling with security re-check on next loop iteration!
+        if marrow.net.redirect(r, req) is .Some(next) {
+            t.vm.page.effects.record_net(req.method, req.url, r.status, false)
+            cur_creds = cur_creds && (origin_of(next.url) == frame_orig)
+            cur_url = next.url
+            hops += 1
+            continue
+        }
+        t.vm.page.effects.record_net(req.method, req.url, r.status, false)
+        if r.status < 200 || r.status >= 300 { return .None }
+
+        // Pre-decompression size check.
+        let cl_too_big: bool = match css_parse_content_length(r.headers) {
+            .Some(cl) => cl > max_bytes,
+            .None => false,
+        }
+        if cl_too_big || r.body.len() > max_bytes { return .None }
+
+        if (try marrow.net.decompress(mut r)) is .Err(_) { return .None }
+        if r.body.len() > max_bytes { return .None }
+
+        let raw_ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+        let fin_url: str = if r.url.is_empty() { req.url } else { r.url }
+        return .Some((fin_url, raw_ct, r.body))
+    }
+    .None
+}
+
+priv fn Tab.load_frame_css_sheet_rec(
+    mut t: Tab,
+    owner_node: u32,
+    raw_url: str,
+    media_chain: Vec<str>,
+    frame_url: str,
+    frame_orig: str,
+    quirks: bool,
+    doc_charset: str,
+    charset_hint: str,
+    send_creds: bool,
+    vw: f64,
+    vh: f64,
+    depth: u32,
+    ancestors: Vec<str>,
+    mut sheet_count: u64,
+    mut total_bytes: u64,
+    mut out: Vec<ExtStylesheet>,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    if depth > MAX_CSS_IMPORT_DEPTH || sheet_count >= MAX_CSS_SHEETS_PER_PAGE { return }
+    let canon: str = marrow.net.canonical_asset_url(raw_url)
+    if !canon.is_empty() && css_ancestors_contains(ancestors, canon) { return }
+    sheet_count += 1
+
+    let fin_url: str = raw_url.clone()
+    let css_text: str = ""
+    if marrow.vault.ascii_lower(raw_url).starts_with("data:") {
+        let .Some(txt) = decode_data_css(raw_url) else { return }
+        css_text = txt
+    } else {
+        let .Some((fu, ct, body)) = t.fetch_frame_guarded_resource(raw_url, "text/css,*/*;q=0.1", frame_url, frame_orig, MAX_CSS_SHEET_BYTES, true, send_creds) else { return }
+        if !css_resp_mime_ok(ct, quirks) { return }
+        fin_url = fu
+        css_text = decode_css_bytes(body, ct, charset_hint, doc_charset)
+    }
+    if css_text.len() > MAX_CSS_SHEET_BYTES || total_bytes + css_text.len() > MAX_CSS_PAGE_BYTES { return }
+    total_bytes += css_text.len()
+
+    let next_anc: Vec<str> = ancestors.clone()
+    if !canon.is_empty() { next_anc.push(canon) }
+    let fin_canon: str = marrow.net.canonical_asset_url(fin_url)
+    if !fin_canon.is_empty() && !css_ancestors_contains(next_anc, fin_canon) { next_anc.push(fin_canon) }
+
+    // Recursively resolve leading `@import`s BEFORE emitting this sheet (exact CSS Cascade order).
+    let imports: Vec<CssImportRule> = parse_css_imports(css_text)
+    for imp in imports {
+        if !imp.media.is_empty() && !eval_css_media_query(imp.media, vw, vh) { continue }
+        let res_u: Option<str> = if marrow.vault.ascii_lower(imp.raw_url).starts_with("data:") {
+            .Some(imp.raw_url.clone())
+        } else {
+            match (try std.url.resolve(fin_url, imp.raw_url)).ok() { .Some(u) => .Some(u.text.clone()), .None => .None }
+        }
+        let .Some(iu) = res_u else { continue }
+        let child_mc: Vec<str> = media_chain.clone()
+        if !imp.media.is_empty() { child_mc.push(imp.media.clone()) }
+        t.load_frame_css_sheet_rec(owner_node, iu, child_mc, frame_url, frame_orig, quirks, doc_charset, charset_hint, true, vw, vh, depth + 1, next_anc, mut sheet_count, mut total_bytes, mut out)
+    }
+    out.push(ExtStylesheet { owner_node, url: fin_url, media_chain: media_chain.clone(), css_text })
+}
+
+/// Ensures external CSS stylesheets (`<link rel="stylesheet">`, `@import`) and Stage-1 images
+/// (`<img>`, CSS `background-image`) for iframe `frame_id` are loaded strictly through Marrow's
+/// guarded firewall / SSRF / `require_approval` pipeline.
+/// O(1) fast no-op when the frame DOM has not changed since last scan (or has no external CSS/images).
+pub fn Tab.ensure_frame_subresources(mut t: Tab, frame_id: u32, vw: f64, vh: f64) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.frame_index(frame_id) else { return }
+    if !t.frames[idx].loaded { return }
+    let same: bool = t.frames[idx].same_origin
+    let owner_host: u32 = t.frames[idx].owner_host_frame_id
+    let sd: u32 = t.frames[idx].sub_doc
+    let frame_url: str = t.frames[idx].url.clone()
+    let frame_orig: str = t.frames[idx].origin.clone()
+    let parent_base: str = t.host_owner_base_url(owner_host, node_doc(t.frames[idx].owner_node))
+
+    // Snapshot frame DOM metadata (version, quirks, base URL) and scan candidates without holding mutable borrows.
+    let fdom: Dom = Dom.empty()
+    let fcharset: str = "UTF-8"
+    let ok_dom: bool = false
+    if same && sd > 0 {
+        if owner_host == 0 && (sd - 1).to_u64() < t.vm.page.sub_doms.len() {
+            fdom = t.vm.page.sub_doms[(sd - 1).to_u64()].clone()
+            ok_dom = true
+        } else if owner_host > 0 {
+            if t.frame_index(owner_host) is .Some(hidx) {
+                if t.frames[hidx].child_vm is .Some(hvm) {
+                    if (sd - 1).to_u64() < hvm.page.sub_doms.len() {
+                        fdom = hvm.page.sub_doms[(sd - 1).to_u64()].clone()
+                        ok_dom = true
+                    }
+                }
+            }
+        }
+    } else if !same {
+        if t.frames[idx].child_vm is .Some(cvm) {
+            fdom = cvm.page.dom.clone()
+            fcharset = cvm.page.charset.clone()
+            ok_dom = true
+        }
+    }
+    if !ok_dom || fdom.nodes.is_empty() { return }
+    let dom_ver: u64 = fdom.version
+    let fbase: str = frame_base_url(fdom, frame_url, parent_base)
+
+    // 1. External CSS (`<link rel="stylesheet">` and `<style>` `@import`) if DOM changed.
+    if t.frames[idx].css_scanned_ver != dom_ver {
+        let has_css: bool = false
+        let sc: u32 = fdom.following(0, 0)
+        while sc != NIL {
+            if is_stylesheet_link(fdom, sc) && !fdom.has_attr(sc, "disabled") { has_css = true; break }
+            if fdom.is(sc, "style") && !fdom.has_attr(sc, "disabled") && css_may_have_import(fdom.text_of(sc)) { has_css = true; break }
+            sc = fdom.following(sc, 0)
+        }
+        let sheets: Vec<ExtStylesheet> = []
+        if has_css {
+            let sheet_count: u64 = 0
+            let total_bytes: u64 = 0
+            let n: u32 = fdom.following(0, 0)
+            while n != NIL && sheet_count < MAX_CSS_SHEETS_PER_PAGE {
+                if is_stylesheet_link(fdom, n) && !fdom.has_attr(n, "disabled") {
+                    let media: str = (fdom.attr(n, "media") ?? "").trim().clone()
+                    if media.is_empty() || eval_css_media_query(media, vw, vh) {
+                        let raw_href: str = (fdom.attr(n, "href") ?? "").trim().clone()
+                        let res_u: Option<str> = if marrow.vault.ascii_lower(raw_href).starts_with("data:") {
+                            .Some(raw_href.clone())
+                        } else {
+                            match (try std.url.resolve(fbase, raw_href)).ok() { .Some(u) => .Some(u.text.clone()), .None => .None }
+                        }
+                        if res_u is .Some(u) {
+                            let cs_hint: str = (fdom.attr(n, "charset") ?? "").trim().clone()
+                            let co_attr: str = marrow.vault.ascii_lower((fdom.attr(n, "crossorigin") ?? "").trim())
+                            let send_creds: bool = !(co_attr == "anonymous" && origin_of(u) != frame_orig)
+                            let mc: Vec<str> = if media.is_empty() { [] } else { [media] }
+                            t.load_frame_css_sheet_rec(n, u, mc, frame_url, frame_orig, fdom.quirks, fcharset, cs_hint, send_creds, vw, vh, 0, [], mut sheet_count, mut total_bytes, mut sheets)
+                        }
+                    }
+                } else if fdom.is(n, "style") && !fdom.has_attr(n, "disabled") {
+                    let media: str = (fdom.attr(n, "media") ?? "").trim().clone()
+                    if media.is_empty() || eval_css_media_query(media, vw, vh) {
+                        let txt: str = fdom.text_of(n)
+                        if css_may_have_import(txt) {
+                            let imports: Vec<CssImportRule> = parse_css_imports(txt)
+                            for imp in imports {
+                                if !imp.media.is_empty() && !eval_css_media_query(imp.media, vw, vh) { continue }
+                                let res_u: Option<str> = if marrow.vault.ascii_lower(imp.raw_url).starts_with("data:") {
+                                    .Some(imp.raw_url.clone())
+                                } else {
+                                    match (try std.url.resolve(fbase, imp.raw_url)).ok() { .Some(u) => .Some(u.text.clone()), .None => .None }
+                                }
+                                if res_u is .Some(iu) {
+                                    let mc: Vec<str> = []
+                                    if !media.is_empty() { mc.push(media.clone()) }
+                                    if !imp.media.is_empty() { mc.push(imp.media.clone()) }
+                                    t.load_frame_css_sheet_rec(n, iu, mc, frame_url, frame_orig, fdom.quirks, fcharset, fcharset, true, vw, vh, 1, [], mut sheet_count, mut total_bytes, mut sheets)
+                                }
+                            }
+                        }
+                    }
+                }
+                n = fdom.following(n, 0)
+            }
+        }
+        if t.frame_index(frame_id) is .Some(i2) {
+            t.frames[i2].css_scanned_ver = dom_ver
+            if !same {
+                if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m) {
+                    let cvm: marrow.js.Vm = m
+                    cvm.page.ext_sheets = clone_ext_sheets(sheets)
+                    t.frames[i2].child_vm = .Some(cvm)
+                }
+            }
+            t.frames[i2].ext_sheets = move sheets
+        }
+    }
+
+    // 2. Stage-1 images (`<img>` + CSS `background-image: url(...)`) if DOM changed.
+    let .Some(idx2) = t.frame_index(frame_id) else { return }
+    if t.frames[idx2].img_scanned_ver != dom_ver {
+        let urls: Vec<str> = []
+        let n: u32 = fdom.following(0, 0)
+        while n != NIL && urls.len() < IMG_MAX_PER_PAGE {
+            if fdom.is(n, "img") {
+                if fdom.attr(n, "src") is .Some(raw_src) {
+                    if resolve_image_url(fbase, raw_src) is .Some(u) {
+                        if !urls.contains(u) { urls.push(u) }
+                    }
+                }
+            } else if fdom.is(n, "style") && !fdom.has_attr(n, "disabled") {
+                collect_css_bg_urls(fdom.text_of(n), fbase, mut urls)
+            }
+            if fdom.at(n).kind == ELEMENT && fdom.at(n).ns == NS_HTML {
+                if fdom.attr(n, "style") is .Some(sv) {
+                    if sv.contains("url(") || sv.contains("URL(") || marrow.vault.ascii_lower(sv).contains("url(") {
+                        collect_css_bg_urls(sv, fbase, mut urls)
+                    }
+                }
+            }
+            n = fdom.following(n, 0)
+        }
+        for es in t.frames[idx2].ext_sheets {
+            if urls.len() >= IMG_MAX_PER_PAGE { break }
+            let sb: str = if !es.url.is_empty() && !es.url.starts_with("data:") { es.url.clone() } else { fbase.clone() }
+            collect_css_bg_urls(es.css_text, sb, mut urls)
+        }
+        for u in urls {
+            let .Some(ci) = t.frame_index(frame_id) else { break }
+            if find_page_image(t.frames[ci].images, u).is_some() { continue }
+            if t.frames[ci].images.len() >= IMG_MAX_PER_PAGE { break }
+            if u.len() >= 5 && marrow.vault.ascii_lower(u[0..5]) == "data:" {
+                if decode_data_image_uri(u) is .Ok((raw, _mime)) {
+                    if probe_image_header(raw) is .Ok(hdr) {
+                        t.frames[ci].images.push(PageImage {
+                            url: u.clone(), format: hdr.format,
+                            natural_width: hdr.width, natural_height: hdr.height,
+                            complete: true, broken: false, compressed: raw, cache_backed: false,
+                        })
+                        continue
+                    }
+                }
+                t.frames[ci].images.push(PageImage {
+                    url: u.clone(), format: IMG_FMT_UNKNOWN,
+                    natural_width: 0, natural_height: 0,
+                    complete: true, broken: true, compressed: [], cache_backed: false,
+                })
+                continue
+            }
+            if t.fetch_frame_guarded_resource(u, "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8", frame_url, frame_orig, IMG_MAX_BYTES, false, false) is .Some((_, _, body)) {
+                if probe_image_header(body) is .Ok(hdr) {
+                    if t.frame_index(frame_id) is .Some(ci2) {
+                        if page_images_bytes(t.frames[ci2].images) + body.len() <= IMG_PAGE_MAX_BYTES {
+                            t.frames[ci2].images.push(PageImage {
+                                url: u.clone(), format: hdr.format,
+                                natural_width: hdr.width, natural_height: hdr.height,
+                                complete: true, broken: false, compressed: body, cache_backed: false,
+                            })
+                            continue
+                        }
+                    }
+                }
+            }
+            if t.frame_index(frame_id) is .Some(ci3) {
+                t.frames[ci3].images.push(PageImage {
+                    url: u.clone(), format: IMG_FMT_UNKNOWN,
+                    natural_width: 0, natural_height: 0,
+                    complete: true, broken: true, compressed: [], cache_backed: false,
+                })
+            }
+        }
+        if t.frame_index(frame_id) is .Some(i3) {
+            t.frames[i3].img_scanned_ver = dom_ver
+        }
+    }
 }

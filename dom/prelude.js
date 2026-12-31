@@ -543,6 +543,19 @@ class Element extends Node {
   scroll(a, b) { this.scrollTo(a, b); }
   scrollTo(a, b) { const x = typeof a === 'object' && a ? Number(a.left ?? this.scrollLeft) : Number(a ?? 0), y = typeof a === 'object' && a ? Number(a.top ?? this.scrollTop) : Number(b ?? 0); this.scrollLeft = x; this.scrollTop = y; }
   scrollBy(a, b) { const dx = typeof a === 'object' && a ? Number(a.left ?? 0) : Number(a ?? 0), dy = typeof a === 'object' && a ? Number(a.top ?? 0) : Number(b ?? 0); this.scrollTo(this.scrollLeft + dx, this.scrollTop + dy); }
+  get shadowRoot() {
+    if (this._sr) return this._sr.mode === 'closed' ? null : this._sr;
+    const sid = $.plat(18, this[ID], 1);
+    if (sid < 0) return null;
+    let f = nodes.get(sid);
+    if (!f) {
+      f = makeNode(ShadowRoot.prototype, sid);
+      def(f, { host: this, mode: 'open', delegatesFocus: false, slotAssignment: 'named' });
+      shadowCount++;
+    }
+    def(this, { _sr: f });
+    return f;
+  }
   attachShadow(o) { return getExtras().attachShadow(this, o); }
   attachInternals() { return getPlat().attachInternals(this); }
   animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {} }; } getAnimations() { return []; }
@@ -1467,17 +1480,47 @@ regLazy(['indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBIndex',
 // never shadows Window.prototype with `undefined` (WebIDL [Global=Window]).
 const lazyFrom = n => Object.defineProperty(W, n, { configurable: true, enumerable: false, get() { const v = LAZY_MAP[n]()[n]; Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); return v; }, set(v) { Object.defineProperty(W, n, { value: v, writable: true, enumerable: false, configurable: true }); } });
 for (const n of ['IntersectionObserver', 'IntersectionObserverEntry', 'ResizeObserver', 'ResizeObserverEntry', 'MutationObserver', 'MutationRecord', 'XMLHttpRequest', 'DOMParser', 'XMLSerializer', 'Range', 'Selection', 'TreeWalker', 'NodeIterator', 'Worker', 'WebSocket', 'EventSource', 'BroadcastChannel', 'MessageChannel', 'MessagePort', 'ReadableStream', 'WritableStream', 'TransformStream', 'FileReader', 'PerformanceObserver', 'PerformanceEntry', 'PerformanceResourceTiming', 'PerformanceNavigationTiming', 'DOMMatrix', 'DOMPoint', 'CSSStyleSheet', 'indexedDB']) lazyFrom(n);
-Object.setPrototypeOf(Window.prototype, new Proxy(Object.create(EventTarget.prototype), {
+// HTML §7.2.2.3 Named access on the Window object (WindowProperties exotic prototype).
+const winNamed = (k, wantVal) => {
+  if (typeof k !== 'string' || !k || $.first(0) < 0) return wantVal ? undefined : false;
+  if ($.frame(10) > 0) {
+    const fl = $.frame(9);
+    for (let i = 0; i < fl.length; i += 7) {
+      if (fl[i + 4] === k) return wantVal ? wrap(fl[i + 1]).contentWindow : true;
+    }
+  }
+  const r = $.byId(0, k, 1);
+  if (Array.isArray(r)) return wantVal ? liveCol(() => { const x = $.byId(0, k, 1); return Array.isArray(x) ? x.map(wrap) : x >= 0 ? [wrap(x)] : []; }) : true;
+  if (r >= 0) return wantVal ? wrap(r) : true;
+  return wantVal ? undefined : false;
+};
+const _winPropsProto = new Proxy(Object.create(EventTarget.prototype), {
   get(t, k, r) {
     if (typeof k === 'string' && k in LAZY_MAP) {
       const v = LAZY_MAP[k]()[k];
       if (r === W) Object.defineProperty(W, k, { value: v, writable: true, enumerable: false, configurable: true });
       return v;
     }
-    return Reflect.get(t, k, r);
+    if (Reflect.has(t, k)) return Reflect.get(t, k, r);
+    if (r === W) return winNamed(k, true);
+    return undefined;
   },
-  has(t, k) { return (typeof k === 'string' && k in LAZY_MAP) || Reflect.has(t, k); }
-}));
+  has(t, k) {
+    if (typeof k === 'string' && k in LAZY_MAP) return true;
+    if (Reflect.has(t, k)) return true;
+    return winNamed(k, false);
+  },
+  getOwnPropertyDescriptor(t, k) {
+    const d = Reflect.getOwnPropertyDescriptor(t, k);
+    if (d) return d;
+    if (typeof k === 'string' && k && !(k in LAZY_MAP) && !Reflect.has(t, k)) {
+      const v = winNamed(k, true);
+      if (v !== undefined) return { value: v, writable: true, enumerable: false, configurable: true };
+    }
+    return undefined;
+  }
+});
+Object.setPrototypeOf(Window.prototype, _winPropsProto);
 const _perfOrigin = () => Date.now() - Math.max(0, $.now() - $.started());
 class Performance extends EventTarget {
   now() { return $.now() - $.started(); }
