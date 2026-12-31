@@ -1199,6 +1199,57 @@ const scanVaultPlaintext = needles => {
         sdBilling.json && sdBilling.json.secrets_redacted >= 1,
         lmAfterD.json && lmAfterD.json.tool && lmAfterD.json.tool.pass_count,
       ], [0, 'site_index', 'exact', 0, true, true, 0, 'site_index', 'matched_entry', true, true, 0, true, 'matched_entry', `${llmsMatchSrv.origin}/docs/billing.json`, true, true, 3]);
+
+      // Scenario E: Zero-hint automatic reuse on plain `open` (NO `--auto-adapt` flag!)
+      //   - Matching verified saved tools (`exact_path` rssSrv and `site_index` leaf llmsMatchSrv) run automatically with 0 probes.
+      //   - `--no-shared-tools` explicitly opts out and loads normal HTML.
+      //   - Non-matching leaf on a site_index tool silently falls through to normal HTML (never `blocked_human_required`).
+      const autoPlain = await cli(['open', 'p2', `${rssSrv.origin}/articles`]);
+      const autoLeaf = await cli(['open', 'p2', `${llmsMatchSrv.origin}/docs/oauth`]);
+      const optOutPlain = await cli(['open', 'p2', `${rssSrv.origin}/articles`, '--no-shared-tools']);
+      const missFallthrough = await cli(['open', 'p2', `${sitemapOnlySrv.origin}/products/999`]);
+      check('6e. Zero-hint plain open auto-runs verified saved tools with explicit notice & bypass hint, respects --no-shared-tools, and falls through cleanly on mismatch', [
+        autoPlain.code,
+        Boolean(autoPlain.json && autoPlain.json.adapted),
+        Boolean(autoPlain.json && autoPlain.json.tool_reused),
+        autoPlain.json && autoPlain.json.answered_by,
+        Boolean(autoPlain.json && typeof autoPlain.json.saved_tool_notice === 'string' && autoPlain.json.saved_tool_notice.includes('saved Toolsmith tool') && autoPlain.json.saved_tool_notice.includes('no_shared_tools: true') && autoPlain.json.saved_tool_notice.includes('--no-shared-tools')),
+        Boolean(autoPlain.json && typeof autoPlain.json.real_page_hint === 'string' && autoPlain.json.real_page_hint.includes('no_shared_tools: true')),
+        autoPlain.json && autoPlain.json.probes_tried,
+        autoPlain.out.includes('Engineering Feed'),
+        autoLeaf.code,
+        Boolean(autoLeaf.json && autoLeaf.json.adapted),
+        Boolean(autoLeaf.json && autoLeaf.json.tool_reused),
+        autoLeaf.json && autoLeaf.json.answered_by,
+        autoLeaf.out.includes('OAuth 2.0'),
+        optOutPlain.code,
+        Boolean(optOutPlain.json && optOutPlain.json.adapted),
+        missFallthrough.code,
+        Boolean(missFallthrough.json && missFallthrough.json.adapted),
+        (missFallthrough.json && missFallthrough.json.status) !== 'blocked_human_required',
+      ], [0, true, true, 'saved_tool', true, true, 0, true, 0, true, true, 'saved_tool', true, 0, false, 0, false, true]);
+
+      // Scenario E (MCP): Plain MCP `open` answered by saved tool includes explicit notice & bypass hint,
+      // and `open(..., no_shared_tools: true)` loads the real HTML page.
+      const mcpE = new StdioMcp(sock);
+      mcpE.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+      await mcpE.waitMsg(m => m.id === 1);
+      mcpE.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      mcpE.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p2', url: `${rssSrv.origin}/articles` } } });
+      mcpE.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p2', url: `${rssSrv.origin}/articles`, no_shared_tools: true } } });
+      const mcpAutoOpen = await mcpE.waitMsg(m => m.id === 2);
+      const mcpOptOut = await mcpE.waitMsg(m => m.id === 3);
+      await mcpE.close();
+      const mcpAutoText = mcpAutoOpen.result?.content?.[0]?.text || '';
+      const mcpOptOutText = mcpOptOut.result?.content?.[0]?.text || '';
+      check('6f. MCP plain open surfaces saved_tool_notice & no_shared_tools bypass hint and respects no_shared_tools:true', [
+        mcpAutoText.includes('"answered_by":"saved_tool"'),
+        mcpAutoText.includes('saved Toolsmith tool'),
+        mcpAutoText.includes('no_shared_tools: true'),
+        mcpAutoText.includes('Engineering Feed'),
+        !mcpOptOutText.includes('"answered_by":"saved_tool"'),
+        !mcpOptOutText.includes('"tool_reused":true'),
+      ], [true, true, true, true, true, true]);
     } finally {
       relShopSrv.srv.close();
       redirHomeSrv.srv.close();

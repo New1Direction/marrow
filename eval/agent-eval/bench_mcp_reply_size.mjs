@@ -246,13 +246,19 @@ async function benchMarrow(marrowBin, marrowdBin, baseUrl, skipLive) {
     if (!skipLive) {
       const hn = await cli.callTool('open', { url: 'https://news.ycombinator.com/' }, 30000);
       const hnEls = countElementsInText(hn.text, /^@e\d+\b/gm);
+      const hnTruncated = /\[more:\s*\d+\.\.\d+\/\d+B/.test(hn.text);
+      const hnFull = await cli.callTool('snapshot', { interactive: true, max_bytes: 0 }, 30000);
+      const hnFullEls = countElementsInText(hnFull.text, /^@e\d+\b/gm);
       ops.live_hn_interactive = {
-        tool: 'open',
+        tool: hnTruncated ? 'open (default 8KB cap)' : 'open',
         bytes: hn.text_bytes,
         jsonrpc_bytes: hn.jsonrpc_bytes,
         elements: hnEls,
-        truncated: false,
+        truncated: hnTruncated,
         bytes_per_element: hnEls > 0 ? round2(hn.text_bytes / hnEls) : 0,
+        untruncated_bytes: hnFull.text_bytes,
+        untruncated_elements: hnFullEls,
+        untruncated_bytes_per_element: hnFullEls > 0 ? round2(hnFull.text_bytes / hnFullEls) : 0,
       };
     }
 
@@ -568,6 +574,8 @@ async function main() {
       const b13h = blood_browser_v0_1_13.ops.live_hn_interactive;
       const b14h = blood_browser_v0_1_14.ops.live_hn_interactive;
       const crh = chrome_playwright_mcp?.ops?.live_hn_interactive;
+      const mhFullBytes = mh.untruncated_bytes ?? mh.bytes;
+      const mhFullEls = mh.untruncated_elements ?? mh.elements;
       comparison_rows.push({
         op: 'live_hn_total_default',
         label: 'Live Hacker News total reply (default call)',
@@ -575,7 +583,7 @@ async function main() {
         bb13_bytes: b13h.bytes,
         bb14_bytes: b14h.bytes,
         chrome_bytes: crh ? crh.bytes : null,
-        marrow_display: `${mh.bytes.toLocaleString('en-US')} B (${mh.elements} els, full)`,
+        marrow_display: `${mh.bytes.toLocaleString('en-US')} B (${mh.elements} els${mh.truncated ? ', 8KB cap' : ', full'})`,
         bb13_display: `${b13h.bytes.toLocaleString('en-US')} B (${b13h.elements} els${b13h.truncated ? ', 8KB cap' : ''})`,
         bb14_display: `${b14h.bytes.toLocaleString('en-US')} B (${b14h.elements} els${b14h.truncated ? ', 8KB cap' : ''})`,
         delta_vs_v0_1_13_pct: pctDelta(mh.bytes, b13h.bytes),
@@ -584,15 +592,15 @@ async function main() {
       comparison_rows.push({
         op: 'live_hn_untruncated',
         label: 'Live Hacker News total reply (untruncated)',
-        marrow_bytes: mh.bytes,
+        marrow_bytes: mhFullBytes,
         bb13_bytes: b13h.untruncated_limit64k_bytes,
         bb14_bytes: b14h.untruncated_limit64k_bytes,
         chrome_bytes: crh ? crh.bytes : null,
-        marrow_display: `${mh.bytes.toLocaleString('en-US')} B (${mh.elements} els)`,
+        marrow_display: `${mhFullBytes.toLocaleString('en-US')} B (${mhFullEls} els)`,
         bb13_display: `${b13h.untruncated_limit64k_bytes.toLocaleString('en-US')} B (${b13h.untruncated_limit64k_elements} els)`,
         bb14_display: `${b14h.untruncated_limit64k_bytes.toLocaleString('en-US')} B (${b14h.untruncated_limit64k_elements} els)`,
-        delta_vs_v0_1_13_pct: pctDelta(mh.bytes, b13h.untruncated_limit64k_bytes),
-        delta_vs_v0_1_14_pct: pctDelta(mh.bytes, b14h.untruncated_limit64k_bytes),
+        delta_vs_v0_1_13_pct: pctDelta(mhFullBytes, b13h.untruncated_limit64k_bytes),
+        delta_vs_v0_1_14_pct: pctDelta(mhFullBytes, b14h.untruncated_limit64k_bytes),
       });
       comparison_rows.push({
         op: 'live_hn_bytes_per_element',
@@ -607,7 +615,11 @@ async function main() {
         delta_vs_v0_1_13_pct: pctDelta(mh.bytes_per_element, b13h.bytes_per_element),
         delta_vs_v0_1_14_pct: pctDelta(mh.bytes_per_element, b14h.bytes_per_element),
       });
-      live_hn_note = `On default calls, Blood Browser caps \`elements\` at 8,000 B (\`${b13h.elements}\` elements returned, truncated with \`nextOffset\`), while Marrow returns all \`${mh.elements}\` elements in one reply (\`${mh.bytes.toLocaleString('en-US')} B\`, larger total than Blood Browser's capped page-1 slice, but \`${Math.abs(pctDelta(mh.bytes, b13h.untruncated_limit64k_bytes))}%\` smaller untruncated and \`${Math.abs(pctDelta(mh.bytes_per_element, b13h.bytes_per_element))}%\` smaller per element).`;
+      const defDelta14 = pctDelta(mh.bytes, b14h.bytes);
+      const untruncDelta14 = pctDelta(mhFullBytes, b14h.untruncated_limit64k_bytes);
+      live_hn_note = mh.truncated
+        ? `On default calls, both Marrow (\`8,192 B\` cap -> \`${mh.bytes.toLocaleString('en-US')} B\`, \`${mh.elements}\` elements + \`[more:...]\` footer) and Blood Browser (\`8,000 B\` cap -> \`${b14h.bytes.toLocaleString('en-US')} B\`, \`${b14h.elements}\` elements + \`nextOffset\`) cap page-1 replies (Marrow \`${defDelta14 > 0 ? '+' : ''}${defDelta14}%\` total bytes, \`${Math.abs(pctDelta(mh.bytes_per_element, b14h.bytes_per_element))}%\` smaller per element). Untruncated (\`max_bytes: 0\` vs \`limit: 64000\`), Marrow is \`${mhFullBytes.toLocaleString('en-US')} B\` (\`${mhFullEls}\` els) vs Blood Browser \`${b14h.untruncated_limit64k_bytes.toLocaleString('en-US')} B\` (\`${b14h.untruncated_limit64k_elements}\` els), \`${untruncDelta14 > 0 ? '+' : ''}${untruncDelta14}%\`.`
+        : `On default calls, Blood Browser caps \`elements\` at 8,000 B (\`${b13h.elements}\` elements returned, truncated with \`nextOffset\`), while Marrow returns all \`${mh.elements}\` elements in one reply (\`${mh.bytes.toLocaleString('en-US')} B\`, larger total than Blood Browser's capped page-1 slice, but \`${Math.abs(pctDelta(mhFullBytes, b13h.untruncated_limit64k_bytes))}%\` smaller untruncated and \`${Math.abs(pctDelta(mh.bytes_per_element, b13h.bytes_per_element))}%\` smaller per element).`;
     }
 
     const report = {

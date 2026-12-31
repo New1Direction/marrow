@@ -106,6 +106,8 @@ uint64_t mw_tls_rpc_client_new(int32_t fd, const uint8_t *host, size_t host_n,
                                const uint8_t *key_file, size_t key_n,
                                uint8_t *err_out, size_t err_cap);
 void     mw_trim(void);
+void     mw_trim_if_over(uint64_t threshold_bytes);
+void     mw_trim_now_if_over(uint64_t threshold_bytes);
 void     mw_low_memory(void);
 void     mw_private_output(void);
 uint64_t mw_ncpu(void);
