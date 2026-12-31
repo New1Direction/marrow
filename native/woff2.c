@@ -21,6 +21,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 
 #define MW_FONT_MAX_COMP   (4u * 1024u * 1024u)   /* 4 MiB compressed cap */
 #define MW_FONT_MAX_DECOMP (16u * 1024u * 1024u)  /* 16 MiB decompressed SFNT cap */
@@ -1936,6 +1939,196 @@ size_t mw_sysfont_list_dir(const uint8_t *dir, size_t dir_len, uint8_t *out, siz
     return pos;
 }
 
+#ifdef __linux__
+typedef struct FcPattern_opaque FcPattern_mw;
+typedef struct FcCharSet_opaque FcCharSet_mw;
+typedef struct FcConfig_opaque FcConfig_mw;
+typedef int (*fn_fc_init_t)(void);
+typedef FcPattern_mw *(*fn_fc_pat_create_t)(void);
+typedef void (*fn_fc_pat_destroy_t)(FcPattern_mw *);
+typedef int (*fn_fc_pat_add_str_t)(FcPattern_mw *, const char *, const unsigned char *);
+typedef int (*fn_fc_pat_add_int_t)(FcPattern_mw *, const char *, int);
+typedef int (*fn_fc_pat_add_cs_t)(FcPattern_mw *, const char *, const FcCharSet_mw *);
+typedef int (*fn_fc_pat_get_str_t)(const FcPattern_mw *, const char *, int, unsigned char **);
+typedef int (*fn_fc_pat_get_int_t)(const FcPattern_mw *, const char *, int, int *);
+typedef int (*fn_fc_pat_get_cs_t)(const FcPattern_mw *, const char *, int, FcCharSet_mw **);
+typedef FcCharSet_mw *(*fn_fc_cs_create_t)(void);
+typedef void (*fn_fc_cs_destroy_t)(FcCharSet_mw *);
+typedef int (*fn_fc_cs_add_char_t)(FcCharSet_mw *, uint32_t);
+typedef int (*fn_fc_cs_has_char_t)(const FcCharSet_mw *, uint32_t);
+typedef int (*fn_fc_cfg_sub_t)(FcConfig_mw *, FcPattern_mw *, int);
+typedef void (*fn_fc_def_sub_t)(FcPattern_mw *);
+typedef FcPattern_mw *(*fn_fc_font_match_t)(FcConfig_mw *, FcPattern_mw *, int *);
+
+typedef struct {
+    int ready;
+    fn_fc_pat_create_t pat_create;
+    fn_fc_pat_destroy_t pat_destroy;
+    fn_fc_pat_add_str_t pat_add_str;
+    fn_fc_pat_add_int_t pat_add_int;
+    fn_fc_pat_add_cs_t pat_add_cs;
+    fn_fc_pat_get_str_t pat_get_str;
+    fn_fc_pat_get_int_t pat_get_int;
+    fn_fc_pat_get_cs_t pat_get_cs;
+    fn_fc_cs_create_t cs_create;
+    fn_fc_cs_destroy_t cs_destroy;
+    fn_fc_cs_add_char_t cs_add_char;
+    fn_fc_cs_has_char_t cs_has_char;
+    fn_fc_cfg_sub_t cfg_sub;
+    fn_fc_def_sub_t def_sub;
+    fn_fc_font_match_t font_match;
+} MwFcApi;
+
+static MwFcApi g_mw_fc;
+static pthread_once_t g_mw_fc_once = PTHREAD_ONCE_INIT;
+
+static int mw_fc_sym(void *h, const char *name, void *dst, size_t sz) {
+    void *s = dlsym(h, name);
+    if (!s) return 0;
+    memcpy(dst, &s, sz);
+    return 1;
+}
+
+static void mw_fc_load_once(void) {
+    void *h = dlopen("libfontconfig.so.1", RTLD_LAZY);
+    if (!h) h = dlopen("libfontconfig.so", RTLD_LAZY);
+    if (!h) return;
+    fn_fc_init_t fc_init = NULL;
+    if (!mw_fc_sym(h, "FcInit", &fc_init, sizeof(fc_init)) ||
+        !mw_fc_sym(h, "FcPatternCreate", &g_mw_fc.pat_create, sizeof(g_mw_fc.pat_create)) ||
+        !mw_fc_sym(h, "FcPatternDestroy", &g_mw_fc.pat_destroy, sizeof(g_mw_fc.pat_destroy)) ||
+        !mw_fc_sym(h, "FcPatternAddString", &g_mw_fc.pat_add_str, sizeof(g_mw_fc.pat_add_str)) ||
+        !mw_fc_sym(h, "FcPatternAddInteger", &g_mw_fc.pat_add_int, sizeof(g_mw_fc.pat_add_int)) ||
+        !mw_fc_sym(h, "FcPatternAddCharSet", &g_mw_fc.pat_add_cs, sizeof(g_mw_fc.pat_add_cs)) ||
+        !mw_fc_sym(h, "FcPatternGetString", &g_mw_fc.pat_get_str, sizeof(g_mw_fc.pat_get_str)) ||
+        !mw_fc_sym(h, "FcPatternGetInteger", &g_mw_fc.pat_get_int, sizeof(g_mw_fc.pat_get_int)) ||
+        !mw_fc_sym(h, "FcPatternGetCharSet", &g_mw_fc.pat_get_cs, sizeof(g_mw_fc.pat_get_cs)) ||
+        !mw_fc_sym(h, "FcCharSetCreate", &g_mw_fc.cs_create, sizeof(g_mw_fc.cs_create)) ||
+        !mw_fc_sym(h, "FcCharSetDestroy", &g_mw_fc.cs_destroy, sizeof(g_mw_fc.cs_destroy)) ||
+        !mw_fc_sym(h, "FcCharSetAddChar", &g_mw_fc.cs_add_char, sizeof(g_mw_fc.cs_add_char)) ||
+        !mw_fc_sym(h, "FcCharSetHasChar", &g_mw_fc.cs_has_char, sizeof(g_mw_fc.cs_has_char)) ||
+        !mw_fc_sym(h, "FcConfigSubstitute", &g_mw_fc.cfg_sub, sizeof(g_mw_fc.cfg_sub)) ||
+        !mw_fc_sym(h, "FcDefaultSubstitute", &g_mw_fc.def_sub, sizeof(g_mw_fc.def_sub)) ||
+        !mw_fc_sym(h, "FcFontMatch", &g_mw_fc.font_match, sizeof(g_mw_fc.font_match))) {
+        return;
+    }
+    (void)fc_init();
+    g_mw_fc.ready = 1;
+}
+typedef struct {
+    int used;
+    char fam[64];
+    uint32_t weight;
+    uint32_t italic;
+    uint32_t cp;
+    size_t path_len;
+    char path[512];
+    uint32_t face_idx;
+} MwFcCacheEntry;
+
+static MwFcCacheEntry g_mw_fc_cache[32];
+static size_t g_mw_fc_cache_next = 0;
+static pthread_mutex_t g_mw_fc_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+size_t mw_sysfont_fc_match(const uint8_t *fam, size_t fam_len, uint32_t weight, uint32_t italic,
+                           uint32_t cp, uint8_t *out_path, size_t cap,
+                           uint32_t *out_meta, size_t meta_cap) {
+    if (out_meta && meta_cap > 0) out_meta[0] = 0u;
+#ifdef __linux__
+    if (!out_path || cap == 0 || fam_len >= 256u) return 0;
+    pthread_once(&g_mw_fc_once, mw_fc_load_once);
+    if (!g_mw_fc.ready) return 0;
+    if (fam_len < 64u) {
+        pthread_mutex_lock(&g_mw_fc_mu);
+        for (size_t i = 0; i < 32u; i++) {
+            MwFcCacheEntry *e = &g_mw_fc_cache[i];
+            if (!e->used) continue;
+            if (e->weight == weight && e->italic == italic && e->cp == cp &&
+                strlen(e->fam) == fam_len && (fam_len == 0 || memcmp(e->fam, fam, fam_len) == 0)) {
+                size_t n = e->path_len;
+                if (n > 0 && n <= cap) memcpy(out_path, e->path, n); else n = 0;
+                if (out_meta && meta_cap > 0) out_meta[0] = e->face_idx;
+                pthread_mutex_unlock(&g_mw_fc_mu);
+                return n;
+            }
+        }
+        pthread_mutex_unlock(&g_mw_fc_mu);
+    }
+    FcPattern_mw *pat = g_mw_fc.pat_create();
+    if (!pat) return 0;
+    if (fam && fam_len > 0) {
+        unsigned char fbuf[256];
+        memcpy(fbuf, fam, fam_len);
+        fbuf[fam_len] = 0;
+        (void)g_mw_fc.pat_add_str(pat, "family", fbuf);
+    }
+    int fc_w = (weight >= 600u) ? 200 : (weight > 0u && weight <= 300u) ? 50 : 80;
+    int fc_s = italic ? 110 : 0;
+    (void)g_mw_fc.pat_add_int(pat, "weight", fc_w);
+    (void)g_mw_fc.pat_add_int(pat, "slant", fc_s);
+    if (cp != 0u) {
+        FcCharSet_mw *cs = g_mw_fc.cs_create();
+        if (cs) {
+            (void)g_mw_fc.cs_add_char(cs, cp);
+            (void)g_mw_fc.pat_add_cs(pat, "charset", cs);
+            g_mw_fc.cs_destroy(cs);
+        }
+    }
+    (void)g_mw_fc.cfg_sub(NULL, pat, 0);
+    g_mw_fc.def_sub(pat);
+    int res = 0;
+    FcPattern_mw *match = g_mw_fc.font_match(NULL, pat, &res);
+    g_mw_fc.pat_destroy(pat);
+    if (!match) return 0;
+    size_t n = 0;
+    uint32_t out_idx = 0u;
+    int ok_cp = 1;
+    if (cp != 0u) {
+        FcCharSet_mw *mcs = NULL;
+        if (g_mw_fc.pat_get_cs(match, "charset", 0, &mcs) != 0 || !mcs || !g_mw_fc.cs_has_char(mcs, cp)) {
+            ok_cp = 0;
+        }
+    }
+    if (ok_cp) {
+        unsigned char *file = NULL;
+        int fidx = 0;
+        if (g_mw_fc.pat_get_str(match, "file", 0, &file) == 0 && file) {
+            size_t flen = strlen((const char *)file);
+            if (flen > 0 && flen <= cap) {
+                memcpy(out_path, file, flen);
+                n = flen;
+            }
+            if (g_mw_fc.pat_get_int(match, "index", 0, &fidx) == 0 && fidx >= 0) {
+                out_idx = (uint32_t)fidx;
+                if (out_meta && meta_cap > 0) out_meta[0] = out_idx;
+            }
+        }
+    }
+    g_mw_fc.pat_destroy(match);
+    if (fam_len < 64u && n < 512u) {
+        pthread_mutex_lock(&g_mw_fc_mu);
+        MwFcCacheEntry *e = &g_mw_fc_cache[g_mw_fc_cache_next & 31u];
+        g_mw_fc_cache_next++;
+        e->used = 1;
+        if (fam_len > 0) memcpy(e->fam, fam, fam_len);
+        e->fam[fam_len] = 0;
+        e->weight = weight;
+        e->italic = italic;
+        e->cp = cp;
+        e->path_len = n;
+        if (n > 0) memcpy(e->path, out_path, n);
+        e->path[n] = 0;
+        e->face_idx = out_idx;
+        pthread_mutex_unlock(&g_mw_fc_mu);
+    }
+    return n;
+#else
+    (void)fam; (void)fam_len; (void)weight; (void)italic; (void)cp; (void)out_path; (void)cap;
+    return 0;
+#endif
+}
+
 static int pread_all(int fd, uint64_t off, uint8_t *buf, size_t len) {
     size_t got = 0;
     while (got < len) {
@@ -2392,6 +2585,13 @@ uint64_t mw_sysfont_extract(
                                 uint32_t a = rd32(cblc + p), b2 = rd32(cblc + p + 4u);
                                 if (b2 > a) { g_off = (uint64_t)base_do + a; g_len = b2 - a; found_g = 1; }
                             }
+                        } else if (idxfmt == 2u && sub + 20u <= recs[r_cblc].len) {
+                            uint32_t imsz = rd32(cblc + sub + 8u);
+                            if (imsz > 0u) {
+                                g_off = (uint64_t)base_do + (uint64_t)(g - fg) * imsz;
+                                g_len = imsz;
+                                found_g = 1;
+                            }
                         } else if (idxfmt == 3u) {
                             size_t p = sub + 8u + (size_t)(g - fg) * 2u;
                             if (p + 4u <= recs[r_cblc].len) {
@@ -2417,8 +2617,24 @@ uint64_t mw_sysfont_extract(
                         if (pread_all(fd, recs[r_cbdt].off + g_off, rb, (size_t)g_len) == 0) {
                             uint32_t plen = rd32(rb + hdr_skip);
                             if (hdr_skip + 4u + plen <= g_len && plen >= 8u) {
-                                wv_push16(&sb, 0u, MW_FONT_MAX_DECOMP);
-                                wv_push16(&sb, 0u, MW_FONT_MAX_DECOMP);
+                                /* Preserve CBDT small/bigGlyphMetrics (bearingX, bearingY - height) as sbix originOffsetX/Y
+                                 * so Linux NotoColorEmoji aligns vertically with Chrome/Skia instead of sitting too high. */
+                                int16_t ox = 0, oy = 0;
+                                if (imgfmt == 17u || imgfmt == 18u) {
+                                    int gh = (int)rb[0];
+                                    int bx = (int)(int8_t)rb[2];
+                                    int by = (int)(int8_t)rb[3];
+                                    ox = (int16_t)bx;
+                                    oy = (int16_t)(by - gh);
+                                } else if (imgfmt == 19u && idxfmt == 2u && sub + 20u <= recs[r_cblc].len) {
+                                    int gh = (int)cblc[sub + 12u];
+                                    int bx = (int)(int8_t)cblc[sub + 14u];
+                                    int by = (int)(int8_t)cblc[sub + 15u];
+                                    ox = (int16_t)bx;
+                                    oy = (int16_t)(by - gh);
+                                }
+                                wv_push16(&sb, (uint16_t)ox, MW_FONT_MAX_DECOMP);
+                                wv_push16(&sb, (uint16_t)oy, MW_FONT_MAX_DECOMP);
                                 wv_push32(&sb, 0x706E6720u, MW_FONT_MAX_DECOMP);
                                 if (wv_append(&sb, rb + hdr_skip + 4u, plen, MW_FONT_MAX_DECOMP) != 0) ok = 0;
                             }
