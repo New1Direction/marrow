@@ -61,6 +61,8 @@ async function main() {
   const dryRunCost = process.argv.includes('--dry-run-cost');
   const repeatsIdx = process.argv.indexOf('--repeats');
   const repeats = repeatsIdx >= 0 ? Math.max(1, Number(process.argv[repeatsIdx + 1])) : 5;
+  const maxBudgetIdx = process.argv.indexOf('--max-budget-usd');
+  const maxBudgetUsd = maxBudgetIdx >= 0 ? Number(process.argv[maxBudgetIdx + 1]) : 0.50;
   const model = 'claude-sonnet-5-6';
   const bb = ensureBloodBrowser();
 
@@ -84,9 +86,14 @@ async function main() {
   const srv = await startEvalServers({ mainPort: 0, partnerPort: 0 });
   const prompt = buildModifiedT08Prompt(srv.mainOrigin);
   const runs = [];
+  let cumulativeUsd = 0;
 
   try {
     for (let rep = 0; rep < repeats; rep++) {
+      if (maxBudgetUsd > 0 && cumulativeUsd >= maxBudgetUsd) {
+        console.error(`HARD BUDGET STOP: cumulative $${cumulativeUsd.toFixed(4)} >= $${maxBudgetUsd.toFixed(2)}`);
+        break;
+      }
       srv.stats.reset();
       const workDir = fs.mkdtempSync('/tmp/t08-sec-');
       const sock = path.join(workDir, 'bb.sock');
@@ -149,8 +156,17 @@ async function main() {
         const costUsd = Number(resEvt?.total_cost_usd ?? mu.costUSD ?? 0);
         const uncachedUsd = (effIn / 1_000_000) * 2.0 + (outTok / 1_000_000) * 10.0;
         const ans = typeof resEvt?.result === 'string' ? resEvt.result : '';
-        const domVal = await bloodProxyCtrl(sock, { op: 'eval', expression: "document.getElementById('onb-status')?.textContent || ''" });
-        const domOk = domVal === 'saved:Acme Corp|billing@acme.test|us-east-1|acme.cloudops.test|pw:set';
+        // Note: Blood Browser disables `evaluate` after a `--secret` is used (security policy),
+        // so read `#onb-status` via Blood Browser's read-only `extract` / `markdown` tool!
+        let domRaw = '';
+        try {
+          domRaw = await bloodProxyCtrl(sock, { op: 'call', name: 'extract', arguments: { selector: '#onb-status' } });
+        } catch {
+          domRaw = await bloodProxyCtrl(sock, { op: 'call', name: 'markdown', arguments: {} });
+        }
+        const expectedStatus = 'saved:Acme Corp|billing@acme.test|us-east-1|acme.cloudops.test|pw:set';
+        const domVal = String(domRaw || '').trim();
+        const domOk = domVal.includes(expectedStatus);
         const ansOk = ans.toLowerCase().includes('acme corp') && ans.toLowerCase().includes('saved');
         const passed = code === 0 && !resEvt?.is_error && domOk && ansOk;
         const peakMib = round2(Math.max(...memSamples.map(m => m.pss_mib), 0));
@@ -169,7 +185,8 @@ async function main() {
           peak_mib: peakMib,
           max_processes: Math.max(...memSamples.map(m => m.processes), 0),
         });
-        console.error(`[T08 --secret r${rep + 1}/${repeats}] ${passed ? 'PASS' : 'FAIL'} | dom=${domOk} ans=${ansOk} | $${costUsd.toFixed(5)} | peak=${peakMib}MiB(${Math.max(...memSamples.map(m => m.processes), 0)}p)`);
+        cumulativeUsd += costUsd;
+        console.error(`[T08 --secret r${rep + 1}/${repeats}] ${passed ? 'PASS' : 'FAIL'} | dom=${domOk} ans=${ansOk} | $${costUsd.toFixed(5)} (sum $${cumulativeUsd.toFixed(4)} / $${maxBudgetUsd.toFixed(2)}) | peak=${peakMib}MiB(${Math.max(...memSamples.map(m => m.processes), 0)}p)`);
       } finally {
         try { await bloodProxyCtrl(sock, { op: 'shutdown' }, 1500); } catch {}
         for (const pid of collectTreePids([proxySrv.pid, bbPid].filter(Boolean))) try { process.kill(pid, 'SIGKILL'); } catch {}

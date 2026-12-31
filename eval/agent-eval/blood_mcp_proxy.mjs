@@ -144,6 +144,24 @@ if (mode === '--client') {
               if (req.op === 'eval') {
                 const value = await evalInLivePage(req.expression, req.timeoutMs || 15000);
                 socket.write(JSON.stringify({ ok: true, value }) + '\n');
+              } else if (req.op === 'call') {
+                let lastText = '';
+                let done = false;
+                for (let attempt = 0; attempt < 12; attempt++) {
+                  const msg = await sendCtrlRpc('tools/call', { name: req.name, arguments: req.arguments || {} }, req.timeoutMs || 15000);
+                  if (msg.error) throw new Error(`MCP error: ${JSON.stringify(msg.error)}`);
+                  const text = (msg.result?.content || []).map(c => c.text || '').join('\n');
+                  lastText = text;
+                  if (msg.result?.isError && /Browser busy/i.test(text)) {
+                    await new Promise(r => setTimeout(r, 100));
+                    continue;
+                  }
+                  if (msg.result?.isError) throw new Error(`${req.name} error: ${text.slice(0, 240)}`);
+                  socket.write(JSON.stringify({ ok: true, value: text }) + '\n');
+                  done = true;
+                  break;
+                }
+                if (!done) throw new Error(`blood-browser remained busy: ${lastText.slice(0, 160)}`);
               } else if (req.op === 'shutdown') {
                 socket.write(JSON.stringify({ ok: true }) + '\n');
                 socket.end();
