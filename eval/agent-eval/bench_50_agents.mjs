@@ -54,8 +54,8 @@ const HEALTHY_TIMEOUT_MS = 20000;
 
 const ENGINE_LIMITS = Object.freeze({
   marrow: Object.freeze({
-    script_time_limit: 'No direct wall-clock script cap (load_ms=30,000 ms, settle_ms=1,500 ms; governed by bytecode fuel)',
-    script_fuel_limit: '600,000,000 bytecode instructions per task (dom/tab.blood Limits.fuel)',
+    script_time_limit: '5,000 ms monotonic wall-clock cap per JS/Wasm task (--script-timeout-ms, default 5000, range 100–300000) with 5 ms cooperative time-slicing',
+    script_fuel_limit: 'None by default (0 = wall-clock time-governed; optional explicit fuel cap for deterministic tests)',
     memory_limit: 'Adaptive 32–96 MiB JS heap per tab (--js-heap-mb / --max-tab-heap-mb); 450 MiB daemon RSS target (--max-rss-mb)',
     process_model: 'Single multi-lane OS process (1p for all 50 tabs) + AES-256-GCM SQLite vault',
   }),

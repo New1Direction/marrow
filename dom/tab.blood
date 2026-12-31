@@ -29,8 +29,10 @@ pub enum TabError {
 pub struct Limits {
     /// JavaScript heap cap, bytes.
     pub heap: u64 = 33_554_432
-    /// Instructions one task may use before it is stopped.
-    pub fuel: u64 = 600_000_000
+    /// Optional explicit instruction cap (`0` = governed by `script_timeout_ms` wall-clock time).
+    pub fuel: u64 = 0
+    /// Monotonic wall-clock time limit per JS/Wasm task in milliseconds (default 5,000 ms).
+    pub script_timeout_ms: i64 = 5_000
     pub load_ms: i64 = 30_000
     /// Bounded per-subresource fetch deadline (scripts, modules, fetch(), iframes, workers), ms.
     pub subresource_ms: i64 = 4_000
@@ -40,6 +42,10 @@ pub struct Limits {
     pub settle_ms: i64 = 1_500
     /// Enable the WebAssembly runtime (`--no-wasm` sets this to `false`).
     pub wasm_enabled: bool = true
+}
+
+pub fn Limits.init_fuel(l: Limits) -> u64 {
+    if l.fuel > 0 { l.fuel } else { 600_000_000 }
 }
 
 /// CDP domain subscription bitmask constants (shared with `marrow.daemon`).
@@ -256,11 +262,14 @@ pub struct Tab {
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
 pub struct AsyncRun {
-    /// 0 done, 1 doc fetch, 2 script fetch, 3 settle.
+    /// 0 done, 1 doc fetch, 2 script fetch, 3 settle, 4 cooperatively time-sliced eval.
     pub stage: u8
     pub nav_hops: u32
     pub navigated: bool
     pub emit_idle: bool
+    /// Result produced when a cooperatively time-sliced `start_eval` (`stage == 4`) completes.
+    pub has_eval_res: bool = false
+    pub eval_res: marrow.js.Val = marrow.js.UNDEF
     priv doc_req: marrow.net.Request
     priv doc_from: str
     priv doc_nav_url: str
@@ -273,6 +282,8 @@ pub struct AsyncRun {
     priv later_scripts: Vec<u32>
     priv bodies: Map<u32, str>
     priv mod_scripts: Map<u32, u32>
+    priv sliced_script_id: u32 = NIL
+    priv sliced_script_ext: bool = false
     priv script_until: i64
     priv open_until: i64 = 0
     priv began: i64
@@ -282,6 +293,10 @@ pub struct AsyncRun {
     priv had_style_el: bool = false
     priv pre_script_nodes: u64 = 0
     priv pre_script_attrs: u64 = 0
+}
+
+pub fn AsyncRun.is_sliced(r: AsyncRun) -> bool {
+    r.stage == 4 || r.sliced_script_id != NIL
 }
 
 pub fn AsyncRun.done() -> AsyncRun {
@@ -307,7 +322,7 @@ pub fn AsyncRun.settle() -> AsyncRun needs { marrow.net.Sys } {
 pub fn Tab.new(profile: marrow.vault.Profile, limits: Limits) -> Tab needs { marrow.net.Sys } fails { TabError } {
     let proxy: Option<marrow.net.Proxy> = marrow.net.parse_proxy(profile.proxy_uri) catch { e => fail .Net(e) }
     let t: Tab = Tab {
-        vm: marrow.js.Vm.shell(limits.heap, limits.fuel), client: marrow.net.Client.new(),
+        vm: marrow.js.Vm.shell(limits.heap, limits.init_fuel()), client: marrow.net.Client.new(),
         who: marrow.net.Identity { proxy, accept_language: profile.accept_language.clone() }, proxy_uri: profile.proxy_uri.clone(),
         profile_id: profile.id, timezone: profile.timezone.clone(), saved_url: profile.last_url.clone(),
         awake: false, hooks: marrow.js.UNDEF,
@@ -1265,6 +1280,10 @@ pub fn Tab.cancel_run(mut t: Tab, mut r: AsyncRun) needs { marrow.net.Sys } {
         t.client.cancel(r.doc_id)
         r.doc_id = 0
     }
+    if r.is_sliced() {
+        t.vm.abort_sliced()
+        r.sliced_script_id = NIL
+    }
     r.stage = 0
     t.cancel_inflight()
 }
@@ -1281,10 +1300,15 @@ pub fn Tab.cancel_wait(mut t: Tab, mut w: WaitRun) needs { marrow.net.Sys } {
 
 // ---- Calling into the page ----
 
+/// Arms wall-clock time-based execution budget (or explicit fuel cap when configured) on `t.vm`.
+pub fn Tab.arm_script_budget(mut t: Tab) needs { marrow.js.Host } {
+    t.vm.arm_budget(t.limits.fuel, t.limits.script_timeout_ms)
+}
+
 /// Runs a prelude hook as one task. Errors are the page's own and go to its console log.
 pub fn Tab.hook(mut t: Tab, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
     if t.halted { return marrow.js.UNDEF }
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let f: marrow.js.Val = t.vm.get_str(t.hooks, name) catch { _ => return marrow.js.UNDEF }
     let hooks: marrow.js.Val = t.hooks
     let r: marrow.js.Val = t.vm.call(f, hooks, args) catch { e => {
@@ -1711,7 +1735,8 @@ pub fn Tab.microtasks(mut t: Tab) needs { marrow.js.Host } {
 /// on cache hit (zero `Unit.clone_unit()`), retaining source for small scripts (< 1 KiB)
 /// or inline Blob/Worker scripts (<= 512 KiB) so `Function.prototype.toString()` works
 /// while releasing ordinary large bundles immediately, and running relief GC past 60% heap.
-priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
+/// Compiles `source0` into a script closure with shared `Unit` cache & pre-eval GC relief.
+priv fn Tab.prepare_eval_closure(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
     let source: str = source0
     if t.vm.h.bytes * 2 >= t.vm.h.cap {
         t.vm.collect()
@@ -1756,14 +1781,25 @@ priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val 
         let _ = t.vm.h.trim_dead_pools()
         let _ = try t.vm.roots.pop()
     }
+    f
+}
+
+priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
+    let f: marrow.js.Val = t.prepare_eval_closure(move source0, url)?
     let global: marrow.js.Val = marrow.js.Val.obj_id(t.vm.r.global)
     t.vm.call(f, global, [])?
+}
+
+priv fn Tab.eval_code_sliced(mut t: Tab, move source0: str, url: str, quantum_ms: i64) -> Option<marrow.js.Val> needs { marrow.js.Host } fails { marrow.js.Throw } {
+    let f: marrow.js.Val = t.prepare_eval_closure(move source0, url)?
+    let global: marrow.js.Val = marrow.js.Val.obj_id(t.vm.r.global)
+    t.vm.start_call_sliced(f, global, [], quantum_ms)?
 }
 
 /// Evaluates source text as one task.
 priv fn Tab.evaluate(mut t: Tab, move source: str, url: str) needs { marrow.js.Host } {
     if t.halted { return }
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let _ = t.eval_code(move source, url) catch { e => {
         t.failed(e)
         marrow.js.UNDEF
@@ -1983,7 +2019,7 @@ pub fn Tab.commit(mut t: Tab, url: str, referrer: str, status: u32, source: str)
 /// so glibc/system allocators immediately reuse the freed arena pages without 2x peak bloat.
 priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: str, transfer: u64) -> Page needs { marrow.js.Host, marrow.net.Sys } {
     t.bc_outbox.clear()
-    let old: marrow.js.Vm = std.mem.replace(mut t.vm, marrow.js.Vm.shell(t.limits.heap, t.limits.fuel))
+    let old: marrow.js.Vm = std.mem.replace(mut t.vm, marrow.js.Vm.shell(t.limits.heap, t.limits.init_fuel()))
     old.close_wasm()
     let page: Page = Page.blank()
     page.jar = std.mem.replace(mut old.page.jar, marrow.vault.Jar.new())
@@ -2308,7 +2344,7 @@ pub fn prelude_boot() -> BootSnap needs { marrow.net.Sys, marrow.vault.Sys, marr
 
 /// Runs the prelude (or clones the pristine startup snapshot). False when even that failed.
 priv fn Tab.boot(mut t: Tab) -> bool needs { marrow.js.Host } {
-    if marrow.js.Host.boot_snap(t.limits.heap, t.limits.fuel) is .Some((fresh, hooks)) {
+    if marrow.js.Host.boot_snap(t.limits.heap, t.limits.init_fuel()) is .Some((fresh, hooks)) {
         let old: marrow.js.Vm = std.mem.replace(mut t.vm, fresh)
         old.close_wasm()
         t.vm.page = old.page
@@ -2320,7 +2356,7 @@ priv fn Tab.boot(mut t: Tab) -> bool needs { marrow.js.Host } {
     }
     let page: Page = std.mem.replace(mut t.vm.page, Page.blank())
     t.vm.close_wasm()
-    t.vm = marrow.js.Vm.new(t.limits.heap, t.limits.fuel)
+    t.vm = marrow.js.Vm.new(t.limits.heap, t.limits.init_fuel())
     t.vm.page = page
     t.vm.cdp_trace = t.cdp_active
     t.vm.tz_offset = tz_offset_of(t.timezone)
@@ -2492,7 +2528,7 @@ priv fn Tab.run_module_script(mut t: Tab, id: u32, mod_id: u32) needs { marrow.j
         if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE]) }
         return
     }
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let ok: bool = true
     try {
         t.vm.link_module(mod_id)?
@@ -2539,7 +2575,7 @@ priv fn Tab.pump_modules(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
         for i in 0..done.len() { t.vm.roots.push(done[i].promise) }
         for imp in move done {
             if t.halted { break }
-            t.vm.fuel = t.limits.fuel
+            t.arm_script_budget()
             t.vm.settle_dynamic_import(imp.promise, imp.mod_id) catch { e => t.failed(e) }
             t.microtasks()
             t.relief_gc_if_needed()
@@ -3875,7 +3911,7 @@ pub fn Tab.eval(mut t: Tab, source: str) -> str needs { marrow.js.Host, marrow.n
     marrow.net.Sys.det_bind(t.profile_id)
     if t.halted { fail .Script("this page's scripts were stopped; reload it first") }
     t.wake()
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let keep: u64 = t.vm.pinned.len()
     let v: marrow.js.Val = t.eval_code(source.clone(), "marrow:eval") catch { e => {
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
@@ -3897,7 +3933,7 @@ pub fn Tab.eval(mut t: Tab, source: str) -> str needs { marrow.js.Host, marrow.n
         v = inner
         t.vm.pinned.push(v)
     }
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let out: Option<Vec<u8>> = t.vm.json_text(v, marrow.js.UNDEF, marrow.js.UNDEF) catch { _ => fail .Script(t.vm.error_text(t.vm.exc)) }
     match out { .Some(b) => std.text.from_utf8_lossy(b), .None => "null" }
 }
@@ -4139,26 +4175,35 @@ pub fn Tab.start_act(mut t: Tab, action: str, name: str, value: str) -> AsyncRun
 }
 
 /// Starts a non-blocking `eval(source)`. Caller must call `finish_eval` or `drop_eval_pins(keep)`.
+/// Uses 10 ms cooperative time-slicing so long-running scripts or endless loops never stall other tabs.
 pub fn Tab.start_eval(mut t: Tab, source: str) -> (AsyncRun, u64, marrow.js.Val) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     marrow.net.Sys.det_bind(t.profile_id)
     if t.halted { fail .Script("this page's scripts were stopped; reload it first") }
     t.wake()
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let keep: u64 = t.vm.pinned.len()
-    let v: marrow.js.Val = t.eval_code(source.clone(), "marrow:eval") catch { e => {
+    let v_opt: Option<marrow.js.Val> = t.eval_code_sliced(source.clone(), "marrow:eval", 5) catch { e => {
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
         if e.fatal && why != "Script cancelled" { t.halted = true }
         fail .Script(why)
     } }
-    t.vm.pinned.push(v)
-    t.microtasks()
     let r: AsyncRun = AsyncRun.done()
     let now: i64 = marrow.net.Sys.det_now_ms()
-    r.stage = 3
     r.nav_hops = 10
     r.began = now
     r.quiet_since = now
-    (r, keep, v)
+    match v_opt {
+        .Some(v) => {
+            t.vm.pinned.push(v)
+            t.microtasks()
+            r.stage = 3
+            (r, keep, v)
+        },
+        .None => {
+            r.stage = 4
+            (r, keep, marrow.js.UNDEF)
+        },
+    }
 }
 
 pub fn Tab.drop_eval_pins(mut t: Tab, keep: u64) { drop_pins(mut t.vm, keep) }
@@ -4174,7 +4219,7 @@ pub fn Tab.finish_eval(mut t: Tab, keep: u64, v0: marrow.js.Val, navigated: bool
         v = inner
         t.vm.pinned.push(v)
     }
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let out: Option<Vec<u8>> = t.vm.json_text(v, marrow.js.UNDEF, marrow.js.UNDEF) catch { _ => fail .Script(t.vm.error_text(t.vm.exc)) }
     match out { .Some(b) => std.text.from_utf8_lossy(b), .None => "null" }
 }
@@ -4429,13 +4474,83 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         if t.script_flights() > 0 { t.cancel_stalled_script_flights() }
         if !t.css_flights.is_empty() { t.cancel_stalled_css_flights() }
-        r.now_scripts.append_copy(r.later_scripts)
-        r.later_scripts.clear()
-        for id in std.mem.take(mut r.now_scripts) {
+        if r.sliced_script_id != NIL {
+            let sid: u32 = r.sliced_script_id
+            let sext: bool = r.sliced_script_ext
+            let res: Result<Option<marrow.js.Val>, marrow.js.Throw> = try t.vm.resume_sliced(5)
+            match res {
+                .Ok(.None) => return .Some(0),
+                .Ok(.Some(_)) => {
+                    r.sliced_script_id = NIL
+                    t.microtasks()
+                    t.relief_gc_if_needed()
+                    let _ = t.hook("current", [marrow.js.Val.int(-1)])
+                    if sext { let _ = t.hook("scriptEvent", [marrow.js.Val.int(sid.to_i64()), marrow.js.TRUE]) }
+                },
+                .Err(e) => {
+                    r.sliced_script_id = NIL
+                    t.failed(e)
+                    t.microtasks()
+                    t.relief_gc_if_needed()
+                    let _ = t.hook("current", [marrow.js.Val.int(-1)])
+                    if sext { let _ = t.hook("scriptEvent", [marrow.js.Val.int(sid.to_i64()), marrow.js.TRUE]) }
+                },
+            }
+            if !t.img_flights.is_empty() || !t.font_flights.is_empty() || !t.css_flights.is_empty() {
+                t.client.pump(0, -1)
+                t.land_img_flights()
+                let _ = t.land_font_flights()
+            }
+        }
+        if !r.later_scripts.is_empty() {
+            r.now_scripts.append_copy(r.later_scripts)
+            r.later_scripts.clear()
+        }
+        while !r.now_scripts.is_empty() {
+            if t.vm.page.nav.is_some() || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) {
+                r.now_scripts.clear()
+                break
+            }
+            let id: u32 = r.now_scripts.remove(0) catch { _ => break }
             if r.mod_scripts.lookup(id) is .Some(mod_id) {
                 t.run_module_script(id, mod_id)
-            } else {
-                t.run_script(id, mut r.bodies)
+            } else if !t.halted {
+                let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
+                let source: str = ""
+                let url: str = t.vm.page.url.clone()
+                let have_src: bool = true
+                if external {
+                    if r.bodies.remove(id) is .Some(b) {
+                        source = b
+                        if (try std.url.resolve(url, t.vm.page.dom.attr(id, "src") ?? "")).ok() is .Some(u) { url = u.text.clone() }
+                    } else {
+                        let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+                        have_src = false
+                    }
+                } else { source = t.vm.page.dom.text_of(id) }
+                if have_src {
+                    let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
+                    t.arm_script_budget()
+                    let sres: Result<Option<marrow.js.Val>, marrow.js.Throw> = try t.eval_code_sliced(move source, url, 5)
+                    match sres {
+                        .Ok(.None) => {
+                            r.sliced_script_id = id
+                            r.sliced_script_ext = external
+                            return .Some(0)
+                        },
+                        .Ok(.Some(_)) => {
+                            t.microtasks()
+                            t.relief_gc_if_needed()
+                        },
+                        .Err(e) => {
+                            t.failed(e)
+                            t.microtasks()
+                            t.relief_gc_if_needed()
+                        },
+                    }
+                    let _ = t.hook("current", [marrow.js.Val.int(-1)])
+                    if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.TRUE]) }
+                }
             }
             // Non-blocking pump keeps concurrent image/font HTTP/2 downloads draining while JS scripts run.
             if !t.img_flights.is_empty() || !t.font_flights.is_empty() || !t.css_flights.is_empty() {
@@ -4547,6 +4662,28 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         if r.stage == 1 || r.stage == 2 {
             if t.step_nav_stage(mut r)? is .Some(ms) { return .Some(ms) }
             continue
+        }
+        if r.stage == 4 {
+            let v_opt: Option<marrow.js.Val> = t.vm.resume_sliced(5) catch { e => {
+                let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+                if e.fatal && why != "Script cancelled" { t.halted = true }
+                r.stage = 0
+                fail .Script(why)
+            } }
+            match v_opt {
+                .None => return .Some(0),
+                .Some(v) => {
+                    r.has_eval_res = true
+                    r.eval_res = v
+                    t.vm.pinned.push(v)
+                    t.microtasks()
+                    let now4: i64 = marrow.net.Sys.det_now_ms()
+                    r.began = now4
+                    r.quiet_since = now4
+                    r.stage = 3
+                    continue
+                },
+            }
         }
         // r.stage == 3: settle
         let min_settle_b: i64 = std.num.min(t.limits.settle_ms, 350i64)

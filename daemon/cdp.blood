@@ -9,6 +9,8 @@ pub enum CdpExec {
     Nav { run: marrow.dom.AsyncRun, loader_id: str, return_empty: bool }
     /// Non-blocking JavaScript evaluation awaiting a Promise (`Runtime.evaluate`, `Runtime.callFunctionOn`).
     Eval { run: marrow.dom.AsyncRun, keep: u64, val: marrow.js.Val, return_by_value: bool, object_group: str, silent: bool }
+    /// Cooperatively time-sliced synchronous JS evaluation (`Runtime.evaluate`, `Runtime.callFunctionOn`).
+    EvalSliced { keep: u64, return_by_value: bool, await_promise: bool, object_group: str, silent: bool }
     /// Non-blocking settle after a DOM input event (`Input.*`).
     Input { run: marrow.dom.AsyncRun }
     /// Requests closing/evicting this target (`Page.close`).
@@ -99,6 +101,28 @@ pub fn cdp_call(mut t: marrow.dom.Tab, message: std.json.Value) -> str needs { m
                 }
             }
             "{}"
+        },
+        .EvalSliced { keep, return_by_value, await_promise, object_group, silent } => {
+            loop {
+                if cdp_step_eval_sliced(mut t, keep, return_by_value, await_promise, object_group, silent)? is .Some(done_exec) {
+                    return match done_exec {
+                        .Done(s) => s,
+                        .Eval { run, keep: k2, val, return_by_value: bv2, object_group: g2, silent: si2 } => {
+                            let r: marrow.dom.AsyncRun = run
+                            loop {
+                                if t.vm.is_promise(val) && t.vm.promise_state(val).0 != 0 { break }
+                                match try t.step_run(mut r) {
+                                    .Ok(.Some(ms)) => t.client.pump(ms, -1),
+                                    .Ok(.None) => break,
+                                    .Err(_) => break,
+                                }
+                            }
+                            cdp_finish_eval(mut t, k2, val, bv2, g2, si2)?
+                        },
+                        _ => "{}",
+                    }
+                }
+            }
         },
         .CloseTarget => "{}",
     }
@@ -677,7 +701,7 @@ priv fn encode_remote_obj(mut t: marrow.dom.Tab, v: marrow.js.Val, by_value: boo
         return "{\"type\":\"function\",\"className\":\"Function\",\"description\":${quoted(desc)},\"objectId\":${quoted(oid)}}"
     }
     if by_value {
-        t.vm.fuel = t.limits.fuel
+        t.arm_script_budget()
         let j: Option<Vec<u8>> = t.vm.json_text(v, marrow.js.UNDEF, marrow.js.UNDEF) catch { _ => .None }
         if j is .Some(b) {
             return "{\"type\":\"object\",\"value\":${std.text.from_utf8_lossy(b)}}"
@@ -774,22 +798,9 @@ priv fn check_ctx_id(t: marrow.dom.Tab, p: std.json.Value, field: str) fails { F
     }
 }
 
-priv fn cdp_runtime_eval(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
-    if t.halted { fail Failure { code: -32000, message: "this page's scripts were stopped; reload it first" } }
-    check_ctx_id(t, p, "contextId")?
-    let expr: str = text_param(p, "expression")
-    let by_val: bool = cdp_bool(p, "returnByValue", false)
-    let await_p: bool = cdp_bool(p, "awaitPromise", false)
-    let silent: bool = cdp_bool(p, "silent", false)
-    let group: str = text_param(p, "objectGroup")
-    t.wake()
-    t.vm.fuel = t.limits.fuel
-    let keep: u64 = t.vm.pinned.len()
-    let v: marrow.js.Val = t.vm.run_script(expr, "marrow:cdp") catch { e => {
-        let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
-        if e.fatal { t.halted = true }
-        return .Done(encode_exception_result(mut t, why, silent))
-    } }
+priv fn cdp_finish_eval_value(
+    mut t: marrow.dom.Tab, v: marrow.js.Val, keep: u64, by_val: bool, await_p: bool, group: str, silent: bool,
+) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
     t.vm.pinned.push(v)
     t.vm.drain() catch { e => {
         if e.fatal { t.halted = true }
@@ -804,7 +815,7 @@ priv fn cdp_runtime_eval(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec ne
             t.next_obj_id += 1
             t.vm.cdp_handles.insert(pin_id, v)
             t.drop_eval_pins(keep)
-            return .Eval { run: marrow.dom.AsyncRun.settle(), keep: pin_id, val: v, return_by_value: by_val, object_group: group, silent }
+            return .Eval { run: marrow.dom.AsyncRun.settle(), keep: pin_id, val: v, return_by_value: by_val, object_group: group.clone(), silent }
         }
         let done_json: str = cdp_finish_eval(mut t, 0, v, by_val, group, silent) catch { e => {
             t.drop_eval_pins(keep)
@@ -820,6 +831,44 @@ priv fn cdp_runtime_eval(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec ne
     .Done(out_json)
 }
 
+/// Resumes a cooperatively time-sliced CDP `Runtime.evaluate` / `Runtime.callFunctionOn` by one 10 ms slice.
+pub fn cdp_step_eval_sliced(
+    mut t: marrow.dom.Tab, keep: u64, by_val: bool, await_p: bool, group: str, silent: bool,
+) -> Option<CdpExec> needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    let v_opt: Option<marrow.js.Val> = t.vm.resume_sliced(5) catch { e => {
+        t.drop_eval_pins(keep)
+        let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+        if e.fatal { t.halted = true }
+        return .Some(.Done(encode_exception_result(mut t, why, silent)))
+    } }
+    match v_opt {
+        .None => .None,
+        .Some(v) => .Some(cdp_finish_eval_value(mut t, v, keep, by_val, await_p, group, silent)?),
+    }
+}
+
+priv fn cdp_runtime_eval(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    if t.halted { fail Failure { code: -32000, message: "this page's scripts were stopped; reload it first" } }
+    check_ctx_id(t, p, "contextId")?
+    let expr: str = text_param(p, "expression")
+    let by_val: bool = cdp_bool(p, "returnByValue", false)
+    let await_p: bool = cdp_bool(p, "awaitPromise", false)
+    let silent: bool = cdp_bool(p, "silent", false)
+    let group: str = text_param(p, "objectGroup")
+    t.wake()
+    t.arm_script_budget()
+    let keep: u64 = t.vm.pinned.len()
+    let v_opt: Option<marrow.js.Val> = t.vm.start_script_sliced(expr, "marrow:cdp", 5) catch { e => {
+        let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+        if e.fatal { t.halted = true }
+        return .Done(encode_exception_result(mut t, why, silent))
+    } }
+    match v_opt {
+        .None => .EvalSliced { keep, return_by_value: by_val, await_promise: await_p, object_group: group, silent },
+        .Some(v) => cdp_finish_eval_value(mut t, v, keep, by_val, await_p, group, silent)?,
+    }
+}
+
 priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
     if t.halted { fail Failure { code: -32000, message: "this page's scripts were stopped; reload it first" } }
     check_ctx_id(t, p, "executionContextId")?
@@ -832,7 +881,7 @@ priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec
     t.wake()
     let oid: str = text_param(p, "objectId")
     let this_val: marrow.js.Val = if !oid.is_empty() { lookup_obj(t, oid)? } else { marrow.js.Val.obj_id(t.vm.r.global) }
-    t.vm.fuel = t.limits.fuel
+    t.arm_script_budget()
     let keep: u64 = t.vm.pinned.len()
     let fn_val: marrow.js.Val = t.vm.run_script("($decl)", "marrow:cdp") catch { e => {
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
@@ -872,39 +921,17 @@ priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec
             i += 1
         }
     }
-    t.vm.fuel = t.limits.fuel
-    let v: marrow.js.Val = t.vm.call(fn_val, this_val, call_args) catch { e => {
+    t.arm_script_budget()
+    let v_opt: Option<marrow.js.Val> = t.vm.start_call_sliced(fn_val, this_val, call_args, 5) catch { e => {
         t.drop_eval_pins(keep)
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
         if e.fatal { t.halted = true }
         return .Done(encode_exception_result(mut t, why, silent))
     } }
-    t.vm.pinned.push(v)
-    t.vm.drain() catch { e => { if e.fatal { t.halted = true } } }
-    if t.vm.page.doc_closed {
-        t.finish_doc_close()
+    match v_opt {
+        .None => .EvalSliced { keep, return_by_value: by_val, await_promise: await_p, object_group: group, silent },
+        .Some(v) => cdp_finish_eval_value(mut t, v, keep, by_val, await_p, group, silent)?,
     }
-    if await_p && t.vm.is_promise(v) {
-        let (st, _) = t.vm.promise_state(v)
-        if st == 0 {
-            let pin_id: u64 = t.next_obj_id
-            t.next_obj_id += 1
-            t.vm.cdp_handles.insert(pin_id, v)
-            t.drop_eval_pins(keep)
-            return .Eval { run: marrow.dom.AsyncRun.settle(), keep: pin_id, val: v, return_by_value: by_val, object_group: group, silent }
-        }
-        let done_json: str = cdp_finish_eval(mut t, 0, v, by_val, group, silent) catch { e => {
-            t.drop_eval_pins(keep)
-            fail e
-        } }
-        t.drop_eval_pins(keep)
-        t.follow_pending()
-        return .Done(done_json)
-    }
-    let out_json: str = "{\"result\":${encode_remote_obj(mut t, v, by_val, group)}}"
-    t.drop_eval_pins(keep)
-    t.follow_pending()
-    .Done(out_json)
 }
 
 /// Finishes an awaited `Runtime.evaluate` / `Runtime.callFunctionOn` once its Promise settles.
@@ -940,7 +967,7 @@ priv fn cdp_runtime_get_props(mut t: marrow.dom.Tab, p: std.json.Value) -> str n
     let is_own: bool = true
     let hops: u32 = 0
     while cur != marrow.js.NONE && hops < 16 {
-        t.vm.fuel = t.limits.fuel
+        t.arm_script_budget()
         let keys: Vec<marrow.js.Key> = t.vm.own_keys(cur) catch { _ => [] }
         for k in keys {
             if k.idx == marrow.js.NONE && marrow.js.is_sym_key(k.id) { continue }
