@@ -1,10 +1,12 @@
 /// Native Tier-2 Page Painting & Screenshot Capture backed by `marrow_raster` and `marrow_shape`.
 ///
 /// Separate from `dom/visual.blood` Set-of-Marks wireframes (`marrow visual`):
-/// - Renders real CSS backgrounds (`background-color` + `background-image`), borders, `<img>`
-///   (PNG/JPEG/WebP/GIF/SVG & `data:` URIs with `object-fit`), inline `<svg>`, live `<canvas>`
-///   RGBA pixel buffers, and real TrueType glyph outlines from the EXACT SAME `LayoutCache.text_runs`
-///   produced by `marrow_shape`!
+/// - Renders real CSS backgrounds (`background-color`, `background-image`, linear/radial gradients),
+///   per-side mitered & rounded borders (`border-color`, `border-radius`), outset & inset `box-shadow`,
+///   `text-shadow`, rounded `overflow` clipping, `clip-path`, `transform` & `transform-origin`,
+///   `mask` / `mask-image`, `filter` chains, `<img>` (PNG/JPEG/WebP/GIF/SVG & `data:` URIs with
+///   `object-fit`), inline `<svg>`, live `<canvas>` RGBA pixel buffers, and real TrueType glyph outlines
+///   from the EXACT SAME `LayoutCache.text_runs` produced by `marrow_shape`!
 /// - Two-Stage Low-Memory Image Pipeline: Stage 2 lazily decodes compressed bytes into transient
 ///   `marrow_raster.Surface`s ONLY during painting and drops them immediately after blitting!
 /// - Zero framebuffer allocation on ordinary nonvisual tasks (allocated only when called).
@@ -76,93 +78,238 @@ priv fn paint_resolve_dom_parent(d: Dom, cache: view LayoutCache, id: u32) -> u3
     NIL
 }
 
-/// Computes the effective viewport-space overflow clip rect `(x0, y0, x1, y1)` for element `id`
-/// by intersecting padding boxes of clipping ancestors (`overflow != visible`) along `id`'s
-/// CSS containing-block chain (skipping `html`/`body` whose overflow propagates to the viewport).
-/// Returns `.None` when unclipped; returns `.Some((x0, y0, x1, y1))` when clipped (`x1 <= x0 || y1 <= y0` means fully clipped).
-priv fn paint_overflow_clip_rect(
+priv fn paint_node_needs_layer(cache: view LayoutCache, id: u32) -> bool {
+    let idx: u64 = id.to_u64()
+    if idx >= cache.styles.len() { return false }
+    let fid: u16 = cache.styles[idx].paint_fx_id
+    if fid == 0u16 { return false }
+    let fi: u64 = (fid - 1u16).to_u64()
+    if fi >= cache.paint_fx.len() { return false }
+    let fx: view NodePaintFx = cache.paint_fx[fi]
+    !fx.transform.is_empty() || !fx.filter.is_empty() || !fx.mask_image.is_empty()
+}
+
+priv fn paint_cache_has_any_layer(cache: view LayoutCache) -> bool {
+    for fx in cache.paint_fx {
+        if !fx.transform.is_empty() || !fx.filter.is_empty() || !fx.mask_image.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the nearest ancestor (or `id` itself when `include_self == true`) that establishes an
+/// isolated paint layer (`transform`, `filter`, or `mask-image`), or `NIL` if top-level.
+priv fn paint_nearest_layer_ancestor(d: Dom, cache: view LayoutCache, id: u32, include_self: bool) -> u32 {
+    if include_self && paint_node_needs_layer(cache, id) { return id }
+    let cur: u32 = paint_resolve_dom_parent(d, cache, id)
+    let guard: u32 = 0
+    while cur != NIL && guard < 1024 {
+        if paint_node_needs_layer(cache, cur) { return cur }
+        cur = composed_parent(d, cur)
+        guard += 1
+    }
+    NIL
+}
+
+/// Returns true iff `id` is `anc` or a composed-DOM/pseudo descendant of `anc`.
+priv fn paint_is_in_subtree(d: Dom, cache: view LayoutCache, id: u32, anc: u32) -> bool {
+    if anc == NIL { return true }
+    if id == anc { return true }
+    let cur: u32 = paint_resolve_dom_parent(d, cache, id)
+    let guard: u32 = 0
+    while cur != NIL && guard < 1024 {
+        if cur == anc { return true }
+        cur = composed_parent(d, cur)
+        guard += 1
+    }
+    false
+}
+
+priv fn paint_root_font_size(d: Dom, cache: view LayoutCache) -> f64 {
+    let c: u32 = d.at(0).first
+    while c != NIL {
+        if d.at(c).kind == ELEMENT && c.to_u64() < cache.styles.len() {
+            return cache.styles[c.to_u64()].font_size
+        }
+        c = d.at(c).next
+    }
+    16.0
+}
+
+/// Applies all ancestor (and optionally self) `overflow` clips (rectangular + rounded `border-radius`)
+/// and `clip-path` shapes up to `scope_root` onto `cv`.
+/// Returns `(did_save_clip, fully_clipped)`.
+priv fn paint_apply_clips(
     d: Dom,
     cache: view LayoutCache,
+    mut cv: marrow_raster.Canvas,
     id: u32,
-    include_self: bool,
-    ox: f64,
-    oy: f64,
-    out_w: f64,
-    out_h: f64,
-) -> Option<(f64, f64, f64, f64)> {
+    scope_root: u32,
+    include_self_overflow: bool,
+    include_self_clip_path: bool,
+    elem_x0: f64, elem_y0: f64, elem_x1: f64, elem_y1: f64,
+    ox: f64, oy: f64,
+    out_w: f64, out_h: f64,
+    root_fs: f64,
+) -> (bool, bool) {
     let idx: u64 = id.to_u64()
-    if idx >= cache.boxes.len() || idx >= cache.styles.len() { return .None }
-    let has_clip: bool = false
+    if idx >= cache.boxes.len() || idx >= cache.styles.len() { return (false, false) }
+    let has_rect_clip: bool = false
     let cx0: f64 = 0.0
     let cy0: f64 = 0.0
     let cx1: f64 = out_w
     let cy1: f64 = out_h
+    let shape_clips: Vec<(marrow_raster.Path, marrow_raster.FillRule)> = []
+
     let st0: CompStyle = cache.styles[idx]
     let n_nodes: u64 = d.nodes.len()
+    let vp_w: f64 = cache.viewport.0.to_f64()
+    let vp_h: f64 = cache.viewport.1.to_f64()
 
-    if include_self && st0.display != D_INLINE && st0.display != D_CONTENTS
+    // 1. Optional self `clip-path` (skipped when `id == scope_root` because `paint_isolated_layer` applies it post-filter!)
+    if include_self_clip_path && id != scope_root && st0.paint_fx_id > 0u16 {
+        if paint_fx_lookup(cache.paint_fx, st0.paint_fx_id) is .Some(fx0) {
+            if !fx0.clip_path.is_empty() {
+                let b0: BoxGeo = cache.boxes[idx]
+                if b0.rendered {
+                    if parse_clip_path_shape(fx0.clip_path, b0.x - ox, b0.y - oy, b0.width, b0.height, st0.font_size, root_fs, vp_w, vp_h) is .Some((cp, rule, empty_c)) {
+                        if empty_c { return (false, true) }
+                        shape_clips.push((cp, rule))
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Optional self `overflow` clip (used for text runs inside a clipping element)
+    if include_self_overflow && st0.display != D_INLINE && st0.display != D_CONTENTS
         && (st0.overflow_x != OV_VISIBLE || st0.overflow_y != OV_VISIBLE) {
         let is_root_body: bool = idx < n_nodes && d.at(id).kind == ELEMENT
             && d.at(id).ns == NS_HTML && (d.at(id).name == "html" || d.at(id).name == "body")
         if !is_root_body {
             let b0: BoxGeo = cache.boxes[idx]
             if b0.rendered {
-                has_clip = true
+                let px0: f64 = b0.x + b0.border_left - ox
+                let py0: f64 = b0.y + b0.border_top - oy
+                let px1: f64 = b0.x + b0.width - b0.border_right - ox
+                let py1: f64 = b0.y + b0.height - b0.border_bottom - oy
+                has_rect_clip = true
                 if st0.overflow_x != OV_VISIBLE {
-                    cx0 = std.num.max(cx0, b0.x + b0.border_left - ox)
-                    cx1 = std.num.min(cx1, b0.x + b0.width - b0.border_right - ox)
+                    cx0 = std.num.max(cx0, px0)
+                    cx1 = std.num.min(cx1, px1)
                 }
                 if st0.overflow_y != OV_VISIBLE {
-                    cy0 = std.num.max(cy0, b0.y + b0.border_top - oy)
-                    cy1 = std.num.min(cy1, b0.y + b0.height - b0.border_bottom - oy)
+                    cy0 = std.num.max(cy0, py0)
+                    cy1 = std.num.min(cy1, py1)
+                }
+                if st0.paint_fx_id > 0u16 {
+                    if paint_fx_lookup(cache.paint_fx, st0.paint_fx_id) is .Some(fx0) {
+                        if fx0.has_border_radius {
+                            let outer_r: ResolvedRadii = resolve_border_radii(fx0, b0.width, b0.height)
+                            let ir: ResolvedRadii = inner_border_radii(outer_r, b0.border_top, b0.border_right, b0.border_bottom, b0.border_left)
+                            if !ir.is_zero() && px1 > px0 && py1 > py0 {
+                                shape_clips.push((build_rounded_rect_path(px0, py0, px1 - px0, py1 - py0, ir), .NonZero))
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    if st0.position == P_FIXED {
-        return if has_clip { .Some((cx0, cy0, cx1, cy1)) } else { .None }
-    }
-    let need_pos: bool = st0.position == P_ABSOLUTE
-    let cur: u32 = paint_resolve_dom_parent(d, cache, id)
-    let guard: u32 = 0
-    while cur != NIL && guard < 1024 {
-        let ci: u64 = cur.to_u64()
-        if ci < n_nodes && ci < cache.styles.len() && ci < cache.boxes.len() {
-            let nd: view Node = d.at(cur)
-            if nd.kind == ELEMENT {
-                let ast: CompStyle = cache.styles[ci]
-                if need_pos {
-                    if ast.position == P_STATIC {
-                        cur = composed_parent(d, cur)
-                        guard += 1
-                        continue
-                    }
-                    need_pos = false
-                }
-                let is_root_body: bool = nd.ns == NS_HTML && (nd.name == "html" || nd.name == "body")
-                if !is_root_body && ast.display != D_INLINE && ast.display != D_CONTENTS
-                    && (ast.overflow_x != OV_VISIBLE || ast.overflow_y != OV_VISIBLE) {
+
+    // 3. Walk composed ancestors up to (and including `scope_root` for overflow only, stopping strictly before `scope_root`'s parent)
+    if id != scope_root {
+        let ov_stopped: bool = st0.position == P_FIXED
+        let need_pos: bool = st0.position == P_ABSOLUTE
+        let cur: u32 = paint_resolve_dom_parent(d, cache, id)
+        let guard: u32 = 0
+        while cur != NIL && guard < 1024 {
+            let at_scope: bool = cur == scope_root
+            let ci: u64 = cur.to_u64()
+            if ci < n_nodes && ci < cache.styles.len() && ci < cache.boxes.len() {
+                let nd: view Node = d.at(cur)
+                if nd.kind == ELEMENT {
+                    let ast: CompStyle = cache.styles[ci]
                     let ab: BoxGeo = cache.boxes[ci]
-                    if ab.rendered {
-                        has_clip = true
-                        if ast.overflow_x != OV_VISIBLE {
-                            cx0 = std.num.max(cx0, ab.x + ab.border_left - ox)
-                            cx1 = std.num.min(cx1, ab.x + ab.width - ab.border_right - ox)
+                    // Ancestor `clip-path` clips all non-fixed descendants (skip `scope_root`'s own clip-path since layer applies it)
+                    if !at_scope && ast.paint_fx_id > 0u16 && ab.rendered {
+                        if paint_fx_lookup(cache.paint_fx, ast.paint_fx_id) is .Some(afx) {
+                            if !afx.clip_path.is_empty() {
+                                if parse_clip_path_shape(afx.clip_path, ab.x - ox, ab.y - oy, ab.width, ab.height, ast.font_size, root_fs, vp_w, vp_h) is .Some((cp, rule, empty_c)) {
+                                    if empty_c { return (false, true) }
+                                    shape_clips.push((cp, rule))
+                                }
+                            }
                         }
-                        if ast.overflow_y != OV_VISIBLE {
-                            cy0 = std.num.max(cy0, ab.y + ab.border_top - oy)
-                            cy1 = std.num.min(cy1, ab.y + ab.height - ab.border_bottom - oy)
+                    }
+                    // Ancestor `overflow` follows CSS containing-block chain
+                    if !ov_stopped {
+                        let skip_ov: bool = false
+                        if need_pos {
+                            if ast.position == P_STATIC {
+                                skip_ov = true
+                            } else {
+                                need_pos = false
+                            }
+                        }
+                        if !skip_ov {
+                            let is_root_body: bool = nd.ns == NS_HTML && (nd.name == "html" || nd.name == "body")
+                            if !is_root_body && ast.display != D_INLINE && ast.display != D_CONTENTS
+                                && (ast.overflow_x != OV_VISIBLE || ast.overflow_y != OV_VISIBLE) && ab.rendered {
+                                let px0: f64 = ab.x + ab.border_left - ox
+                                let py0: f64 = ab.y + ab.border_top - oy
+                                let px1: f64 = ab.x + ab.width - ab.border_right - ox
+                                let py1: f64 = ab.y + ab.height - ab.border_bottom - oy
+                                has_rect_clip = true
+                                if ast.overflow_x != OV_VISIBLE {
+                                    cx0 = std.num.max(cx0, px0)
+                                    cx1 = std.num.min(cx1, px1)
+                                }
+                                if ast.overflow_y != OV_VISIBLE {
+                                    cy0 = std.num.max(cy0, py0)
+                                    cy1 = std.num.min(cy1, py1)
+                                }
+                                if ast.paint_fx_id > 0u16 {
+                                    if paint_fx_lookup(cache.paint_fx, ast.paint_fx_id) is .Some(afx) {
+                                        if afx.has_border_radius {
+                                            let outer_r: ResolvedRadii = resolve_border_radii(afx, ab.width, ab.height)
+                                            let ir: ResolvedRadii = inner_border_radii(outer_r, ab.border_top, ab.border_right, ab.border_bottom, ab.border_left)
+                                            if !ir.is_zero() && px1 > px0 && py1 > py0 {
+                                                shape_clips.push((build_rounded_rect_path(px0, py0, px1 - px0, py1 - py0, ir), .NonZero))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if ast.position == P_FIXED { ov_stopped = true }
+                            else if ast.position == P_ABSOLUTE { need_pos = true }
                         }
                     }
                 }
-                if ast.position == P_FIXED { break }
-                if ast.position == P_ABSOLUTE { need_pos = true }
             }
+            if at_scope { break }
+            cur = composed_parent(d, cur)
+            guard += 1
         }
-        cur = composed_parent(d, cur)
-        guard += 1
     }
-    if has_clip { .Some((cx0, cy0, cx1, cy1)) } else { .None }
+
+    if has_rect_clip {
+        if cx1 <= cx0 || cy1 <= cy0 || elem_x1 <= cx0 || elem_y1 <= cy0 || elem_x0 >= cx1 || elem_y0 >= cy1 {
+            return (false, true)
+        }
+    }
+    if !has_rect_clip && shape_clips.is_empty() { return (false, false) }
+
+    cv.save()
+    cv.reset_transform()
+    if has_rect_clip {
+        cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
+    }
+    for (sp, rule) in shape_clips {
+        cv.clip_path(sp, rule)
+    }
+    (true, false)
 }
 
 priv fn paint_node_hidden(cache: view LayoutCache, id: u32) -> bool {
@@ -173,15 +320,23 @@ priv fn paint_node_hidden(cache: view LayoutCache, id: u32) -> bool {
     !b.rendered || !b.visible || b.eff_opacity <= 0.001 || st.eff_clip_hidden || st.scale_zero
 }
 
+priv fn paint_rel_opacity(eff_op: f64, opacity_div: f64) -> f64 {
+    if opacity_div <= 0.001 || opacity_div >= 0.9999 { return std.num.clamp(eff_op, 0.0, 1.0) }
+    std.num.clamp(eff_op / opacity_div, 0.0, 1.0)
+}
+
 priv fn paint_one_rect(
     d: Dom,
     cache: view LayoutCache,
     mut cv: marrow_raster.Canvas,
     r: PaintRect,
+    scope_root: u32,
     ox: f64,
     oy: f64,
+    opacity_div: f64,
     out_w: f64,
     out_h: f64,
+    root_fs: f64,
 ) {
     if r.eff_opacity <= 0.001 || paint_node_hidden(cache, r.owner_id) { return }
     let x: f64 = r.x - ox
@@ -189,19 +344,24 @@ priv fn paint_one_rect(
     let w: f64 = r.width
     let h: f64 = r.height
     if w <= 0.0 || h <= 0.0 || x + w <= 0.0 || y + h <= 0.0 || x >= out_w || y >= out_h { return }
-    let clip: Option<(f64, f64, f64, f64)> = paint_overflow_clip_rect(d, cache, r.owner_id, false, ox, oy, out_w, out_h)
-    let did_clip: bool = false
-    if clip is .Some((cx0, cy0, cx1, cy1)) {
-        if cx1 <= cx0 || cy1 <= cy0 || x + w <= cx0 || y + h <= cy0 || x >= cx1 || y >= cy1 { return }
-        cv.save()
-        cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
-        did_clip = true
-    }
-    cv.set_alpha(r.eff_opacity)
+    let (did_clip, fully_clipped) = paint_apply_clips(
+        d, cache, mut cv, r.owner_id, scope_root, false, true,
+        x, y, x + w, y + h, ox, oy, out_w, out_h, root_fs,
+    )
+    if fully_clipped { return }
+    cv.set_alpha(paint_rel_opacity(r.eff_opacity, opacity_div))
     cv.set_composite(.SourceOver)
     cv.reset_transform()
+    let radii: ResolvedRadii = if r.owner_id.to_u64() < cache.styles.len() {
+        match paint_fx_lookup(cache.paint_fx, cache.styles[r.owner_id.to_u64()].paint_fx_id) {
+            .Some(fx) => resolve_border_radii(fx, w, h),
+            .None => ResolvedRadii.zero(),
+        }
+    } else { ResolvedRadii.zero() }
     if rgba_a(r.bg_color) > 0 {
-        cv.fill_rect(x, y, w, h, marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(r.bg_color)))
+        let bg_p: marrow_raster.Paint = marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(r.bg_color))
+        if radii.is_zero() { cv.fill_rect(x, y, w, h, bg_p) }
+        else { cv.fill_path(build_rounded_rect_path(x, y, w, h, radii), .NonZero, bg_p) }
     }
     if r.border_top > 0.0 || r.border_bottom > 0.0 || r.border_left > 0.0 || r.border_right > 0.0 {
         if rgba_a(r.border_color) > 0 {
@@ -245,35 +405,67 @@ priv fn paint_one_text_run(
     cache: view LayoutCache,
     fonts: Vec<LoadedFont>,
     tr: view LayoutTextRun,
+    scope_root: u32,
     ox: f64,
     oy: f64,
+    opacity_div: f64,
     out_w: f64,
     out_h: f64,
+    root_fs: f64,
+    shadows_only: bool,
 ) {
     if paint_node_hidden(cache, tr.parent_id) { return }
+    let pidx: u64 = tr.parent_id.to_u64()
+    let has_st: bool = pidx < cache.styles.len()
+    let ts_raw: str = if has_st { text_shadow_str(cache.text_shadows, cache.styles[pidx].text_shadow_id) } else { "" }
+    if shadows_only && ts_raw.is_empty() { return }
+
     let rx: f64 = tr.x - ox
     let ry: f64 = tr.y - oy
-    if rx + tr.width <= 0.0 || ry + tr.height <= 0.0 || rx >= out_w || ry >= out_h { return }
-    let clip: Option<(f64, f64, f64, f64)> = paint_overflow_clip_rect(d, cache, tr.parent_id, true, ox, oy, out_w, out_h)
-    let did_clip: bool = false
-    if clip is .Some((cx0, cy0, cx1, cy1)) {
-        if cx1 <= cx0 || cy1 <= cy0 || rx + tr.width <= cx0 || ry + tr.height <= cy0 || rx >= cx1 || ry >= cy1 { return }
-        cv.save()
-        cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
-        did_clip = true
+    let ts_list: Vec<CssTextShadow> = if shadows_only {
+        let dark: bool = if has_st { cache.styles[pidx].color_scheme_dark } else { false }
+        let tcol: u32 = if rgba_a(tr.color) > 0 { tr.color } else { 0x000000FF }
+        parse_text_shadows(ts_raw, tcol, dark, tr.font_size, root_fs, cache.viewport.0.to_f64(), cache.viewport.1.to_f64())
+    } else { [] }
+    if shadows_only && ts_list.is_empty() { return }
+
+    let pad_l: f64 = 0.0; let pad_t: f64 = 0.0; let pad_r: f64 = 0.0; let pad_b: f64 = 0.0
+    for sh in ts_list {
+        let bpad: f64 = (sh.blur * 1.5).ceil() + 2.0
+        pad_l = std.num.max(pad_l, bpad - sh.dx)
+        pad_r = std.num.max(pad_r, bpad + sh.dx)
+        pad_t = std.num.max(pad_t, bpad - sh.dy)
+        pad_b = std.num.max(pad_b, bpad + sh.dy)
     }
+    if rx + tr.width + pad_r <= 0.0 || ry + tr.height + pad_b <= 0.0 || rx - pad_l >= out_w || ry - pad_t >= out_h { return }
+
+    let (did_clip, fully_clipped) = paint_apply_clips(
+        d, cache, mut cv, tr.parent_id, scope_root, true, true,
+        rx - pad_l, ry - pad_t, rx + tr.width + pad_r, ry + tr.height + pad_b,
+        ox, oy, out_w, out_h, root_fs,
+    )
+    if fully_clipped { return }
+
     let ci: u64 = get_or_resolve_paint_font_chain(mut font_cache, mut st_shape, cache, fonts, tr.font_family_id, tr.font_weight, tr.font_italic)
     let fi: u64 = if tr.run.font_idx.to_u64() < font_cache[ci].chain.len() { tr.run.font_idx.to_u64() } else { 0u64 }
     let upem: f64 = font_cache[ci].chain[fi].metrics.units_per_em.to_f64()
     let scale: f64 = if upem > 0.0 { tr.font_size / upem } else { tr.font_size / 1000.0 }
-    let col: marrow_raster.Rgba = marrow_raster.Rgba.from_u32(if rgba_a(tr.color) > 0 { tr.color } else { 0x000000FF })
-    let op_f: f64 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].eff_opacity } else { 1.0 }
+    let op_raw: f64 = if pidx < cache.boxes.len() { cache.boxes[pidx].eff_opacity } else { 1.0 }
+    let op_f: f64 = paint_rel_opacity(op_raw, opacity_div)
+    let base_y: f64 = tr.baseline_y - oy
+
     cv.set_alpha(op_f)
     cv.set_composite(.SourceOver)
     cv.reset_transform()
 
+    if shadows_only {
+        paint_text_run_shadows(mut cv, font_cache[ci].chain[fi], tr, ts_list, rx, ry, base_y, scale, op_f)
+        if did_clip { cv.restore() }
+        return
+    }
+
+    let col: marrow_raster.Rgba = marrow_raster.Rgba.from_u32(if rgba_a(tr.color) > 0 { tr.color } else { 0x000000FF })
     let pen_x: f64 = rx
-    let base_y: f64 = tr.baseline_y - oy
     let can_cache_sz: bool = ci < 4096u64 && fi < 16u64 && tr.font_size > 0.0 && tr.font_size <= 256.0
     let sz_q: u64 = if can_cache_sz { std.num.clamp((tr.font_size * 16.0 + 0.5).floor(), 1.0, 65535.0).to_u64() } else { 0u64 }
     let key_pfx: u64 = (ci << 52u64) | (fi << 48u64) | (sz_q << 16u64)
@@ -347,6 +539,25 @@ priv fn paint_img_meta_in(t: Tab, paint_fid: u32, url: str) -> Option<(u8, u32, 
         }
     }
     .None
+}
+
+/// Resolves a CSS image/mask URL against document `base_url`, falling back to external stylesheet URLs
+/// when a relative `url(...)` originated in a `<link rel="stylesheet">`.
+priv fn paint_resolve_css_img_url(p: Page, base_url: str, raw_url: str) -> Option<str> {
+    let primary: Option<str> = resolve_image_url(base_url, raw_url)
+    if primary is .Some(u) {
+        if u.starts_with("data:") || find_page_image(p.images, u).is_some() {
+            return .Some(u.clone())
+        }
+    }
+    for es in p.ext_sheets {
+        if !es.url.is_empty() {
+            if resolve_image_url(es.url, raw_url) is .Some(eu) {
+                if find_page_image(p.images, eu).is_some() { return .Some(eu.clone()) }
+            }
+        }
+    }
+    primary
 }
 
 /// Stage-2 lazy pixel decode for painting: retrieves compressed bytes (re-checking firewall/SSRF
@@ -435,9 +646,9 @@ priv fn paint_decode_image_cached(
     .Some(surf)
 }
 
-/// Paints CSS `background-image` (`url(...)` / `data:`) with `background-size`, `background-position`,
-/// and `background-repeat`, clipped to the element's border box `(x, y, w, h)`.
-priv fn paint_background_image(
+/// Paints one CSS `background-image: url(...)` / `data:` layer with `background-size`, `background-position`,
+/// and `background-repeat`, clipped to the element's (possibly rounded) border box `(x, y, w, h)`.
+priv fn paint_background_image_url(
     mut t: Tab,
     paint_fid: u32,
     mut cv: marrow_raster.Canvas,
@@ -447,10 +658,19 @@ priv fn paint_background_image(
     raw_url: str,
     st: CompStyle,
     b: BoxGeo,
+    radii: ResolvedRadii,
     x: f64, y: f64, w: f64, h: f64,
 ) needs { marrow.js.Host, marrow.net.Sys } {
     if raw_url.is_empty() || w <= 0.0 || h <= 0.0 { return }
-    let .Some(res_url) = resolve_image_url(base_url, raw_url) else { return }
+    let res_opt: Option<str> = if paint_fid == 0 {
+        paint_resolve_css_img_url(t.vm.page, base_url, raw_url)
+    } else {
+        resolve_image_url(base_url, raw_url)
+    }
+    let .Some(res_url) = res_opt else { return }
+    if paint_fid == 0 && res_url.starts_with("data:") && find_page_image(t.vm.page.images, res_url).is_none() {
+        page_register_data_image(mut t.vm.page, res_url)
+    }
     let .Some((fmt, nw_u, nh_u)) = paint_img_meta_in(t, paint_fid, res_url) else { return }
     let nw: f64 = nw_u.to_f64()
     let nh: f64 = nh_u.to_f64()
@@ -514,7 +734,69 @@ priv fn paint_background_image(
         filter: filt,
         transform: mat,
     }
-    cv.fill_rect(x, y, w, h, pat)
+    if radii.is_zero() {
+        cv.fill_rect(x, y, w, h, pat)
+    } else {
+        cv.fill_path(build_rounded_rect_path(x, y, w, h, radii), .NonZero, pat)
+    }
+}
+
+/// Paints CSS `background-image` layer(s) — gradients (`linear-gradient`, `radial-gradient`, `repeating-*`)
+/// and `url(...)` / `data:` images — back-to-front per CSS Backgrounds L3 §3.1!
+priv fn paint_background_images(
+    mut t: Tab,
+    paint_fid: u32,
+    mut cv: marrow_raster.Canvas,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
+    base_url: str,
+    bg_raw: str,
+    st: CompStyle,
+    b: BoxGeo,
+    radii: ResolvedRadii,
+    x: f64, y: f64, w: f64, h: f64,
+    root_fs: f64,
+    vp_w: f64, vp_h: f64,
+) needs { marrow.js.Host, marrow.net.Sys } {
+    if bg_raw.is_empty() || w <= 0.0 || h <= 0.0 { return }
+    let bg_low0: str = marrow.vault.ascii_lower(bg_raw.trim())
+    // Fast path for single already-extracted URL string (e.g. `data:image/png;base64,...` with commas!)
+    if !is_css_gradient_expr(bg_raw) && !bg_low0.contains("url(") && !bg_low0.contains("gradient(") {
+        paint_background_image_url(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, bg_raw, st, b, radii, x, y, w, h)
+        return
+    }
+    let layers: Vec<str> = split_top_level(bg_raw, ',')
+    let idx: u64 = layers.len()
+    while idx > 0 {
+        idx -= 1
+        let item: str = layers[idx].trim().clone()
+        let low: str = marrow.vault.ascii_lower(item)
+        if item.is_empty() || low == "none" { continue }
+        if is_css_gradient_expr(item) {
+            // Compute gradient positioning box (border box when default; padding box + explicit size when `background-size` set)
+            let gx: f64 = x
+            let gy: f64 = y
+            let gw: f64 = w
+            let gh: f64 = h
+            if st.bg_size_mode == BG_SIZE_EXPLICIT {
+                let pw: f64 = std.num.max(w - b.border_left - b.border_right, 0.0)
+                let ph: f64 = std.num.max(h - b.border_top - b.border_bottom, 0.0)
+                gw = resolve_len(st.bg_size_w, pw, true) ?? pw
+                gh = resolve_len(st.bg_size_h, ph, true) ?? ph
+                gx = x + b.border_left + resolve_bg_pos(st.bg_pos_x, pw, gw)
+                gy = y + b.border_top + resolve_bg_pos(st.bg_pos_y, ph, gh)
+            }
+            if build_css_gradient_paint(item, gx, gy, gw, gh, st.color, st.color_scheme_dark, st.font_size, root_fs, vp_w, vp_h) is .Some(gpaint) {
+                if radii.is_zero() {
+                    cv.fill_rect(x, y, w, h, gpaint)
+                } else {
+                    cv.fill_path(build_rounded_rect_path(x, y, w, h, radii), .NonZero, gpaint)
+                }
+            }
+        } else if extract_css_bg_url(item) is .Some(u) {
+            paint_background_image_url(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, u, st, b, radii, x, y, w, h)
+        }
+    }
 }
 
 /// Paints an HTML `<img>` element into its content box `(dst_x, dst_y, dst_w, dst_h)`, honoring CSS `object-fit`.
@@ -531,6 +813,9 @@ priv fn paint_img_element(
 ) -> bool needs { marrow.js.Host, marrow.net.Sys } {
     if raw_src.is_empty() || dst_w <= 0.0 || dst_h <= 0.0 { return false }
     let .Some(res_url) = resolve_image_url(base_url, raw_src) else { return false }
+    if paint_fid == 0 && res_url.starts_with("data:") && find_page_image(t.vm.page.images, res_url).is_none() {
+        page_register_data_image(mut t.vm.page, res_url)
+    }
     let .Some((fmt, nw_u, nh_u)) = paint_img_meta_in(t, paint_fid, res_url) else { return false }
     let nw: f64 = nw_u.to_f64()
     let nh: f64 = nh_u.to_f64()
@@ -583,6 +868,646 @@ priv fn paint_img_element(
     cv.draw_image(surf, 0.0, 0.0, sw_f, sh_f, rx, ry, rw, rh, filt)
     if need_clip { cv.restore() }
     true
+}
+
+/// Paints a single non-layer element box (shadows, rounded/gradient/image background, borders, replaced content, iframes & form controls).
+priv fn paint_single_element(
+    mut t: Tab,
+    d: Dom,
+    cache: view LayoutCache,
+    fonts: Vec<LoadedFont>,
+    mut st_shape: marrow_shape.ShapeStore,
+    mut cv: marrow_raster.Canvas,
+    base_url: str,
+    host_fid: u32,
+    doc_idx: u32,
+    paint_fid: u32,
+    frame_depth: u32,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
+    id: u32,
+    scope_root: u32,
+    ox: f64, oy: f64,
+    opacity_div: f64,
+    out_wf: f64, out_hf: f64,
+    root_fs: f64,
+    mut unsupported: Vec<str>,
+) needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
+    let idx: u64 = id.to_u64()
+    let b: BoxGeo = cache.boxes[idx]
+    if b.has_frag_rects { return }
+    let st: CompStyle = cache.styles[idx]
+    let x: f64 = b.x - ox
+    let y: f64 = b.y - oy
+    let w: f64 = b.width
+    let h: f64 = b.height
+    let fx_opt: Option<NodePaintFx> = paint_fx_lookup(cache.paint_fx, st.paint_fx_id)
+    let vp_w: f64 = cache.viewport.0.to_f64()
+    let vp_h: f64 = cache.viewport.1.to_f64()
+
+    let shadows: Vec<CssBoxShadow> = match fx_opt {
+        .Some(fx) => if !fx.box_shadow.is_empty() {
+            parse_box_shadows(fx.box_shadow, st.color, st.color_scheme_dark, st.font_size, root_fs, vp_w, vp_h)
+        } else { [] },
+        .None => [],
+    }
+    let (sh_l, sh_t, sh_r, sh_b) = box_shadow_outset_margins(shadows)
+    let ex0: f64 = x - sh_l
+    let ey0: f64 = y - sh_t
+    let ex1: f64 = x + w + sh_r
+    let ey1: f64 = y + h + sh_b
+    if ex1 <= 0.0 || ey1 <= 0.0 || ex0 >= out_wf || ey0 >= out_hf { return }
+
+    let (did_clip, fully_clipped) = paint_apply_clips(
+        d, cache, mut cv, id, scope_root, false, true,
+        ex0, ey0, ex1, ey1, ox, oy, out_wf, out_hf, root_fs,
+    )
+    if fully_clipped { return }
+
+    let rel_op: f64 = paint_rel_opacity(b.eff_opacity, opacity_div)
+    cv.set_alpha(rel_op)
+    cv.set_composite(.SourceOver)
+    cv.reset_transform()
+
+    let n_nodes: u64 = d.nodes.len()
+    let is_dom_node: bool = idx < n_nodes
+    let tag: str = if is_dom_node { d.at(id).name.clone() } else { "" }
+    let ns: u8 = if is_dom_node { d.at(id).ns } else { NS_HTML }
+    let skip_box_chrome: bool = is_dom_node && ns == NS_HTML && form_control_owns_chrome(d, id)
+
+    let radii: ResolvedRadii = match fx_opt {
+        .Some(fx) => resolve_border_radii(fx, w, h),
+        .None => ResolvedRadii.zero(),
+    }
+
+    if !skip_box_chrome {
+        // 1. Outset `box-shadow`s (behind background)
+        if !shadows.is_empty() {
+            let bg_opaque: bool = rgba_a(st.bg_color) == 255
+            paint_box_shadows_outset(mut cv, x, y, w, h, radii, shadows, rel_op, bg_opaque)
+        }
+
+        // 2. Background color (respecting `border-radius`)
+        cv.set_alpha(rel_op)
+        cv.set_composite(.SourceOver)
+        cv.reset_transform()
+        if rgba_a(st.bg_color) > 0 && w > 0.0 && h > 0.0 {
+            let bg_p: marrow_raster.Paint = marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(st.bg_color))
+            if radii.is_zero() {
+                cv.fill_rect(x, y, w, h, bg_p)
+            } else {
+                cv.fill_path(build_rounded_rect_path(x, y, w, h, radii), .NonZero, bg_p)
+            }
+        }
+
+        // 3. CSS `background-image` (gradients + `url(...)` / `data:`)
+        if st.bg_image_id > 0u16 && w > 0.0 && h > 0.0 {
+            let bg_raw: str = bg_image_url(cache.bg_images, st.bg_image_id)
+            paint_background_images(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, bg_raw, st, b, radii, x, y, w, h, root_fs, vp_w, vp_h)
+        }
+
+        // 4. Inset `box-shadow`s (above background, below borders & content)
+        if !shadows.is_empty() {
+            paint_box_shadows_inset(mut cv, x, y, w, h, b.border_top, b.border_right, b.border_bottom, b.border_left, radii, shadows, rel_op)
+        }
+
+        // 5. Borders (per-side colors, mitered diagonal joins, elliptical rounded rings)
+        cv.set_alpha(rel_op)
+        cv.set_composite(.SourceOver)
+        cv.reset_transform()
+        paint_element_borders(mut cv, st, fx_opt, x, y, w, h, b.border_top, b.border_right, b.border_bottom, b.border_left, radii)
+    }
+
+    // 6. Replaced content (`<img>`, `<svg>`, `<canvas>`, `<iframe>`) and native form controls
+    let dst_x: f64 = x + b.border_left + b.pad_left
+    let dst_y: f64 = y + b.border_top + b.pad_top
+    let dst_w: f64 = std.num.max(w - b.border_left - b.border_right - b.pad_left - b.pad_right, 0.0)
+    let dst_h: f64 = std.num.max(h - b.border_top - b.border_bottom - b.pad_top - b.pad_bottom, 0.0)
+
+    let is_replaced: bool = is_dom_node && ((ns == NS_HTML && (tag == "img" || tag == "canvas" || tag == "iframe")) || (ns == NS_SVG && tag == "svg"))
+    if is_replaced && dst_w > 0.0 && dst_h > 0.0 {
+        let ir: ResolvedRadii = inner_border_radii(radii, b.border_top, b.border_right, b.border_bottom, b.border_left)
+        let did_rclip: bool = !ir.is_zero()
+        if did_rclip {
+            cv.save()
+            let px: f64 = x + b.border_left
+            let py: f64 = y + b.border_top
+            let pw: f64 = std.num.max(w - b.border_left - b.border_right, 0.0)
+            let ph: f64 = std.num.max(h - b.border_top - b.border_bottom, 0.0)
+            cv.clip_path(build_rounded_rect_path(px, py, pw, ph, ir), .NonZero)
+        }
+        if ns == NS_HTML && tag == "img" {
+            if d.attr(id, "src") is .Some(raw_src) {
+                let _ = paint_img_element(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, raw_src, st, dst_x, dst_y, dst_w, dst_h)
+            }
+        } else if ns == NS_SVG && tag == "svg" {
+            paint_inline_svg(d, id, mut cv, dst_x, dst_y, dst_w, dst_h, st.color, rel_op)
+        } else if ns == NS_HTML && tag == "canvas" {
+            if paint_find_canvas_in(t, paint_fid, id) is .Some(surf) {
+                let cw_f: f64 = surf.width.to_f64()
+                let ch_f: f64 = surf.height.to_f64()
+                let filt: marrow_raster.FilterMode = if (dst_w - cw_f).abs() < 0.01 && (dst_h - ch_f).abs() < 0.01 { .Nearest } else { .Bilinear }
+                cv.draw_image(surf, 0.0, 0.0, cw_f, ch_f, dst_x, dst_y, dst_w, dst_h, filt)
+            }
+        } else if ns == NS_HTML && tag == "iframe" {
+            paint_iframe_child(mut t, host_fid, doc_idx, id, frame_depth, base_url, mut st_shape, mut cv, dst_x, dst_y, dst_w, dst_h, mut unsupported)?
+        }
+        if did_rclip { cv.restore() }
+    } else if is_dom_node && ns == NS_HTML && is_paintable_form_control(d, id) {
+        paint_form_control(d, id, st, b, cache, fonts, mut st_shape, mut cv, x, y, w, h, dst_x, dst_y, dst_w, dst_h)
+    }
+    if did_clip { cv.restore() }
+}
+
+/// Computes local visual bounding box `(min_x, min_y, max_x, max_y)` in parent-canvas coords
+/// (`doc - ox, doc - oy`) for an isolated layer `layer_id` and its entire painted subtree.
+priv fn compute_layer_local_bounds(
+    d: Dom,
+    cache: view LayoutCache,
+    all_elems: view Vec<u32>,
+    layer_id: u32,
+    ox: f64, oy: f64,
+    root_fs: f64,
+) -> (f64, f64, f64, f64) {
+    let b0: BoxGeo = cache.boxes[layer_id.to_u64()]
+    let min_x: f64 = b0.x - ox
+    let min_y: f64 = b0.y - oy
+    let max_x: f64 = b0.x + b0.width - ox
+    let max_y: f64 = b0.y + b0.height - oy
+    let vp_w: f64 = cache.viewport.0.to_f64()
+    let vp_h: f64 = cache.viewport.1.to_f64()
+
+    for id in all_elems {
+        if !paint_is_in_subtree(d, cache, id, layer_id) { continue }
+        let b: BoxGeo = cache.boxes[id.to_u64()]
+        let st: CompStyle = cache.styles[id.to_u64()]
+        let x0: f64 = b.x - ox
+        let y0: f64 = b.y - oy
+        let x1: f64 = x0 + b.width
+        let y1: f64 = y0 + b.height
+        if st.paint_fx_id > 0u16 {
+            if paint_fx_lookup(cache.paint_fx, st.paint_fx_id) is .Some(fx) {
+                if !fx.box_shadow.is_empty() {
+                    let shs: Vec<CssBoxShadow> = parse_box_shadows(fx.box_shadow, st.color, st.color_scheme_dark, st.font_size, root_fs, vp_w, vp_h)
+                    let (sl, st_m, sr, sb) = box_shadow_outset_margins(shs)
+                    x0 -= sl; y0 -= st_m; x1 += sr; y1 += sb
+                }
+                if id != layer_id && !fx.transform.is_empty() {
+                    if compute_element_transform_matrix(fx, b.x - ox, b.y - oy, b.width, b.height, st.font_size, root_fs, vp_w, vp_h) is .Some(cm) {
+                        let (p0x, p0y) = cm.apply(x0, y0)
+                        let (p1x, p1y) = cm.apply(x1, y0)
+                        let (p2x, p2y) = cm.apply(x1, y1)
+                        let (p3x, p3y) = cm.apply(x0, y1)
+                        x0 = std.num.min(std.num.min(p0x, p1x), std.num.min(p2x, p3x))
+                        y0 = std.num.min(std.num.min(p0y, p1y), std.num.min(p2y, p3y))
+                        x1 = std.num.max(std.num.max(p0x, p1x), std.num.max(p2x, p3x))
+                        y1 = std.num.max(std.num.max(p0y, p1y), std.num.max(p2y, p3y))
+                    }
+                }
+            }
+        }
+        if x0 < min_x { min_x = x0 }
+        if y0 < min_y { min_y = y0 }
+        if x1 > max_x { max_x = x1 }
+        if y1 > max_y { max_y = y1 }
+    }
+    for er in cache.extra_rects {
+        if !paint_is_in_subtree(d, cache, er.owner_id, layer_id) { continue }
+        let x0: f64 = er.x - ox; let y0: f64 = er.y - oy
+        if x0 < min_x { min_x = x0 }
+        if y0 < min_y { min_y = y0 }
+        if x0 + er.width > max_x { max_x = x0 + er.width }
+        if y0 + er.height > max_y { max_y = y0 + er.height }
+    }
+    for tr in cache.text_runs {
+        if !paint_is_in_subtree(d, cache, tr.parent_id, layer_id) { continue }
+        let x0: f64 = tr.x - ox - 2.0; let y0: f64 = tr.y - oy - tr.font_size * 0.25
+        let x1: f64 = tr.x + tr.width - ox + 2.0; let y1: f64 = tr.y + tr.height - oy + tr.font_size * 0.25
+        if x0 < min_x { min_x = x0 }
+        if y0 < min_y { min_y = y0 }
+        if x1 > max_x { max_x = x1 }
+        if y1 > max_y { max_y = y1 }
+    }
+    for tr in cache.pseudo_text_runs {
+        if !paint_is_in_subtree(d, cache, tr.parent_id, layer_id) { continue }
+        let x0: f64 = tr.x - ox - 2.0; let y0: f64 = tr.y - oy - tr.font_size * 0.25
+        let x1: f64 = tr.x + tr.width - ox + 2.0; let y1: f64 = tr.y + tr.height - oy + tr.font_size * 0.25
+        if x0 < min_x { min_x = x0 }
+        if y0 < min_y { min_y = y0 }
+        if x1 > max_x { max_x = x1 }
+        if y1 > max_y { max_y = y1 }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+/// Renders an isolated element subtree (`transform`, `filter`, and/or `mask`) into a bounded offscreen
+/// surface, applies `filter` -> `clip-path` -> `mask`, and composites onto parent `cv` under `transform`!
+priv fn paint_isolated_layer(
+    mut t: Tab,
+    d: Dom,
+    cache: view LayoutCache,
+    fonts: Vec<LoadedFont>,
+    mut cv: marrow_raster.Canvas,
+    mut st_shape: marrow_shape.ShapeStore,
+    mut font_cache: Vec<PaintFontEntry>,
+    mut glyph_cache: Map<u64, marrow_raster.GlyphMask>,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
+    base_url: str,
+    host_fid: u32,
+    doc_idx: u32,
+    paint_fid: u32,
+    frame_depth: u32,
+    all_elems: view Vec<u32>,
+    all_rects: view Vec<u64>,
+    layer_id: u32,
+    parent_scope: u32,
+    ox: f64, oy: f64,
+    opacity_div: f64,
+    out_wf: f64, out_hf: f64,
+    root_fs: f64,
+    depth: u32,
+    mut unsupported: Vec<str>,
+) needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
+    if depth >= 16u32 { return }
+    let idx: u64 = layer_id.to_u64()
+    let b: BoxGeo = cache.boxes[idx]
+    let st: CompStyle = cache.styles[idx]
+    let .Some(fx) = paint_fx_lookup(cache.paint_fx, st.paint_fx_id) else { return }
+    let vp_w: f64 = cache.viewport.0.to_f64()
+    let vp_h: f64 = cache.viewport.1.to_f64()
+
+    let mat_opt: Option<marrow_raster.Affine2D> = compute_element_transform_matrix(
+        fx, b.x - ox, b.y - oy, b.width, b.height, st.font_size, root_fs, vp_w, vp_h,
+    )
+    if mat_opt is .Some(m) {
+        if m.invert().is_none() { return }
+    }
+    let filter_ops: Vec<CssFilterOp> = parse_filter_chain(fx.filter, st.color, st.color_scheme_dark, st.font_size, root_fs, vp_w, vp_h)
+    let (f_ml, f_mt, f_mr, f_mb) = filter_chain_margins(filter_ops)
+
+    let (min_x0, min_y0, max_x0, max_y0) = compute_layer_local_bounds(d, cache, all_elems, layer_id, ox, oy, root_fs)
+    let min_x: f64 = min_x0 - f_ml
+    let min_y: f64 = min_y0 - f_mt
+    let max_x: f64 = max_x0 + f_mr
+    let max_y: f64 = max_y0 + f_mb
+    if max_x <= min_x || max_y <= min_y { return }
+
+    // Cull against parent canvas bounds (in transformed space when `transform` is set!)
+    let dst_x0: f64 = min_x
+    let dst_y0: f64 = min_y
+    let dst_x1: f64 = max_x
+    let dst_y1: f64 = max_y
+    if mat_opt is .Some(m) {
+        let (p0x, p0y) = m.apply(min_x, min_y)
+        let (p1x, p1y) = m.apply(max_x, min_y)
+        let (p2x, p2y) = m.apply(max_x, max_y)
+        let (p3x, p3y) = m.apply(min_x, max_y)
+        dst_x0 = std.num.min(std.num.min(p0x, p1x), std.num.min(p2x, p3x))
+        dst_y0 = std.num.min(std.num.min(p0y, p1y), std.num.min(p2y, p3y))
+        dst_x1 = std.num.max(std.num.max(p0x, p1x), std.num.max(p2x, p3x))
+        dst_y1 = std.num.max(std.num.max(p0y, p1y), std.num.max(p2y, p3y))
+    } else {
+        // Without transform, clamp offscreen surface tightly around parent canvas (+ filter margin)
+        let pad_x: f64 = std.num.max(f_ml, f_mr) + 2.0
+        let pad_y: f64 = std.num.max(f_mt, f_mb) + 2.0
+        min_x = std.num.max(min_x, -pad_x)
+        min_y = std.num.max(min_y, -pad_y)
+        max_x = std.num.min(max_x, out_wf + pad_x)
+        max_y = std.num.min(max_y, out_hf + pad_y)
+    }
+    if dst_x1 <= 0.0 || dst_y1 <= 0.0 || dst_x0 >= out_wf || dst_y0 >= out_hf { return }
+
+    let sub_x0: f64 = min_x.floor()
+    let sub_y0: f64 = min_y.floor()
+    let sub_x1: f64 = max_x.ceil()
+    let sub_y1: f64 = max_y.ceil()
+    let sw_f: f64 = std.num.clamp(sub_x1 - sub_x0, 1.0, 4096.0)
+    let sh_f: f64 = std.num.clamp(sub_y1 - sub_y0, 1.0, 4096.0)
+    if sw_f * sh_f > 8_388_608.0 { return } // 32 MiB cap per transient layer
+    let sub_w: u32 = sw_f.to_u32()
+    let sub_h: u32 = sh_f.to_u32()
+
+    let sub_cv: marrow_raster.Canvas = marrow_raster.Canvas.new(sub_w, sub_h) catch { _ => return }
+    let sub_ox: f64 = ox + sub_x0
+    let sub_oy: f64 = oy + sub_y0
+
+    // 1. Paint element & subtree into transparent `sub_cv`
+    let _ = paint_scene(
+        mut t, d, cache, fonts, mut sub_cv, mut st_shape,
+        mut font_cache, mut glyph_cache, mut img_cache, mut img_cache_bytes,
+        base_url, host_fid, doc_idx, paint_fid, frame_depth,
+        all_elems, all_rects, layer_id, true,
+        sub_ox, sub_oy, b.eff_opacity,
+        sw_f, sh_f, root_fs, depth + 1u32, mut unsupported,
+    )?
+
+    // 2. Apply CSS `filter` chain
+    if !filter_ops.is_empty() {
+        apply_filter_chain(mut sub_cv.surface, filter_ops)
+    }
+
+    // 3. Apply element's own `clip-path` (post-filter per CSS Masking / Filter Effects spec!)
+    let lbx: f64 = b.x - sub_ox
+    let lby: f64 = b.y - sub_oy
+    if !fx.clip_path.is_empty() {
+        if parse_clip_path_shape(fx.clip_path, lbx, lby, b.width, b.height, st.font_size, root_fs, vp_w, vp_h) is .Some((cp, rule, empty_c)) {
+            if empty_c { return }
+            let ccv: marrow_raster.Canvas = marrow_raster.Canvas.new(sub_w, sub_h) catch { _ => return }
+            ccv.fill_path(cp, rule, marrow_raster.Paint.solid(marrow_raster.Rgba.rgb(255, 255, 255)))
+            apply_surface_mask(mut sub_cv.surface, ccv.surface, MASK_MODE_ALPHA)
+        }
+    }
+
+    // 4. Apply CSS `mask` / `mask-image` (gradients, `data:` URIs, guarded external `url(...)`)
+    if !fx.mask_image.is_empty() {
+        let mask_cv: marrow_raster.Canvas = marrow_raster.Canvas.new(sub_w, sub_h) catch { _ => return }
+        let mlayers: Vec<str> = split_top_level(fx.mask_image, ',')
+        let mi: u64 = mlayers.len()
+        while mi > 0 {
+            mi -= 1
+            let mitem: str = mlayers[mi].trim().clone()
+            let mlow: str = marrow.vault.ascii_lower(mitem)
+            if mitem.is_empty() || mlow == "none" { continue }
+            if is_css_gradient_expr(mitem) {
+                let (gw, gh): (f64, f64) = if !fx.mask_size.is_empty() {
+                    resolve_mask_size_dims(fx, b.width, b.height, b.width, b.height, st.font_size, root_fs, vp_w, vp_h)
+                } else { (b.width, b.height) }
+                let (gox, goy): (f64, f64) = if !fx.mask_pos.is_empty() {
+                    resolve_mask_position(fx, b.width, b.height, gw, gh, st.font_size, root_fs, vp_w, vp_h)
+                } else { (0.0, 0.0) }
+                if build_css_gradient_paint(mitem, lbx + gox, lby + goy, gw, gh, st.color, st.color_scheme_dark, st.font_size, root_fs, vp_w, vp_h) is .Some(gp) {
+                    let clip_g: bool = !fx.mask_size.is_empty() && marrow.vault.ascii_lower(fx.mask_repeat.trim()) == "no-repeat"
+                    if clip_g {
+                        mask_cv.fill_rect(lbx + gox, lby + goy, gw, gh, gp)
+                    } else {
+                        mask_cv.fill_rect(lbx, lby, b.width, b.height, gp)
+                    }
+                }
+            } else if extract_css_bg_url(mitem) is .Some(raw_u) {
+                let res_opt: Option<str> = if paint_fid == 0 {
+                    paint_resolve_css_img_url(t.vm.page, base_url, raw_u)
+                } else {
+                    resolve_image_url(base_url, raw_u)
+                }
+                if res_opt is .Some(res_u) {
+                    if paint_fid == 0 && res_u.starts_with("data:") && find_page_image(t.vm.page.images, res_u).is_none() {
+                        page_register_data_image(mut t.vm.page, res_u)
+                    }
+                    if paint_img_meta_in(t, paint_fid, res_u) is .Some((mfmt, mnw, mnh)) {
+                        let (tw, th) = resolve_mask_size_dims(fx, mnw.to_f64(), mnh.to_f64(), b.width, b.height, st.font_size, root_fs, vp_w, vp_h)
+                        if tw > 0.0 && th > 0.0 {
+                            let svg_tw: u32 = if mfmt == IMG_FMT_SVG { std.num.clamp(tw.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { mnw }
+                            let svg_th: u32 = if mfmt == IMG_FMT_SVG { std.num.clamp(th.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { mnh }
+                            if paint_decode_image_cached(mut t, paint_fid, mut img_cache, mut img_cache_bytes, res_u, svg_tw, svg_th, st.color) is .Some(msurf) {
+                                paint_mask_image_surface(mut mask_cv, move msurf, fx, tw, th, lbx, lby, b.width, b.height, st.font_size, root_fs, vp_w, vp_h)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        apply_surface_mask(mut sub_cv.surface, mask_cv.surface, fx.mask_mode)
+    }
+
+    // 5. Composite offscreen surface onto parent canvas honoring ancestor clips, layer opacity & `transform`!
+    let (did_clip, fully_clipped) = paint_apply_clips(
+        d, cache, mut cv, layer_id, parent_scope, false, false,
+        dst_x0, dst_y0, dst_x1, dst_y1, ox, oy, out_wf, out_hf, root_fs,
+    )
+    if fully_clipped { return }
+
+    let rel_op: f64 = paint_rel_opacity(b.eff_opacity, opacity_div)
+    cv.set_alpha(rel_op)
+    cv.set_composite(.SourceOver)
+    match mat_opt {
+        .Some(m) => {
+            cv.set_transform(m)
+            cv.draw_image(sub_cv.surface, 0.0, 0.0, sw_f, sh_f, sub_x0, sub_y0, sw_f, sh_f, .Bilinear)
+            cv.reset_transform()
+        },
+        .None => {
+            cv.reset_transform()
+            cv.draw_image(sub_cv.surface, 0.0, 0.0, sw_f, sh_f, sub_x0, sub_y0, sw_f, sh_f, .Nearest)
+        },
+    }
+    if did_clip { cv.restore() }
+}
+
+/// Paints all elements, extra rects, child layers, text shadows, and text runs owned directly by `scope_root`
+/// (`scope_root == NIL` for the top-level document canvas; `scope_root == L` inside an isolated layer).
+/// Returns `(t_boxes_ns, t_text_ns)` stage timestamps for `PagePaintResult`.
+priv fn paint_scene(
+    mut t: Tab,
+    d: Dom,
+    cache: view LayoutCache,
+    fonts: Vec<LoadedFont>,
+    mut cv: marrow_raster.Canvas,
+    mut st_shape: marrow_shape.ShapeStore,
+    mut font_cache: Vec<PaintFontEntry>,
+    mut glyph_cache: Map<u64, marrow_raster.GlyphMask>,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
+    base_url: str,
+    host_fid: u32,
+    doc_idx: u32,
+    paint_fid: u32,
+    frame_depth: u32,
+    all_elems: view Vec<u32>,
+    all_rects: view Vec<u64>,
+    scope_root: u32,
+    any_layer: bool,
+    ox: f64, oy: f64,
+    opacity_div: f64,
+    out_wf: f64, out_hf: f64,
+    root_fs: f64,
+    depth: u32,
+    mut unsupported: Vec<str>,
+) -> (u64, u64) needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
+    // Filter elements & rects owned directly by `scope_root` (fast O(N) scan; skips ancestor walk when `!any_layer`!)
+    let elems: Vec<u32> = []
+    if !any_layer && scope_root == NIL {
+        for id in all_elems { elems.push(id) }
+    } else {
+        for id in all_elems {
+            if id == scope_root {
+                elems.push(id)
+            } else if paint_nearest_layer_ancestor(d, cache, id, false) == scope_root {
+                elems.push(id)
+            }
+        }
+    }
+    let rects: Vec<u64> = []
+    if !any_layer && scope_root == NIL {
+        for ri in all_rects { rects.push(ri) }
+    } else {
+        for ri in all_rects {
+            let er: PaintRect = cache.extra_rects[ri]
+            if paint_nearest_layer_ancestor(d, cache, er.owner_id, true) == scope_root {
+                rects.push(ri)
+            }
+        }
+    }
+
+    // 1. Paint in CSS stacking order:
+    //    (a) negative z-index elements, child layers & extra rects
+    //    (b) z-index == 0 non-layer elements & extra rects
+    //    (c) z-index <= 0 text shadows & shaped text runs
+    //    (d) z-index == 0 child layers (`transform`/`filter`/`mask` stacking contexts)
+    //    (e) positive z-index elements, child layers, extra rects & positive z-index text runs
+    let deferred_z0_layers: Vec<u32> = []
+    let ei: u64 = 0
+    let ri: u64 = 0
+    while ei < elems.len() || ri < rects.len() {
+        let take_rect: bool = if ei >= elems.len() {
+            true
+        } else if ri >= rects.len() {
+            false
+        } else {
+            let eb: BoxGeo = cache.boxes[elems[ei].to_u64()]
+            let er: PaintRect = cache.extra_rects[rects[ri]]
+            (er.z_index < eb.z_index) || (er.z_index == eb.z_index && er.paint_order < eb.paint_order)
+        }
+        if take_rect {
+            let er: PaintRect = cache.extra_rects[rects[ri]]
+            if er.z_index > 0 { break }
+            paint_one_rect(d, cache, mut cv, er, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs)
+            ri += 1
+            continue
+        }
+        let id: u32 = elems[ei]
+        let eb: BoxGeo = cache.boxes[id.to_u64()]
+        if eb.z_index > 0 { break }
+        ei += 1
+        if any_layer && id != scope_root && paint_node_needs_layer(cache, id) {
+            if eb.z_index < 0 {
+                paint_isolated_layer(
+                    mut t, d, cache, fonts, mut cv, mut st_shape,
+                    mut font_cache, mut glyph_cache, mut img_cache, mut img_cache_bytes,
+                    base_url, host_fid, doc_idx, paint_fid, frame_depth,
+                    all_elems, all_rects, id, scope_root,
+                    ox, oy, opacity_div, out_wf, out_hf, root_fs, depth, mut unsupported,
+                )?
+            } else {
+                deferred_z0_layers.push(id)
+            }
+        } else {
+            paint_single_element(
+                mut t, d, cache, fonts, mut st_shape, mut cv,
+                base_url, host_fid, doc_idx, paint_fid, frame_depth,
+                mut img_cache, mut img_cache_bytes, id, scope_root,
+                ox, oy, opacity_div, out_wf, out_hf, root_fs, mut unsupported,
+            )?
+        }
+    }
+    let t_boxes: u64 = std.perf.now_ns()
+
+    // 2. Paint `z_index <= 0` text shadows behind glyphs, then shaped glyphs + decorations
+    let has_ts: bool = !cache.text_shadows.is_empty()
+    let has_pos_z_text: bool = false
+    if has_ts {
+        for tr in cache.text_runs {
+            if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+            let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+            if tz > 0 { has_pos_z_text = true; continue }
+            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, true)
+        }
+        for tr in cache.pseudo_text_runs {
+            if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+            let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+            if tz > 0 { has_pos_z_text = true; continue }
+            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, true)
+        }
+    }
+    for tr in cache.text_runs {
+        if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+        let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+        if tz > 0 { has_pos_z_text = true; continue }
+        paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, false)
+    }
+    for tr in cache.pseudo_text_runs {
+        if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+        let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+        if tz > 0 { has_pos_z_text = true; continue }
+        paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, false)
+    }
+
+    // 3. Paint `z_index == 0` isolated child layers (CSS stacking contexts sit above non-positioned text)
+    for lid in deferred_z0_layers {
+        paint_isolated_layer(
+            mut t, d, cache, fonts, mut cv, mut st_shape,
+            mut font_cache, mut glyph_cache, mut img_cache, mut img_cache_bytes,
+            base_url, host_fid, doc_idx, paint_fid, frame_depth,
+            all_elems, all_rects, lid, scope_root,
+            ox, oy, opacity_div, out_wf, out_hf, root_fs, depth, mut unsupported,
+        )?
+    }
+
+    // 4. Paint `z_index > 0` elements, child layers, extra rects & positive z-index text runs
+    while ei < elems.len() || ri < rects.len() {
+        let take_rect: bool = if ei >= elems.len() {
+            true
+        } else if ri >= rects.len() {
+            false
+        } else {
+            let eb: BoxGeo = cache.boxes[elems[ei].to_u64()]
+            let er: PaintRect = cache.extra_rects[rects[ri]]
+            (er.z_index < eb.z_index) || (er.z_index == eb.z_index && er.paint_order < eb.paint_order)
+        }
+        if take_rect {
+            paint_one_rect(d, cache, mut cv, cache.extra_rects[rects[ri]], scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs)
+            ri += 1
+            continue
+        }
+        let id: u32 = elems[ei]
+        ei += 1
+        if any_layer && id != scope_root && paint_node_needs_layer(cache, id) {
+            paint_isolated_layer(
+                mut t, d, cache, fonts, mut cv, mut st_shape,
+                mut font_cache, mut glyph_cache, mut img_cache, mut img_cache_bytes,
+                base_url, host_fid, doc_idx, paint_fid, frame_depth,
+                all_elems, all_rects, id, scope_root,
+                ox, oy, opacity_div, out_wf, out_hf, root_fs, depth, mut unsupported,
+            )?
+        } else {
+            paint_single_element(
+                mut t, d, cache, fonts, mut st_shape, mut cv,
+                base_url, host_fid, doc_idx, paint_fid, frame_depth,
+                mut img_cache, mut img_cache_bytes, id, scope_root,
+                ox, oy, opacity_div, out_wf, out_hf, root_fs, mut unsupported,
+            )?
+        }
+    }
+    if has_pos_z_text {
+        if has_ts {
+            for tr in cache.text_runs {
+                if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+                let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+                if tz <= 0 { continue }
+                paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, true)
+            }
+            for tr in cache.pseudo_text_runs {
+                if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+                let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+                if tz <= 0 { continue }
+                paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, true)
+            }
+        }
+        for tr in cache.text_runs {
+            if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+            let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+            if tz <= 0 { continue }
+            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, false)
+        }
+        for tr in cache.pseudo_text_runs {
+            if any_layer && paint_nearest_layer_ancestor(d, cache, tr.parent_id, true) != scope_root { continue }
+            let tz: i32 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].z_index } else { 0 }
+            if tz <= 0 { continue }
+            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, scope_root, ox, oy, opacity_div, out_wf, out_hf, root_fs, false)
+        }
+    }
+    let t_text: u64 = std.perf.now_ns()
+    (t_boxes, t_text)
 }
 
 /// Composites one connected `<iframe>` child document into `cv` clipped to its content box `(dst_x, dst_y, dst_w, dst_h)`.
@@ -754,6 +1679,7 @@ priv fn paint_dom_to_canvas(
             cv.fill_rect(0.0, 0.0, out_wf, out_hf, marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(canvas_bg)))
         }
     }
+
     // Collect rendered element IDs sorted by CSS paint order (and z-index for positioned stacking)
     let elems: Vec<u32> = []
     let n_nodes: u64 = d.nodes.len()
@@ -813,129 +1739,22 @@ priv fn paint_dom_to_canvas(
         rect_idxs[j] = cur
     }
 
-    // 1. Paint element backgrounds, background-images, borders, extra rects, `<img>`, `<svg>`, `<canvas>`, `<iframe>`, and native form controls.
-    let ei: u64 = 0
-    let ri: u64 = 0
+    let any_layer: bool = paint_cache_has_any_layer(cache)
+    let root_fs: f64 = paint_root_font_size(d, cache)
+    let font_cache: Vec<PaintFontEntry> = []
+    let glyph_cache: Map<u64, marrow_raster.GlyphMask> = Map.new()
     let img_cache: Vec<PaintImgEntry> = []
     let img_cache_bytes: u64 = 0u64
-    while ei < elems.len() || ri < rect_idxs.len() {
-        let take_rect: bool = if ei >= elems.len() {
-            true
-        } else if ri >= rect_idxs.len() {
-            false
-        } else {
-            let eb: BoxGeo = cache.boxes[elems[ei].to_u64()]
-            let er: PaintRect = cache.extra_rects[rect_idxs[ri]]
-            (er.z_index < eb.z_index) || (er.z_index == eb.z_index && er.paint_order < eb.paint_order)
-        }
-        if take_rect {
-            paint_one_rect(d, cache, mut cv, cache.extra_rects[rect_idxs[ri]], ox, oy, out_wf, out_hf)
-            ri += 1
-            continue
-        }
-        let id: u32 = elems[ei]
-        ei += 1
-        let b: BoxGeo = cache.boxes[id.to_u64()]
-        if b.has_frag_rects { continue }
-        let st: CompStyle = cache.styles[id.to_u64()]
-        let x: f64 = b.x - ox
-        let y: f64 = b.y - oy
-        let w: f64 = b.width
-        let h: f64 = b.height
-        if x + w <= 0.0 || y + h <= 0.0 || x >= out_wf || y >= out_hf { continue }
-        let clip_r: Option<(f64, f64, f64, f64)> = paint_overflow_clip_rect(d, cache, id, false, ox, oy, out_wf, out_hf)
-        let did_clip: bool = false
-        if clip_r is .Some((cx0, cy0, cx1, cy1)) {
-            if cx1 <= cx0 || cy1 <= cy0 || x + w <= cx0 || y + h <= cy0 || x >= cx1 || y >= cy1 { continue }
-            cv.save()
-            cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
-            did_clip = true
-        }
-        cv.set_alpha(b.eff_opacity)
-        cv.set_composite(.SourceOver)
-        cv.reset_transform()
 
-        let is_dom_node: bool = id.to_u64() < n_nodes
-        let tag: str = if is_dom_node { d.at(id).name.clone() } else { "" }
-        let ns: u8 = if is_dom_node { d.at(id).ns } else { NS_HTML }
-        let skip_box_chrome: bool = is_dom_node && ns == NS_HTML && form_control_owns_chrome(d, id)
-
-        if !skip_box_chrome {
-            // Background color
-            if rgba_a(st.bg_color) > 0 {
-                cv.fill_rect(x, y, w, h, marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(st.bg_color)))
-            }
-
-            // CSS `background-image: url(...)` (Stage-2 lazy decode + transient Surface drop!)
-            if st.bg_image_id > 0 {
-                let bg_raw: str = bg_image_url(cache.bg_images, st.bg_image_id)
-                paint_background_image(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, bg_raw, st, b, x, y, w, h)
-            }
-
-            // Borders (top, right, bottom, left) honoring explicit `border-color` (incl. `transparent`!).
-            let bcol_u32: u32 = if st.border_has_color { st.border_color } else if rgba_a(st.color) > 0 { st.color } else { 0x767676FF }
-            if rgba_a(bcol_u32) > 0 {
-                let border_col: marrow_raster.Rgba = marrow_raster.Rgba.from_u32(bcol_u32)
-                if b.border_top > 0.0 {
-                    cv.fill_rect(x, y, w, b.border_top, marrow_raster.Paint.solid(border_col))
-                }
-                if b.border_bottom > 0.0 {
-                    cv.fill_rect(x, y + h - b.border_bottom, w, b.border_bottom, marrow_raster.Paint.solid(border_col))
-                }
-                if b.border_left > 0.0 {
-                    cv.fill_rect(x, y, b.border_left, h, marrow_raster.Paint.solid(border_col))
-                }
-                if b.border_right > 0.0 {
-                    cv.fill_rect(x + w - b.border_right, y, b.border_right, h, marrow_raster.Paint.solid(border_col))
-                }
-            }
-        }
-
-        let dst_x: f64 = x + b.border_left + b.pad_left
-        let dst_y: f64 = y + b.border_top + b.pad_top
-        let dst_w: f64 = std.num.max(w - b.border_left - b.border_right - b.pad_left - b.pad_right, 0.0)
-        let dst_h: f64 = std.num.max(h - b.border_top - b.border_bottom - b.pad_top - b.pad_bottom, 0.0)
-
-        if is_dom_node && ns == NS_HTML && tag == "img" {
-            if d.attr(id, "src") is .Some(raw_src) {
-                let _ = paint_img_element(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, raw_src, st, dst_x, dst_y, dst_w, dst_h)
-            }
-        } else if is_dom_node && ns == NS_SVG && tag == "svg" {
-            if dst_w > 0.0 && dst_h > 0.0 {
-                paint_inline_svg(d, id, mut cv, dst_x, dst_y, dst_w, dst_h, st.color, b.eff_opacity)
-            }
-        } else if is_dom_node && ns == NS_HTML && tag == "canvas" {
-            if paint_find_canvas_in(t, paint_fid, id) is .Some(surf) {
-                let cw_f: f64 = surf.width.to_f64()
-                let ch_f: f64 = surf.height.to_f64()
-                if dst_w > 0.0 && dst_h > 0.0 {
-                    let filt: marrow_raster.FilterMode = if (dst_w - cw_f).abs() < 0.01 && (dst_h - ch_f).abs() < 0.01 { .Nearest } else { .Bilinear }
-                    cv.draw_image(surf, 0.0, 0.0, cw_f, ch_f, dst_x, dst_y, dst_w, dst_h, filt)
-                }
-            }
-        } else if is_dom_node && ns == NS_HTML && tag == "iframe" {
-            paint_iframe_child(mut t, host_fid, doc_idx, id, frame_depth, base_url, mut st_shape, mut cv, dst_x, dst_y, dst_w, dst_h, mut unsupported)?
-        } else if is_dom_node && ns == NS_HTML && is_paintable_form_control(d, id) {
-            paint_form_control(d, id, st, b, cache, fonts, mut st_shape, mut cv, x, y, w, h, dst_x, dst_y, dst_w, dst_h)
-        }
-        if did_clip { cv.restore() }
-    }
-
+    let (t_boxes, t_text) = paint_scene(
+        mut t, d, cache, fonts, mut cv, mut st_shape,
+        mut font_cache, mut glyph_cache, mut img_cache, mut img_cache_bytes,
+        base_url, host_fid, doc_idx, paint_fid, frame_depth,
+        elems, rect_idxs, NIL, any_layer,
+        ox, oy, 1.0,
+        out_wf, out_hf, root_fs, 0u32, mut unsupported,
+    )?
     img_cache.clear()
-    let t_boxes: u64 = std.perf.now_ns()
-
-    // 2. Paint real shaped text runs from `LayoutCache.text_runs` and `pseudo_text_runs`!
-    if !cache.text_runs.is_empty() || !cache.pseudo_text_runs.is_empty() {
-        let font_cache: Vec<PaintFontEntry> = []
-        let glyph_cache: Map<u64, marrow_raster.GlyphMask> = Map.new()
-        for tr in cache.text_runs {
-            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, ox, oy, out_wf, out_hf)
-        }
-        for tr in cache.pseudo_text_runs {
-            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, ox, oy, out_wf, out_hf)
-        }
-    }
-    let t_text: u64 = std.perf.now_ns()
     (t_boxes, t_text)
 }
 
@@ -951,7 +1770,7 @@ pub fn paint_page_png(
     full_page: bool,
 ) -> PagePaintResult needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
     let t0: u64 = std.perf.now_ns()
-    // Catch any dynamically inserted `<iframe>`, `<img>`, or `background-image` before computing layout & painting
+    // Catch any dynamically inserted `<iframe>`, `<img>`, `background-image`, or `mask-image` before computing layout & painting
     // (skipped in O(1) when no flights/frames are pending and `LayoutCache` is already clean for this revision).
     let need_img_scan: bool = !t.img_flights.is_empty() || !t.vm.page.layout_images_scanned()
     if !t.frames.is_empty() || !t.frame_flights.is_empty() || need_img_scan {
@@ -961,7 +1780,44 @@ pub fn paint_page_png(
         t.ensure_images_loaded()
     }
     t.vm.page.ensure_layout_with_runs()
+    // Also fetch any CSS `background-image` / `mask-image` URLs discovered after `var()` substitution (guarded!)
     if need_img_scan {
+        let extra_css_urls: Vec<str> = []
+        if t.vm.page.layout is .Some(pre_cache) {
+            if !pre_cache.bg_images.is_empty() || !pre_cache.paint_fx.is_empty() {
+                let base_u: str = t.base_url()
+                for bg_s in pre_cache.bg_images {
+                    let bgl: str = marrow.vault.ascii_lower(bg_s.trim())
+                    if !is_css_gradient_expr(bg_s) && !bgl.contains("url(") && !bgl.contains("gradient(") {
+                        if paint_resolve_css_img_url(t.vm.page, base_u, bg_s) is .Some(u) {
+                            if find_page_image(t.vm.page.images, u).is_none() && !extra_css_urls.contains(u) { extra_css_urls.push(u) }
+                        }
+                        continue
+                    }
+                    for layer in split_top_level(bg_s, ',') {
+                        if extract_css_bg_url(layer) is .Some(ru) {
+                            if paint_resolve_css_img_url(t.vm.page, base_u, ru) is .Some(u) {
+                                if find_page_image(t.vm.page.images, u).is_none() && !extra_css_urls.contains(u) { extra_css_urls.push(u) }
+                            }
+                        }
+                    }
+                }
+                for fx in pre_cache.paint_fx {
+                    if !fx.mask_image.is_empty() && marrow.vault.ascii_lower(fx.mask_image).contains("url(") {
+                        for layer in split_top_level(fx.mask_image, ',') {
+                            if extract_css_bg_url(layer) is .Some(ru) {
+                                if paint_resolve_css_img_url(t.vm.page, base_u, ru) is .Some(u) {
+                                    if find_page_image(t.vm.page.images, u).is_none() && !extra_css_urls.contains(u) { extra_css_urls.push(u) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !extra_css_urls.is_empty() {
+            t.fetch_extra_image_urls(extra_css_urls)
+        }
         t.vm.page.mark_layout_img_scanned()
     }
     let t_layout: u64 = std.perf.now_ns()
