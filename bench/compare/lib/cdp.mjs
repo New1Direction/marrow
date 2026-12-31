@@ -1,3 +1,133 @@
+import net from 'node:net';
+import crypto from 'node:crypto';
+
+// Minimal RFC 6455 loopback/plain ws:// fallback for Node < 22 (where globalThis.WebSocket is absent).
+class MiniWebSocket {
+  constructor(url) {
+    const u = new URL(url);
+    this.buf = Buffer.alloc(0);
+    this.upgraded = false;
+    this.frag = null;
+    this.closed = false;
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    const key = crypto.randomBytes(16).toString('base64');
+    const port = Number(u.port || 80);
+    this.sock = net.connect(port, u.hostname, () => {
+      this.sock.write(
+        `GET ${u.pathname}${u.search} HTTP/1.1\r\n` +
+        `Host: ${u.host}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n\r\n`
+      );
+    });
+    this.sock.on('data', chunk => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      if (!this.upgraded) {
+        const end = this.buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const head = this.buf.subarray(0, end).toString('latin1');
+        this.buf = this.buf.subarray(end + 4);
+        if (!/^HTTP\/1\.[01]\s+101\b/.test(head)) {
+          this.onerror?.(new Error(`WS handshake failed: ${head.split('\r\n')[0]}`));
+          this.close();
+          return;
+        }
+        this.upgraded = true;
+        this.onopen?.();
+      }
+      this._drain();
+    });
+    this.sock.on('error', err => { this.onerror?.(err); });
+    this.sock.on('close', () => {
+      if (!this.closed) {
+        this.closed = true;
+        this.onclose?.();
+      }
+    });
+  }
+
+  _drain() {
+    while (this.buf.length >= 2) {
+      const b0 = this.buf[0];
+      const b1 = this.buf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const op = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (this.buf.length < 4) return;
+        len = this.buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (this.buf.length < 10) return;
+        len = Number(this.buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const mlen = masked ? 4 : 0;
+      if (this.buf.length < off + mlen + len) return;
+      let payload = this.buf.subarray(off + mlen, off + mlen + len);
+      if (masked) {
+        const mask = this.buf.subarray(off, off + 4);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      }
+      this.buf = this.buf.subarray(off + mlen + len);
+      if (op === 8) { this.close(); return; }
+      if (op === 9) { this._sendFrame(10, payload); continue; }
+      if (op === 10) continue;
+      if (op === 1 || op === 2) {
+        this.frag = fin ? null : [payload];
+        if (fin) this.onmessage?.({ data: op === 1 ? payload.toString('utf8') : payload });
+      } else if (op === 0 && this.frag) {
+        this.frag.push(payload);
+        if (fin) {
+          const all = Buffer.concat(this.frag);
+          this.frag = null;
+          this.onmessage?.({ data: all.toString('utf8') });
+        }
+      }
+    }
+  }
+
+  _sendFrame(op, data) {
+    const payload = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+    const len = payload.length;
+    const hlen = len < 126 ? 2 : len < 65536 ? 4 : 10;
+    const out = Buffer.allocUnsafe(hlen + 4 + len);
+    out[0] = 0x80 | (op & 0x0f);
+    if (len < 126) {
+      out[1] = 0x80 | len;
+    } else if (len < 65536) {
+      out[1] = 0x80 | 126;
+      out.writeUInt16BE(len, 2);
+    } else {
+      out[1] = 0x80 | 127;
+      out.writeBigUInt64BE(BigInt(len), 2);
+    }
+    const mask = crypto.randomBytes(4);
+    mask.copy(out, hlen);
+    for (let i = 0; i < len; i++) out[hlen + 4 + i] = payload[i] ^ mask[i & 3];
+    this.sock.write(out);
+  }
+
+  send(data) { this._sendFrame(1, data); }
+  close() {
+    if (!this.closed) {
+      this.closed = true;
+      try { this.sock.destroy(); } catch {}
+      this.onclose?.();
+    }
+  }
+}
+
+const WsImpl = typeof globalThis.WebSocket === 'function' ? globalThis.WebSocket : MiniWebSocket;
+
 export class CdpClient {
   constructor(ws) {
     this.ws = ws;
@@ -42,7 +172,7 @@ export class CdpClient {
 
   static connect(url, timeoutMs = 10000) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws = new WsImpl(url);
       let settled = false;
       const timer = setTimeout(() => {
         if (!settled) {

@@ -114,7 +114,8 @@ pub struct Dict {
 }
 
 /// Latin-1 when every unit fits a byte, else little-endian UTF-16. Equal text has one form.
-/// A rope has `len > 0` with empty `data` and its `(left, right)` children stored in `Heap.ropes`.
+/// A rope has `len > 0` with `boot_off == NONE` and empty `data`, and its `(left, right)`
+/// children stored in `Heap.ropes`. Packed `BootSnap` strings store their offset in `Heap.boot_strs`.
 pub struct StrCell {
     pub data: Vec<u8>
     pub wide: bool
@@ -123,7 +124,11 @@ pub struct StrCell {
     pub live: bool
     pub len: u32
     pub hash: u32
+    pub boot_off: u32 = NONE
 }
+
+@inline(always)
+priv fn StrCell.is_rope(c: StrCell) -> bool { c.boot_off == NONE && c.data.is_empty() && c.len > 0 }
 
 @derive(Copy)
 priv struct CacheLine {
@@ -136,6 +141,8 @@ priv struct CacheLine {
 pub struct Closure {
     pub code: u32
     pub cells: Vec<u32>
+    pub cells_off: u32 = NONE
+    pub cells_len: u32 = 0
     pub this_val: Val
     /// The object whose prototype `super` starts from.
     pub home: u32
@@ -335,6 +342,10 @@ pub struct Heap {
     pub dead_hosts: Vec<u32>
     /// `(kind, pool_id)` pairs of WebAssembly wrappers swept in the last collection.
     pub dead_wasm: Vec<(u8, u32)>
+    /// Flat packed backing store for immutable `BootSnap` strings (1 memcpy instead of ~2,800 mallocs).
+    pub boot_strs: Vec<u8> = []
+    /// Flat packed backing store for `BootSnap` closure upvalue cell arrays (1 memcpy instead of ~1,500 mallocs).
+    pub boot_clos_cells: Vec<u32> = []
 }
 
 pub fn Heap.new(cap: u64) -> Heap {
@@ -380,7 +391,7 @@ pub fn Heap.copy_from(src: Heap, cap: u64) -> Heap {
     for s in src.strs {
         strs.push(StrCell {
             data: if s.data.is_empty() { [] } else { s.data.clone() },
-            wide: s.wide, atom: s.atom, mark: false, live: s.live, len: s.len, hash: s.hash,
+            wide: s.wide, atom: s.atom, mark: false, live: s.live, len: s.len, hash: s.hash, boot_off: s.boot_off,
         })
     }
     let bigints: Vec<BigIntCell> = Vec.with_capacity(src.bigints.len())
@@ -401,6 +412,7 @@ pub fn Heap.copy_from(src: Heap, cap: u64) -> Heap {
         c_items.push(Closure {
             code: c.code,
             cells: if c.cells.is_empty() { [] } else { c.cells.clone() },
+            cells_off: c.cells_off, cells_len: c.cells_len,
             this_val: c.this_val, home: c.home, fields: c.fields, new_target: c.new_target,
         })
     }
@@ -445,6 +457,8 @@ pub fn Heap.copy_from(src: Heap, cap: u64) -> Heap {
         next_gc: std.num.min(std.num.max(live * 3, 4_194_304), live + (cap - std.num.min(live, cap)) / 2 + 1),
         live, cap, over: src.bytes > cap, collections: 0,
         chars: src.chars.clone(), gray: [], dead_hosts: [], dead_wasm: [],
+        boot_strs: if src.boot_strs.is_empty() { [] } else { src.boot_strs.clone() },
+        boot_clos_cells: if src.boot_clos_cells.is_empty() { [] } else { src.boot_clos_cells.clone() },
     }
 }
 
@@ -466,7 +480,7 @@ pub fn Heap.snapshot_full(src: Heap, cap: u64) -> Heap {
     for s in src.strs {
         strs.push(StrCell {
             data: if s.data.is_empty() { [] } else { s.data.clone() },
-            wide: s.wide, atom: s.atom, mark: false, live: s.live, len: s.len, hash: s.hash,
+            wide: s.wide, atom: s.atom, mark: false, live: s.live, len: s.len, hash: s.hash, boot_off: s.boot_off,
         })
     }
     let bigints: Vec<BigIntCell> = Vec.with_capacity(src.bigints.len())
@@ -487,6 +501,7 @@ pub fn Heap.snapshot_full(src: Heap, cap: u64) -> Heap {
         c_items.push(Closure {
             code: c.code,
             cells: if c.cells.is_empty() { [] } else { c.cells.clone() },
+            cells_off: c.cells_off, cells_len: c.cells_len,
             this_val: c.this_val, home: c.home, fields: c.fields, new_target: c.new_target,
         })
     }
@@ -587,7 +602,75 @@ pub fn Heap.snapshot_full(src: Heap, cap: u64) -> Heap {
         next_gc: std.num.min(std.num.max(live * 2, 3 << 20), live + (cap - std.num.min(live, cap)) / 2 + 1),
         live, cap, over: src.bytes > cap, collections: 0,
         chars: src.chars.clone(), gray: [], dead_hosts: [], dead_wasm: [],
+        boot_strs: if src.boot_strs.is_empty() { [] } else { src.boot_strs.clone() },
+        boot_clos_cells: if src.boot_clos_cells.is_empty() { [] } else { src.boot_clos_cells.clone() },
     }
+}
+
+/// Packs live `BootSnap` string bytes and closure upvalue cell arrays into contiguous flat buffers
+/// so `Heap.copy_from` performs two `memcpy`s instead of thousands of per-item heap allocations.
+pub fn Heap.pack_boot_pools(mut h: Heap) {
+    let total_str: u64 = 0
+    for i in 0..h.strs.len() {
+        if h.strs[i].live && !h.strs[i].data.is_empty() {
+            total_str += h.strs[i].data.len()
+        }
+    }
+    if total_str > 0 && total_str < 0x7FFF_FFFFu64 {
+        let blob: Vec<u8> = Vec.with_capacity(h.boot_strs.len() + total_str)
+        if !h.boot_strs.is_empty() { blob.append_copy(h.boot_strs) }
+        for i in 0..h.strs.len() {
+            if h.strs[i].live && !h.strs[i].data.is_empty() {
+                let off: u32 = blob.len().to_u32()
+                blob.append_copy(h.strs[i].data)
+                h.strs[i].boot_off = off
+                h.strs[i].data = []
+            }
+        }
+        h.boot_strs = move blob
+    }
+    let total_cells: u64 = 0
+    for i in 0..h.closures.items.len() {
+        total_cells += h.closures.items[i].cells.len()
+    }
+    if total_cells > 0 && total_cells < 0x7FFF_FFFFu64 {
+        let cblob: Vec<u32> = Vec.with_capacity(h.boot_clos_cells.len() + total_cells)
+        if !h.boot_clos_cells.is_empty() { cblob.append_copy(h.boot_clos_cells) }
+        for i in 0..h.closures.items.len() {
+            let n: u64 = h.closures.items[i].cells.len()
+            if n > 0 {
+                let off: u32 = cblob.len().to_u32()
+                cblob.append_copy(h.closures.items[i].cells)
+                h.closures.items[i].cells_off = off
+                h.closures.items[i].cells_len = n.to_u32()
+                h.closures.items[i].cells = []
+            }
+        }
+        h.boot_clos_cells = move cblob
+    }
+}
+
+@inline(always)
+pub fn Heap.str_slice(h: Heap, id: u32) -> [u8] {
+    let c: view StrCell = h.strs[id.to_u64()]
+    if c.boot_off != NONE {
+        let off: u64 = c.boot_off.to_u64()
+        let blen: u64 = c.len.to_u64() * (if c.wide { 2u64 } else { 1u64 })
+        return h.boot_strs.view_of()[off..off + blen]
+    }
+    c.data.view_of()
+}
+
+@inline(always)
+pub fn Heap.clos_cell(h: Heap, clo: u64, idx: u64) -> u32 {
+    let c: view Closure = h.closures.items[clo]
+    if c.cells_off != NONE { h.boot_clos_cells[c.cells_off.to_u64() + idx] } else { c.cells[idx] }
+}
+
+@inline(always)
+pub fn Heap.clos_cells_len(h: Heap, clo: u64) -> u64 {
+    let c: view Closure = h.closures.items[clo]
+    if c.cells_off != NONE { c.cells_len.to_u64() } else { c.cells.len() }
 }
 
 /// Estimates backing memory held by a cloned `Heap`, for checkpoint memory budgets.
@@ -599,6 +682,7 @@ pub fn Heap.snapshot_bytes(h: Heap) -> u64 {
         + h.promises.items.len() * 48 + h.gens.items.len() * 128 + h.iters.items.len() * 32
         + h.buffers.items.len() * 32 + h.views.items.len() * 24 + h.mod_ns.items.len() * 48
         + h.weak_refs.items.len() * 16 + h.finalizers.items.len() * 32 + h.pending_fin.len() * 16
+        + h.boot_strs.len() + h.boot_clos_cells.len() * 4
     for fd in h.finalizers.items { n += fd.cells.len() * 24 }
     for o in h.objs { n += (o.slots.len() + o.elems.len()) * 8 }
     for s in h.strs { n += s.data.len() }
@@ -776,7 +860,7 @@ pub fn Heap.concat(mut h: Heap, a: u32, b: u32) -> Option<u32> {
         let data: Vec<u8> = Vec.with_capacity((la + lb) * 2)
         for id in [a, b] {
             h.flatten(id)
-            push_flat(h.strs[id.to_u64()], wide, mut data)
+            push_flat_slice(h.str_slice(id), h.strs[id.to_u64()].wide, wide, mut data)
         }
         return .Some(h.put_str(move data, wide))
     }
@@ -787,11 +871,11 @@ pub fn Heap.concat(mut h: Heap, a: u32, b: u32) -> Option<u32> {
     }))
 }
 
-priv fn push_flat(c: StrCell, wide: bool, mut out: Vec<u8>) {
-    if c.wide || !wide {
-        out.append_copy(c.data)
+priv fn push_flat_slice(src: [u8], src_wide: bool, wide: bool, mut out: Vec<u8>) {
+    if src_wide || !wide {
+        for b in src { out.push(b) }
     } else {
-        for b in c.data {
+        for b in src {
             out.push(b)
             out.push(0)
         }
@@ -800,19 +884,19 @@ priv fn push_flat(c: StrCell, wide: bool, mut out: Vec<u8>) {
 
 /// Makes a rope's bytes contiguous, iteratively, so depth cannot overflow the native stack.
 pub fn Heap.flatten(mut h: Heap, id: u32) {
-    if !h.strs[id.to_u64()].data.is_empty() || h.strs[id.to_u64()].len == 0 { return }
+    if !h.strs[id.to_u64()].is_rope() { return }
     let wide: bool = h.strs[id.to_u64()].wide
     let size: u64 = h.strs[id.to_u64()].len.to_u64() * (if wide { 2 } else { 1 })
     let data: Vec<u8> = Vec.with_capacity(size)
     let work: Vec<u32> = [id]
     while (try work.pop()).ok() is .Some(top) {
         let c: view StrCell = h.strs[top.to_u64()]
-        if c.data.is_empty() && c.len > 0 {
+        if c.is_rope() {
             let pair: (u32, u32) = h.ropes.items[c.hash.to_u64()]
             work.push(pair.1)
             work.push(pair.0)
         } else {
-            push_flat(c, wide, mut data)
+            push_flat_slice(h.str_slice(top), c.wide, wide, mut data)
         }
     }
     h.charge(size)
@@ -828,8 +912,8 @@ pub fn Heap.str_len(h: Heap, id: u32) -> u32 { h.strs[id.to_u64()].len }
 /// The unit at `i` of a flat string.
 @inline(always)
 pub fn Heap.unit(h: Heap, id: u32, i: u64) -> u32 {
-    let c: view StrCell = h.strs[id.to_u64()]
-    if c.wide { c.data[i * 2].to_u32() | (c.data[i * 2 + 1].to_u32() << 8) } else { c.data[i].to_u32() }
+    let sl: [u8] = h.str_slice(id)
+    if h.strs[id.to_u64()].wide { sl[i * 2].to_u32() | (sl[i * 2 + 1].to_u32() << 8) } else { sl[i].to_u32() }
 }
 
 /// `[from, to)` of a string, in units.
@@ -843,7 +927,8 @@ pub fn Heap.substr(mut h: Heap, id: u32, from: u64, to: u64) -> u32 {
         return h.char(u)
     }
     if !h.strs[id.to_u64()].wide {
-        let part: Vec<u8> = h.strs[id.to_u64()].data.slice(from, to)
+        let sl: [u8] = h.str_slice(id)
+        let part: Vec<u8> = sl[from..to].to_vec()
         return h.put_str(move part, false)
     }
     // A slice of wide text may be narrow, and equal strings must have equal bytes.
@@ -865,9 +950,10 @@ pub fn Heap.text(mut h: Heap, id: u32) -> str {
     h.flatten(id)
     let c: view StrCell = h.strs[id.to_u64()]
     if !c.wide {
+        let sl: [u8] = h.str_slice(id)
         let ascii: bool = true
-        for b in c.data { if b >= 0x80 { ascii = false } }
-        if ascii { return std.text.from_utf8_lossy(c.data) }
+        for b in sl { if b >= 0x80 { ascii = false; break } }
+        if ascii { return std.text.from_utf8_lossy(sl) }
     }
     let n: u64 = c.len.to_u64()
     let out: Vec<u8> = Vec.with_capacity(n + n / 2)
@@ -894,14 +980,14 @@ pub fn Heap.str_eq(mut h: Heap, a: u32, b: u32) -> bool {
     let y: view StrCell = h.strs[b.to_u64()]
     if x.len != y.len || (x.atom && y.atom) { return false }
     if x.len == 0 { return true }
-    if !x.data.is_empty() && !y.data.is_empty() {
-        return x.wide == y.wide && std.bytes.eq(x.data, y.data)
+    if !x.is_rope() && !y.is_rope() {
+        return x.wide == y.wide && std.bytes.eq(h.str_slice(a), h.str_slice(b))
     }
     h.flatten(a)
     h.flatten(b)
     // A rope of wide parts can hold only narrow text once sliced, so compare units if forms differ.
     if h.strs[a.to_u64()].wide == h.strs[b.to_u64()].wide {
-        return std.bytes.eq(h.strs[a.to_u64()].data, h.strs[b.to_u64()].data)
+        return std.bytes.eq(h.str_slice(a), h.str_slice(b))
     }
     false
 }
@@ -926,14 +1012,15 @@ pub fn Heap.str_cmp(mut h: Heap, a: u32, b: u32) -> i32 {
 pub fn Heap.atom(mut h: Heap, id: u32) -> u32 {
     if h.strs[id.to_u64()].atom { return id }
     h.flatten(id)
-    let hash: u32 = hash_units(h.strs[id.to_u64()].data, h.strs[id.to_u64()].wide)
+    let hash: u32 = hash_units(h.str_slice(id), h.strs[id.to_u64()].wide)
     let mask: u64 = h.atoms.len() - 1
     let at: u64 = hash.to_u64() & mask
+    let c_wide: bool = h.strs[id.to_u64()].wide
+    let c_sl: [u8] = h.str_slice(id)
     while h.atoms[at] != NONE {
         let other: u32 = h.atoms[at]
         let o: view StrCell = h.strs[other.to_u64()]
-        let c: view StrCell = h.strs[id.to_u64()]
-        if o.hash == hash && o.wide == c.wide && std.bytes.eq(o.data, c.data) { return other }
+        if o.hash == hash && o.wide == c_wide && std.bytes.eq(h.str_slice(other), c_sl) { return other }
         at = (at + 1) & mask
     }
     h.strs[id.to_u64()].atom = true
@@ -952,7 +1039,7 @@ pub fn Heap.atom_bytes_prehashed(mut h: Heap, s: [u8], hash: u32, ascii: bool) -
         while h.atoms[at] != NONE {
             let other: u32 = h.atoms[at]
             let o: view StrCell = h.strs[other.to_u64()]
-            if o.hash == hash && !o.wide && std.bytes.eq(o.data, s) { return other }
+            if o.hash == hash && !o.wide && std.bytes.eq(h.str_slice(other), s) { return other }
             at = (at + 1) & mask
         }
         let id: u32 = if s.len() == 1 { h.char(s[0].to_u32()) } else { h.put_str(s.to_vec(), false) }
@@ -978,7 +1065,7 @@ pub fn Heap.atom_bytes(mut h: Heap, s: [u8]) -> u32 {
         while h.atoms[at] != NONE {
             let other: u32 = h.atoms[at]
             let o: view StrCell = h.strs[other.to_u64()]
-            if o.hash == hash && !o.wide && std.bytes.eq(o.data, s) { return other }
+            if o.hash == hash && !o.wide && std.bytes.eq(h.str_slice(other), s) { return other }
             at = (at + 1) & mask
         }
         let id: u32 = if s.len() == 1 { h.char(s[0].to_u32()) } else { h.put_str(s.to_vec(), false) }
@@ -1031,12 +1118,13 @@ pub fn Heap.atom_index(h: Heap, key: u32) -> u32 {
     if is_sym_key(key) { return NONE }
     let c: view StrCell = h.strs[key.to_u64()]
     if c.wide || c.len == 0 || c.len > 10 { return NONE }
-    let b0: u8 = c.data[0]
+    let d: [u8] = h.str_slice(key)
+    let b0: u8 = d[0]
     if b0 < '0' || b0 > '9' { return NONE }
     if b0 == '0' { return if c.len == 1 { 0 } else { NONE } }
     let n: u64 = (b0 - '0').to_u64()
-    for i in 1..c.data.len() {
-        let b: u8 = c.data[i]
+    for i in 1..d.len() {
+        let b: u8 = d[i]
         if b < '0' || b > '9' { return NONE }
         n = n * 10 + (b - '0').to_u64()
     }
@@ -1489,7 +1577,7 @@ priv fn Heap.mark_rope(mut h: Heap, id: u32) {
         for side in [pair.0, pair.1] {
             if side == NONE || h.strs[side.to_u64()].mark { continue }
             h.strs[side.to_u64()].mark = true
-            if h.strs[side.to_u64()].data.is_empty() && h.strs[side.to_u64()].len > 0 { work.push(side) }
+            if h.strs[side.to_u64()].is_rope() { work.push(side) }
         }
     }
 }
@@ -1499,7 +1587,7 @@ pub fn Heap.mark_str(mut h: Heap, id: u32) {
     let at: u64 = id.to_u64()
     if h.strs[at].mark { return }
     h.strs[at].mark = true
-    if h.strs[at].data.is_empty() && h.strs[at].len > 0 { h.mark_rope(id) }
+    if h.strs[at].is_rope() { h.mark_rope(id) }
 }
 
 @inline(always)
@@ -1571,7 +1659,8 @@ priv fn Heap.drain_gray(mut h: Heap, mut weak_maps: Vec<u32>) {
         if h.objs[at].data == NONE { continue }
         match h.objs[at].cls {
             .Function => {
-                for i in 0..h.closures.items[data].cells.len() { h.mark_cell(h.closures.items[data].cells[i]) }
+                let cn: u64 = h.clos_cells_len(data)
+                for i in 0..cn { h.mark_cell(h.clos_cell(data, i)) }
                 h.mark(h.closures.items[data].this_val)
                 h.mark(h.closures.items[data].new_target)
                 h.mark_obj(h.closures.items[data].home)
@@ -1726,7 +1815,7 @@ pub fn Heap.sweep(mut h: Heap) {
             if o.data == NONE { continue }
             match o.cls {
                 .Map | .Set | .WeakMap | .WeakSet => live += h.maps.items[o.data.to_u64()].keys.len() * 40,
-                .Function => live += 48 + h.closures.items[o.data.to_u64()].cells.len() * 4,
+                .Function => live += 48 + h.clos_cells_len(o.data.to_u64()) * 4,
                 .Promise => live += 64,
                 .ArrayBuffer => live += 32 + h.buffers.items[o.data.to_u64()].bytes.len(),
                 .Typed | .DataView => live += 32,
@@ -1754,10 +1843,13 @@ pub fn Heap.sweep(mut h: Heap) {
     for i in 0..h.strs.len() {
         if h.strs[i].mark {
             h.strs[i].mark = false
-            live += 64 + h.strs[i].data.len()
+            let blen: u64 = if h.strs[i].boot_off != NONE {
+                h.strs[i].len.to_u64() * (if h.strs[i].wide { 2u64 } else { 1u64 })
+            } else { h.strs[i].data.len() }
+            live += 64 + blen
         } else if h.strs[i].live {
             if h.strs[i].atom { dead_atoms = true }
-            if h.strs[i].data.is_empty() && h.strs[i].len > 0 { h.ropes.free.push(h.strs[i].hash) }
+            if h.strs[i].is_rope() { h.ropes.free.push(h.strs[i].hash) }
             h.strs[i] = StrCell { data: [], wide: false, atom: false, mark: false, live: false, len: 0, hash: 0 }
             h.str_free.push(i.to_u32())
         }
@@ -1804,6 +1896,8 @@ priv fn Heap.free_obj(mut h: Heap, i: u64) {
         match h.objs[i].cls {
             .Function => {
                 h.closures.items[at].cells = []
+                h.closures.items[at].cells_off = NONE
+                h.closures.items[at].cells_len = 0
                 h.closures.free.push(data)
             },
             .Bound => {

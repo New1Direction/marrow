@@ -2437,21 +2437,6 @@ const getPerfTiming = origFn => {
   return tm;
 };
 const SecurityPolicyViolationEvent = sub('SecurityPolicyViolationEvent', Event, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
-class ValidityState {
-  constructor(v) { def(this, { _v: v || {} }); }
-  get valid() { return !!this._v.valid; }
-  get valueMissing() { return !!this._v.valueMissing; }
-  get typeMismatch() { return !!this._v.typeMismatch; }
-  get patternMismatch() { return !!this._v.patternMismatch; }
-  get customError() { return !!this._v.customError; }
-  get badInput() { return !!this._v.badInput; }
-  get rangeOverflow() { return !!this._v.rangeOverflow; }
-  get rangeUnderflow() { return !!this._v.rangeUnderflow; }
-  get stepMismatch() { return !!this._v.stepMismatch; }
-  get tooLong() { return !!this._v.tooLong; }
-  get tooShort() { return !!this._v.tooShort; }
-  get [Symbol.toStringTag]() { return 'ValidityState'; }
-}
 let _navInst = null, _vvInst = null;
 const navProp = (nav, k) => {
   const ck = '_np_' + k;
@@ -2518,10 +2503,10 @@ Object.assign(FileReader, FR_STATES); def(FileReader.prototype, FR_STATES);
 handlers(FileReader.prototype, ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend']);
 
 const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of Object.getOwnPropertyNames(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = Object.getOwnPropertyDescriptor(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(p, k, d); } } } };
-wEnum(DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, ValidityState, ...Object.values(svgExport));
+wEnum(DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
 
 return {
-  ...svgExport, svgCtor, FileReader, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, getPerfTiming, SecurityPolicyViolationEvent, ValidityState, navProp,
+  ...svgExport, svgCtor, FileReader, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, getPerfTiming, SecurityPolicyViolationEvent, navProp,
   get navigation() { return _navInst || (_navInst = new Navigation()); },
   get visualViewport() { return _vvInst || (_vvInst = new VisualViewport()); },
   DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement,
