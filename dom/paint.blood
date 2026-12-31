@@ -17,6 +17,27 @@ pub struct PagePaintResult {
     pub png: Vec<u8>
     pub unsupported_features: Vec<str>
     pub render_ms: f64
+    pub layout_ms: f64 = 0.0
+    pub surface_ms: f64 = 0.0
+    pub boxes_ms: f64 = 0.0
+    pub text_ms: f64 = 0.0
+    pub png_ms: f64 = 0.0
+}
+
+priv struct PaintFontEntry {
+    family_id: u16
+    weight: u16
+    italic: bool
+    chain: Vec<marrow_shape.Font>
+}
+
+priv struct PaintImgEntry {
+    paint_fid: u32
+    url: str
+    target_w: u32
+    target_h: u32
+    cur_color: u32
+    surf: marrow_raster.Surface
 }
 
 priv fn push_unique_str(mut v: Vec<str>, s: str) {
@@ -173,9 +194,7 @@ priv fn paint_one_rect(
     if clip is .Some((cx0, cy0, cx1, cy1)) {
         if cx1 <= cx0 || cy1 <= cy0 || x + w <= cx0 || y + h <= cy0 || x >= cx1 || y >= cy1 { return }
         cv.save()
-        let cp: marrow_raster.Path = marrow_raster.Path.new()
-        cp.rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
-        cv.clip_path(cp, .NonZero)
+        cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
         did_clip = true
     }
     cv.set_alpha(r.eff_opacity)
@@ -196,10 +215,33 @@ priv fn paint_one_rect(
     if did_clip { cv.restore() }
 }
 
+priv fn get_or_resolve_paint_font_chain(
+    mut font_cache: Vec<PaintFontEntry>,
+    mut st_shape: marrow_shape.ShapeStore,
+    cache: view LayoutCache,
+    fonts: Vec<LoadedFont>,
+    family_id: u16,
+    weight: u16,
+    italic: bool,
+) -> u64 {
+    for i in 0u64..font_cache.len() {
+        if font_cache[i].family_id == family_id && font_cache[i].weight == weight && font_cache[i].italic == italic {
+            return i
+        }
+    }
+    let fam: str = font_family_name(cache.font_families, family_id)
+    let chain: Vec<marrow_shape.Font> = resolve_font_chain(mut st_shape, fonts, fam, weight, italic)
+    let idx: u64 = font_cache.len()
+    font_cache.push(PaintFontEntry { family_id, weight, italic, chain })
+    idx
+}
+
 priv fn paint_one_text_run(
     d: Dom,
     mut cv: marrow_raster.Canvas,
     mut st_shape: marrow_shape.ShapeStore,
+    mut font_cache: Vec<PaintFontEntry>,
+    mut glyph_cache: Map<u64, marrow_raster.GlyphMask>,
     cache: view LayoutCache,
     fonts: Vec<LoadedFont>,
     tr: view LayoutTextRun,
@@ -217,15 +259,12 @@ priv fn paint_one_text_run(
     if clip is .Some((cx0, cy0, cx1, cy1)) {
         if cx1 <= cx0 || cy1 <= cy0 || rx + tr.width <= cx0 || ry + tr.height <= cy0 || rx >= cx1 || ry >= cy1 { return }
         cv.save()
-        let cp: marrow_raster.Path = marrow_raster.Path.new()
-        cp.rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
-        cv.clip_path(cp, .NonZero)
+        cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
         did_clip = true
     }
-    let fam: str = font_family_name(cache.font_families, tr.font_family_id)
-    let chain: Vec<marrow_shape.Font> = resolve_font_chain(mut st_shape, fonts, fam, tr.font_weight, tr.font_italic)
-    let fi: u64 = if tr.run.font_idx.to_u64() < chain.len() { tr.run.font_idx.to_u64() } else { 0 }
-    let upem: f64 = chain[fi].metrics.units_per_em.to_f64()
+    let ci: u64 = get_or_resolve_paint_font_chain(mut font_cache, mut st_shape, cache, fonts, tr.font_family_id, tr.font_weight, tr.font_italic)
+    let fi: u64 = if tr.run.font_idx.to_u64() < font_cache[ci].chain.len() { tr.run.font_idx.to_u64() } else { 0u64 }
+    let upem: f64 = font_cache[ci].chain[fi].metrics.units_per_em.to_f64()
     let scale: f64 = if upem > 0.0 { tr.font_size / upem } else { tr.font_size / 1000.0 }
     let col: marrow_raster.Rgba = marrow_raster.Rgba.from_u32(if rgba_a(tr.color) > 0 { tr.color } else { 0x000000FF })
     let op_f: f64 = if tr.parent_id.to_u64() < cache.boxes.len() { cache.boxes[tr.parent_id.to_u64()].eff_opacity } else { 1.0 }
@@ -235,10 +274,39 @@ priv fn paint_one_text_run(
 
     let pen_x: f64 = rx
     let base_y: f64 = tr.baseline_y - oy
+    let can_cache_sz: bool = ci < 4096u64 && fi < 16u64 && tr.font_size > 0.0 && tr.font_size <= 256.0
+    let sz_q: u64 = if can_cache_sz { std.num.clamp((tr.font_size * 16.0 + 0.5).floor(), 1.0, 65535.0).to_u64() } else { 0u64 }
+    let key_pfx: u64 = (ci << 52u64) | (fi << 48u64) | (sz_q << 16u64)
     for g in tr.run.glyphs {
-        if chain[fi].glyph_outline(g.gid) is .Some(ol) {
+        let gx: f64 = pen_x + g.x_offset
+        let gy: f64 = base_y - g.y_offset
+        if can_cache_sz && g.gid.to_u64() < 65536u64 {
+            let ix_f: f64 = gx.floor()
+            let iy_f: f64 = gy.floor()
+            let ix: i32 = ix_f.to_i32()
+            let iy: i32 = iy_f.to_i32()
+            let qx: u64 = std.num.min(((gx - ix_f) * 4.0).floor().to_u64(), 3u64)
+            let qy: u64 = std.num.min(((gy - iy_f) * 4.0).floor().to_u64(), 3u64)
+            let gkey: u64 = key_pfx | (g.gid.to_u64() << 32u64) | (qx << 2u64) | qy
+            if glyph_cache.get_view(gkey) is .Some(gm) {
+                cv.blit_glyph_mask(gm, ix, iy, col)
+            } else {
+                let gm: marrow_raster.GlyphMask = if font_cache[ci].chain[fi].glyph_outline(g.gid) is .Some(ol) {
+                    let cs: Vec<marrow_raster.GlyphContourData> = shape_outline_to_raster_contours(ol)
+                    let sub_x: f64 = (qx.to_f64() + 0.5) * 0.25
+                    let sub_y: f64 = (qy.to_f64() + 0.5) * 0.25
+                    marrow_raster.rasterize_glyph_mask(cs, sub_x, sub_y, scale)
+                } else {
+                    marrow_raster.GlyphMask { x0: 0, y0: 0, w: 0, h: 0, cov: [] }
+                }
+                cv.blit_glyph_mask(gm, ix, iy, col)
+                if glyph_cache.len() < 2048u64 {
+                    glyph_cache.insert(gkey, move gm)
+                }
+            }
+        } else if font_cache[ci].chain[fi].glyph_outline(g.gid) is .Some(ol) {
             let cs: Vec<marrow_raster.GlyphContourData> = shape_outline_to_raster_contours(ol)
-            cv.fill_glyph_contours(cs, pen_x + g.x_offset, base_y - g.y_offset, scale, marrow_raster.Paint.solid(col))
+            cv.fill_glyph_contours(cs, gx, gy, scale, marrow_raster.Paint.solid(col))
         }
         pen_x += g.x_advance
     }
@@ -341,12 +409,40 @@ priv fn resolve_bg_pos(l: Len, box_dim: f64, img_dim: f64) -> f64 {
     }
 }
 
+priv fn paint_decode_image_cached(
+    mut t: Tab,
+    paint_fid: u32,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
+    url: str,
+    target_w: u32,
+    target_h: u32,
+    cur_color: u32,
+) -> Option<marrow_raster.Surface> needs { marrow.js.Host, marrow.net.Sys } {
+    for e in img_cache {
+        if e.paint_fid == paint_fid && e.url == url && e.target_w == target_w && e.target_h == target_h && e.cur_color == cur_color {
+            return .Some(e.surf.clone())
+        }
+    }
+    let .Some(surf) = paint_decode_image_in(mut t, paint_fid, url, target_w, target_h, cur_color) else { return .None }
+    let bsz: u64 = surf.pixels.len()
+    if img_cache.len() < 8u64 && img_cache_bytes + bsz <= 8_388_608u64 {
+        img_cache.push(PaintImgEntry {
+            paint_fid, url: url.clone(), target_w, target_h, cur_color, surf: surf.clone(),
+        })
+        img_cache_bytes += bsz
+    }
+    .Some(surf)
+}
+
 /// Paints CSS `background-image` (`url(...)` / `data:`) with `background-size`, `background-position`,
 /// and `background-repeat`, clipped to the element's border box `(x, y, w, h)`.
 priv fn paint_background_image(
     mut t: Tab,
     paint_fid: u32,
     mut cv: marrow_raster.Canvas,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
     base_url: str,
     raw_url: str,
     st: CompStyle,
@@ -391,7 +487,7 @@ priv fn paint_background_image(
 
     let svg_tw: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(tw.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nw_u }
     let svg_th: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(th.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nh_u }
-    let .Some(surf) = paint_decode_image_in(mut t, paint_fid, res_url, svg_tw, svg_th, st.color) else { return }
+    let .Some(surf) = paint_decode_image_cached(mut t, paint_fid, mut img_cache, mut img_cache_bytes, res_url, svg_tw, svg_th, st.color) else { return }
     let sw_f: f64 = surf.width.to_f64()
     let sh_f: f64 = surf.height.to_f64()
     if sw_f <= 0.0 || sh_f <= 0.0 { return }
@@ -426,6 +522,8 @@ priv fn paint_img_element(
     mut t: Tab,
     paint_fid: u32,
     mut cv: marrow_raster.Canvas,
+    mut img_cache: Vec<PaintImgEntry>,
+    mut img_cache_bytes: u64,
     base_url: str,
     raw_src: str,
     st: CompStyle,
@@ -472,7 +570,7 @@ priv fn paint_img_element(
 
     let svg_tw: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(rw.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nw_u }
     let svg_th: u32 = if fmt == IMG_FMT_SVG { std.num.clamp(rh.round(), 1.0, IMG_MAX_DIM.to_f64()).to_u32() } else { nh_u }
-    let .Some(surf) = paint_decode_image_in(mut t, paint_fid, res_url, svg_tw, svg_th, st.color) else { return false }
+    let .Some(surf) = paint_decode_image_cached(mut t, paint_fid, mut img_cache, mut img_cache_bytes, res_url, svg_tw, svg_th, st.color) else { return false }
     let sw_f: f64 = surf.width.to_f64()
     let sh_f: f64 = surf.height.to_f64()
     let filt: marrow_raster.FilterMode = if (rw - sw_f).abs() < 0.01 && (rh - sh_f).abs() < 0.01 { .Nearest } else { .Bilinear }
@@ -480,9 +578,7 @@ priv fn paint_img_element(
     let need_clip: bool = st.object_fit == OF_COVER || st.object_fit == OF_NONE
     if need_clip {
         cv.save()
-        let cp: marrow_raster.Path = marrow_raster.Path.new()
-        cp.rect(dst_x, dst_y, dst_w, dst_h)
-        cv.clip_path(cp, .NonZero)
+        cv.clip_rect(dst_x, dst_y, dst_w, dst_h)
     }
     cv.draw_image(surf, 0.0, 0.0, sw_f, sh_f, rx, ry, rw, rh, filt)
     if need_clip { cv.restore() }
@@ -579,7 +675,7 @@ priv fn paint_iframe_child(
     )
 
     let child_cv: marrow_raster.Canvas = marrow_raster.Canvas.new(child_vw, child_vh)?
-    paint_dom_to_canvas(
+    let _ = paint_dom_to_canvas(
         mut t,
         child_dom,
         child_cache,
@@ -601,14 +697,13 @@ priv fn paint_iframe_child(
 
     // Blit transient child iframe surface into parent canvas clipped to `(dst_x, dst_y, dst_w, dst_h)`.
     cv.save()
-    let cp: marrow_raster.Path = marrow_raster.Path.new()
-    cp.rect(dst_x, dst_y, dst_w, dst_h)
-    cv.clip_path(cp, .NonZero)
+    cv.clip_rect(dst_x, dst_y, dst_w, dst_h)
     cv.draw_image(child_cv.surface, 0.0, 0.0, child_vw.to_f64(), child_vh.to_f64(), dst_x, dst_y, dst_w, dst_h, .Nearest)
     cv.restore()
 }
 
 /// Core document painter shared by the main document (`frame_depth == 0`) and composited `<iframe>` children.
+/// Returns `(t_boxes_ns, t_text_ns)` stage timestamps for `PagePaintResult`.
 priv fn paint_dom_to_canvas(
     mut t: Tab,
     d: Dom,
@@ -627,14 +722,13 @@ priv fn paint_dom_to_canvas(
     out_w: u32,
     out_h: u32,
     mut unsupported: Vec<str>,
-) needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
+) -> (u64, u64) needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
     let out_wf: f64 = out_w.to_f64()
     let out_hf: f64 = out_h.to_f64()
 
-    if !is_iframe {
-        // Default opaque white document canvas background (standard browser initial backdrop)
-        cv.fill_rect(0.0, 0.0, out_wf, out_hf, marrow_raster.Paint.solid(marrow_raster.Rgba.rgb(255, 255, 255)))
-    } else {
+    // Main document `cv` is already single-pass filled opaque white by `Canvas.new_filled`;
+    // only iframe child canvases propagate `<html>`/`<body>` opaque backgrounds here.
+    if is_iframe {
         // CSS Backgrounds Level 3 §2.11.2: propagate `<html>` (or `<body>` if `<html>` is transparent)
         // background to the iframe canvas; otherwise leave transparent so parent/iframe background shows.
         let canvas_bg: u32 = 0u32
@@ -660,7 +754,6 @@ priv fn paint_dom_to_canvas(
             cv.fill_rect(0.0, 0.0, out_wf, out_hf, marrow_raster.Paint.solid(marrow_raster.Rgba.from_u32(canvas_bg)))
         }
     }
-
     // Collect rendered element IDs sorted by CSS paint order (and z-index for positioned stacking)
     let elems: Vec<u32> = []
     let n_nodes: u64 = d.nodes.len()
@@ -723,6 +816,8 @@ priv fn paint_dom_to_canvas(
     // 1. Paint element backgrounds, background-images, borders, extra rects, `<img>`, `<svg>`, `<canvas>`, `<iframe>`, and native form controls.
     let ei: u64 = 0
     let ri: u64 = 0
+    let img_cache: Vec<PaintImgEntry> = []
+    let img_cache_bytes: u64 = 0u64
     while ei < elems.len() || ri < rect_idxs.len() {
         let take_rect: bool = if ei >= elems.len() {
             true
@@ -753,9 +848,7 @@ priv fn paint_dom_to_canvas(
         if clip_r is .Some((cx0, cy0, cx1, cy1)) {
             if cx1 <= cx0 || cy1 <= cy0 || x + w <= cx0 || y + h <= cy0 || x >= cx1 || y >= cy1 { continue }
             cv.save()
-            let cp: marrow_raster.Path = marrow_raster.Path.new()
-            cp.rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
-            cv.clip_path(cp, .NonZero)
+            cv.clip_rect(cx0, cy0, cx1 - cx0, cy1 - cy0)
             did_clip = true
         }
         cv.set_alpha(b.eff_opacity)
@@ -776,7 +869,7 @@ priv fn paint_dom_to_canvas(
             // CSS `background-image: url(...)` (Stage-2 lazy decode + transient Surface drop!)
             if st.bg_image_id > 0 {
                 let bg_raw: str = bg_image_url(cache.bg_images, st.bg_image_id)
-                paint_background_image(mut t, paint_fid, mut cv, base_url, bg_raw, st, b, x, y, w, h)
+                paint_background_image(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, bg_raw, st, b, x, y, w, h)
             }
 
             // Borders (top, right, bottom, left) honoring explicit `border-color` (incl. `transparent`!).
@@ -805,7 +898,7 @@ priv fn paint_dom_to_canvas(
 
         if is_dom_node && ns == NS_HTML && tag == "img" {
             if d.attr(id, "src") is .Some(raw_src) {
-                let _ = paint_img_element(mut t, paint_fid, mut cv, base_url, raw_src, st, dst_x, dst_y, dst_w, dst_h)
+                let _ = paint_img_element(mut t, paint_fid, mut cv, mut img_cache, mut img_cache_bytes, base_url, raw_src, st, dst_x, dst_y, dst_w, dst_h)
             }
         } else if is_dom_node && ns == NS_SVG && tag == "svg" {
             if dst_w > 0.0 && dst_h > 0.0 {
@@ -828,13 +921,22 @@ priv fn paint_dom_to_canvas(
         if did_clip { cv.restore() }
     }
 
+    img_cache.clear()
+    let t_boxes: u64 = std.perf.now_ns()
+
     // 2. Paint real shaped text runs from `LayoutCache.text_runs` and `pseudo_text_runs`!
-    for tr in cache.text_runs {
-        paint_one_text_run(d, mut cv, mut st_shape, cache, fonts, tr, ox, oy, out_wf, out_hf)
+    if !cache.text_runs.is_empty() || !cache.pseudo_text_runs.is_empty() {
+        let font_cache: Vec<PaintFontEntry> = []
+        let glyph_cache: Map<u64, marrow_raster.GlyphMask> = Map.new()
+        for tr in cache.text_runs {
+            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, ox, oy, out_wf, out_hf)
+        }
+        for tr in cache.pseudo_text_runs {
+            paint_one_text_run(d, mut cv, mut st_shape, mut font_cache, mut glyph_cache, cache, fonts, tr, ox, oy, out_wf, out_hf)
+        }
     }
-    for tr in cache.pseudo_text_runs {
-        paint_one_text_run(d, mut cv, mut st_shape, cache, fonts, tr, ox, oy, out_wf, out_hf)
-    }
+    let t_text: u64 = std.perf.now_ns()
+    (t_boxes, t_text)
 }
 
 /// Paints a live Tier-2 `Tab` into a bounded offscreen `marrow_raster.Canvas` and encodes RFC 2083 PNG.
@@ -848,14 +950,31 @@ pub fn paint_page_png(
     clip_h: f64,
     full_page: bool,
 ) -> PagePaintResult needs { marrow.js.Host, marrow.net.Sys } fails { marrow_raster.RasterError } {
-    let t0: i64 = 0
-    // Catch any dynamically inserted `<iframe>`, `<img>`, or `background-image` before computing layout & painting.
-    t.ensure_frames_ready_for_paint()
-    t.ensure_images_loaded()
+    let t0: u64 = std.perf.now_ns()
+    // Catch any dynamically inserted `<iframe>`, `<img>`, or `background-image` before computing layout & painting
+    // (skipped in O(1) when no flights/frames are pending and `LayoutCache` is already clean for this revision).
+    let need_img_scan: bool = !t.img_flights.is_empty() || !t.vm.page.layout_images_scanned()
+    if !t.frames.is_empty() || !t.frame_flights.is_empty() || need_img_scan {
+        t.ensure_frames_ready_for_paint()
+    }
+    if need_img_scan {
+        t.ensure_images_loaded()
+    }
     t.vm.page.ensure_layout_with_runs()
+    if need_img_scan {
+        t.vm.page.mark_layout_img_scanned()
+    }
+    let t_layout: u64 = std.perf.now_ns()
     let .Some(cache) = t.vm.page.layout else {
         let s: marrow_raster.Surface = marrow_raster.Surface.new(1, 1)?
-        return PagePaintResult { width: 1, height: 1, png: marrow_raster.encode_png(s), unsupported_features: [], render_ms: 0.0 }
+        let png_fb: Vec<u8> = marrow_raster.encode_png(s)
+        let t_end_fb: u64 = std.perf.now_ns()
+        return PagePaintResult {
+            width: 1, height: 1, png: png_fb, unsupported_features: [],
+            render_ms: (t_end_fb - t0).to_f64() / 1_000_000.0,
+            layout_ms: (t_layout - t0).to_f64() / 1_000_000.0,
+            png_ms: (t_end_fb - t_layout).to_f64() / 1_000_000.0,
+        }
     }
 
     let vp_w: u32 = if t.vm.page.viewport.0 > 0 { t.vm.page.viewport.0 } else { 1280 }
@@ -880,7 +999,10 @@ pub fn paint_page_png(
         std.num.clamp(vp_h.to_f64(), 1.0, 4096.0).to_u32()
     }
 
-    let cv: marrow_raster.Canvas = marrow_raster.Canvas.new(out_w, out_h)?
+    // Single-pass opaque white document canvas allocation (standard browser initial backdrop).
+    let cv: marrow_raster.Canvas = marrow_raster.Canvas.new_filled(out_w, out_h, marrow_raster.Rgba.rgb(255, 255, 255))?
+    let t_surface: u64 = std.perf.now_ns()
+
     let unsupported: Vec<str> = []
     if (t.vm.page.canvas_flags & CANVAS_WEBGL) != 0 {
         push_unique_str(mut unsupported, "webgl")
@@ -888,10 +1010,9 @@ pub fn paint_page_png(
     let base_url: str = t.base_url()
     let main_dom: Dom = t.vm.page.dom.clone()
     let main_fonts: Vec<LoadedFont> = clone_loaded_fonts(t.vm.page.fonts)
-    t.vm.page.ensure_shape_store()
-    let st_shape: marrow_shape.ShapeStore = t.vm.page.shape_store[0].clone()
+    let st_shape: marrow_shape.ShapeStore = t.vm.page.shape_store.pop() ?? marrow_shape.ShapeStore.new()
 
-    paint_dom_to_canvas(
+    let paint_res: Result<(u64, u64), marrow_raster.RasterError> = try paint_dom_to_canvas(
         mut t,
         main_dom,
         cache,
@@ -909,16 +1030,22 @@ pub fn paint_page_png(
         out_w,
         out_h,
         mut unsupported,
-    )?
-    t.vm.page.shape_store[0] = st_shape
+    )
+    t.vm.page.shape_store.push(move st_shape)
+    let (t_boxes, t_text) = paint_res?
 
     let png: Vec<u8> = marrow_raster.encode_png(cv.surface)
-    let _ = t0
+    let t_png: u64 = std.perf.now_ns()
     PagePaintResult {
         width: out_w,
         height: out_h,
         png,
         unsupported_features: unsupported,
-        render_ms: 0.0,
+        render_ms: (t_png - t0).to_f64() / 1_000_000.0,
+        layout_ms: (t_layout - t0).to_f64() / 1_000_000.0,
+        surface_ms: (t_surface - t_layout).to_f64() / 1_000_000.0,
+        boxes_ms: (t_boxes - t_surface).to_f64() / 1_000_000.0,
+        text_ms: (t_text - t_boxes).to_f64() / 1_000_000.0,
+        png_ms: (t_png - t_text).to_f64() / 1_000_000.0,
     }
 }

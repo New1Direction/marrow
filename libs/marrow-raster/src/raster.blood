@@ -5,6 +5,8 @@ namespace marrow_raster
 const SS_Y: u32 = 4 // 4 vertical subpixels per scanline
 const SS_X: u32 = 4 // 4 horizontal subpixels per pixel (16 coverage levels -> 0..255)
 
+priv fn default_clip_f() -> (f64, f64, f64, f64) { (0.0, 0.0, 16384.0, 16384.0) }
+
 /// Saved graphics state on the `Canvas` stack.
 pub struct CanvasState {
     pub transform: Affine2D
@@ -12,6 +14,10 @@ pub struct CanvasState {
     pub composite_op: CompositeOp
     /// Optional 1-byte-per-pixel coverage clip mask (`width * height` bytes; empty = unclipped!).
     pub clip_mask: Vec<u8>
+    /// Fast axis-aligned device-pixel clip bounds `(x0, y0, x1, y1)` (intersected with `clip_mask`).
+    pub clip_f: (f64, f64, f64, f64) = default_clip_f()
+    /// True when all four `clip_f` coordinates are integer pixel boundaries.
+    pub clip_is_int: bool = true
 }
 
 /// High-level deterministic 2D CPU drawing context owning a bounded `Surface`.
@@ -30,6 +36,25 @@ pub fn Canvas.new(width: u32, height: u32) -> Canvas fails { RasterError } {
             global_alpha: 1.0,
             composite_op: .SourceOver,
             clip_mask: [],
+            clip_f: (0.0, 0.0, width.to_f64(), height.to_f64()),
+            clip_is_int: true,
+        },
+        stack: [],
+    }
+}
+
+/// Allocates a `Canvas` whose surface is pre-filled with `bg` in a single memory pass.
+pub fn Canvas.new_filled(width: u32, height: u32, bg: Rgba) -> Canvas fails { RasterError } {
+    let surf: Surface = Surface.new_filled(width, height, bg)?
+    Canvas {
+        surface: surf,
+        state: CanvasState {
+            transform: Affine2D.identity(),
+            global_alpha: 1.0,
+            composite_op: .SourceOver,
+            clip_mask: [],
+            clip_f: (0.0, 0.0, width.to_f64(), height.to_f64()),
+            clip_is_int: true,
         },
         stack: [],
     }
@@ -42,6 +67,8 @@ pub fn Canvas.save(mut c: Canvas) {
             global_alpha: c.state.global_alpha,
             composite_op: c.state.composite_op,
             clip_mask: c.state.clip_mask.clone(),
+            clip_f: c.state.clip_f,
+            clip_is_int: c.state.clip_is_int,
         })
     }
 }
@@ -104,8 +131,87 @@ priv fn collect_edges(p: Path) -> (Vec<Edge>, f64, f64, f64, f64) {
     (edges, min_x, min_y, max_x, max_y)
 }
 
+/// Exact 4-sample 1D subpixel hit count in `[0..=4]` for pixel `p` against `[a, b]`.
+/// Matches `rasterize_row_coverage` (`sample = p + (s + 0.5) / 4.0`, `sample >= a && sample < b`) bit-for-bit.
+@inline
+priv fn sub4_hits(p: u32, a: f64, b: f64) -> u32 {
+    let base: f64 = p.to_f64()
+    if a <= base && b >= base + 1.0 { return 4u32 }
+    if b <= base || a >= base + 1.0 { return 0u32 }
+    let hits: u32 = 0u32
+    if base + 0.125 >= a && base + 0.125 < b { hits += 1u32 }
+    if base + 0.375 >= a && base + 0.375 < b { hits += 1u32 }
+    if base + 0.625 >= a && base + 0.625 < b { hits += 1u32 }
+    if base + 0.875 >= a && base + 0.875 < b { hits += 1u32 }
+    hits
+}
+
+@inline
+priv fn hits16_to_cov(h: u32) -> u32 {
+    if h == 0u32 { 0u32 } else if h >= 16u32 { 255u32 } else { (h * 255u32 + 8u32) / 16u32 }
+}
+
+@inline
+priv fn rect_pixel_cov(px: u32, py: u32, x0: f64, y0: f64, x1: f64, y1: f64) -> u32 {
+    let vy: u32 = sub4_hits(py, y0, y1)
+    if vy == 0u32 { return 0u32 }
+    let vx: u32 = sub4_hits(px, x0, x1)
+    hits16_to_cov(vx * vy)
+}
+
+@inline
+priv fn is_int_coord(v: f64) -> bool {
+    (v - v.round()).abs() < 1e-6
+}
+
+@inline
+priv fn is_int_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    is_int_coord(x0) && is_int_coord(y0) && is_int_coord(x1) && is_int_coord(y1)
+}
+
+@inline
+priv fn clip_cov_at(state: CanvasState, w: u64, px: u32, py: u32) -> u32 {
+    let cf: (f64, f64, f64, f64) = state.clip_f
+    let c_rect: u32 = if state.clip_is_int {
+        let pxf: f64 = px.to_f64()
+        let pyf: f64 = py.to_f64()
+        if pxf >= cf.0 && pxf < cf.2 && pyf >= cf.1 && pyf < cf.3 { 255u32 } else { 0u32 }
+    } else {
+        rect_pixel_cov(px, py, cf.0, cf.1, cf.2, cf.3)
+    }
+    if c_rect == 0u32 { return 0u32 }
+    if state.clip_mask.is_empty() { return c_rect }
+    let m: u32 = state.clip_mask[py.to_u64() * w + px.to_u64()].to_u32()
+    if c_rect >= 255u32 { m } else { mul255(c_rect, m) }
+}
+
+/// Detects whether `p` under axis-aligned `m` is a single axis-aligned rectangle, returning
+/// screen-space `(x0, y0, x1, y1)` with `x0 <= x1, y0 <= y1`.
+priv fn path_as_axis_aligned_rect(p: Path, m: Affine2D) -> Option<(f64, f64, f64, f64)> {
+    if !m.is_axis_aligned_scale_translate() { return .None }
+    let n: u64 = p.cmds.len()
+    if n != 4u64 && n != 5u64 { return .None }
+    if n == 5u64 {
+        if !(p.cmds[4] is .Close) { return .None }
+    }
+    let (x0, y0): (f64, f64) = match p.cmds[0] { .MoveTo(x, y) => (x, y), _ => return .None }
+    let (x1, y1): (f64, f64) = match p.cmds[1] { .LineTo(x, y) => (x, y), _ => return .None }
+    let (x2, y2): (f64, f64) = match p.cmds[2] { .LineTo(x, y) => (x, y), _ => return .None }
+    let (x3, y3): (f64, f64) = match p.cmds[3] { .LineTo(x, y) => (x, y), _ => return .None }
+    let horiz_first: bool = (y0 - y1).abs() < 1e-9 && (x1 - x2).abs() < 1e-9 && (y2 - y3).abs() < 1e-9 && (x3 - x0).abs() < 1e-9
+    let vert_first: bool = (x0 - x1).abs() < 1e-9 && (y1 - y2).abs() < 1e-9 && (x2 - x3).abs() < 1e-9 && (y3 - y0).abs() < 1e-9
+    if !horiz_first && !vert_first { return .None }
+    let lo_x: f64 = std.num.min(x0, x2)
+    let hi_x: f64 = std.num.max(x0, x2)
+    let lo_y: f64 = std.num.min(y0, y2)
+    let hi_y: f64 = std.num.max(y0, y2)
+    let (dx0, dy0) = m.apply(lo_x, lo_y)
+    let (dx1, dy1) = m.apply(hi_x, hi_y)
+    .Some((std.num.min(dx0, dx1), std.num.min(dy0, dy1), std.num.max(dx0, dx1), std.num.max(dy0, dy1)))
+}
+
 /// Rasterizes a screen-space `Path` into a per-pixel coverage row buffer `[x_start..x_end)` for row `py`,
-/// writing values in `0..=255` (`cov_buf` has length `x_end - x_start`).
+/// writing values in `0..=255` (`cov_buf` and `hits` each have length `x_end - x_start`).
 priv fn rasterize_row_coverage(
     edges: Vec<Edge>,
     rule: FillRule,
@@ -113,11 +219,12 @@ priv fn rasterize_row_coverage(
     x_start: u32,
     x_end: u32,
     mut cov_buf: Vec<u8>,
+    mut hits: Vec<u8>,
+    mut xings_x: Vec<f64>,
+    mut xings_d: Vec<i32>,
 ) {
     let span: u64 = (x_end - x_start).to_u64()
-    let hits: Vec<u8> = Vec.filled(span, 0u8)
-    let xings_x: Vec<f64> = []
-    let xings_d: Vec<i32> = []
+    for i in 0u64..span { hits[i] = 0u8 }
 
     for sy in 0u32..SS_Y {
         let sample_y: f64 = py.to_f64() + (sy.to_f64() + 0.5) / SS_Y.to_f64()
@@ -200,17 +307,20 @@ priv fn is_unbounded_op(op: CompositeOp) -> bool {
 }
 
 /// Applies unbounded Porter-Duff compositing (`src = transparent`) to pixels outside the drawn shape
-/// (within the clip mask), per HTML Canvas 2D Compositing spec.
+/// (within the clip region), per HTML Canvas 2D Compositing spec.
 priv fn clear_outside_unbounded(mut c: Canvas, mask_x0: u32, mask_y0: u32, mask_x1: u32, mask_y1: u32, op: CompositeOp) {
     let w: u32 = c.surface.width
     let h: u32 = c.surface.height
-    let has_clip: bool = c.state.clip_mask.len() == w.to_u64() * h.to_u64()
-    for py in 0u32..h {
+    let cf: (f64, f64, f64, f64) = c.state.clip_f
+    let cy0: u32 = std.num.clamp(cf.1.floor(), 0.0, h.to_f64()).to_u32()
+    let cy1: u32 = std.num.clamp(cf.3.ceil(), 0.0, h.to_f64()).to_u32()
+    let cx0: u32 = std.num.clamp(cf.0.floor(), 0.0, w.to_f64()).to_u32()
+    let cx1: u32 = std.num.clamp(cf.2.ceil(), 0.0, w.to_f64()).to_u32()
+    for py in cy0..cy1 {
         let in_y: bool = py >= mask_y0 && py < mask_y1
-        let row_pix: u64 = py.to_u64() * w.to_u64()
-        for px in 0u32..w {
+        for px in cx0..cx1 {
             if in_y && px >= mask_x0 && px < mask_x1 { continue }
-            let cm: u32 = if has_clip { c.state.clip_mask[row_pix + px.to_u64()].to_u32() } else { 255 }
+            let cm: u32 = clip_cov_at(c.state, w.to_u64(), px, py)
             if cm == 0 { continue }
             let dst: Rgba = c.surface.get_pixel(px, py)
             c.surface.set_pixel(px, py, blend_composite(dst, Rgba.transparent(), cm, op))
@@ -218,7 +328,7 @@ priv fn clear_outside_unbounded(mut c: Canvas, mask_x0: u32, mask_y0: u32, mask_
     }
 }
 
-/// Fills a `Path` using current transform, clip mask, `global_alpha`, `composite_op`, `rule`, and `paint`.
+/// Fills a `Path` using current transform, clip region, `global_alpha`, `composite_op`, `rule`, and `paint`.
 pub fn Canvas.fill_path(mut c: Canvas, p: Path, rule: FillRule, paint: Paint) {
     let alpha_u8: u32 = std.num.clamp((c.state.global_alpha * 255.0 + 0.5).floor(), 0.0, 255.0).to_u32()
     let op: CompositeOp = c.state.composite_op
@@ -232,15 +342,20 @@ pub fn Canvas.fill_path(mut c: Canvas, p: Path, rule: FillRule, paint: Paint) {
     }
     let w: u32 = c.surface.width
     let h: u32 = c.surface.height
-    if max_x <= 0.0 || max_y <= 0.0 || min_x >= w.to_f64() || min_y >= h.to_f64() {
+    let cf: (f64, f64, f64, f64) = c.state.clip_f
+    let bx0: f64 = if unbounded { 0.0 } else { std.num.max(0.0, cf.0) }
+    let by0: f64 = if unbounded { 0.0 } else { std.num.max(0.0, cf.1) }
+    let bx1: f64 = if unbounded { w.to_f64() } else { std.num.min(w.to_f64(), cf.2) }
+    let by1: f64 = if unbounded { h.to_f64() } else { std.num.min(h.to_f64(), cf.3) }
+    if max_x <= bx0 || max_y <= by0 || min_x >= bx1 || min_y >= by1 {
         if unbounded { clear_outside_unbounded(mut c, 0, 0, 0, 0, op) }
         return
     }
 
-    let x0: u32 = std.num.max(min_x.floor(), 0.0).to_u32()
-    let y0: u32 = std.num.max(min_y.floor(), 0.0).to_u32()
-    let x1: u32 = std.num.min(max_x.ceil(), w.to_f64()).to_u32()
-    let y1: u32 = std.num.min(max_y.ceil(), h.to_f64()).to_u32()
+    let x0: u32 = std.num.max(min_x.floor(), bx0.floor()).to_u32()
+    let y0: u32 = std.num.max(min_y.floor(), by0.floor()).to_u32()
+    let x1: u32 = std.num.min(max_x.ceil(), bx1.ceil()).to_u32()
+    let y1: u32 = std.num.min(max_y.ceil(), by1.ceil()).to_u32()
     if x1 <= x0 || y1 <= y0 {
         if unbounded { clear_outside_unbounded(mut c, 0, 0, 0, 0, op) }
         return
@@ -248,18 +363,71 @@ pub fn Canvas.fill_path(mut c: Canvas, p: Path, rule: FillRule, paint: Paint) {
     if unbounded { clear_outside_unbounded(mut c, x0, y0, x1, y1, op) }
 
     let inv_mat: Option<Affine2D> = paint_inv_transform(paint, c.state.transform)
-    let has_clip: bool = c.state.clip_mask.len() == w.to_u64() * h.to_u64()
+    let has_mask: bool = c.state.clip_mask.len() == w.to_u64() * h.to_u64()
     let span: u64 = (x1 - x0).to_u64()
     let cov_buf: Vec<u8> = Vec.filled(span, 0u8)
+    let hits_buf: Vec<u8> = Vec.filled(span, 0u8)
+    let xings_x: Vec<f64> = Vec.with_capacity(16u64)
+    let xings_d: Vec<i32> = Vec.with_capacity(16u64)
     let solid_opt: Option<Rgba> = match paint { .Solid(col) => .Some(scale_alpha(col, alpha_u8)), _ => .None }
 
+    // Fast direct-slice solid SourceOver path (zero per-pixel get/set overhead!)
+    if !unbounded && op == .SourceOver && !has_mask && c.state.clip_is_int {
+        if solid_opt is .Some(sc) {
+            if sc.a == 0u8 { return }
+            let sc_r: u32 = sc.r.to_u32()
+            let sc_g: u32 = sc.g.to_u32()
+            let sc_b: u32 = sc.b.to_u32()
+            let sc_a: u32 = sc.a.to_u32()
+            let sw_u64: u64 = w.to_u64()
+            let dst_s: [u8] = c.surface.pixels.items.slice_mut(0u64, c.surface.pixels.len())
+            for py in y0..y1 {
+                rasterize_row_coverage(edges, rule, py, x0, x1, mut cov_buf, mut hits_buf, mut xings_x, mut xings_d)
+                let row_base: u64 = (py.to_u64() * sw_u64 + x0.to_u64()) * 4u64
+                for i in 0u64..span {
+                    let cov: u32 = cov_buf[i].to_u32()
+                    if cov == 0u32 { continue }
+                    let sa: u32 = if cov >= 255u32 { sc_a } else { mul255(sc_a, cov) }
+                    if sa == 0u32 { continue }
+                    let at: u64 = row_base + i * 4u64
+                    if sa == 255u32 {
+                        dst_s[at] = sc.r
+                        dst_s[at + 1u64] = sc.g
+                        dst_s[at + 2u64] = sc.b
+                        dst_s[at + 3u64] = 255u8
+                    } else {
+                        let da: u8 = dst_s[at + 3u64]
+                        if da == 255u8 {
+                            let inv_sa: u32 = 255u32 - sa
+                            dst_s[at] = ((sc_r * sa + dst_s[at].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                            dst_s[at + 1u64] = ((sc_g * sa + dst_s[at + 1u64].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                            dst_s[at + 2u64] = ((sc_b * sa + dst_s[at + 2u64].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                        } else if da == 0u8 {
+                            dst_s[at] = sc.r
+                            dst_s[at + 1u64] = sc.g
+                            dst_s[at + 2u64] = sc.b
+                            dst_s[at + 3u64] = sa.to_u8()
+                        } else {
+                            let d: Rgba = Rgba { r: dst_s[at], g: dst_s[at + 1u64], b: dst_s[at + 2u64], a: da }
+                            let bl: Rgba = blend_source_over(d, sc, cov)
+                            dst_s[at] = bl.r
+                            dst_s[at + 1u64] = bl.g
+                            dst_s[at + 2u64] = bl.b
+                            dst_s[at + 3u64] = bl.a
+                        }
+                    }
+                }
+            }
+            return
+        }
+    }
+
     for py in y0..y1 {
-        rasterize_row_coverage(edges, rule, py, x0, x1, mut cov_buf)
-        let row_pix: u64 = py.to_u64() * w.to_u64()
+        rasterize_row_coverage(edges, rule, py, x0, x1, mut cov_buf, mut hits_buf, mut xings_x, mut xings_d)
         for i in 0u64..span {
             let cov: u32 = cov_buf[i].to_u32()
             let px: u32 = x0 + i.to_u32()
-            let cm: u32 = if has_clip { c.state.clip_mask[row_pix + px.to_u64()].to_u32() } else { 255 }
+            let cm: u32 = clip_cov_at(c.state, w.to_u64(), px, py)
             if cm == 0 { continue }
             if cov == 0 {
                 if unbounded {
@@ -291,36 +459,159 @@ pub fn Canvas.stroke_path(mut c: Canvas, p: Path, style: StrokeStyle, paint: Pai
     c.fill_path(expanded, .NonZero, paint)
 }
 
-/// Intersects the current clip mask with `p` under `FillRule` (persists until `restore()`).
-pub fn Canvas.clip_path(mut c: Canvas, p: Path, rule: FillRule) {
+/// Materializes any pending fractional/partial `clip_f` into `c.state.clip_mask` when a complex
+/// non-rectangular or double-fractional clip is intersected.
+priv fn Canvas.materialize_clip_mask(mut c: Canvas) {
     let w: u32 = c.surface.width
     let h: u32 = c.surface.height
     let total: u64 = w.to_u64() * h.to_u64()
-    if c.state.clip_mask.len() != total {
+    if c.state.clip_mask.len() == total { return }
+    let cf: (f64, f64, f64, f64) = c.state.clip_f
+    if c.state.clip_is_int && cf.0 <= 0.0 && cf.1 <= 0.0 && cf.2 >= w.to_f64() && cf.3 >= h.to_f64() {
         c.state.clip_mask = Vec.filled(total, 255u8)
+        return
     }
-    let tp: Path = p.transformed(c.state.transform)
-    let (edges, _min_x, min_y, _max_x, max_y) = collect_edges(tp)
-    let y0: u32 = if edges.is_empty() { h } else { std.num.clamp(min_y.floor(), 0.0, h.to_f64()).to_u32() }
-    let y1: u32 = if edges.is_empty() { 0 } else { std.num.clamp(max_y.ceil(), 0.0, h.to_f64()).to_u32() }
-    // Zero rows completely outside path vertical bounds
-    for py in 0u32..y0 {
-        let base: u64 = py.to_u64() * w.to_u64()
-        for px in 0u64..w.to_u64() { c.state.clip_mask[base + px] = 0 }
-    }
-    let cov_buf: Vec<u8> = Vec.filled(w.to_u64(), 0u8)
+    let mask: Vec<u8> = Vec.filled(total, 0u8)
+    let x0: u32 = std.num.clamp(cf.0.floor(), 0.0, w.to_f64()).to_u32()
+    let y0: u32 = std.num.clamp(cf.1.floor(), 0.0, h.to_f64()).to_u32()
+    let x1: u32 = std.num.clamp(cf.2.ceil(), 0.0, w.to_f64()).to_u32()
+    let y1: u32 = std.num.clamp(cf.3.ceil(), 0.0, h.to_f64()).to_u32()
+    let sw: u64 = w.to_u64()
     for py in y0..y1 {
-        rasterize_row_coverage(edges, rule, py, 0, w, mut cov_buf)
-        let base: u64 = py.to_u64() * w.to_u64()
-        for px in 0u64..w.to_u64() {
-            let prev: u32 = c.state.clip_mask[base + px].to_u32()
-            c.state.clip_mask[base + px] = mul255(prev, cov_buf[px].to_u32()).to_u8()
+        let base: u64 = py.to_u64() * sw
+        if c.state.clip_is_int {
+            for px in x0..x1 { mask[base + px.to_u64()] = 255u8 }
+        } else {
+            let vy: u32 = sub4_hits(py, cf.1, cf.3)
+            if vy == 0u32 { continue }
+            for px in x0..x1 {
+                let vx: u32 = sub4_hits(px, cf.0, cf.2)
+                mask[base + px.to_u64()] = hits16_to_cov(vx * vy).to_u8()
+            }
         }
     }
-    for py in y1..h {
-        let base: u64 = py.to_u64() * w.to_u64()
-        for px in 0u64..w.to_u64() { c.state.clip_mask[base + px] = 0 }
+    c.state.clip_mask = mask
+    c.state.clip_f = (x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64())
+    c.state.clip_is_int = true
+}
+
+priv fn Canvas.apply_axis_aligned_clip_rect(mut c: Canvas, rx0: f64, ry0: f64, rx1: f64, ry1: f64) {
+    let wf: f64 = c.surface.width.to_f64()
+    let hf: f64 = c.surface.height.to_f64()
+    let nx0: f64 = std.num.clamp(rx0, 0.0, wf)
+    let ny0: f64 = std.num.clamp(ry0, 0.0, hf)
+    let nx1: f64 = std.num.clamp(rx1, 0.0, wf)
+    let ny1: f64 = std.num.clamp(ry1, 0.0, hf)
+    if nx1 < nx0 { nx1 = nx0 }
+    if ny1 < ny0 { ny1 = ny0 }
+    let new_int: bool = is_int_rect(nx0, ny0, nx1, ny1)
+    let old: (f64, f64, f64, f64) = c.state.clip_f
+    // O(1) zero-alloc clip intersection when no pixel mask is active and at most one clip is fractional!
+    if c.state.clip_mask.is_empty() && (c.state.clip_is_int || new_int) {
+        let ix0: f64 = std.num.max(old.0, nx0)
+        let iy0: f64 = std.num.max(old.1, ny0)
+        let ix1: f64 = std.num.min(old.2, nx1)
+        let iy1: f64 = std.num.min(old.3, ny1)
+        if ix1 < ix0 { ix1 = ix0 }
+        if iy1 < iy0 { iy1 = iy0 }
+        c.state.clip_f = (ix0, iy0, ix1, iy1)
+        c.state.clip_is_int = is_int_rect(ix0, iy0, ix1, iy1)
+        return
     }
+    // Materialize and intersect inside the narrowed bounding box.
+    c.materialize_clip_mask()
+    let w: u32 = c.surface.width
+    let h: u32 = c.surface.height
+    let sw: u64 = w.to_u64()
+    let old_x0: u32 = std.num.clamp(c.state.clip_f.0.floor(), 0.0, wf).to_u32()
+    let old_y0: u32 = std.num.clamp(c.state.clip_f.1.floor(), 0.0, hf).to_u32()
+    let old_x1: u32 = std.num.clamp(c.state.clip_f.2.ceil(), 0.0, wf).to_u32()
+    let old_y1: u32 = std.num.clamp(c.state.clip_f.3.ceil(), 0.0, hf).to_u32()
+    let bx0: u32 = std.num.max(old_x0, nx0.floor().to_u32())
+    let by0: u32 = std.num.max(old_y0, ny0.floor().to_u32())
+    let bx1: u32 = std.num.min(old_x1, nx1.ceil().to_u32())
+    let by1: u32 = std.num.min(old_y1, ny1.ceil().to_u32())
+    if bx1 <= bx0 || by1 <= by0 {
+        c.state.clip_f = (0.0, 0.0, 0.0, 0.0)
+        c.state.clip_is_int = true
+        return
+    }
+    for py in by0..by1 {
+        let vy: u32 = sub4_hits(py, ny0, ny1)
+        let base: u64 = py.to_u64() * sw
+        for px in bx0..bx1 {
+            let cov: u32 = hits16_to_cov(sub4_hits(px, nx0, nx1) * vy)
+            let prev: u32 = c.state.clip_mask[base + px.to_u64()].to_u32()
+            c.state.clip_mask[base + px.to_u64()] = mul255(prev, cov).to_u8()
+        }
+    }
+    c.state.clip_f = (bx0.to_f64(), by0.to_f64(), bx1.to_f64(), by1.to_f64())
+    c.state.clip_is_int = true
+}
+
+/// Fast axis-aligned rectangular clip (zero allocation when transform is axis-aligned).
+pub fn Canvas.clip_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return }
+    let rx: f64 = if w < 0.0 { x + w } else { x }
+    let ry: f64 = if h < 0.0 { y + h } else { y }
+    let rw: f64 = w.abs()
+    let rh: f64 = h.abs()
+    if c.state.transform.is_axis_aligned_scale_translate() {
+        let (dx0, dy0) = c.state.transform.apply(rx, ry)
+        let (dx1, dy1) = c.state.transform.apply(rx + rw, ry + rh)
+        c.apply_axis_aligned_clip_rect(std.num.min(dx0, dx1), std.num.min(dy0, dy1), std.num.max(dx0, dx1), std.num.max(dy0, dy1))
+        return
+    }
+    let p: Path = Path.new()
+    p.rect(rx, ry, rw, rh)
+    c.clip_path(p, .NonZero)
+}
+
+/// Intersects the current clip mask with `p` under `FillRule` (persists until `restore()`).
+pub fn Canvas.clip_path(mut c: Canvas, p: Path, rule: FillRule) {
+    if path_as_axis_aligned_rect(p, c.state.transform) is .Some((rx0, ry0, rx1, ry1)) {
+        c.apply_axis_aligned_clip_rect(rx0, ry0, rx1, ry1)
+        return
+    }
+    let w: u32 = c.surface.width
+    let h: u32 = c.surface.height
+    c.materialize_clip_mask()
+    let tp: Path = p.transformed(c.state.transform)
+    let (edges, min_x, min_y, max_x, max_y) = collect_edges(tp)
+    let wf: f64 = w.to_f64()
+    let hf: f64 = h.to_f64()
+    let cf: (f64, f64, f64, f64) = c.state.clip_f
+    if edges.is_empty() || max_x <= cf.0 || max_y <= cf.1 || min_x >= cf.2 || min_y >= cf.3 {
+        c.state.clip_f = (0.0, 0.0, 0.0, 0.0)
+        c.state.clip_is_int = true
+        return
+    }
+    let x0: u32 = std.num.clamp(std.num.max(min_x.floor(), cf.0.floor()), 0.0, wf).to_u32()
+    let y0: u32 = std.num.clamp(std.num.max(min_y.floor(), cf.1.floor()), 0.0, hf).to_u32()
+    let x1: u32 = std.num.clamp(std.num.min(max_x.ceil(), cf.2.ceil()), 0.0, wf).to_u32()
+    let y1: u32 = std.num.clamp(std.num.min(max_y.ceil(), cf.3.ceil()), 0.0, hf).to_u32()
+    if x1 <= x0 || y1 <= y0 {
+        c.state.clip_f = (0.0, 0.0, 0.0, 0.0)
+        c.state.clip_is_int = true
+        return
+    }
+    let span: u64 = (x1 - x0).to_u64()
+    let cov_buf: Vec<u8> = Vec.filled(span, 0u8)
+    let hits_buf: Vec<u8> = Vec.filled(span, 0u8)
+    let xings_x: Vec<f64> = Vec.with_capacity(16u64)
+    let xings_d: Vec<i32> = Vec.with_capacity(16u64)
+    let sw: u64 = w.to_u64()
+    for py in y0..y1 {
+        rasterize_row_coverage(edges, rule, py, x0, x1, mut cov_buf, mut hits_buf, mut xings_x, mut xings_d)
+        let base: u64 = py.to_u64() * sw
+        for i in 0u64..span {
+            let px: u64 = x0.to_u64() + i
+            let prev: u32 = c.state.clip_mask[base + px].to_u32()
+            c.state.clip_mask[base + px] = mul255(prev, cov_buf[i].to_u32()).to_u8()
+        }
+    }
+    c.state.clip_f = (x0.to_f64(), y0.to_f64(), x1.to_f64(), y1.to_f64())
+    c.state.clip_is_int = true
 }
 
 @overflow(wrap)
@@ -389,8 +680,87 @@ priv fn blend_rgba_rect_source_over_fast(mut pixels: Vec<u8>, sw: u64, x0: u64, 
     }
 }
 
-/// Fast exact axis-aligned rectangle fill (zero edge allocation on integer-aligned rects;
-/// delegates rotated/fractional rects to `fill_path`).
+priv fn blend_solid_border_strip(
+    mut c: Canvas,
+    x0: u32, y0: u32, x1: u32, y1: u32,
+    dx0: f64, dy0: f64, dx1: f64, dy1: f64,
+    sc: Rgba,
+    op: CompositeOp,
+) {
+    if x1 <= x0 || y1 <= y0 { return }
+    let sw: u64 = c.surface.width.to_u64()
+    let cf: (f64, f64, f64, f64) = c.state.clip_f
+    let c_int: bool = c.state.clip_is_int
+    let has_mask: bool = !c.state.clip_mask.is_empty()
+    let sc_r: u32 = sc.r.to_u32()
+    let sc_g: u32 = sc.g.to_u32()
+    let sc_b: u32 = sc.b.to_u32()
+    let sc_a: u32 = sc.a.to_u32()
+    if op == .SourceOver && !has_mask {
+        let dst_s: [u8] = c.surface.pixels.items.slice_mut(0u64, c.surface.pixels.len())
+        for py in y0..y1 {
+            let rvy: u32 = sub4_hits(py, dy0, dy1)
+            if rvy == 0u32 { continue }
+            let cvy: u32 = if c_int { 4u32 } else { sub4_hits(py, cf.1, cf.3) }
+            if cvy == 0u32 { continue }
+            let row_base: u64 = py.to_u64() * sw
+            for px in x0..x1 {
+                let rcov: u32 = hits16_to_cov(sub4_hits(px, dx0, dx1) * rvy)
+                if rcov == 0u32 { continue }
+                let ccov: u32 = if c_int { 255u32 } else { hits16_to_cov(sub4_hits(px, cf.0, cf.2) * cvy) }
+                if ccov == 0u32 { continue }
+                let cov: u32 = if ccov >= 255u32 { rcov } else { mul255(rcov, ccov) }
+                if cov == 0u32 { continue }
+                let sa: u32 = if cov >= 255u32 { sc_a } else { mul255(sc_a, cov) }
+                if sa == 0u32 { continue }
+                let at: u64 = (row_base + px.to_u64()) * 4u64
+                if sa == 255u32 {
+                    dst_s[at] = sc.r
+                    dst_s[at + 1u64] = sc.g
+                    dst_s[at + 2u64] = sc.b
+                    dst_s[at + 3u64] = 255u8
+                } else {
+                    let da: u8 = dst_s[at + 3u64]
+                    if da == 255u8 {
+                        let inv_sa: u32 = 255u32 - sa
+                        dst_s[at] = ((sc_r * sa + dst_s[at].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                        dst_s[at + 1u64] = ((sc_g * sa + dst_s[at + 1u64].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                        dst_s[at + 2u64] = ((sc_b * sa + dst_s[at + 2u64].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                    } else if da == 0u8 {
+                        dst_s[at] = sc.r
+                        dst_s[at + 1u64] = sc.g
+                        dst_s[at + 2u64] = sc.b
+                        dst_s[at + 3u64] = sa.to_u8()
+                    } else {
+                        let d: Rgba = Rgba { r: dst_s[at], g: dst_s[at + 1u64], b: dst_s[at + 2u64], a: da }
+                        let bl: Rgba = blend_source_over(d, sc, cov)
+                        dst_s[at] = bl.r
+                        dst_s[at + 1u64] = bl.g
+                        dst_s[at + 2u64] = bl.b
+                        dst_s[at + 3u64] = bl.a
+                    }
+                }
+            }
+        }
+        return
+    }
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let rcov: u32 = rect_pixel_cov(px, py, dx0, dy0, dx1, dy1)
+            if rcov == 0u32 { continue }
+            let cm: u32 = clip_cov_at(c.state, sw, px, py)
+            if cm == 0u32 { continue }
+            let cov: u32 = if cm >= 255u32 { rcov } else { mul255(rcov, cm) }
+            if cov > 0u32 {
+                let dst: Rgba = c.surface.get_pixel(px, py)
+                c.surface.set_pixel(px, py, blend_composite(dst, sc, cov, op))
+            }
+        }
+    }
+}
+
+/// Fast exact axis-aligned rectangle fill (zero edge allocation on both integer and fractional
+/// axis-aligned rects; delegates rotated rects to `fill_path`).
 pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, paint: Paint) {
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return }
     let rx: f64 = if w < 0.0 { x + w } else { x }
@@ -399,62 +769,116 @@ pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, paint: Pa
     let rh: f64 = h.abs()
     if rw <= 0.0 || rh <= 0.0 { return }
 
-    // Fast exact pixel-aligned path when transform is axis-aligned and coordinates are integer pixels!
+    // Fast exact axis-aligned path (handles BOTH integer AND fractional pixel bounds + clip_f with zero Path alloc!)
     if c.state.transform.is_axis_aligned_scale_translate() {
         let (dx0, dy0) = c.state.transform.apply(rx, ry)
         let (dx1, dy1) = c.state.transform.apply(rx + rw, ry + rh)
-        let is_int: bool = (dx0 - dx0.round()).abs() < 1e-6 && (dy0 - dy0.round()).abs() < 1e-6
-            && (dx1 - dx1.round()).abs() < 1e-6 && (dy1 - dy1.round()).abs() < 1e-6
-        if is_int {
-            let sw: u32 = c.surface.width
-            let sh: u32 = c.surface.height
-            let ix0: i64 = std.num.clamp(dx0.round(), 0.0, sw.to_f64()).to_i64()
-            let iy0: i64 = std.num.clamp(dy0.round(), 0.0, sh.to_f64()).to_i64()
-            let ix1: i64 = std.num.clamp(dx1.round(), 0.0, sw.to_f64()).to_i64()
-            let iy1: i64 = std.num.clamp(dy1.round(), 0.0, sh.to_f64()).to_i64()
-            let op: CompositeOp = c.state.composite_op
-            let unbounded: bool = is_unbounded_op(op)
-            if ix1 <= ix0 || iy1 <= iy0 {
-                if unbounded { clear_outside_unbounded(mut c, 0, 0, 0, 0, op) }
-                return
-            }
-            if unbounded { clear_outside_unbounded(mut c, ix0.to_u32(), iy0.to_u32(), ix1.to_u32(), iy1.to_u32(), op) }
-            let alpha_u8: u32 = std.num.clamp((c.state.global_alpha * 255.0 + 0.5).floor(), 0.0, 255.0).to_u32()
-            let has_clip: bool = c.state.clip_mask.len() == sw.to_u64() * sh.to_u64()
-            let inv_mat: Option<Affine2D> = paint_inv_transform(paint, c.state.transform)
-            let solid_opt: Option<Rgba> = match paint { .Solid(col) => .Some(scale_alpha(col, alpha_u8)), _ => .None }
-
-            // Super-fast unclipped solid fill (SIMD opaque store & hoisted source-over blend)
-            if !has_clip {
-                if solid_opt is .Some(sc) {
-                    if (op == .SourceOver && sc.a == 255) || op == .Copy {
-                        let out_c: Rgba = if sc.a == 0 { Rgba.transparent() } else { sc }
-                        fill_rgba_rect_fast(mut c.surface.pixels, sw.to_u64(), ix0.to_u64(), iy0.to_u64(), ix1.to_u64(), iy1.to_u64(), out_c)
-                        return
-                    }
-                    if op == .SourceOver {
-                        if sc.a > 0 {
-                            blend_rgba_rect_source_over_fast(mut c.surface.pixels, sw.to_u64(), ix0.to_u64(), iy0.to_u64(), ix1.to_u64(), iy1.to_u64(), sc)
-                        }
-                        return
-                    }
-                }
-            }
-            for py in iy0.to_u32()..iy1.to_u32() {
-                let row_pix: u64 = py.to_u64() * sw.to_u64()
-                for px in ix0.to_u32()..ix1.to_u32() {
-                    let cov: u32 = if has_clip { c.state.clip_mask[row_pix + px.to_u64()].to_u32() } else { 255 }
-                    if cov == 0 { continue }
-                    let src: Rgba = match solid_opt {
-                        .Some(sc) => sc,
-                        .None => scale_alpha(sample_paint(paint, inv_mat, px.to_f64() + 0.5, py.to_f64() + 0.5), alpha_u8),
-                    }
-                    let dst: Rgba = c.surface.get_pixel(px, py)
-                    c.surface.set_pixel(px, py, blend_composite(dst, src, cov, op))
-                }
-            }
+        let sw: u32 = c.surface.width
+        let sh: u32 = c.surface.height
+        let sw_f: f64 = sw.to_f64()
+        let sh_f: f64 = sh.to_f64()
+        let op: CompositeOp = c.state.composite_op
+        let unbounded: bool = is_unbounded_op(op)
+        let is_int: bool = is_int_rect(dx0, dy0, dx1, dy1)
+        if unbounded && !is_int {
+            let p: Path = Path.new()
+            p.rect(rx, ry, rw, rh)
+            c.fill_path(p, .NonZero, paint)
             return
         }
+        let alpha_u8: u32 = std.num.clamp((c.state.global_alpha * 255.0 + 0.5).floor(), 0.0, 255.0).to_u32()
+        if alpha_u8 == 0u32 && op == .SourceOver { return }
+        if unbounded {
+            let ux0: u32 = std.num.clamp(dx0.round(), 0.0, sw_f).to_u32()
+            let uy0: u32 = std.num.clamp(dy0.round(), 0.0, sh_f).to_u32()
+            let ux1: u32 = std.num.clamp(dx1.round(), 0.0, sw_f).to_u32()
+            let uy1: u32 = std.num.clamp(dy1.round(), 0.0, sh_f).to_u32()
+            if ux1 <= ux0 || uy1 <= uy0 {
+                clear_outside_unbounded(mut c, 0, 0, 0, 0, op)
+                return
+            }
+            clear_outside_unbounded(mut c, ux0, uy0, ux1, uy1, op)
+        }
+
+        let cf: (f64, f64, f64, f64) = c.state.clip_f
+        let cx0: f64 = std.num.max(0.0, cf.0)
+        let cy0: f64 = std.num.max(0.0, cf.1)
+        let cx1: f64 = std.num.min(sw_f, cf.2)
+        let cy1: f64 = std.num.min(sh_f, cf.3)
+        let ox0_f: f64 = std.num.max(if is_int { dx0.round() } else { dx0.floor() }, cx0.floor())
+        let oy0_f: f64 = std.num.max(if is_int { dy0.round() } else { dy0.floor() }, cy0.floor())
+        let ox1_f: f64 = std.num.min(if is_int { dx1.round() } else { dx1.ceil() }, cx1.ceil())
+        let oy1_f: f64 = std.num.min(if is_int { dy1.round() } else { dy1.ceil() }, cy1.ceil())
+        if ox1_f <= ox0_f || oy1_f <= oy0_f { return }
+        let ox0: u32 = ox0_f.to_u32()
+        let oy0: u32 = oy0_f.to_u32()
+        let ox1: u32 = ox1_f.to_u32()
+        let oy1: u32 = oy1_f.to_u32()
+
+        let has_mask: bool = c.state.clip_mask.len() == sw.to_u64() * sh.to_u64()
+        let solid_opt: Option<Rgba> = match paint { .Solid(col) => .Some(scale_alpha(col, alpha_u8)), _ => .None }
+
+        // Super-fast unmasked solid fill: interior uses SIMD/hoisted loop; only 1px fractional/clip borders use exact sub4_hits!
+        if !has_mask {
+            if solid_opt is .Some(sc) {
+                let in_x0_f: f64 = std.num.max(if is_int { dx0.round() } else { dx0.ceil() }, if c.state.clip_is_int { cx0.round() } else { cx0.ceil() })
+                let in_y0_f: f64 = std.num.max(if is_int { dy0.round() } else { dy0.ceil() }, if c.state.clip_is_int { cy0.round() } else { cy0.ceil() })
+                let in_x1_f: f64 = std.num.min(if is_int { dx1.round() } else { dx1.floor() }, if c.state.clip_is_int { cx1.round() } else { cx1.floor() })
+                let in_y1_f: f64 = std.num.min(if is_int { dy1.round() } else { dy1.floor() }, if c.state.clip_is_int { cy1.round() } else { cy1.floor() })
+                let has_inner: bool = in_x1_f > in_x0_f && in_y1_f > in_y0_f
+                if has_inner {
+                    let ix0: u32 = in_x0_f.to_u32()
+                    let iy0: u32 = in_y0_f.to_u32()
+                    let ix1: u32 = in_x1_f.to_u32()
+                    let iy1: u32 = in_y1_f.to_u32()
+                    if (op == .SourceOver && sc.a == 255u8) || op == .Copy {
+                        let out_c: Rgba = if sc.a == 0u8 { Rgba.transparent() } else { sc }
+                        fill_rgba_rect_fast(mut c.surface.pixels, sw.to_u64(), ix0.to_u64(), iy0.to_u64(), ix1.to_u64(), iy1.to_u64(), out_c)
+                    } else if op == .SourceOver {
+                        if sc.a > 0u8 {
+                            blend_rgba_rect_source_over_fast(mut c.surface.pixels, sw.to_u64(), ix0.to_u64(), iy0.to_u64(), ix1.to_u64(), iy1.to_u64(), sc)
+                        }
+                    } else {
+                        for py in iy0..iy1 {
+                            for px in ix0..ix1 {
+                                let dst: Rgba = c.surface.get_pixel(px, py)
+                                c.surface.set_pixel(px, py, blend_composite(dst, sc, 255u32, op))
+                            }
+                        }
+                    }
+                    // Paint only the thin fractional/clip edge strips outside `[ix0..ix1) x [iy0..iy1)`!
+                    if oy0 < iy0 { blend_solid_border_strip(mut c, ox0, oy0, ox1, iy0, dx0, dy0, dx1, dy1, sc, op) }
+                    if iy1 < oy1 { blend_solid_border_strip(mut c, ox0, iy1, ox1, oy1, dx0, dy0, dx1, dy1, sc, op) }
+                    if ox0 < ix0 { blend_solid_border_strip(mut c, ox0, iy0, ix0, iy1, dx0, dy0, dx1, dy1, sc, op) }
+                    if ix1 < ox1 { blend_solid_border_strip(mut c, ix1, iy0, ox1, iy1, dx0, dy0, dx1, dy1, sc, op) }
+                    return
+                }
+                blend_solid_border_strip(mut c, ox0, oy0, ox1, oy1, dx0, dy0, dx1, dy1, sc, op)
+                return
+            }
+        }
+
+        let inv_mat: Option<Affine2D> = paint_inv_transform(paint, c.state.transform)
+        let sw_u64: u64 = sw.to_u64()
+        for py in oy0..oy1 {
+            let rvy: u32 = if is_int { 4u32 } else { sub4_hits(py, dy0, dy1) }
+            if rvy == 0u32 { continue }
+            for px in ox0..ox1 {
+                let rcov: u32 = if is_int { 255u32 } else { hits16_to_cov(sub4_hits(px, dx0, dx1) * rvy) }
+                if rcov == 0u32 { continue }
+                let cm: u32 = clip_cov_at(c.state, sw_u64, px, py)
+                if cm == 0u32 { continue }
+                let cov: u32 = if cm >= 255u32 { rcov } else if rcov >= 255u32 { cm } else { mul255(rcov, cm) }
+                if cov == 0u32 { continue }
+                let src: Rgba = match solid_opt {
+                    .Some(sc) => sc,
+                    .None => scale_alpha(sample_paint(paint, inv_mat, px.to_f64() + 0.5, py.to_f64() + 0.5), alpha_u8),
+                }
+                let dst: Rgba = c.surface.get_pixel(px, py)
+                c.surface.set_pixel(px, py, blend_composite(dst, src, cov, op))
+            }
+        }
+        return
     }
 
     let p: Path = Path.new()
@@ -480,6 +904,66 @@ pub fn Canvas.stroke_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, style: 
     c.stroke_path(p, style, paint)
 }
 
+@overflow(wrap)
+priv fn blit_bilinear_row_fast(
+    src_p: [u8],
+    mut dst_p: [u8],
+    r0: u64,
+    r1: u64,
+    drow: u64,
+    span: u64,
+    wy: u32,
+    alpha_u8: u32,
+    cx0_v: Vec<i64>,
+    cx1_v: Vec<u64>,
+    fx_q: Vec<u32>,
+) {
+    let inv_wy: u32 = 256u32 - wy
+    for i in 0u64..span {
+        let x0i: i64 = cx0_v[i]
+        if x0i < 0 { continue }
+        let x0o: u64 = x0i.to_u64()
+        let x1o: u64 = cx1_v[i]
+        let wx: u32 = fx_q[i]
+        let inv_wx: u32 = 256u32 - wx
+        let w00: u32 = inv_wx * inv_wy
+        let w10: u32 = wx * inv_wy
+        let w01: u32 = inv_wx * wy
+        let w11: u32 = wx * wy
+        let p00: u64 = r0 + x0o
+        let p10: u64 = r0 + x1o
+        let p01: u64 = r1 + x0o
+        let p11: u64 = r1 + x1o
+        let a00: u32 = src_p[p00 + 3u64].to_u32()
+        let a10: u32 = src_p[p10 + 3u64].to_u32()
+        let a01: u32 = src_p[p01 + 3u64].to_u32()
+        let a11: u32 = src_p[p11 + 3u64].to_u32()
+        let dp: u64 = drow + i * 4u64
+        if (a00 & a10 & a01 & a11) == 255u32 && alpha_u8 == 255u32 {
+            dst_p[dp] = ((src_p[p00].to_u32() * w00 + src_p[p10].to_u32() * w10 + src_p[p01].to_u32() * w01 + src_p[p11].to_u32() * w11 + 32768u32) >> 16u32).to_u8()
+            dst_p[dp + 1u64] = ((src_p[p00 + 1u64].to_u32() * w00 + src_p[p10 + 1u64].to_u32() * w10 + src_p[p01 + 1u64].to_u32() * w01 + src_p[p11 + 1u64].to_u32() * w11 + 32768u32) >> 16u32).to_u8()
+            dst_p[dp + 2u64] = ((src_p[p00 + 2u64].to_u32() * w00 + src_p[p10 + 2u64].to_u32() * w10 + src_p[p01 + 2u64].to_u32() * w01 + src_p[p11 + 2u64].to_u32() * w11 + 32768u32) >> 16u32).to_u8()
+            dst_p[dp + 3u64] = 255u8
+        } else {
+            let af00: u64 = a00.to_u64() * w00.to_u64()
+            let af10: u64 = a10.to_u64() * w10.to_u64()
+            let af01: u64 = a01.to_u64() * w01.to_u64()
+            let af11: u64 = a11.to_u64() * w11.to_u64()
+            let oa_sum: u64 = af00 + af10 + af01 + af11
+            if oa_sum == 0u64 { continue }
+            let half: u64 = oa_sum >> 1u64
+            let sr_r: u8 = ((src_p[p00].to_u64() * af00 + src_p[p10].to_u64() * af10 + src_p[p01].to_u64() * af01 + src_p[p11].to_u64() * af11 + half) / oa_sum).to_u8()
+            let sr_g: u8 = ((src_p[p00 + 1u64].to_u64() * af00 + src_p[p10 + 1u64].to_u64() * af10 + src_p[p01 + 1u64].to_u64() * af01 + src_p[p11 + 1u64].to_u64() * af11 + half) / oa_sum).to_u8()
+            let sr_b: u8 = ((src_p[p00 + 2u64].to_u64() * af00 + src_p[p10 + 2u64].to_u64() * af10 + src_p[p01 + 2u64].to_u64() * af01 + src_p[p11 + 2u64].to_u64() * af11 + half) / oa_sum).to_u8()
+            let sr_a: u8 = ((oa_sum + 32768u64) >> 16u64).to_u8()
+            let sr: Rgba = scale_alpha(Rgba { r: sr_r, g: sr_g, b: sr_b, a: sr_a }, alpha_u8)
+            let ds: Rgba = Rgba { r: dst_p[dp], g: dst_p[dp + 1u64], b: dst_p[dp + 2u64], a: dst_p[dp + 3u64] }
+            let bl: Rgba = blend_source_over(ds, sr, 255u32)
+            dst_p[dp] = bl.r; dst_p[dp + 1u64] = bl.g; dst_p[dp + 2u64] = bl.b; dst_p[dp + 3u64] = bl.a
+        }
+    }
+}
+
 /// Draws a source `Surface` sub-rectangle `(sx, sy, sw, sh)` into destination rectangle `(dx, dy, dw, dh)`
 /// under current transform, clip, alpha, compositing, and `FilterMode`.
 pub fn Canvas.draw_image(
@@ -489,8 +973,119 @@ pub fn Canvas.draw_image(
     dx: f64, dy: f64, dw: f64, dh: f64,
     filter: FilterMode,
 ) {
-    if sw <= 0.0 || sh <= 0.0 || dw == 0.0 || dh == 0.0 { return }
-    // Map dest rect [dx..dx+dw, dy..dy+dh] -> src rect [sx..sx+sw, sy..sy+sh]
+    if sw <= 0.0 || sh <= 0.0 || dw == 0.0 || dh == 0.0 || img.width == 0 || img.height == 0 { return }
+    let op: CompositeOp = c.state.composite_op
+    let alpha_u8: u32 = std.num.clamp((c.state.global_alpha * 255.0 + 0.5).floor(), 0.0, 255.0).to_u32()
+    if alpha_u8 == 0u32 && op == .SourceOver { return }
+
+    // Fast zero-clone direct blit for axis-aligned SourceOver without complex clip mask!
+    if op == .SourceOver && c.state.clip_mask.is_empty() && c.state.clip_is_int
+        && c.state.transform.is_axis_aligned_scale_translate() && dw > 0.0 && dh > 0.0
+    {
+        let (dx0, dy0) = c.state.transform.apply(dx, dy)
+        let (dx1, dy1) = c.state.transform.apply(dx + dw, dy + dh)
+        if is_int_rect(dx0, dy0, dx1, dy1) {
+            let cw: u32 = c.surface.width
+            let ch: u32 = c.surface.height
+            let cf: (f64, f64, f64, f64) = c.state.clip_f
+            let ix0: u32 = std.num.clamp(std.num.max(dx0.round(), cf.0.round()), 0.0, cw.to_f64()).to_u32()
+            let iy0: u32 = std.num.clamp(std.num.max(dy0.round(), cf.1.round()), 0.0, ch.to_f64()).to_u32()
+            let ix1: u32 = std.num.clamp(std.num.min(dx1.round(), cf.2.round()), 0.0, cw.to_f64()).to_u32()
+            let iy1: u32 = std.num.clamp(std.num.min(dy1.round(), cf.3.round()), 0.0, ch.to_f64()).to_u32()
+            if ix1 <= ix0 || iy1 <= iy0 { return }
+            let ddw: f64 = dx1 - dx0
+            let ddh: f64 = dy1 - dy0
+            if ddw <= 0.0 || ddh <= 0.0 { return }
+            let inv_sx: f64 = sw / ddw
+            let inv_sy: f64 = sh / ddh
+            let iw: u64 = img.width.to_u64()
+            let ih: u64 = img.height.to_u64()
+            let iwf: f64 = img.width.to_f64()
+            let ihf: f64 = img.height.to_f64()
+            let cw_u64: u64 = cw.to_u64()
+            let src_p: [u8] = img.pixels
+            let dst_p: [u8] = c.surface.pixels.items.slice_mut(0u64, c.surface.pixels.len())
+            let span: u64 = (ix1 - ix0).to_u64()
+
+            if filter == .Nearest {
+                let col_off: Vec<i64> = Vec.with_capacity(span)
+                for i in 0u64..span {
+                    let px: u32 = ix0 + i.to_u32()
+                    let u: f64 = sx + (px.to_f64() + 0.5 - dx0) * inv_sx
+                    if u < 0.0 || u >= iwf {
+                        col_off.push(-1i64)
+                    } else {
+                        col_off.push((std.num.clamp(u.floor(), 0.0, iwf - 1.0).to_u64() * 4u64).to_i64())
+                    }
+                }
+                for py in iy0..iy1 {
+                    let v: f64 = sy + (py.to_f64() + 0.5 - dy0) * inv_sy
+                    if v < 0.0 || v >= ihf { continue }
+                    let sy_i: u64 = std.num.clamp(v.floor(), 0.0, ihf - 1.0).to_u64()
+                    let srow: u64 = sy_i * iw * 4u64
+                    let drow: u64 = (py.to_u64() * cw_u64 + ix0.to_u64()) * 4u64
+                    for i in 0u64..span {
+                        let co: i64 = col_off[i]
+                        if co < 0 { continue }
+                        let sp: u64 = srow + co.to_u64()
+                        let sa_raw: u8 = src_p[sp + 3u64]
+                        if sa_raw == 0u8 { continue }
+                        let dp: u64 = drow + i * 4u64
+                        if sa_raw == 255u8 && alpha_u8 == 255u32 {
+                            dst_p[dp] = src_p[sp]
+                            dst_p[dp + 1u64] = src_p[sp + 1u64]
+                            dst_p[dp + 2u64] = src_p[sp + 2u64]
+                            dst_p[dp + 3u64] = 255u8
+                        } else {
+                            let sr: Rgba = scale_alpha(Rgba { r: src_p[sp], g: src_p[sp + 1u64], b: src_p[sp + 2u64], a: sa_raw }, alpha_u8)
+                            let ds: Rgba = Rgba { r: dst_p[dp], g: dst_p[dp + 1u64], b: dst_p[dp + 2u64], a: dst_p[dp + 3u64] }
+                            let bl: Rgba = blend_source_over(ds, sr, 255u32)
+                            dst_p[dp] = bl.r; dst_p[dp + 1u64] = bl.g; dst_p[dp + 2u64] = bl.b; dst_p[dp + 3u64] = bl.a
+                        }
+                    }
+                }
+                return
+            }
+
+            // Bilinear fast path with hoisted integer fixed-point weights (zero f64 casts in opaque inner loop!).
+            let cx0_v: Vec<i64> = Vec.with_capacity(span)
+            let cx1_v: Vec<u64> = Vec.with_capacity(span)
+            let fx_q: Vec<u32> = Vec.with_capacity(span)
+            for i in 0u64..span {
+                let px: u32 = ix0 + i.to_u32()
+                let u: f64 = sx + (px.to_f64() + 0.5 - dx0) * inv_sx
+                if u < 0.0 || u >= iwf {
+                    cx0_v.push(-1i64)
+                    cx1_v.push(0u64)
+                    fx_q.push(0u32)
+                } else {
+                    let sxf: f64 = u - 0.5
+                    let x0f: f64 = sxf.floor()
+                    let x0u: u64 = std.num.clamp(x0f, 0.0, iwf - 1.0).to_u64()
+                    let x1u: u64 = std.num.clamp(x0f + 1.0, 0.0, iwf - 1.0).to_u64()
+                    cx0_v.push((x0u * 4u64).to_i64())
+                    cx1_v.push(x1u * 4u64)
+                    fx_q.push(std.num.clamp(((sxf - x0f) * 256.0 + 0.5).floor(), 0.0, 256.0).to_u32())
+                }
+            }
+            for py in iy0..iy1 {
+                let v: f64 = sy + (py.to_f64() + 0.5 - dy0) * inv_sy
+                if v < 0.0 || v >= ihf { continue }
+                let syf: f64 = v - 0.5
+                let y0f: f64 = syf.floor()
+                let wy: u32 = std.num.clamp(((syf - y0f) * 256.0 + 0.5).floor(), 0.0, 256.0).to_u32()
+                let y0u: u64 = std.num.clamp(y0f, 0.0, ihf - 1.0).to_u64()
+                let y1u: u64 = std.num.clamp(y0f + 1.0, 0.0, ihf - 1.0).to_u64()
+                let r0: u64 = y0u * iw * 4u64
+                let r1: u64 = y1u * iw * 4u64
+                let drow: u64 = (py.to_u64() * cw_u64 + ix0.to_u64()) * 4u64
+                blit_bilinear_row_fast(src_p, mut dst_p, r0, r1, drow, span, wy, alpha_u8, cx0_v, cx1_v, fx_q)
+            }
+            return
+        }
+    }
+
+    // Fallback for transformed, clipped, or non-SourceOver draws.
     let img_to_dest: Affine2D = Affine2D {
         a: dw / sw, b: 0.0, c: 0.0, d: dh / sh,
         e: dx - sx * (dw / sw), f: dy - sy * (dh / sh),
@@ -509,6 +1104,145 @@ pub fn Canvas.fill_glyph_contours(mut c: Canvas, contours: Vec<GlyphContourData>
     if contours.is_empty() || scale <= 0.0 { return }
     let p: Path = path_from_glyph_contours(contours, pen_x, baseline_y, scale)
     c.fill_path(p, .NonZero, paint)
+}
+
+/// Pre-rasterizes TrueType glyph contours at subpixel origin `(sub_x, sub_y)` into a compact
+/// 1-byte-per-pixel coverage `GlyphMask` for O(1) reuse across repeated glyphs on a page.
+pub fn rasterize_glyph_mask(contours: Vec<GlyphContourData>, sub_x: f64, sub_y: f64, scale: f64) -> GlyphMask {
+    if contours.is_empty() || scale <= 0.0 {
+        return GlyphMask { x0: 0, y0: 0, w: 0, h: 0, cov: [] }
+    }
+    let p: Path = path_from_glyph_contours(contours, sub_x, sub_y, scale)
+    let (edges, min_x, min_y, max_x, max_y) = collect_edges(p)
+    if edges.is_empty() || !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return GlyphMask { x0: 0, y0: 0, w: 0, h: 0, cov: [] }
+    }
+    let x0_i: i32 = min_x.floor().to_i32()
+    let y0_i: i32 = min_y.floor().to_i32()
+    let x1_i: i32 = max_x.ceil().to_i32()
+    let y1_i: i32 = max_y.ceil().to_i32()
+    if x1_i <= x0_i || y1_i <= y0_i {
+        return GlyphMask { x0: 0, y0: 0, w: 0, h: 0, cov: [] }
+    }
+    let w: u32 = (x1_i - x0_i).to_u32()
+    let h: u32 = (y1_i - y0_i).to_u32()
+    if w > 512u32 || h > 512u32 {
+        return GlyphMask { x0: 0, y0: 0, w: 0, h: 0, cov: [] }
+    }
+    // Shift edges into local [0..w) x [0..h) pixel coordinates.
+    let ox_f: f64 = x0_i.to_f64()
+    let oy_f: f64 = y0_i.to_f64()
+    for e in mut edges {
+        e.x0 -= ox_f
+        e.x1 -= ox_f
+        e.y0 -= oy_f
+        e.y1 -= oy_f
+    }
+    let span: u64 = w.to_u64()
+    let cov: Vec<u8> = Vec.filled(span * h.to_u64(), 0u8)
+    let row_cov: Vec<u8> = Vec.filled(span, 0u8)
+    let hits_buf: Vec<u8> = Vec.filled(span, 0u8)
+    let xings_x: Vec<f64> = Vec.with_capacity(16u64)
+    let xings_d: Vec<i32> = Vec.with_capacity(16u64)
+    for py in 0u32..h {
+        rasterize_row_coverage(edges, .NonZero, py, 0u32, w, mut row_cov, mut hits_buf, mut xings_x, mut xings_d)
+        let base: u64 = py.to_u64() * span
+        for i in 0u64..span { cov[base + i] = row_cov[i] }
+    }
+    GlyphMask { x0: x0_i, y0: y0_i, w, h, cov }
+}
+
+/// Blits a pre-rasterized `GlyphMask` at integer device origin `(base_x, base_y)` in solid `col`,
+/// honoring `global_alpha`, `clip_f`, and `clip_mask` with a direct-slice SourceOver fast path.
+@overflow(wrap)
+pub fn Canvas.blit_glyph_mask(mut c: Canvas, mask: GlyphMask, base_x: i32, base_y: i32, col: Rgba) {
+    if mask.w == 0u32 || mask.h == 0u32 || mask.cov.is_empty() { return }
+    let alpha_u8: u32 = std.num.clamp((c.state.global_alpha * 255.0 + 0.5).floor(), 0.0, 255.0).to_u32()
+    let sc: Rgba = scale_alpha(col, alpha_u8)
+    if sc.a == 0u8 { return }
+
+    let gx0: i32 = base_x + mask.x0
+    let gy0: i32 = base_y + mask.y0
+    let gx1: i32 = gx0 + mask.w.to_i32()
+    let gy1: i32 = gy0 + mask.h.to_i32()
+    let sw: u32 = c.surface.width
+    let sh: u32 = c.surface.height
+    let cf: (f64, f64, f64, f64) = c.state.clip_f
+    let cx0: i32 = std.num.clamp(cf.0.floor(), 0.0, sw.to_f64()).to_i32()
+    let cy0: i32 = std.num.clamp(cf.1.floor(), 0.0, sh.to_f64()).to_i32()
+    let cx1: i32 = std.num.clamp(cf.2.ceil(), 0.0, sw.to_f64()).to_i32()
+    let cy1: i32 = std.num.clamp(cf.3.ceil(), 0.0, sh.to_f64()).to_i32()
+
+    let ix0: i32 = std.num.max(gx0, cx0)
+    let iy0: i32 = std.num.max(gy0, cy0)
+    let ix1: i32 = std.num.min(gx1, cx1)
+    let iy1: i32 = std.num.min(gy1, cy1)
+    if ix1 <= ix0 || iy1 <= iy0 { return }
+
+    let sw_u64: u64 = sw.to_u64()
+    let mw_u64: u64 = mask.w.to_u64()
+    let has_mask: bool = !c.state.clip_mask.is_empty()
+    let c_int: bool = c.state.clip_is_int
+    let sc_r: u32 = sc.r.to_u32()
+    let sc_g: u32 = sc.g.to_u32()
+    let sc_b: u32 = sc.b.to_u32()
+    let sc_a: u32 = sc.a.to_u32()
+    let mcov: [u8] = mask.cov
+    let dst_s: [u8] = c.surface.pixels.items.slice_mut(0u64, c.surface.pixels.len())
+
+    for py_i in iy0..iy1 {
+        let py: u32 = py_i.to_u32()
+        let mrow: u64 = (py_i - gy0).to_u64() * mw_u64
+        let drow: u64 = py.to_u64() * sw_u64
+        let cvy: u32 = if c_int { 4u32 } else { sub4_hits(py, cf.1, cf.3) }
+        if cvy == 0u32 { continue }
+        for px_i in ix0..ix1 {
+            let cov: u32 = mcov[mrow + (px_i - gx0).to_u64()].to_u32()
+            if cov == 0u32 { continue }
+            let px: u32 = px_i.to_u32()
+            let eff_cov: u32 = cov
+            if !c_int {
+                let ccov: u32 = hits16_to_cov(sub4_hits(px, cf.0, cf.2) * cvy)
+                if ccov == 0u32 { continue }
+                if ccov < 255u32 { eff_cov = mul255(eff_cov, ccov) }
+            }
+            if has_mask {
+                let cm: u32 = c.state.clip_mask[drow + px.to_u64()].to_u32()
+                if cm == 0u32 { continue }
+                if cm < 255u32 { eff_cov = mul255(eff_cov, cm) }
+            }
+            if eff_cov == 0u32 { continue }
+            let sa: u32 = if eff_cov >= 255u32 { sc_a } else { mul255(sc_a, eff_cov) }
+            if sa == 0u32 { continue }
+            let at: u64 = (drow + px.to_u64()) * 4u64
+            if sa == 255u32 {
+                dst_s[at] = sc.r
+                dst_s[at + 1u64] = sc.g
+                dst_s[at + 2u64] = sc.b
+                dst_s[at + 3u64] = 255u8
+            } else {
+                let da: u8 = dst_s[at + 3u64]
+                if da == 255u8 {
+                    let inv_sa: u32 = 255u32 - sa
+                    dst_s[at] = ((sc_r * sa + dst_s[at].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                    dst_s[at + 1u64] = ((sc_g * sa + dst_s[at + 1u64].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                    dst_s[at + 2u64] = ((sc_b * sa + dst_s[at + 2u64].to_u32() * inv_sa + 127u32) / 255u32).to_u8()
+                } else if da == 0u8 {
+                    dst_s[at] = sc.r
+                    dst_s[at + 1u64] = sc.g
+                    dst_s[at + 2u64] = sc.b
+                    dst_s[at + 3u64] = sa.to_u8()
+                } else {
+                    let d: Rgba = Rgba { r: dst_s[at], g: dst_s[at + 1u64], b: dst_s[at + 2u64], a: da }
+                    let bl: Rgba = blend_source_over(d, sc, eff_cov)
+                    dst_s[at] = bl.r
+                    dst_s[at + 1u64] = bl.g
+                    dst_s[at + 2u64] = bl.b
+                    dst_s[at + 3u64] = bl.a
+                }
+            }
+        }
+    }
 }
 
 /// Reads straight RGBA pixels in rectangle `(sx, sy, sw, sh)` (out-of-bounds pixels return `[0,0,0,0]`,
