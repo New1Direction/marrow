@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 
 import { startEvalServers } from './server.mjs';
 import { BLOOD_BROWSER_LATEST, ensureBloodBrowser } from './blood_browser_pin.mjs';
+import { measureBloodProxyOverhead } from './measure_proxy_overhead.mjs';
 import { CdpClient } from '../../bench/compare/lib/cdp.mjs';
 import {
   collectTreePids,
@@ -161,6 +162,7 @@ function parseArgs(argv) {
     model: process.env.AGENT_EVAL_MODEL || 'claude-sonnet-5-6',
     maxTurns: Number(process.env.AGENT_EVAL_MAX_TURNS || 15),
     timeoutMs: Number(process.env.AGENT_EVAL_TIMEOUT_MS || 90000),
+    maxBudgetUsd: Number(process.env.AGENT_EVAL_MAX_BUDGET_USD || 30.0),
     repeats: smoke ? 1 : Number(process.env.AGENT_EVAL_REPEATS || 5),
     marrowProfile: process.env.AGENT_EVAL_MARROW_PROFILE || 'core',
     bloodBrowserTag: process.env.BLOOD_BROWSER_TAG || BLOOD_BROWSER_LATEST,
@@ -181,6 +183,7 @@ function parseArgs(argv) {
     else if (a === '--model') args.model = argv[++i];
     else if (a === '--max-turns') args.maxTurns = Number(argv[++i]);
     else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i]);
+    else if (a === '--max-budget-usd') args.maxBudgetUsd = Number(argv[++i]);
     else if (a === '--repeats') args.repeats = Math.max(1, Number(argv[++i]));
     else if (a === '--marrow-profile') args.marrowProfile = argv[++i];
     else if (a === '--blood-browser-tag') args.bloodBrowserTag = argv[++i];
@@ -1279,6 +1282,10 @@ function generateMarkdownReport(data) {
   if (data.binaries.blood_browser) {
     lines.push(`| Blood Browser MCP | \`${data.binaries.blood_browser.version}\` (\`${data.binaries.blood_browser.tag}\`, \`--allow-private-networks\`) · **${data.mcp_schemas['blood-browser-mcp']?.tools} tools / ${fmtInt(data.mcp_schemas['blood-browser-mcp']?.bytes)} B** · archive \`${data.binaries.blood_browser.archive_sha256.slice(0, 12)}\` · bin \`${data.binaries.blood_browser.binary_sha256.slice(0, 12)}\` |`);
   }
+  if (data.blood_proxy_overhead) {
+    const ov = data.blood_proxy_overhead;
+    lines.push(`| \`blood_mcp_proxy.mjs\` Overhead | Direct median \`${ov.direct_median_ms} ms\` vs proxied \`${ov.proxied_median_ms} ms\` (added \`${ov.added_median_overhead_ms_per_call} ms/call\` over ${ov.calls} calls); proxy Node processes excluded from Blood Browser memory |`);
+  }
   if (data.binaries.chromium) {
     lines.push(`| Chrome \`@playwright/mcp\` | \`${data.binaries.chromium.version}\` + \`${data.binaries.playwright_mcp.version}\` · **${data.mcp_schemas['chromium-pw-mcp']?.tools} tools / ${fmtInt(data.mcp_schemas['chromium-pw-mcp']?.bytes)} B** · Chrome \`${data.binaries.chromium.sha256.slice(0, 12)}\` |`);
   }
@@ -1396,6 +1403,12 @@ async function main() {
   }
 
   const startedAt = new Date().toISOString();
+  const bloodProxyOverhead = args.engines.includes('blood-browser-mcp')
+    ? await measureBloodProxyOverhead(30)
+    : null;
+  if (bloodProxyOverhead) {
+    console.error(`Blood Browser proxy overhead (${bloodProxyOverhead.calls} calls): direct=${bloodProxyOverhead.direct_median_ms}ms proxied=${bloodProxyOverhead.proxied_median_ms}ms delta=${bloodProxyOverhead.added_median_overhead_ms_per_call}ms/call (memory excluded)`);
+  }
 
   // Probe MCP schemas up front (for transparent provenance)
   const tmpProbe = fs.mkdtempSync('/tmp/mae-sch-');
@@ -1508,6 +1521,7 @@ async function main() {
         } : {}),
       },
       mcp_schemas: mcpSchemas,
+      blood_proxy_overhead: bloodProxyOverhead,
       engines: args.engines,
       task_count: tasks.length,
       task_ids: tasks.map(t => t.id),
@@ -1516,21 +1530,29 @@ async function main() {
     };
   };
 
+  let cumulativeSpendUsd = 0;
+  let budgetStopped = false;
   try {
-    for (let rep = 0; rep < args.repeats; rep++) {
-      console.error(`\n--- Repeat ${rep + 1}/${args.repeats} ---`);
-      for (let i = 0; i < tasks.length; i++) {
+    for (let rep = 0; rep < args.repeats && !budgetStopped; rep++) {
+      console.error(`\n--- Repeat ${rep + 1}/${args.repeats} (cumulative spend: $${cumulativeSpendUsd.toFixed(4)} / $${args.maxBudgetUsd.toFixed(2)} cap) ---`);
+      for (let i = 0; i < tasks.length && !budgetStopped; i++) {
         const task = tasks[i];
         const rot = (rep + i) % args.engines.length;
         const order = [...args.engines.slice(rot), ...args.engines.slice(0, rot)];
         for (const eng of order) {
+          if (args.maxBudgetUsd > 0 && cumulativeSpendUsd >= args.maxBudgetUsd) {
+            console.error(`BUDGET CAP REACHED ($${cumulativeSpendUsd.toFixed(4)} >= $${args.maxBudgetUsd.toFixed(2)}): stopping cleanly before next API call.`);
+            budgetStopped = true;
+            break;
+          }
           const res = await executeTaskOnEngine(eng, rep, task, srv, args, pricing);
           results[eng].push(res);
+          cumulativeSpendUsd += res.total_cost_usd;
           const tag = res.passed ? 'PASS' : 'FAIL';
           console.error(
             `[r${rep + 1}/${args.repeats} ${String(i + 1).padStart(2, '0')}/${tasks.length}] ${eng.padEnd(18)} ${task.id.padEnd(32)} ${tag}` +
             ` | ${res.num_turns}t/${res.tool_calls}c | in=${res.usage.total_effective_input_tokens} out=${res.usage.output_tokens}` +
-            ` | $${res.total_cost_usd.toFixed(5)} | ${(res.duration_ms / 1000).toFixed(1)}s | peak=${res.memory.peak_mib}MiB(${res.memory.max_processes}p)` +
+            ` | $${res.total_cost_usd.toFixed(5)} (sum $${cumulativeSpendUsd.toFixed(3)}) | ${(res.duration_ms / 1000).toFixed(1)}s | peak=${res.memory.peak_mib}MiB(${res.memory.max_processes}p)` +
             (res.failure_reason ? ` | ${res.failure_reason}` : '')
           );
         }
@@ -1542,6 +1564,10 @@ async function main() {
     }
   } finally {
     await srv.close();
+  }
+  if (budgetStopped) {
+    console.error(`STOPPED DUE TO BUDGET CAP: spent $${cumulativeSpendUsd.toFixed(4)} of $${args.maxBudgetUsd.toFixed(2)} cap.`);
+    process.exit(2);
   }
 
   const output = buildOutput(new Date().toISOString());

@@ -501,7 +501,8 @@ function parseArgs(argv) {
     model: process.env.LIVE_RACE_MODEL || 'claude-sonnet-5-6',
     maxTurns: Number(process.env.LIVE_RACE_MAX_TURNS || 15),
     timeoutMs: Number(process.env.LIVE_RACE_TIMEOUT_MS || 90000),
-    repeats: smoke ? 1 : Number(process.env.LIVE_RACE_REPEATS || 1),
+    maxBudgetUsd: Number(process.env.LIVE_RACE_MAX_BUDGET_USD || 30.0),
+    repeats: smoke ? 1 : Number(process.env.LIVE_RACE_REPEATS || 5),
     marrowProfile: process.env.LIVE_RACE_MARROW_PROFILE || 'core',
     bloodBrowserTag: process.env.BLOOD_BROWSER_TAG || BLOOD_BROWSER_LATEST,
     bloodBrowserBin: process.env.BLOOD_BROWSER_BIN || '',
@@ -521,6 +522,7 @@ function parseArgs(argv) {
     else if (a === '--model') args.model = argv[++i];
     else if (a === '--max-turns') args.maxTurns = Number(argv[++i]);
     else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i]);
+    else if (a === '--max-budget-usd') args.maxBudgetUsd = Number(argv[++i]);
     else if (a === '--repeats') args.repeats = Math.max(1, Number(argv[++i]));
     else if (a === '--engines') args.engines = argv[++i].split(',').map(s => s.trim()).filter(Boolean);
     else if (a === '--only') args.only = new Set(argv[++i].split(',').map(s => s.trim()).filter(Boolean));
@@ -1095,20 +1097,28 @@ async function main() {
       };
     };
 
-    for (let rep = 0; rep < args.repeats; rep++) {
-      console.error(`\n--- Live Sites Repeat ${rep + 1}/${args.repeats} ---`);
-      for (let i = 0; i < tasks.length; i++) {
+    let cumulativeSpendUsd = 0;
+    let budgetStopped = false;
+    for (let rep = 0; rep < args.repeats && !budgetStopped; rep++) {
+      console.error(`\n--- Live Sites Repeat ${rep + 1}/${args.repeats} (cumulative spend: $${cumulativeSpendUsd.toFixed(4)} / $${args.maxBudgetUsd.toFixed(2)} cap) ---`);
+      for (let i = 0; i < tasks.length && !budgetStopped; i++) {
         const task = tasks[i];
         const rot = (rep + i) % args.engines.length;
         const order = [...args.engines.slice(rot), ...args.engines.slice(0, rot)];
         for (const eng of order) {
+          if (args.maxBudgetUsd > 0 && cumulativeSpendUsd >= args.maxBudgetUsd) {
+            console.error(`BUDGET CAP REACHED ($${cumulativeSpendUsd.toFixed(4)} >= $${args.maxBudgetUsd.toFixed(2)}): stopping cleanly before next API call.`);
+            budgetStopped = true;
+            break;
+          }
           const res = await executeLiveTask(eng, rep, task, args, pricing, warmDaemon);
           results[eng].push(res);
+          cumulativeSpendUsd += res.total_cost_usd;
           const tag = res.passed ? 'PASS' : 'FAIL';
           console.error(
             `[r${rep + 1}/${args.repeats} ${String(i + 1).padStart(2, '0')}/${tasks.length}] ${eng.padEnd(18)} ${task.id.padEnd(24)} ${tag}` +
             ` | ${res.num_turns}t/${res.tool_calls}c | in=${res.usage.total_effective_input_tokens} out=${res.usage.output_tokens}` +
-            ` | $${res.total_cost_usd.toFixed(5)} | ${(res.duration_ms / 1000).toFixed(1)}s | peak=${res.memory.peak_mib}MiB` +
+            ` | $${res.total_cost_usd.toFixed(5)} (sum $${cumulativeSpendUsd.toFixed(3)}) | ${(res.duration_ms / 1000).toFixed(1)}s | peak=${res.memory.peak_mib}MiB` +
             (res.failure_reason ? ` | ${res.failure_reason}` : '')
           );
         }
@@ -1122,6 +1132,10 @@ async function main() {
     fs.writeFileSync(args.outMd, generateMarkdown(finalOut));
     console.error(`\nWrote JSON: ${args.outJson}`);
     console.error(`Wrote MD:   ${args.outMd}`);
+    if (budgetStopped) {
+      console.error(`STOPPED DUE TO BUDGET CAP: spent $${cumulativeSpendUsd.toFixed(4)} of $${args.maxBudgetUsd.toFixed(2)} cap.`);
+      process.exit(2);
+    }
   } finally {
     if (warmDaemon) await killTree([warmDaemon.daemon]);
     if (warmDir) try { fs.rmSync(warmDir, { recursive: true, force: true }); } catch {}

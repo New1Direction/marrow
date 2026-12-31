@@ -1,14 +1,21 @@
 #!/usr/bin/env node
-// 50-Agent Concurrency & Fault-Isolation Benchmark:
-//   Marrow `v0.7.0` (`marrowd --cdp-port`)
+// 50-Agent Concurrency, Fault-Isolation, Real-Crash & Valid-2s-Script Benchmark:
+//   Marrow `v0.7.0` (`marrowd --cdp-port`; test-only `marrowd-crash-test` for real worker panic)
 //   vs. Blood Browser `v0.1.14` (pinned, `blood-browser serve --cdp --allow-private-networks`)
 //   vs. Headless Chrome (`--headless=new`)
 //
 // Measures at 50 concurrent isolated agents (BrowserContexts):
 //   1. Throughput & Total Memory (200 verified `/cart.html` tasks + 100 verified `/react.html` tasks)
 //   2. Fault Isolation — Infinite JS Loop (`while (true) {}` on Agent #1 while Agents #2..#50 run `/cart.html`)
-//   3. Fault Isolation — Crash / Memory Bomb (`const a=[]; while(true) a.push('x'.repeat(1<<20))` on Agent #1
+//   3. Fault Isolation — Memory Bomb (`const a=[]; while(true) a.push('x'.repeat(1<<20))` on Agent #1
 //      while Agents #2..#50 run `/cart.html`)
+//   4. Heavy Valid 2-Second Script — deterministic 2.0 s CPU work (`performance.now() - t0 < 2000`)
+//      to test whether engine script/fuel limits kill real terminating work
+//   5. Real Crash Isolation — 50 active agents with populated live DOM + localStorage state:
+//      - Blood Browser: `SIGKILL` one active page worker process
+//      - Chrome: `SIGKILL` one active renderer process
+//      - Marrow: real Blood out-of-bounds panic inside one worker lane (test-only build)
+//      Reports surviving healthy agents (out of 49), exact state lost, and recovery time.
 //
 // Memory sampling runs in an isolated out-of-process sampler so Node's CDP event loop is NEVER blocked.
 // Zero fabricated numbers. Publishes every loss honestly. Writes raw JSON + Markdown report.
@@ -44,6 +51,27 @@ const CART_ROUNDS_PER_AGENT = 4;   // 50 * 4 = 200 verified tasks
 const REACT_ROUNDS_PER_AGENT = 2;  // 50 * 2 = 100 verified React tasks
 const FAULT_TIMEOUT_MS = 8000;
 const HEALTHY_TIMEOUT_MS = 20000;
+
+const ENGINE_LIMITS = Object.freeze({
+  marrow: Object.freeze({
+    script_time_limit: 'No direct wall-clock script cap (load_ms=30,000 ms, settle_ms=1,500 ms; governed by bytecode fuel)',
+    script_fuel_limit: '600,000,000 bytecode instructions per task (dom/tab.blood Limits.fuel)',
+    memory_limit: 'Adaptive 32–96 MiB JS heap per tab (--js-heap-mb / --max-tab-heap-mb); 450 MiB daemon RSS target (--max-rss-mb)',
+    process_model: 'Single multi-lane OS process (1p for all 50 tabs) + AES-256-GCM SQLite vault',
+  }),
+  'blood-browser': Object.freeze({
+    script_time_limit: '~5,000 ms per-script execution cap (empirically stops infinite loop at ~5,001 ms; CDP --timeout default 30,000 ms)',
+    script_fuel_limit: 'None exposed',
+    memory_limit: '768 MiB per-page memory budget default (--page-memory-mb=768, configurable 768–1536 MiB)',
+    process_model: '1 coordinator + 1 isolated OS process per active page (51p for 50 tabs)',
+  }),
+  chrome: Object.freeze({
+    script_time_limit: 'None by default (runs until caller CDP timeout or manual termination)',
+    script_fuel_limit: 'None',
+    memory_limit: 'V8 per-isolate heap limit (~4 GiB default on 64-bit)',
+    process_model: 'Multi-process browser + GPU/network + per-site/context renderers (~200p for 50 BrowserContexts)',
+  }),
+});
 
 const activeProcs = new Set();
 for (const sig of ['SIGTERM', 'SIGINT']) {
@@ -247,7 +275,7 @@ while True:
     time.sleep(interval)
 `;
 
-function startAsyncMemSampler(rootPid, intervalSec = 0.15) {
+function startAsyncMemSampler(rootPid, intervalSec = 0.12) {
   const samples = [];
   const script = IS_DARWIN ? DARWIN_SAMPLER_PY : LINUX_SAMPLER_PY;
   const proc = spawnTracked('python3', ['-c', script, String(rootPid), String(intervalSec)], {
@@ -313,6 +341,20 @@ function resolveChrome() {
   throw new Error('Missing Chrome/Chromium binary');
 }
 
+function describePids(pids) {
+  const arr = [...pids].filter(p => Number.isInteger(p) && p > 0);
+  if (!arr.length) return [];
+  try {
+    const out = execFileSync('ps', ['-o', 'pid=,args=', '-p', arr.join(',')], { encoding: 'utf8', timeout: 4000 });
+    return out.split('\n').map(l => l.trim()).filter(Boolean).map(line => {
+      const m = line.match(/^(\d+)\s+(.*)$/);
+      return m ? { pid: Number(m[1]), cmd: m[2] } : null;
+    }).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 async function startFaultServer() {
   const hangHtml = Buffer.from(
     '<!doctype html><meta charset="utf-8"><title>Hang</title><p id="s">starting</p><script>while (true) {}</script>',
@@ -322,16 +364,29 @@ async function startFaultServer() {
     '<!doctype html><meta charset="utf-8"><title>OOM</title><p id="s">allocating</p><script>const chunks = []; while (true) { chunks.push("x".repeat(1 << 20)); }</script>',
     'utf8',
   );
+  const heavy2sHtml = Buffer.from(
+    `<!doctype html><meta charset="utf-8"><title>Heavy 2s</title><p id="out">running</p><script>
+      const t0 = performance.now();
+      let acc = 0x12345678;
+      let iters = 0;
+      while (performance.now() - t0 < 2000) {
+        for (let k = 0; k < 1000; k++) {
+          acc = ((acc * 1664525) + 1013904223) >>> 0;
+        }
+        iters += 1000;
+      }
+      const ms = Math.round(performance.now() - t0);
+      document.getElementById('out').textContent = 'done:' + iters + ':' + acc + ':' + ms;
+    </script>`,
+    'utf8',
+  );
   const srv = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
-    if (u.pathname === '/hang.html') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': hangHtml.length });
-      res.end(hangHtml);
-      return;
-    }
-    if (u.pathname === '/oom.html') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': oomHtml.length });
-      res.end(oomHtml);
+    const map = { '/hang.html': hangHtml, '/oom.html': oomHtml, '/heavy2s.html': heavy2sHtml };
+    const body = map[u.pathname];
+    if (body) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': body.length });
+      res.end(body);
       return;
     }
     res.writeHead(404);
@@ -346,9 +401,10 @@ async function startFaultServer() {
 }
 
 // Launch one engine instance and allocate `count` isolated BrowserContext agents.
-async function launchPool(engineId, count, bins) {
-  const workDir = fs.mkdtempSync(`/tmp/b50-${engineId.slice(0, 2)}-`);
+async function launchPool(engineId, count, bins, opts = {}) {
+  const workDir = opts.workDir || fs.mkdtempSync(`/tmp/b50-${engineId.slice(0, 2)}-`);
   fs.chmodSync(workDir, 0o700);
+  const ownWorkDir = !opts.workDir;
   const baseEnv = { PATH: process.env.PATH, HOME: workDir, LANG: 'C.UTF-8', TZ: 'UTC' };
   const procs = [];
   const cdps = [];
@@ -356,16 +412,19 @@ async function launchPool(engineId, count, bins) {
   let wsUrl = '';
   let version = '';
   let sharedWs = null;
+  let marrowMeta = null;
 
   try {
     if (engineId === 'marrow') {
+      const daemonBin = opts.marrowdOverride || bins.marrowd;
       const sock = path.join(workDir, 'm.sock');
       const vault = path.join(workDir, 'v.db');
+      const key = opts.marrowMasterKey || crypto.randomBytes(24).toString('hex');
       const port = await getFreePort();
       daemon = spawnTracked(
-        bins.marrowd,
+        daemonBin,
         ['--socket', sock, '--vault', vault, '--cdp-port', String(port)],
-        { env: { ...baseEnv, MARROW_MASTER_KEY: crypto.randomBytes(24).toString('hex') }, stdio: ['ignore', 'ignore', 'pipe'] },
+        { env: { ...baseEnv, MARROW_MASTER_KEY: key }, stdio: ['ignore', 'ignore', 'pipe'] },
       );
       procs.push(daemon);
       const cdpFile = `${sock}.cdp`;
@@ -376,6 +435,7 @@ async function launchPool(engineId, count, bins) {
       const ver = await getJson(`http://127.0.0.1:${port}/${token}/json/version`);
       wsUrl = ver.webSocketDebuggerUrl;
       version = execFileSync(bins.marrow, ['--version'], { encoding: 'utf8' }).trim();
+      marrowMeta = { sock, vault, key, daemonBin };
     } else if (engineId === 'blood-browser') {
       const port = await getFreePort();
       daemon = spawnTracked(
@@ -467,23 +527,29 @@ async function launchPool(engineId, count, bins) {
     return {
       engineId,
       version,
+      workDir,
+      marrowMeta,
       daemon,
       idleMem,
       agents,
-      createFreshAgent: () => createOneAgent(count + 1),
+      createFreshAgent: (idx = count + 1) => createOneAgent(idx),
       isDaemonAlive: () => daemon.exitCode === null && daemon.signalCode === null,
       sampleMem: () => sampleMemory([daemon.pid]),
       async close() {
         for (const a of agents) a.cleanupListener();
         for (const c of cdps) { try { c.close(); } catch {} }
         await killTree(procs);
-        try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+        if (ownWorkDir) {
+          try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+        }
       },
     };
   } catch (e) {
     for (const c of cdps) { try { c.close(); } catch {} }
     await killTree(procs);
-    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+    if (ownWorkDir) {
+      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+    }
     throw e;
   }
 }
@@ -513,22 +579,15 @@ async function runVerifiedCartTask(agent, baseUrl, tag, timeoutMs = HEALTHY_TIME
 async function runVerifiedReactTask(agent, baseUrl, tag, timeoutMs = HEALTHY_TIMEOUT_MS) {
   const t0 = performance.now();
   await agent.cdp.navigate(`${baseUrl}/react.html?t=${encodeURIComponent(tag)}`, agent.sessionId, timeoutMs);
-  // Wait for React useEffect fetch('/items') to render #add and 100 <li> items, then click #add and verify #count === '1'.
   const deadline = Date.now() + timeoutMs;
   let state = null;
   while (Date.now() < deadline) {
     const ready = await agent.cdp.evalJson(
-      `(() => {
-        const btn = document.querySelector('#add');
-        if (!btn) return null;
-        btn.click();
-        return true;
-      })()`,
+      `(() => { const btn = document.querySelector('#add'); if (!btn) return null; btn.click(); return true; })()`,
       agent.sessionId,
       timeoutMs,
     );
     if (ready) {
-      // Wait 1 tick for React state update to commit
       for (let i = 0; i < 40; i++) {
         state = await agent.cdp.evalJson(
           `({ count: document.querySelector('#count')?.textContent || '', items: document.querySelectorAll('li').length })`,
@@ -568,7 +627,6 @@ function summarizeMemSamples(samples, fallback) {
 async function benchThroughput(engineId, bins, fixtureSrv) {
   const pool = await launchPool(engineId, CONCURRENCY, bins);
   try {
-    // 1 warmup round across all 50 agents so all 50 pages are active and hydrated
     await Promise.all(pool.agents.map((a, i) => runVerifiedCartTask(a, fixtureSrv.baseUrl, `warm-${i}`)));
 
     const runBatch = async (name, rounds, fn) => {
@@ -594,7 +652,6 @@ async function benchThroughput(engineId, bins, fixtureSrv) {
 
       const wallMs = round2(performance.now() - t0);
       const memSamples = await sampler.stop();
-      // Always capture one final exact sample right after the batch while all 50 pages remain open
       const endSample = pool.sampleMem();
       if (endSample.processes > 0) memSamples.push(endSample);
 
@@ -637,16 +694,15 @@ async function benchThroughput(engineId, bins, fixtureSrv) {
   }
 }
 
-// Workload 2 & 3: Fault Isolation (Agent #1 opens hostile page while Agents #2..#50 run /cart.html)
+// Workload 2 & 3: Fault Isolation (Infinite Loop & Memory Bomb)
 async function benchFaultIsolation(engineId, faultName, faultPath, bins, fixtureSrv, faultSrv) {
   const pool = await launchPool(engineId, CONCURRENCY, bins);
   try {
-    // Prime all 50 contexts cleanly once before injecting fault on Agent #0
     await Promise.all(pool.agents.map((a, i) => runVerifiedCartTask(a, fixtureSrv.baseUrl, `pre-${i}`)));
 
     const sampler = startAsyncMemSampler(pool.daemon.pid, 0.12);
     const faultyAgent = pool.agents[0];
-    const healthyAgents = pool.agents.slice(1); // 49 agents
+    const healthyAgents = pool.agents.slice(1);
 
     const tFault0 = performance.now();
     const faultyPromise = (async () => {
@@ -680,7 +736,6 @@ async function benchFaultIsolation(engineId, faultName, faultPath, bins, fixture
       }
     })();
 
-    // Give the faulty page 150ms head start so it is actively looping / allocating while the 49 run!
     await sleep(150);
 
     const healthyLatencies = [];
@@ -744,6 +799,217 @@ async function benchFaultIsolation(engineId, faultName, faultPath, bins, fixture
   }
 }
 
+// Workload 4: Heavy Valid 2-Second Script (tests whether engine limits kill real work!)
+async function benchHeavyValid2sScript(engineId, bins, faultSrv) {
+  const pool = await launchPool(engineId, 1, bins);
+  try {
+    const agent = pool.agents[0];
+    const t0 = performance.now();
+    let navErr = null;
+    try {
+      await agent.cdp.navigate(`${faultSrv.baseUrl}/heavy2s.html`, agent.sessionId, 15000);
+    } catch (e) {
+      navErr = String(e.message || e).slice(0, 180);
+    }
+    const elapsedMs = round2(performance.now() - t0);
+    let outText = '';
+    let evalErr = null;
+    try {
+      outText = String(await agent.cdp.evalJson("document.getElementById('out')?.textContent || ''", agent.sessionId, 4000));
+    } catch (e) {
+      evalErr = String(e.message || e).slice(0, 180);
+    }
+    const m = outText.match(/^done:(\d+):(\d+):(\d+)$/);
+    const completed = Boolean(m && Number(m[3]) >= 1950);
+    return {
+      completed,
+      elapsed_ms: elapsedMs,
+      iterations: m ? Number(m[1]) : 0,
+      checksum: m ? Number(m[2]) : null,
+      reported_script_ms: m ? Number(m[3]) : null,
+      output_text: outText || null,
+      error: completed ? null : (evalErr || navErr || `script did not finish 2s work (output="${outText}")`),
+    };
+  } finally {
+    await pool.close();
+  }
+}
+
+// Workload 5: REAL CRASH (50 active agents with populated live DOM + localStorage state)
+//   - Blood Browser: SIGKILL victim Agent #0's isolated page worker process
+//   - Chrome:        SIGKILL victim Agent #0's renderer process
+//   - Marrow:        Trigger real Blood out-of-bounds panic inside one worker lane (test-only build)
+async function benchRealCrash(engineId, bins, fixtureSrv) {
+  const sharedWorkDir = fs.mkdtempSync(`/tmp/b50-crash-${engineId.slice(0, 2)}-`);
+  fs.chmodSync(sharedWorkDir, 0o700);
+  const marrowKey = crypto.randomBytes(24).toString('hex');
+  const pool = await launchPool(engineId, CONCURRENCY - 1, bins, {
+    workDir: sharedWorkDir,
+    marrowMasterKey: marrowKey,
+    marrowdOverride: engineId === 'marrow' ? bins.marrowdCrashTest : undefined,
+  });
+
+  let restartPool = null;
+  try {
+    // 1. Populate live DOM + JS heap + localStorage state on all 49 healthy agents FIRST!
+    const healthyAgents = pool.agents; // 49 agents (indices 0..48 -> labeled 1..49)
+    await Promise.all(healthyAgents.map(async (agent, idx) => {
+      const id = idx + 1;
+      await agent.cdp.navigate(`${fixtureSrv.baseUrl}/cart.html?t=survivor-${id}`, agent.sessionId, HEALTHY_TIMEOUT_MS);
+      const ok = await agent.cdp.evalJson(
+        `(() => {
+          localStorage.setItem('crash_tok', 'ls-${id}');
+          window.__memTok = 'mem-${id}';
+          const inp = document.querySelector('#note');
+          inp.value = 'note-${id}';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          document.querySelector('#add').click();
+          return document.querySelector('#status')?.textContent === 'Items: 1';
+        })()`,
+        agent.sessionId,
+        HEALTHY_TIMEOUT_MS,
+      );
+      if (!ok) throw new Error(`pre-crash state setup failed on agent ${id}`);
+    }));
+
+    // Snapshot PIDs before spawning the 50th (victim) agent so we target the EXACT victim OS worker/renderer!
+    const pidsBefore = collectTreePids([pool.daemon.pid]);
+    const victimAgent = await pool.createFreshAgent(0);
+    await victimAgent.cdp.navigate(`${fixtureSrv.baseUrl}/cart.html?t=victim-0`, victimAgent.sessionId, HEALTHY_TIMEOUT_MS);
+    await victimAgent.cdp.evalJson(
+      `(() => { localStorage.setItem('crash_tok', 'ls-victim'); window.__memTok = 'mem-victim'; document.querySelector('#add').click(); return true; })()`,
+      victimAgent.sessionId,
+      HEALTHY_TIMEOUT_MS,
+    );
+    const pidsAfter = collectTreePids([pool.daemon.pid]);
+    const newPids = [...pidsAfter].filter(p => !pidsBefore.has(p));
+    const newDescs = describePids(newPids);
+
+    let crashMethod = '';
+    let victimPid = null;
+    let crashSignalOrExit = '';
+    const tCrash0 = performance.now();
+
+    if (engineId === 'blood-browser') {
+      const pageProc = newDescs.find(d => d.pid !== pool.daemon.pid) || describePids([...pidsAfter].filter(p => p !== pool.daemon.pid))[0];
+      if (!pageProc) throw new Error('Could not find Blood Browser page worker PID to SIGKILL');
+      victimPid = pageProc.pid;
+      crashMethod = `SIGKILL Blood Browser page process (pid=${victimPid})`;
+      process.kill(victimPid, 'SIGKILL');
+      await sleep(250);
+      crashSignalOrExit = 'SIGKILL (victim page process killed)';
+    } else if (engineId === 'chrome') {
+      const allDescs = describePids([...pidsAfter]);
+      const newRenderer = newDescs.find(d => d.cmd.includes('--type=renderer'));
+      const anyRenderer = allDescs.find(d => d.cmd.includes('--type=renderer'));
+      const target = newRenderer || anyRenderer;
+      if (!target) throw new Error('Could not find Chrome renderer PID to SIGKILL');
+      victimPid = target.pid;
+      crashMethod = `SIGKILL Chrome renderer process (pid=${victimPid}, isolated=${Boolean(newRenderer)})`;
+      process.kill(victimPid, 'SIGKILL');
+      await sleep(250);
+      crashSignalOrExit = 'SIGKILL (victim renderer killed)';
+    } else if (engineId === 'marrow') {
+      crashMethod = 'Real Blood out-of-bounds panic inside one worker lane (test-only build `marrowd-crash-test`)';
+      victimPid = pool.daemon.pid;
+      // Trigger real panic inside worker lane handling victimAgent
+      victimAgent.cdp.send('Runtime.evaluate', {
+        expression: '__MARROW_TEST_ONLY_WORKER_PANIC__',
+        returnByValue: true,
+      }, victimAgent.sessionId, 5000).catch(() => {});
+      const exitRes = await Promise.race([pool.daemon.finished, sleep(3000).then(() => ({ code: null, signal: 'still_alive' }))]);
+      crashSignalOrExit = exitRes.signal ? `signal ${exitRes.signal}` : `exit code ${exitRes.code}`;
+    }
+
+    const daemonSurvived = pool.isDaemonAlive();
+
+    // 2. Check all 49 healthy agents immediately on their existing CDP sessions!
+    let survivingAgents = 0;
+    let liveDomPreserved = 0;
+    let liveLocalStoragePreserved = 0;
+    const survivorErrors = [];
+
+    await Promise.all(healthyAgents.map(async (agent, idx) => {
+      const id = idx + 1;
+      try {
+        const res = await agent.cdp.evalJson(
+          `({ mem: window.__memTok || null, ls: localStorage.getItem('crash_tok') || null, status: document.querySelector('#status')?.textContent || '' })`,
+          agent.sessionId,
+          5000,
+        );
+        survivingAgents++;
+        if (res && res.mem === `mem-${id}` && res.status === 'Items: 1') liveDomPreserved++;
+        if (res && res.ls === `ls-${id}`) liveLocalStoragePreserved++;
+      } catch (e) {
+        if (survivorErrors.length < 3) survivorErrors.push(String(e.message || e).slice(0, 140));
+      }
+    }));
+
+    // 3. Measure recovery time until a fresh replacement agent completes a verified `/cart.html` task!
+    let recoveryTimeMs = null;
+    let recoveryOk = false;
+    let recoveryError = null;
+    let vaultIntactAfterRestart = null;
+
+    if (daemonSurvived) {
+      try {
+        const fresh = await pool.createFreshAgent(99);
+        await runVerifiedCartTask(fresh, fixtureSrv.baseUrl, 'crash-recovery-ok', 10000);
+        recoveryTimeMs = round2(performance.now() - tCrash0);
+        recoveryOk = true;
+      } catch (e) {
+        recoveryError = String(e.message || e).slice(0, 160);
+      }
+    } else if (engineId === 'marrow') {
+      // Full daemon restart on the SAME vault file after the worker-lane panic killed marrowd!
+      try {
+        try { fs.rmSync(pool.marrowMeta.sock, { force: true }); } catch {}
+        try { fs.rmSync(`${pool.marrowMeta.sock}.cdp`, { force: true }); } catch {}
+        restartPool = await launchPool('marrow', 1, bins, {
+          workDir: sharedWorkDir,
+          marrowMasterKey: marrowKey,
+          marrowdOverride: bins.marrowdCrashTest,
+        });
+        await runVerifiedCartTask(restartPool.agents[0], fixtureSrv.baseUrl, 'crash-recovery-ok', 10000);
+        recoveryTimeMs = round2(performance.now() - tCrash0);
+        recoveryOk = true;
+        vaultIntactAfterRestart = fs.existsSync(pool.marrowMeta.vault);
+      } catch (e) {
+        recoveryError = String(e.message || e).slice(0, 160);
+      }
+    }
+
+    let stateLost = '';
+    if (daemonSurvived && survivingAgents === 49 && liveDomPreserved === 49 && liveLocalStoragePreserved === 49) {
+      stateLost = 'Victim tab #0 only (lost its live DOM, JS heap, and unsaved state); all 49/49 sibling tabs kept live DOM, JS heap, and localStorage intact.';
+    } else if (!daemonSurvived && survivingAgents === 0) {
+      stateLost = `ALL 49/49 sibling tabs died with the single ${engineId} daemon process (${crashSignalOrExit}): 100% of live DOM, JS heap, open CDP sessions, and uncommitted localStorage across all 50 tabs were lost; only on-disk SQLite vault survived restart (${vaultIntactAfterRestart ? 'intact' : 'missing'}).`;
+    } else {
+      stateLost = `${49 - survivingAgents}/49 sibling tabs died (${liveDomPreserved}/49 kept live DOM, ${liveLocalStoragePreserved}/49 kept localStorage).`;
+    }
+
+    return {
+      crash_method: crashMethod,
+      crash_signal_or_exit: crashSignalOrExit,
+      daemon_survived: daemonSurvived,
+      healthy_total: 49,
+      surviving_healthy_agents: survivingAgents,
+      live_dom_preserved: liveDomPreserved,
+      live_local_storage_preserved: liveLocalStoragePreserved,
+      state_lost: stateLost,
+      recovery_ok: recoveryOk,
+      recovery_time_ms: recoveryTimeMs,
+      recovery_requires_daemon_restart: !daemonSurvived,
+      recovery_error: recoveryError,
+      sample_survivor_errors: survivorErrors,
+    };
+  } finally {
+    if (restartPool) await restartPool.close();
+    await pool.close();
+    try { fs.rmSync(sharedWorkDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 function buildMarkdown(report) {
   const m = report.engines.marrow;
   const b = report.engines['blood-browser'];
@@ -751,7 +1017,7 @@ function buildMarkdown(report) {
   const memLabel = report.environment.memory_metric === 'phys_footprint' ? 'Phys Footprint' : 'PSS';
 
   const lines = [
-    '# 50-Agent Concurrency & Fault-Isolation Benchmark: Marrow vs. Blood Browser vs. Chrome',
+    '# 50-Agent Concurrency, Fault-Isolation, Real-Crash & Valid-2s-Script Benchmark',
     '',
     `> Generated directly from [\`bench_50_agents_results.json\`](./bench_50_agents_results.json) · Recorded: \`${report.recorded_at}\` · Reproduce: \`node eval/agent-eval/bench_50_agents.mjs\``,
     '',
@@ -761,30 +1027,54 @@ function buildMarkdown(report) {
     '',
     `| Metric | Marrow (\`${m.throughput.version}\`) | Blood Browser (\`${b.throughput.version}\`) | Headless Chrome (\`${c.throughput.version}\`) |`,
     '|---|---:|---:|---:|',
-    `| Idle Daemon Memory (${memLabel} / RSS) | ${m.throughput.idle_memory.mib} / ${m.throughput.idle_memory.rss_mib} MiB (${m.throughput.idle_memory.processes}p) | ${b.throughput.idle_memory.mib} / ${b.throughput.idle_memory.rss_mib} MiB (${b.throughput.idle_memory.processes}p) | ${c.throughput.idle_memory.mib} / ${c.throughput.idle_memory.rss_mib} MiB (${c.throughput.idle_memory.processes}p) |`,
-    `| **50-Agent Cart Throughput** (200 tasks) | **${m.throughput.cart.tasks_per_sec} tasks/s** (${m.throughput.cart.passed}/${m.throughput.cart.total_tasks}) | **${b.throughput.cart.tasks_per_sec} tasks/s** (${b.throughput.cart.passed}/${b.throughput.cart.total_tasks}) | **${c.throughput.cart.tasks_per_sec} tasks/s** (${c.throughput.cart.passed}/${c.throughput.cart.total_tasks}) |`,
+    `| Idle Daemon Memory (${memLabel} / RSS) | ${m.throughput.idle_memory.mib} / ${m.throughput.idle_memory.rss_mib} MiB (${m.throughput.idle_memory.processes}p) | **${b.throughput.idle_memory.mib}** / ${b.throughput.idle_memory.rss_mib} MiB (${b.throughput.idle_memory.processes}p) | ${c.throughput.idle_memory.mib} / ${c.throughput.idle_memory.rss_mib} MiB (${c.throughput.idle_memory.processes}p) |`,
+    `| **50-Agent Cart Throughput** (200 tasks) | **${m.throughput.cart.tasks_per_sec} tasks/s** (${m.throughput.cart.passed}/${m.throughput.cart.total_tasks}) | ${b.throughput.cart.tasks_per_sec} tasks/s (${b.throughput.cart.passed}/${b.throughput.cart.total_tasks}) | ${c.throughput.cart.tasks_per_sec} tasks/s (${c.throughput.cart.passed}/${c.throughput.cart.total_tasks}) |`,
     `| Cart Latency (med / p95 / max) | ${m.throughput.cart.latency_ms.med} / ${m.throughput.cart.latency_ms.p95} / ${m.throughput.cart.latency_ms.max} ms | ${b.throughput.cart.latency_ms.med} / ${b.throughput.cart.latency_ms.p95} / ${b.throughput.cart.latency_ms.max} ms | ${c.throughput.cart.latency_ms.med} / ${c.throughput.cart.latency_ms.p95} / ${c.throughput.cart.latency_ms.max} ms |`,
     `| Cart Peak Memory (${memLabel} / RSS / procs) | **${m.throughput.cart.memory.peak_mib} / ${m.throughput.cart.memory.peak_rss_mib} MiB** (${m.throughput.cart.memory.max_processes}p) | ${b.throughput.cart.memory.peak_mib} / ${b.throughput.cart.memory.peak_rss_mib} MiB (${b.throughput.cart.memory.max_processes}p) | ${c.throughput.cart.memory.peak_mib} / ${c.throughput.cart.memory.peak_rss_mib} MiB (${c.throughput.cart.memory.max_processes}p) |`,
-    `| **50-Agent React Throughput** (100 tasks) | **${m.throughput.react.tasks_per_sec} tasks/s** (${m.throughput.react.passed}/${m.throughput.react.total_tasks}) | **${b.throughput.react.tasks_per_sec} tasks/s** (${b.throughput.react.passed}/${b.throughput.react.total_tasks}) | **${c.throughput.react.tasks_per_sec} tasks/s** (${c.throughput.react.passed}/${c.throughput.react.total_tasks}) |`,
+    `| **50-Agent React Throughput** (100 tasks) | **${m.throughput.react.tasks_per_sec} tasks/s** (${m.throughput.react.passed}/${m.throughput.react.total_tasks}) | ${b.throughput.react.tasks_per_sec} tasks/s (${b.throughput.react.passed}/${b.throughput.react.total_tasks}) | ${c.throughput.react.tasks_per_sec} tasks/s (${c.throughput.react.passed}/${c.throughput.react.total_tasks}) |`,
     `| React Latency (med / p95 / max) | ${m.throughput.react.latency_ms.med} / ${m.throughput.react.latency_ms.p95} / ${m.throughput.react.latency_ms.max} ms | ${b.throughput.react.latency_ms.med} / ${b.throughput.react.latency_ms.p95} / ${b.throughput.react.latency_ms.max} ms | ${c.throughput.react.latency_ms.med} / ${c.throughput.react.latency_ms.p95} / ${c.throughput.react.latency_ms.max} ms |`,
     `| React Peak Memory (${memLabel} / RSS / procs) | **${m.throughput.react.memory.peak_mib} / ${m.throughput.react.memory.peak_rss_mib} MiB** (${m.throughput.react.memory.max_processes}p) | ${b.throughput.react.memory.peak_mib} / ${b.throughput.react.memory.peak_rss_mib} MiB (${b.throughput.react.memory.max_processes}p) | ${c.throughput.react.memory.peak_mib} / ${c.throughput.react.memory.peak_rss_mib} MiB (${c.throughput.react.memory.max_processes}p) |`,
     '',
-    '## 2. Fault Isolation: 1 Hostile Agent vs. 49 Healthy Agents',
+    '## 2. Engine Script Time, Fuel & Memory Limits + Heavy Valid 2-Second Script',
     '',
-    'Agent #1 opens a hostile page (`while (true) {}` or 1 MiB/iter memory bomb); 150 ms later Agents #2..#50 concurrently execute & verify `/cart.html` (20 s deadline). Afterwards, a fresh 51st agent runs `/cart.html` to verify server recovery.',
+    '| Limit / Workload | Marrow (`0.7.0`) | Blood Browser (`0.1.14`) | Headless Chrome (`159`) |',
+    '|---|---|---|---|',
+    `| Script Wall-Clock Limit | ${ENGINE_LIMITS.marrow.script_time_limit} | ${ENGINE_LIMITS['blood-browser'].script_time_limit} | ${ENGINE_LIMITS.chrome.script_time_limit} |`,
+    `| Script Instruction Fuel Limit | ${ENGINE_LIMITS.marrow.script_fuel_limit} | ${ENGINE_LIMITS['blood-browser'].script_fuel_limit} | ${ENGINE_LIMITS.chrome.script_fuel_limit} |`,
+    `| Per-Tab / Process Memory Limit | ${ENGINE_LIMITS.marrow.memory_limit} | ${ENGINE_LIMITS['blood-browser'].memory_limit} | ${ENGINE_LIMITS.chrome.memory_limit} |`,
+    `| Process Isolation Model | ${ENGINE_LIMITS.marrow.process_model} | ${ENGINE_LIMITS['blood-browser'].process_model} | ${ENGINE_LIMITS.chrome.process_model} |`,
+    `| **Heavy Valid 2-Second Script** | **${m.heavy_2s_script.completed ? 'PASS' : 'KILLED / FAIL'}** (${m.heavy_2s_script.elapsed_ms} ms${m.heavy_2s_script.completed ? `, ${m.heavy_2s_script.iterations.toLocaleString('en-US')} iters` : `, ${m.heavy_2s_script.error}`}) | **${b.heavy_2s_script.completed ? 'PASS' : 'KILLED / FAIL'}** (${b.heavy_2s_script.elapsed_ms} ms${b.heavy_2s_script.completed ? `, ${b.heavy_2s_script.iterations.toLocaleString('en-US')} iters` : `, ${b.heavy_2s_script.error}`}) | **${c.heavy_2s_script.completed ? 'PASS' : 'KILLED / FAIL'}** (${c.heavy_2s_script.elapsed_ms} ms${c.heavy_2s_script.completed ? `, ${c.heavy_2s_script.iterations.toLocaleString('en-US')} iters` : `, ${c.heavy_2s_script.error}`}) |`,
+    '',
+    '## 3. Fault Isolation: 1 Hostile Script vs. 49 Healthy Agents',
+    '',
+    'Agent #1 opens a hostile page (`while (true) {}` or 1 MiB/iter memory bomb); 150 ms later Agents #2..#50 concurrently execute & verify `/cart.html` (20 s deadline). Afterwards, a fresh 51st agent runs `/cart.html`.',
     '',
     '| Fault Scenario / Metric | Marrow | Blood Browser | Headless Chrome |',
     '|---|---|---|---|',
     `| **Infinite JS Loop** — Healthy 49 Passed | **${m.infinite_loop.healthy_passed}/49** | **${b.infinite_loop.healthy_passed}/49** | **${c.infinite_loop.healthy_passed}/49** |`,
-    `| Infinite Loop — Healthy Latency (med / p95 / max) | ${m.infinite_loop.healthy_latency_ms.med} / ${m.infinite_loop.healthy_latency_ms.p95} / ${m.infinite_loop.healthy_latency_ms.max} ms | ${b.infinite_loop.healthy_latency_ms.med} / ${b.infinite_loop.healthy_latency_ms.p95} / ${b.infinite_loop.healthy_latency_ms.max} ms | ${c.infinite_loop.healthy_latency_ms.med} / ${c.infinite_loop.healthy_latency_ms.p95} / ${c.infinite_loop.healthy_latency_ms.max} ms |`,
+    `| Infinite Loop — Healthy Latency (med / p95 / max) | ${m.infinite_loop.healthy_latency_ms.med} / ${m.infinite_loop.healthy_latency_ms.p95} / ${m.infinite_loop.healthy_latency_ms.max} ms | ${b.infinite_loop.healthy_latency_ms.med} / **${b.infinite_loop.healthy_latency_ms.p95} / ${b.infinite_loop.healthy_latency_ms.max} ms** | ${c.infinite_loop.healthy_latency_ms.med} / ${c.infinite_loop.healthy_latency_ms.p95} / ${c.infinite_loop.healthy_latency_ms.max} ms |`,
     `| Infinite Loop — Faulty Agent #1 | \`${m.infinite_loop.faulty_agent.status}\` (${m.infinite_loop.faulty_agent.elapsed_ms} ms) | \`${b.infinite_loop.faulty_agent.status}\` (${b.infinite_loop.faulty_agent.elapsed_ms} ms) | \`${c.infinite_loop.faulty_agent.status}\` (${c.infinite_loop.faulty_agent.elapsed_ms} ms) |`,
     `| Infinite Loop — Daemon Survived / Post-Fault Recovery | ${m.infinite_loop.daemon_survived ? 'yes' : 'NO'} / ${m.infinite_loop.post_fault_recovery_ok ? 'PASS' : 'FAIL'} | ${b.infinite_loop.daemon_survived ? 'yes' : 'NO'} / ${b.infinite_loop.post_fault_recovery_ok ? 'PASS' : 'FAIL'} | ${c.infinite_loop.daemon_survived ? 'yes' : 'NO'} / ${c.infinite_loop.post_fault_recovery_ok ? 'PASS' : 'FAIL'} |`,
-    `| Infinite Loop — Peak Memory (${memLabel}) | ${m.infinite_loop.memory.peak_mib} MiB (${m.infinite_loop.memory.max_processes}p) | ${b.infinite_loop.memory.peak_mib} MiB (${b.infinite_loop.memory.max_processes}p) | ${c.infinite_loop.memory.peak_mib} MiB (${c.infinite_loop.memory.max_processes}p) |`,
-    `| **Memory Bomb / Crash** — Healthy 49 Passed | **${m.oom_crash.healthy_passed}/49** | **${b.oom_crash.healthy_passed}/49** | **${c.oom_crash.healthy_passed}/49** |`,
-    `| Memory Bomb — Healthy Latency (med / p95 / max) | ${m.oom_crash.healthy_latency_ms.med} / ${m.oom_crash.healthy_latency_ms.p95} / ${m.oom_crash.healthy_latency_ms.max} ms | ${b.oom_crash.healthy_latency_ms.med} / ${b.oom_crash.healthy_latency_ms.p95} / ${b.oom_crash.healthy_latency_ms.max} ms | ${c.oom_crash.healthy_latency_ms.med} / ${c.oom_crash.healthy_latency_ms.p95} / ${c.oom_crash.healthy_latency_ms.max} ms |`,
+    `| Infinite Loop — Peak Memory (${memLabel}) | **${m.infinite_loop.memory.peak_mib} MiB** (${m.infinite_loop.memory.max_processes}p) | ${b.infinite_loop.memory.peak_mib} MiB (${b.infinite_loop.memory.max_processes}p) | ${c.infinite_loop.memory.peak_mib} MiB (${c.infinite_loop.memory.max_processes}p) |`,
+    `| **Memory Bomb** — Healthy 49 Passed | **${m.oom_crash.healthy_passed}/49** | **${b.oom_crash.healthy_passed}/49** | **${c.oom_crash.healthy_passed}/49** |`,
+    `| Memory Bomb — Healthy Latency (med / p95 / max) | **${m.oom_crash.healthy_latency_ms.med} / ${m.oom_crash.healthy_latency_ms.p95} / ${m.oom_crash.healthy_latency_ms.max} ms** | ${b.oom_crash.healthy_latency_ms.med} / ${b.oom_crash.healthy_latency_ms.p95} / ${b.oom_crash.healthy_latency_ms.max} ms | ${c.oom_crash.healthy_latency_ms.med} / ${c.oom_crash.healthy_latency_ms.p95} / ${c.oom_crash.healthy_latency_ms.max} ms |`,
     `| Memory Bomb — Faulty Agent #1 | \`${m.oom_crash.faulty_agent.status}\` (${m.oom_crash.faulty_agent.elapsed_ms} ms) | \`${b.oom_crash.faulty_agent.status}\` (${b.oom_crash.faulty_agent.elapsed_ms} ms) | \`${c.oom_crash.faulty_agent.status}\` (${c.oom_crash.faulty_agent.elapsed_ms} ms) |`,
     `| Memory Bomb — Daemon Survived / Post-Fault Recovery | ${m.oom_crash.daemon_survived ? 'yes' : 'NO'} / ${m.oom_crash.post_fault_recovery_ok ? 'PASS' : 'FAIL'} | ${b.oom_crash.daemon_survived ? 'yes' : 'NO'} / ${b.oom_crash.post_fault_recovery_ok ? 'PASS' : 'FAIL'} | ${c.oom_crash.daemon_survived ? 'yes' : 'NO'} / ${c.oom_crash.post_fault_recovery_ok ? 'PASS' : 'FAIL'} |`,
-    `| Memory Bomb — Peak Memory (${memLabel}) | ${m.oom_crash.memory.peak_mib} MiB (${m.oom_crash.memory.max_processes}p) | ${b.oom_crash.memory.peak_mib} MiB (${b.oom_crash.memory.max_processes}p) | ${c.oom_crash.memory.peak_mib} MiB (${c.oom_crash.memory.max_processes}p) |`,
+    `| Memory Bomb — Peak Memory (${memLabel}) | **${m.oom_crash.memory.peak_mib} MiB** (${m.oom_crash.memory.max_processes}p) | ${b.oom_crash.memory.peak_mib} MiB (${b.oom_crash.memory.max_processes}p) | ${c.oom_crash.memory.peak_mib} MiB (${c.oom_crash.memory.max_processes}p) |`,
+    '',
+    '## 4. REAL CRASH Isolation (1 Killed Process / Worker Panic vs. 49 Active Agents)',
+    '',
+    'All 50 isolated agents hold live DOM state (`window.__memTok`, `#status = "Items: 1"`) and `localStorage`. Victim #0 is killed with `SIGKILL` (Blood Browser page worker / Chrome renderer) or a real Blood out-of-bounds panic inside one worker lane (test-only `marrowd-crash-test` build).',
+    '',
+    '| Real Crash Metric | Marrow (`marrowd-crash-test`, 1p) | Blood Browser (`0.1.14`, 51p) | Headless Chrome (`159`, ~200p) |',
+    '|---|---|---|---|',
+    `| Crash Trigger | ${m.real_crash.crash_method} | ${b.real_crash.crash_method} | ${c.real_crash.crash_method} |`,
+    `| Daemon / Browser Process Survived | **${m.real_crash.daemon_survived ? 'yes' : 'NO (' + m.real_crash.crash_signal_or_exit + ')'}** | **${b.real_crash.daemon_survived ? 'yes' : 'NO'}** | **${c.real_crash.daemon_survived ? 'yes' : 'NO'}** |`,
+    `| **Other 49 Agents Surviving** | **${m.real_crash.surviving_healthy_agents}/49** *(Marrow loses — single process)* | **${b.real_crash.surviving_healthy_agents}/49** | **${c.real_crash.surviving_healthy_agents}/49** |`,
+    `| Live DOM & JS Heap Preserved on Survivors | ${m.real_crash.live_dom_preserved}/49 | **${b.real_crash.live_dom_preserved}/49** | **${c.real_crash.live_dom_preserved}/49** |`,
+    `| ` + '`localStorage`' + ` Preserved Live on Survivors | ${m.real_crash.live_local_storage_preserved}/49 | **${b.real_crash.live_local_storage_preserved}/49** | **${c.real_crash.live_local_storage_preserved}/49** |`,
+    `| Recovery Time to Fresh Verified Task | ${m.real_crash.recovery_time_ms} ms (${m.real_crash.recovery_requires_daemon_restart ? 'full daemon restart' : 'in-place'}) | ${b.real_crash.recovery_time_ms} ms (in-place) | ${c.real_crash.recovery_time_ms} ms (in-place) |`,
+    `| State Lost | ${m.real_crash.state_lost} | ${b.real_crash.state_lost} | ${c.real_crash.state_lost} |`,
     '',
   ];
   return lines.join('\n');
@@ -793,9 +1083,14 @@ function buildMarkdown(report) {
 async function main() {
   const marrow = path.resolve(process.env.MARROW_BIN || path.join(REPO_ROOT, 'build/marrow'));
   const marrowd = path.resolve(process.env.MARROW_DAEMON_BIN || path.join(REPO_ROOT, 'build/marrowd'));
+  const marrowdCrashTest = path.resolve(process.env.MARROW_CRASH_DAEMON_BIN || path.join(REPO_ROOT, 'build/marrowd-crash-test'));
+  if (!fs.existsSync(marrowdCrashTest)) {
+    console.error('Building test-only Marrow crash daemon (build/marrowd-crash-test)...');
+    execFileSync('bash', [path.join(__dirname, 'build_marrow_crash_test.sh'), marrowdCrashTest], { stdio: 'inherit' });
+  }
   const bloodBrowser = ensureBloodBrowser({ tag: 'v0.1.14' });
   const chrome = resolveChrome();
-  const bins = { marrow, marrowd, bloodBrowser, chrome };
+  const bins = { marrow, marrowd, marrowdCrashTest, bloodBrowser, chrome };
 
   const fixtureSrv = await startFixtureServer();
   const faultSrv = await startFaultServer();
@@ -804,16 +1099,22 @@ async function main() {
   try {
     for (const eng of ['marrow', 'blood-browser', 'chrome']) {
       console.error(`\n=== [50-Agent Benchmark] Engine: ${eng} ===`);
-      console.error(`  1/3 Throughput & memory (50 agents)...`);
+      console.error(`  1/5 Throughput & memory (50 agents)...`);
       const throughput = await benchThroughput(eng, bins, fixtureSrv);
       console.error(`      cart=${throughput.cart.tasks_per_sec}/s (${throughput.cart.passed}/${throughput.cart.total_tasks}) med=${throughput.cart.latency_ms.med}ms peak=${throughput.cart.memory.peak_mib}MiB | react=${throughput.react.tasks_per_sec}/s (${throughput.react.passed}/${throughput.react.total_tasks}) med=${throughput.react.latency_ms.med}ms peak=${throughput.react.memory.peak_mib}MiB`);
-      console.error(`  2/3 Fault isolation: infinite JS loop...`);
+      console.error(`  2/5 Heavy valid 2-second script...`);
+      const heavy_2s_script = await benchHeavyValid2sScript(eng, bins, faultSrv);
+      console.error(`      completed=${heavy_2s_script.completed} elapsed=${heavy_2s_script.elapsed_ms}ms iters=${heavy_2s_script.iterations} err=${heavy_2s_script.error || 'none'}`);
+      console.error(`  3/5 Fault isolation: infinite JS loop...`);
       const infinite_loop = await benchFaultIsolation(eng, 'infinite_loop', '/hang.html', bins, fixtureSrv, faultSrv);
-      console.error(`      healthy=${infinite_loop.healthy_passed}/49 med=${infinite_loop.healthy_latency_ms.med}ms faulty=${infinite_loop.faulty_agent.status}(${infinite_loop.faulty_agent.elapsed_ms}ms) survived=${infinite_loop.daemon_survived} recovery=${infinite_loop.post_fault_recovery_ok} peak=${infinite_loop.memory.peak_mib}MiB`);
-      console.error(`  3/3 Fault isolation: memory bomb / crash...`);
+      console.error(`      healthy=${infinite_loop.healthy_passed}/49 med=${infinite_loop.healthy_latency_ms.med}ms p95=${infinite_loop.healthy_latency_ms.p95}ms faulty=${infinite_loop.faulty_agent.status}(${infinite_loop.faulty_agent.elapsed_ms}ms) peak=${infinite_loop.memory.peak_mib}MiB`);
+      console.error(`  4/5 Fault isolation: memory bomb...`);
       const oom_crash = await benchFaultIsolation(eng, 'oom_crash', '/oom.html', bins, fixtureSrv, faultSrv);
-      console.error(`      healthy=${oom_crash.healthy_passed}/49 med=${oom_crash.healthy_latency_ms.med}ms faulty=${oom_crash.faulty_agent.status}(${oom_crash.faulty_agent.elapsed_ms}ms) survived=${oom_crash.daemon_survived} recovery=${oom_crash.post_fault_recovery_ok} peak=${oom_crash.memory.peak_mib}MiB`);
-      engines[eng] = { throughput, infinite_loop, oom_crash };
+      console.error(`      healthy=${oom_crash.healthy_passed}/49 med=${oom_crash.healthy_latency_ms.med}ms faulty=${oom_crash.faulty_agent.status}(${oom_crash.faulty_agent.elapsed_ms}ms) peak=${oom_crash.memory.peak_mib}MiB`);
+      console.error(`  5/5 REAL CRASH isolation (50 active agents)...`);
+      const real_crash = await benchRealCrash(eng, bins, fixtureSrv);
+      console.error(`      survived=${real_crash.surviving_healthy_agents}/49 dom=${real_crash.live_dom_preserved}/49 ls=${real_crash.live_local_storage_preserved}/49 daemon=${real_crash.daemon_survived} recovery=${real_crash.recovery_time_ms}ms`);
+      engines[eng] = { limits: ENGINE_LIMITS[eng], throughput, heavy_2s_script, infinite_loop, oom_crash, real_crash };
     }
   } finally {
     await fixtureSrv.close();
@@ -821,7 +1122,7 @@ async function main() {
   }
 
   const report = {
-    schema_version: 1,
+    schema_version: 2,
     recorded_at: new Date().toISOString(),
     reproduce: 'node eval/agent-eval/bench_50_agents.mjs',
     environment: {
@@ -836,6 +1137,7 @@ async function main() {
         version: execFileSync(marrow, ['--version'], { encoding: 'utf8' }).trim(),
         marrow_sha256: sha256(fs.readFileSync(marrow)),
         marrowd_sha256: sha256(fs.readFileSync(marrowd)),
+        marrowd_crash_test_sha256: sha256(fs.readFileSync(marrowdCrashTest)),
       },
       blood_browser: {
         tag: bloodBrowser.tag,
@@ -855,6 +1157,7 @@ async function main() {
       fault_timeout_ms: FAULT_TIMEOUT_MS,
       healthy_timeout_ms: HEALTHY_TIMEOUT_MS,
     },
+    engine_limits: ENGINE_LIMITS,
     engines,
   };
 
