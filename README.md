@@ -13,14 +13,25 @@
 
 ---
 
-### At a Glance
+### At a Glance — Marrow Cold vs. Blood Browser `v0.1.14` vs. Chrome `159` *(Apple M4, Raw JSON Committed)*
 
-| What Matters for AI Agents | Marrow | vs. Headless Chrome / Playwright |
-|---|---|---|
-| **Speed** *(50 concurrent React agents, Linux)* | **1,134 tasks/s** | **6.3× faster** *(Chromium: 179/s · Lightpanda: 367/s)* |
-| **Memory** *(50 concurrent React agents, Linux)* | **173 MiB** | **10.4× less RAM** *(Chromium: 1,789 MiB · Lightpanda: 232 MiB)* |
-| **Real AI Agent Cost** *(`claude-sonnet-5-6`, 15 tasks)* | **$0.25** cached · **$0.49** uncached | **35% cheaper cached · 2.9× cheaper uncached · 3.2× fewer input tokens · 26× less RAM** |
-| **Swarm Learning** *(100 agents on real public sites)* | Agent #1: `1.84 s` → Agent #100: **`0.35 s`** | **5.3× faster · 0 discovery probes** once Agent #1 saves a verified recipe |
+> Headline uses **Marrow Cold only** (zero saved recipes/flows, zero engine hints) and explicitly includes **every row where Marrow loses** (`*` marks a Marrow loss). Reproduce commands and raw JSON live in [`eval/agent-eval/`](eval/agent-eval/).
+
+| Benchmark *(Cold Headline)* | Marrow `0.7.0` | Blood Browser `0.1.14` | Chrome `159` (`@playwright/mcp`) |
+|---|---:|---:|---:|
+| **15 Local Agent Tasks × 5** (`claude-sonnet-5-6`) — Pass Rate `*` | 74/75 (98.7%) | 68/75 (90.7%) | **75/75 (100%)** |
+| ├─ Cost / Completed Task (Cached / Uncached) | **$0.0147 / $0.0307** | $0.0257 / $0.1267 | $0.0285 / $0.1033 |
+| └─ Median Peak Memory (`phys_footprint`) | **11.2 MiB** (2p) | 109.9 MiB (3p) | 337.1 MiB (13p) |
+| **10 Live Public Sites × 5** (`claude-sonnet-5-6`, Cold) — Pass / Cached USD `*` | 50/50 · $0.0299 *(uncached **$0.0320**)* | 50/50 · **$0.0143** *(uncached $0.0590)* | 50/50 · $0.0152 *(uncached $0.0640)* |
+| └─ Live Sites Peak Memory (Med / Max) `*` | **57.2** / 647.5 MiB | 133.8 / **425.1 MiB** | 405.7 / 711.4 MiB |
+| **50 Agents — React / Cart Throughput** & Peak RAM `*` | **852/s** (203 MiB) · 3,204/s (**130 MiB**) | 797/s (558 MiB) · **3,263/s** (404 MiB) | 33/s (4,817 MiB) · 40/s (4,324 MiB) |
+| **Idle Daemon Memory** (`phys_footprint`) `*` | 7.81 MiB (1p) | **4.42 MiB** (2p) | 144.6 MiB (8p) |
+| **Infinite Loop (`while(true){}`) — Healthy 49 p95 / Max Latency** `*` | 49/49 · 27.0 / 39.7 ms *(116 MiB)* | 49/49 · **11.1 / 11.3 ms** *(356 MiB)* | 49/49 · 1,903 / 1,906 ms *(4,107 MiB)* |
+| **Memory Bomb (`1 MiB/iter`) — Healthy 49 / Peak RAM** | **49/49 · 149 MiB** *(stopped 149 ms)* | 49/49 · 2,419 MiB *(2,243 ms)* | 49/49 · 8,025 MiB *(8,044 ms)* |
+| **Heavy Valid 2-Second Script** `*` | **KILLED** at 1,306 ms *(600M fuel cap)* | **PASS** (2,001 ms) | **PASS** (2,017 ms) |
+| **Real Crash Isolation** (1 Killed Worker / 50 Active) `*` | **0/49 survive** *(1p panic, 283 ms restart)* | **49/49 survive** *(SIGKILL, 260 ms)* | **49/49 survive** *(SIGKILL, 376 ms)* |
+| **MCP Reply Size** (10 local ops / Live Hacker News default) `*` | **-25% to -56%** local · 11,097 B HN (199 els) | baseline local · **8,056 B** HN (8 KB cap, 108 els) | larger local · 44,521 B HN |
+| **Official Playwright CDP Score** (Tier 2 only, `page + library`) `*` | 58.1% (2,999 / 5,162) | — | **100%** (5,162 / 5,162 control) |
 
 ---
 
@@ -177,21 +188,18 @@ Every number below comes directly from committed machine-generated JSON reports 
 
 ---
 
-### 2. Real Autonomous AI Agent Benchmark *(`claude-sonnet-5-6`, 15 Tasks)*
+### 2. Real Autonomous AI Agent Race *(`claude-sonnet-5-6`, 5 Rotated Repeats, Zero Engine Hints)*
 
-Same model (`claude-sonnet-5-6`), identical prompts, browser-MCP-only (`--strict-mcp-config`), and independent server/DOM verification across 15 WebArena-style multi-step workflows ([`AGENT_EVAL_REPORT.md`](eval/agent-eval/AGENT_EVAL_REPORT.md)). Marrow beats Chrome + `@playwright/mcp` on **every metric**:
+Same model (`claude-sonnet-5-6`), identical strictly engine-neutral prompt (zero engine hints), browser-MCP-only (`--strict-mcp-config`), rotated execution order, and every failed run counted in `Cost / Completed Task`. Pinned Blood Browser `v0.1.14` (`blood-browser mcp --allow-private-networks` on local tasks; `blood_mcp_proxy.mjs` adds `+0.04 ms/call`, excluded from memory).
 
-| Metric *(All 15 Autonomous Tasks)* | Marrow MCP (`--profile core`) | Chrome `159` + `@playwright/mcp` | Marrow Advantage |
-|---|---:|---:|---:|
-| Tasks completed *(verified)* | **15 / 15 (100%)** | 15 / 15 (100%) | Parity |
-| Tool schema sent to LLM | **5 tools (2.8 KB)** | 25 tools (21.9 KB) | **7.7× smaller** |
-| Agent turns / tool calls | **69 turns / 54 calls** | 102 turns / 87 calls | **1.5× fewer turns** |
-| Input tokens *(effective)* | **211,395** | 676,643 | **3.2× fewer** |
-| Output tokens | **6,980** | 8,035 | **13% fewer** |
-| **Actual cost** *(1h prompt caching)* | **$0.2515** *($16.67 / 1k warm)* | $0.3846 *($25.88 / 1k warm)* | **35% cheaper (1.53×)** |
-| **List cost** *(uncached `$2/$10`)* | **$0.4926** *($32.84 / 1k)* | $1.4336 *($95.58 / 1k)* | **66% cheaper (2.91×)** |
-| Total wall time *(local browser overhead)* | **92.3 s** *(4.1 s local)* | 116.2 s *(28.0 s local)* | **1.3× faster (6.8× overhead)** |
-| Browser + MCP memory *(median / peak)* | **11.1 / 13.8 MiB** *(2 procs)* | 293.8 / 360.6 MiB *(14 procs)* | **26.4× less RAM** |
+- **15 Local WebArena-Style Workflows × 5 Repeats (`75` runs/engine · [`AGENT_EVAL_REPORT.md`](eval/agent-eval/AGENT_EVAL_REPORT.md) · [`agent_eval_results.json`](eval/agent-eval/agent_eval_results.json)):**
+  - **Marrow (`--profile core`):** `74/75 (98.7%)` *(1 `T06` answer omission)* · **`$0.01473`** cached / **`$0.03069`** uncached per pass · med `10,586` in / `448` out tok · med `4` turns · med `6.37 s` · med peak **`11.2 MiB`** (`8.4–16.5 MiB`)
+  - **Blood Browser (`v0.1.14`):** `68/75 (90.7%)` *(5 `T08` password-field policy refusals + 2 `T06` max-turns)* · `$0.02566` cached / `$0.12668` uncached per pass · med `47,372` in / `579` out tok · med `8` turns · med `7.25 s` · med peak `109.9 MiB` (`16.9–128.3 MiB`)
+  - **Chrome `159` + `@playwright/mcp`:** **`75/75 (100%)`** *(wins pass rate)* · `$0.02853` cached / `$0.10329` uncached per pass · med `41,393` in / `547` out tok · med `8` turns · med `6.33 s` · med peak `337.1 MiB` (`282.4–361.1 MiB`)
+- **10 Live Public Websites × 5 Repeats (`50` runs/arm · [`LIVE_SITES_RACE_REPORT.md`](eval/agent-eval/LIVE_SITES_RACE_REPORT.md) · [`live_sites_race_results.json`](eval/agent-eval/live_sites_race_results.json)):**
+  - **Marrow Cold *(Headline)*:** `50/50 (100%)` · `$0.02995` cached *(loses 2.1× to Blood Browser `$0.01432` & Chrome `$0.01520` because untruncated large-page MCP replies incur `$4/1M` cache-write tokens)* · **`$0.03195`** uncached *(beats Blood Browser `$0.05903` & Chrome `$0.06395`)* · med `11,331` in tok · med `2` turns · med `4.37 s` · med peak **`57.2 MiB`** *(max `647.5 MiB` on `github.com`, losing max peak to Blood Browser's `425.1 MiB`)*
+  - **Marrow Warm *(Reported Separately, zero engine hints)*:** `50/50 (100%)` · `$0.02995` cached / `$0.03749` uncached · med peak `224.9 MiB` *(without a prompt hint listing pre-seeded tools/flows, the LLM invoked `open` directly `50/50` times and did not call `tool_run`/`flow_run`)*
+- **50-Agent Concurrency, Limits, 2s Valid Script & Real-Crash Suite ([`BENCH_50_AGENTS_REPORT.md`](eval/agent-eval/BENCH_50_AGENTS_REPORT.md) · [`bench_50_agents_results.json`](eval/agent-eval/bench_50_agents_results.json))** & **MCP Reply-Size Proof ([`MCP_REPLY_SIZE_REPORT.md`](eval/agent-eval/MCP_REPLY_SIZE_REPORT.md) · [`mcp_reply_size_results.json`](eval/agent-eval/mcp_reply_size_results.json)):** Marrow is `25%–56%` smaller than Blood Browser `v0.1.13`/`v0.1.14` on 10 local test operations, loses the single default live Hacker News call (`11,097 B` untruncated vs Blood Browser's 8 KB-capped `8,056 B`), gets killed on valid 2-second JS by its `600M` instruction fuel cap, and loses all `49/49` sibling tabs on a real worker-lane panic (`0/49` vs `49/49` for Blood Browser and Chrome).
 
 ---
 
