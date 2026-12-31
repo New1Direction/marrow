@@ -2,6 +2,28 @@
 
 All notable changes to Marrow are documented in this file. Versions follow semantic versioning and correspond to annotated git tags on `main`.
 
+## `v0.8.0` — 2026-12-31
+
+### Crash-Safe Multi-Process Worker Pool & Crash-Loop Quarantine (PR #32, PR #36)
+- **Multi-Process Worker Isolation (`--worker-procs`, `--isolate-tabs`):** `marrowd` now starts with `1` worker process (`< 16 MiB` idle PSS on Linux) and scales lazily up to `--worker-procs 8` (or 1 dedicated process per tab under `--isolate-tabs`), restoring tabs from the encrypted vault after a worker crash with an explicit notice that unsaved DOM/JS state was lost and zero automatic action replay (`>= 43/49` sibling survival by default, `49/49` with `--isolate-tabs`; `tools/crash_safety_gate.sh`, `32/32`).
+- **Crash-Loop Quarantine & Neighbor Protection:** After a crash, the active culprit tab is isolated into its own worker away from neighbors with exponential backoff; if it crashes twice within 60 seconds, automatic reopening stops and the agent receives the reason (neighbors are restored at most once).
+- **Cross-Worker Security & Zero-Copy IPC:** Approvals (strictly single-use even under concurrent workers or mid-request crashes), egress firewall rules, fencing leases, profile locks, and rate limits are coordinated atomically across all workers. Zero-copy `WMSG_JOB` slice decoding, batched CDP counter flushes, and O(1) slot/inflight bookkeeping keep Linux 50-tab React PSS around `209 MiB` (`< 300 MiB`) and all 8 Linux CDP throughput workloads within `<= 10%` of `v0.7.0`.
+
+### Wall-Clock Script Limits, 5 ms Cooperative Slicing & 160× Faster Sort (PR #34, PR #35)
+- **Wall-Clock `--script-timeout-ms` (default `5000 ms`):** Replaced fixed instruction-count limits so valid multi-second JavaScript/Wasm workloads finish cleanly while endless loops and Promise microtask storms halt reliably at the configured time budget without stalling sibling tabs (`49/49` co-located tabs finish in `4–6 ms` on `--threads 1`).
+- **Cooperative 5 ms Built-In Slicing:** `Array.from`/`sort`/`join`/`map`/`reduce`/`filter`/`find`/`every`, `JSON.parse`/`stringify`, `String.replaceAll`/`indexOf`/`split`, `RegExp.replace`, and `TypedArray.sort`/`from`/`map` all obey `--script-timeout-ms` and yield cleanly to sibling tabs on `--threads 1` (`tools/script_limit_gate.sh`, `29/29`). `Array.from({length:1e6}, Math.random).sort()` now finishes in `~300–350 ms` on M4 with `4–5 ms` sibling latency (previously `> 20 s` lane freeze).
+- **Sort, TypedArray & Callback Performance:** Sped up `300,000`-number `Array.prototype.sort()` by `~160×` (`3,600 ms -> ~21 ms`), removed a legacy JS `dom/prelude.js` `TypedArray` polyfill shadowing native `js/lib_typed.blood` (unlocking 8-pass LSB radix sort: `300k Float64Array.sort()` in `6–8 ms`), and added zero-allocation inline 1–2 upvalue `Closure` storage + fast-path `Array.each` callbacks (`2.6×` faster chained Playwright selector caching).
+
+### Compact 8 KB MCP Page Replies, `find` Tool & GitHub RAM Fix (PR #33)
+- **~8 KB Capped Page Replies & Pagination:** Default MCP `open` and `snapshot` replies cap at `~8 KB` with explicit `offset`/`limit` (`[more:...]`) pagination, plus a cheap `find` tool for single-fact extraction.
+- **Automatic Saved Tool Reuse & Transparency:** Plain `open` automatically reuses verified saved Toolsmith tools when matched and explicitly states that the reply came from a saved tool along with how to bypass it and load the real page.
+- **GitHub Memory Spike Eliminated:** Fixed the `647.5 MiB` `github.com` peak memory spike down to `186.8 MiB` paid max (`66.8 / 162.5 MiB` exact-PID med/max across 10 live sites).
+
+### Playwright CDP Conformance, Blood Browser Race & Release Packaging (PR #29, PR #30, PR #31)
+- **Official Playwright 1.66.1 CDP Conformance:** Published Tier-2-only Playwright CDP conformance (**58.1%**, `2,999 / 5,162` vs Chrome control; [`docs/playwright.md`](docs/playwright.md)) and wired a `2,836`-test CI regression gate (`1,703 page` + `1,133 stable library`; preserved active CDP sessions across `--max-workers` LRU eviction).
+- **3-Engine Race Benchmarks:** Published reproducible 5× rotated `claude-sonnet-5-6` evals against Blood Browser `v0.1.14` and Chrome `159` (`@playwright/mcp`) with exact-PID memory, 31s × 5 sustained 50-agent throughput, real-crash isolation, and MCP reply-size data.
+- **GitHub Release SDK Distribution:** Shipped `@marrow/sdk`, `@marrow/connectors`, and `marrow-browser` archives directly from GitHub Releases with `SHA256SUMS` verification and post-release clean-install CI verification (`tools/verify_release_packages.sh`).
+
 ## `v0.7.0` — 2026-12-30
 
 ### Real-Website Tier-2 Rendering (`60/60` on macOS & Linux)

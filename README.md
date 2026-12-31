@@ -15,7 +15,7 @@
 
 ### At a Glance — Marrow Cold vs. Blood Browser `v0.1.14` vs. Chrome `159` *(Apple M4, Raw JSON Committed)*
 
-> Headline uses **Marrow Cold only** (zero saved recipes/flows, zero engine hints) and explicitly includes **every row where Marrow loses** (`*` marks a Marrow loss). Reproduce commands and raw JSON live in [`eval/agent-eval/`](eval/agent-eval/).
+> Headline uses **Marrow Cold only** (zero saved recipes/flows, zero engine hints) from the committed `v0.7.0` 3-engine race (`*` marks a Marrow loss). `v0.8.0` closes the `v0.7.0` valid 2s script kill, `0/49` crash survival, and `647 MiB` GitHub RAM gaps (see [CHANGELOG.md](CHANGELOG.md)). Reproduce commands and raw JSON live in [`eval/agent-eval/`](eval/agent-eval/).
 
 | Benchmark *(Cold Headline)* | Marrow `0.7.0` | Blood Browser `0.1.14` | Chrome `159` (`@playwright/mcp`) |
 |---|---:|---:|---:|
@@ -54,17 +54,17 @@ docker run -d --name marrowd --read-only \
   ghcr.io/new1direction/marrow:latest
 ```
 
-**3. Zero-dependency SDKs & connectors** *(installed directly from GitHub Releases — verified against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.7.0/SHA256SUMS), no npm registry required)*:
+**3. Zero-dependency SDKs & connectors** *(installed directly from GitHub Releases — verified against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.8.0/SHA256SUMS), no npm registry required)*:
 
 ```sh
 # TypeScript / JavaScript SDK (@marrow/sdk)
-npm install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-sdk-0.7.0.tgz
+npm install https://github.com/New1Direction/marrow/releases/download/v0.8.0/marrow-sdk-0.8.0.tgz
 
 # Playwright / Puppeteer / Recodeing connectors (@marrow/connectors)
-npm install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-connectors-0.7.0.tgz
+npm install https://github.com/New1Direction/marrow/releases/download/v0.8.0/marrow-connectors-0.8.0.tgz
 
 # Python SDK (marrow-browser, sync + asyncio)
-python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-browser-0.7.0.tar.gz
+python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.8.0/marrow-browser-0.8.0.tar.gz
 ```
 
 Docs: [`@marrow/sdk`](sdk/js/README.md) · [`marrow-browser`](sdk/python/README.md) · [MCP / Recodeing / Playwright / Puppeteer connectors](connectors/README.md) · 5 runnable starters in [`examples/`](examples/README.md).
@@ -265,7 +265,7 @@ More reports: [`docs/benchmarks.md`](docs/benchmarks.md) · 15-task protocol-mat
 | [Security Model](docs/security.md) | Threat model, AES-256-GCM vault, secret redaction, Swarm Firewall & positive-control proofs, saved flows, `auth mint`, TLS/mTLS |
 | [Benchmarks](docs/benchmarks.md) & [62 Gates](docs/gates.md) | Complete reproduce commands, full tables, and all 62 verification gates |
 | [Verification](docs/verification.md) · [Platforms](docs/platforms.md) · [Web Audit](docs/web_audit.md) | Blood `pkg/verify` + Chromium conformance gate, multi-arch Linux/macOS/OCI packaging, Wasm ([`docs/wasm.md`](docs/wasm.md)), live web audits |
-| [Changelog](CHANGELOG.md) · [Starters](examples/README.md) · [Agent Skill](skills/marrow/SKILL.md) | Release history (`v0.1.0`–`v0.7.0`), 5 verified framework starters, `SKILL.md` / [`llms.txt`](docs/llms.txt), and [`tools/README.md`](tools/README.md) |
+| [Changelog](CHANGELOG.md) · [Starters](examples/README.md) · [Agent Skill](skills/marrow/SKILL.md) | Release history (`v0.1.0`–`v0.8.0`), 5 verified framework starters, `SKILL.md` / [`llms.txt`](docs/llms.txt), and [`tools/README.md`](tools/README.md) |
 
 ## Honest Known Gaps
 
