@@ -6,7 +6,7 @@
 #   3. marrow-connectors-<VERSION>.tgz       (@marrow/connectors packed from connectors/)
 #   4. marrow-browser-<VERSION>.tar.gz       (deterministic Python sdist from sdk/python/, root 0/0)
 #   5. SHA256SUMS                            (covering all 4 tarballs)
-# Usage: tools/release.sh [--check] [--clean] [--skip-build]
+# Usage: tools/release.sh [--check] [--clean] [--skip-build] [--update-urls] [--check-urls]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -102,6 +102,8 @@ PY
 CHECK=0
 CLEAN=0
 SKIP_BUILD=0
+UPDATE_URLS_ONLY=0
+CHECK_URLS_ONLY=0
 STAGE_TMP=""
 
 for arg in "$@"; do
@@ -109,8 +111,10 @@ for arg in "$@"; do
     --check) CHECK=1 ;;
     --clean) CLEAN=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
+    --update-urls) UPDATE_URLS_ONLY=1 ;;
+    --check-urls) CHECK_URLS_ONLY=1 ;;
     -h|--help)
-      echo "usage: tools/release.sh [--check] [--clean] [--skip-build]"
+      echo "usage: tools/release.sh [--check] [--clean] [--skip-build] [--update-urls] [--check-urls]"
       exit 0
       ;;
     *)
@@ -134,6 +138,80 @@ VERSION="$(awk -F'"' '/version:/{print $2; exit}' "$ROOT/package.blood")"
 if [ -z "$VERSION" ]; then
   echo "release.sh: failed to parse version from package.blood" >&2
   exit 1
+fi
+
+# Sync or validate GitHub Release URL versions in all user-facing install docs.
+# When running without --check (or with --update-urls), rewrites release URL versions in-place.
+# When running with --check (or --check-urls), fails loudly if any release URL version is stale or implies npm/PyPI.
+sync_release_package_urls() {
+  local mode="$1"
+  local ver="$2"
+  python3 - "$ROOT" "$mode" "$ver" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]  # "update" or "check"
+ver = sys.argv[3]
+
+files = [
+    "README.md",
+    "sdk/js/README.md",
+    "sdk/python/README.md",
+    "connectors/README.md",
+    "docs/platforms.md",
+    "examples/README.md",
+    "docs/llms-full.txt",
+]
+
+url_rx = re.compile(
+    r"(https://github\.com/New1Direction/marrow/releases/download/)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?/"
+    r"(marrow-(?:sdk|connectors|browser))-[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\.(?:tgz|tar\.gz))"
+)
+sums_rx = re.compile(
+    r"(https://github\.com/New1Direction/marrow/releases/download/)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?/(SHA256SUMS)"
+)
+registry_rx = re.compile(
+    r"(?:npm\s+(?:install|i|add)\s+(?:-[^\s]+\s+)*@marrow/(?:sdk|connectors)\b|"
+    r"pip3?\s+install\s+(?:-[^\s]+\s+)*marrow-browser\b|"
+    r"uv\s+(?:pip\s+install|add)\s+(?:-[^\s]+\s+)*marrow-browser\b)"
+)
+
+stale = []
+updated = []
+for rel in files:
+    p = root / rel
+    if not p.is_file():
+        raise SystemExit(f"release.sh: missing release URL doc: {rel}")
+    orig = p.read_text(encoding="utf-8")
+    if registry_rx.search(orig):
+        raise SystemExit(f"release.sh: {rel} implies npm/PyPI registry install instead of GitHub Release URL")
+    new = url_rx.sub(rf"\1v{ver}/\2-{ver}\3", orig)
+    new = sums_rx.sub(rf"\1v{ver}/\2", new)
+    if not url_rx.search(new):
+        raise SystemExit(f"release.sh: {rel} contains no GitHub Release package URL")
+    if new != orig:
+        if mode == "check":
+            stale.append(rel)
+        else:
+            p.write_text(new, encoding="utf-8")
+            updated.append(rel)
+
+if stale:
+    raise SystemExit(
+        f"release.sh: stale release package URLs for v{ver} in: {', '.join(stale)} "
+        f"(run `bash tools/release.sh --update-urls` to update)"
+    )
+if updated:
+    print(f"release.sh: updated GitHub Release URLs to v{ver} in: {', '.join(updated)}")
+PY
+}
+
+if [ "$UPDATE_URLS_ONLY" -eq 1 ]; then
+  sync_release_package_urls "update" "$VERSION"
+  exit 0
+elif [ "$CHECK_URLS_ONLY" -eq 1 ]; then
+  sync_release_package_urls "check" "$VERSION"
+  exit 0
 fi
 
 RAW_OS="$(uname -s)"
@@ -184,6 +262,12 @@ init_txt = open("sdk/python/marrow_browser/__init__.py", encoding="utf-8").read(
 if f'__version__ = "{ver}"' not in init_txt:
     raise SystemExit(f"sdk/python/marrow_browser/__init__.py version mismatch: expected {ver}")
 PY
+
+if [ "$CHECK" -eq 1 ]; then
+  sync_release_package_urls "check" "$VERSION"
+else
+  sync_release_package_urls "update" "$VERSION"
+fi
 
 mkdir -p "$ROOT/build"
 if [ "$SKIP_BUILD" -eq 0 ] || [ ! -x "$ROOT/build/marrow" ] || [ ! -x "$ROOT/build/marrowd" ]; then

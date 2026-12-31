@@ -9,8 +9,8 @@ This document records the empirically verified platform matrix, build requiremen
 | `linux/arm64` (`aarch64-unknown-linux-gnu`) | **Supported (native)** | GitHub Releases (`marrow-v<ver>-linux-arm64.tar.gz`), `docs/install.sh`, `ghcr.io/new1direction/marrow`, source build | Primary dev & CI target (`ubuntu-24.04-arm`); glibc >= 2.38 for prebuilt Ubuntu 24.04 artifacts |
 | `linux/x86_64` (`x86_64-unknown-linux-gnu`) | **Supported (native CI + cross-build)** | GitHub Releases (`marrow-v<ver>-linux-x86_64.tar.gz`), `docs/install.sh`, `ghcr.io/new1direction/marrow`, source build | Native CI on `ubuntu-24.04`; locally cross-built from ARM64 via Debian Trixie multiarch + `clang`/`lld` and verified under `qemu-x86_64` |
 | `darwin/arm64` (`arm64-apple-darwin`, macOS Apple Silicon) | **Supported (native)** | GitHub Releases (`marrow-v<ver>-darwin-arm64.tar.gz`), `docs/install.sh`, `macos-15` CI, source build | Native Mach-O `arm64` binaries (`macos-15`+ deployment target), BoringSSL Mach-O static libs, system `libsqlite3` & `/etc/ssl/cert.pem`, verified via `tools/darwin_gate.sh` |
-| JS/TS SDK (`@marrow/sdk`, `@marrow/connectors`) | **Cross-platform (Node.js >= 20)** | npm / release `.tgz` tarballs | Zero runtime dependencies (`@marrow/sdk`); talks to local Unix socket or remote TLS daemon |
-| Python SDK (`marrow-browser`) | **Cross-platform (Python >= 3.10)** | PyPI / release `.tar.gz` sdist + pure-Python wheel | Zero runtime dependencies; sync + async clients |
+| JS/TS SDK (`@marrow/sdk`, `@marrow/connectors`) | **Cross-platform (Node.js >= 20)** | GitHub Releases (`https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-sdk-0.7.0.tgz`, `https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-connectors-0.7.0.tgz`) | Zero runtime dependencies (`@marrow/sdk`); talks to local Unix socket or remote TLS daemon; verified against `SHA256SUMS` |
+| Python SDK (`marrow-browser`) | **Cross-platform (Python >= 3.10)** | GitHub Releases (`https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-browser-0.7.0.tar.gz`) | Zero runtime dependencies; sync + async clients; verified against `SHA256SUMS` |
 
 ---
 
@@ -169,9 +169,10 @@ docker stop marrowd
    - Merges `marrow-<TAG>-linux-x86_64.tar.gz`, `marrow-<TAG>-linux-arm64.tar.gz`, `marrow-<TAG>-darwin-arm64.tar.gz`, `marrow-sdk-<VER>.tgz`, `marrow-connectors-<VER>.tgz`, `marrow-browser-<VER>.tar.gz`, and a verified unified `SHA256SUMS` file compatible with [`docs/install.sh`](./install.sh) on both Linux and macOS.
 4. **Multi-Arch GHCR Container (`docker`)**:
    - Smoke-tests the built `linux/amd64` non-root container (`marrow --version`, `marrow doctor --strict`, clean `docker stop`), then publishes `ghcr.io/new1direction/marrow:<TAG>`, `:<VER>`, and `:latest` (`linux/amd64,linux/arm64`) using native `GITHUB_TOKEN` (`packages: write`).
-5. **Optional Guarded Registry Publishes (`publish-npm`, `publish-pypi`)**:
-   - **npm**: Publishes `@marrow/sdk` and `@marrow/connectors` (`--access public --provenance`) when `secrets.NPM_TOKEN` is configured; skips cleanly with a notice when absent.
-   - **PyPI**: Always builds and validates `marrow-browser` sdist + wheel via `python3 -m build` and `twine check`, then publishes via PyPI Trusted Publishing OIDC when `vars.PYPI_TRUSTED_PUBLISHER == 'true'` (or `secrets.PYPI_API_TOKEN` fallback), skipping cleanly when neither is configured.
+5. **Live Post-Release Package & Quickstart Verification (`verify-release-packages`)**:
+   - Runs automatically after every published release (`tools/verify_release_packages.sh`): downloads `SHA256SUMS`, `marrow-sdk-<VER>.tgz`, `marrow-connectors-<VER>.tgz`, and `marrow-browser-<VER>.tar.gz` from the live GitHub Release URLs, checks every checksum, installs all three into clean folders, and runs the exact JS and Python README quickstarts against a real `marrowd`.
+6. **Optional Trusted-Publisher PyPI Job (`publish-pypi`)**:
+   - Stays completely off unless `vars.PYPI_TRUSTED_PUBLISHER == 'true'` is explicitly configured on the repository. There is no npm publish job; JS/TS packages ship strictly from GitHub Releases.
 
 ### Verification Gate
 
