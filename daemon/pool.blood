@@ -356,6 +356,26 @@ priv fn enc_job_frame_into(mut dst: Vec<u8>, req_seq: u64, job: Job) {
     dst = e.finish()
 }
 
+priv fn dec_job_payload_slice(buf: [u8], pstart: u64, pend: u64) -> Option<(u64, Job)> {
+    let d: marrow.net.IpcSlice = marrow.net.IpcSlice.new(pstart, pend)
+    let req_seq: u64 = d.u64(buf)?
+    let conn: u64 = d.u64(buf)?
+    let id: str = d.str(buf)?
+    let method: str = d.str(buf)?
+    let profile: u64 = d.u64(buf)?
+    let (ps, pe) = d.span(buf)?
+    let cdp: bool = d.bool(buf)?
+    let cdp_session: str = d.str(buf)?
+    let idem_key: str = d.str(buf)?
+    let want_effects: bool = d.bool(buf)?
+    let started_ms: i64 = d.i64(buf)?
+    let secret: str = d.str(buf)?
+    let params: std.json.Value = std.json.decode_value_bytes(buf[ps..pe], 128) catch { _ => std.json.Value.Null }
+    .Some((req_seq, Job {
+        conn, id, method, profile, params, cdp, cdp_session, idem_key, want_effects, started_ms, secret,
+    }))
+}
+
 priv fn dec_job_payload(move payload: Vec<u8>) -> Option<(u64, Job)> {
     let d: marrow.net.IpcDec = marrow.net.IpcDec.take(move payload)
     let req_seq: u64 = d.u64()?
@@ -610,6 +630,18 @@ pub fn Hub.dispatch_record_arm(h: Hub, cfg: Config, mode: u8, seed: u64, base_un
 /// and any recorded deterministic HTTP tape lines (`det_mode == 1`) to the Coordinator before a reply.
 pub fn Hub.worker_flush_caches_and_tape(h: Hub, cfg: Config) needs { marrow.net.Sys } {
     h.worker_flush_caches_and_tape_ex(cfg, true)
+}
+
+/// Batched CDP counter flush: avoids emitting a cold `RMSG_META_UPDATE(8)` frame on every
+/// uncacheable navigation while still keeping daemon counters accurate within 64 requests.
+pub fn Hub.worker_flush_caches_and_tape_cdp(h: Hub, cfg: Config) needs { marrow.net.Sys } {
+    if !cfg.worker_child { return }
+    let ab: u64 = h.swarm.asset_fast_bypassed.with { a => a.load(.Relaxed) }
+    let am: u64 = h.swarm.asset_fast_misses.with { a => a.load(.Relaxed) }
+    let t2: u64 = h.tier2.with { a => a.load(.Relaxed) }
+    let det_rec: bool = marrow.net.Sys.det_mode() == 1
+    if ab < 64 && am < 64 && t2 < 64 && !det_rec { return }
+    h.worker_flush_caches_and_tape_ex(cfg, false)
 }
 
 pub fn Hub.worker_flush_caches_and_tape_ex(h: Hub, cfg: Config, force: bool) needs { marrow.net.Sys } {
@@ -2129,6 +2161,7 @@ pub fn WorkerPool.start(hub: Hub, cfg: Config) -> WorkerPool needs { std.sys.Std
 }
 
 priv fn WorkerPool.find_slot(p: WorkerPool, wid: u64) -> Option<u64> {
+    if wid < p.workers.len() && p.workers[wid].id == wid { return .Some(wid) }
     for i in 0..p.workers.len() {
         if p.workers[i].id == wid { return .Some(i) }
     }
@@ -2888,11 +2921,14 @@ priv fn WorkerPool.pop_inflight_wire(mut p: WorkerPool, idx: u64, conn: u64, tex
     let (s0, s1) = wire_reply_id_span(text, cdp)
     let id_len: u64 = s1 - s0
     let tb: [u8] = text
-    for i in 0..p.workers[idx].in_flight.len() {
+    let n_inf: u64 = p.workers[idx].in_flight.len()
+    for i in 0..n_inf {
         let f: view InFlightReq = p.workers[idx].in_flight[i]
         if f.conn != conn { continue }
         if id_len == 0 {
-            return (try p.workers[idx].in_flight.remove(i)).ok()
+            if i + 1 == n_inf { return (try p.workers[idx].in_flight.pop()).ok() }
+            let last: InFlightReq = (try p.workers[idx].in_flight.pop()).ok()?
+            return .Some(std.mem.replace(mut p.workers[idx].in_flight[i], move last))
         }
         let fb: [u8] = f.id
         if fb.len() != id_len { continue }
@@ -2900,7 +2936,11 @@ priv fn WorkerPool.pop_inflight_wire(mut p: WorkerPool, idx: u64, conn: u64, tex
         for k in 0..id_len {
             if fb[k] != tb[s0 + k] { eq = false; break }
         }
-        if eq { return (try p.workers[idx].in_flight.remove(i)).ok() }
+        if eq {
+            if i + 1 == n_inf { return (try p.workers[idx].in_flight.pop()).ok() }
+            let last: InFlightReq = (try p.workers[idx].in_flight.pop()).ok()?
+            return .Some(std.mem.replace(mut p.workers[idx].in_flight[i], move last))
+        }
     }
     .None
 }
@@ -2931,10 +2971,11 @@ pub fn WorkerPool.handle_io(
     cfg: Config,
     mut rpc_out: Vec<(u64, str)>,
     mut cdp_out: Vec<OutMsg>,
-) needs { std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
-    if !p.enabled { return }
+) -> bool needs { std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
+    if !p.enabled { return false }
     let crashed_wids: Vec<u64> = []
     let need_wal_wake: bool = false
+    let touched_hub_out: bool = false
     let n_w: u64 = p.workers.len()
     for i in 0..n_w {
         if base_idx + i >= events.len() { break }
@@ -2964,7 +3005,7 @@ pub fn WorkerPool.handle_io(
                 let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp_buf.view_of(), inp_at)
                 let .Some((tag, pstart, pend, next_at)) = peeked else { break }
                 inp_at = next_at
-                p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut rpc_out, mut cdp_out, mut need_wal_wake)
+                p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut rpc_out, mut cdp_out, mut need_wal_wake, mut touched_hub_out)
             }
             if inp_at > 0 {
                 if inp_at >= inp_buf.len() {
@@ -2987,6 +3028,7 @@ pub fn WorkerPool.handle_io(
         }
     }
     if !crashed_wids.is_empty() {
+        touched_hub_out = true
         for cwid in crashed_wids {
             if p.find_slot(cwid) is .Some(cidx) {
                 p.handle_worker_crash(cidx, reader, hub, cfg)
@@ -2997,6 +3039,7 @@ pub fn WorkerPool.handle_io(
     if cfg.isolate_tabs {
         p.reclaim_empty_isolated(hub, cfg)
     }
+    touched_hub_out
 }
 
 priv fn WorkerPool.handle_worker_msg_slice(
@@ -3011,6 +3054,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
     mut rpc_out: Vec<(u64, str)>,
     mut cdp_out: Vec<OutMsg>,
     mut need_wal_wake: bool,
+    mut touched_hub_out: bool,
 ) needs { marrow.net.Sys } {
     let d: marrow.net.IpcSlice = marrow.net.IpcSlice.new(pstart, pend)
     match tag {
@@ -3049,12 +3093,13 @@ priv fn WorkerPool.handle_worker_msg_slice(
                     hub.observe_duration(cfg, inf.started_ms)
                 }
             }
-            let last_seq: u64 = if kind == 0 && pid > 0 { p.last_wal_seq.lookup(pid) ?? 0 } else { 0 }
+            let last_seq: u64 = if kind == 0 && pid > 0 && !p.last_wal_seq.is_empty() { p.last_wal_seq.lookup(pid) ?? 0 } else { 0 }
             let done: u64 = if last_seq > 0 { hub.wal_done.with { a => a.load(.Acquire) } } else { 0 }
             if last_seq > done {
                 let _ = hub.enqueue_wal_ex_nowake(.None, conn, move text, true)
                 need_wal_wake = true
             } else {
+                if last_seq > 0 { let _ = p.last_wal_seq.remove(pid) }
                 cdp_out.push(OutMsg { conn, kind, text: move text })
             }
         },
@@ -3084,6 +3129,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
             if conn != 0 { cdp_out.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, sid) }) }
         },
         marrow.net.RMSG_CDP_CLOSE_TARGET => {
+            touched_hub_out = true
             let pid: u64 = d.u64(buf) ?? return
             let _ = hub.cdp_close_target(cfg, pid)
         },
@@ -3095,8 +3141,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
             let cdp: bool = d.bool(buf) ?? false
             let pid: u64 = if write_opt is .Some(w) { w.id } else { 0 }
             if conn != 0 && !reply.is_empty() {
-                let rid: str = extract_wire_reply_id(reply, cdp) ?? ""
-                if p.pop_inflight(idx, conn, rid) is .Some(inf) {
+                if p.pop_inflight_wire(idx, conn, reply, cdp) is .Some(inf) {
                     if pid == 0 { pid = inf.profile }
                     hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
                     hub.observe_duration(cfg, inf.started_ms)
@@ -3191,6 +3236,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
             }
             let pl: Vec<u8> = Vec.with_capacity(pend - pstart)
             pl.push_bytes(buf[pstart..pend])
+            touched_hub_out = true
             p.handle_worker_msg_cold(idx, tag, move pl, hub, cfg)
         },
         _ => {
@@ -3199,6 +3245,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
                 v.push_bytes(buf[pstart..pend])
                 v
             } else { [] }
+            touched_hub_out = true
             p.handle_worker_msg_cold(idx, tag, move pl, hub, cfg)
         },
     }
@@ -3847,13 +3894,14 @@ pub fn WorkerPool.shutdown(mut p: WorkerPool, hub: Hub, cfg: Config) needs { mar
                 let shut_rpc: Vec<(u64, str)> = []
                 let shut_cdp: Vec<OutMsg> = []
                 let shut_wal: bool = false
+                let shut_touched: bool = false
                 let inp_buf: Vec<u8> = std.mem.take(mut p.workers[i].inp)
                 let inp_at: u64 = p.workers[i].inp_at
                 loop {
                     let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp_buf.view_of(), inp_at)
                     let .Some((tag, pstart, pend, next_at)) = peeked else { break }
                     inp_at = next_at
-                    p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut shut_rpc, mut shut_cdp, mut shut_wal)
+                    p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut shut_rpc, mut shut_cdp, mut shut_wal, mut shut_touched)
                 }
                 p.workers[i].inp = inp_buf
                 p.workers[i].inp_at = inp_at
