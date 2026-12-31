@@ -21,14 +21,17 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <mach-o/dyld.h>
 #include <malloc/malloc.h>
 #else
 #include <malloc.h>
 #include <sys/eventfd.h>
+#include <sys/prctl.h>
 #endif
 
 #include <openssl/err.h>
@@ -125,8 +128,17 @@ static int mw_socket_create(int domain, int type, int nonblock) {
 /* 0 = off (zero overhead), 1 = deterministic record, 2 = offline replay (fail-closed egress). */
 static _Atomic int32_t g_det_mode = 0;
 
+static volatile sig_atomic_t g_worker_cancel_sig_seq = 0;
+static _Thread_local sig_atomic_t tl_worker_sig_seen = 0;
+static void mw_on_sigusr1(int s) { (void)s; g_worker_cancel_sig_seq++; }
+
 void mw_net_init(void) {
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = mw_on_sigusr1;
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGUSR1, &sa, NULL);
 #ifndef __APPLE__
     /* Size malloc arenas to ncpu + 2 (worker lanes + reactor + WAL writer, capped at 10) so no two
      * worker lanes contend on a shared arena lock, and raise mmap threshold above transient AST
@@ -1100,6 +1112,7 @@ static _Thread_local uint64_t tl_lane_seen = 0;
 
 void mw_lane_bind(int32_t lane, uint64_t conn, uint64_t job_hash) {
     tl_lane_idx = (lane >= 0 && lane < 256) ? lane : -1;
+    tl_worker_sig_seen = g_worker_cancel_sig_seq;
     if (tl_lane_idx >= 0) {
         tl_lane_seen = atomic_load_explicit(&g_lane_cancel[tl_lane_idx], memory_order_acquire);
         atomic_store_explicit(&g_lane_job[tl_lane_idx], job_hash, memory_order_relaxed);
@@ -1128,6 +1141,7 @@ void mw_lane_cancel_bump(int32_t lane, uint64_t conn, uint64_t job_hash) {
 
 int32_t mw_lane_cancelled(void) {
     if (tl_lane_idx < 0) return 0;
+    if (g_worker_cancel_sig_seq != tl_worker_sig_seen) return 1;
     return atomic_load_explicit(&g_lane_cancel[tl_lane_idx], memory_order_relaxed) != tl_lane_seen ? 1 : 0;
 }
 
@@ -1318,6 +1332,24 @@ uint64_t mw_det_rng_calls(void) {
     uint64_t v = g_det_rng_calls;
     pthread_mutex_unlock(&g_det_mu);
     return v;
+}
+
+void mw_det_take_counters(uint64_t *out_pair, size_t cap) {
+    pthread_mutex_lock(&g_det_mu);
+    if (out_pair != NULL && cap >= 2) {
+        out_pair[0] = g_det_now_calls;
+        out_pair[1] = g_det_rng_calls;
+    }
+    g_det_now_calls = 0;
+    g_det_rng_calls = 0;
+    pthread_mutex_unlock(&g_det_mu);
+}
+
+void mw_det_add_counters(uint64_t now_delta, uint64_t rng_delta) {
+    pthread_mutex_lock(&g_det_mu);
+    g_det_now_calls += now_delta;
+    g_det_rng_calls += rng_delta;
+    pthread_mutex_unlock(&g_det_mu);
 }
 
 /* ---- Cross-thread Replay / Record HTTP fixture store ---- */
@@ -1517,4 +1549,171 @@ void mw_tape_rpl_reset(void) {
     pthread_mutex_lock(&g_tape_mu);
     for (size_t i = 0; i < g_rpl_len; i++) g_rpl_items[i].consumed = 0;
     pthread_mutex_unlock(&g_tape_mu);
+}
+
+/* ---- Multi-process worker supervision & socketpair IPC ---- */
+
+int32_t mw_socketpair(int32_t *out_fds, size_t cap) {
+    if (out_fds == NULL || cap < 2) return -EINVAL;
+    int sv[2] = {-1, -1};
+#if defined(SOCK_CLOEXEC)
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        return -mw_portable_errno(errno);
+    }
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        return -mw_portable_errno(errno);
+    }
+    (void)fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+#endif
+    int buf_sz = 262144;
+    for (int i = 0; i < 2; i++) {
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        (void)setsockopt(sv[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        (void)setsockopt(sv[i], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+        (void)setsockopt(sv[i], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+    }
+    out_fds[0] = (int32_t)sv[0];
+    out_fds[1] = (int32_t)sv[1];
+    return 0;
+}
+
+size_t mw_exe_path(uint8_t *out, size_t cap) {
+    if (out == NULL || cap == 0) return 0;
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)cap;
+    char tmp[4096];
+    uint32_t tsz = (uint32_t)sizeof(tmp);
+    if (_NSGetExecutablePath(tmp, &tsz) != 0) return 0;
+    char real_buf[4096];
+    const char *src = realpath(tmp, real_buf) != NULL ? real_buf : tmp;
+    size_t n = strlen(src);
+    if (n > cap) n = cap;
+    memcpy(out, src, n);
+    (void)sz;
+    return n;
+#else
+    ssize_t n = readlink("/proc/self/exe", (char *)out, cap);
+    return n > 0 ? (size_t)n : 0;
+#endif
+}
+
+int64_t mw_pid(void) {
+    return (int64_t)getpid();
+}
+
+static void mw_clear_cloexec_and_block(int fd) {
+    int fdfl = fcntl(fd, F_GETFD);
+    if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl & ~FD_CLOEXEC);
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+}
+
+int64_t mw_worker_spawn(const uint8_t *exe, size_t exe_len,
+                        const uint8_t *args_nul, size_t args_len,
+                        int32_t rpc_child_fd, int32_t broker_child_fd) {
+    if (exe == NULL || exe_len == 0 || exe_len >= 4096) return -EINVAL;
+    if (rpc_child_fd < 0 || broker_child_fd < 0 || rpc_child_fd == broker_child_fd) return -EINVAL;
+
+    char exe_buf[4096];
+    memcpy(exe_buf, exe, exe_len);
+    exe_buf[exe_len] = '\0';
+
+    /* Parse NUL-separated arguments BEFORE fork() so child stays async-signal-safe. */
+    char *arg_copy = NULL;
+    char *argv[256];
+    size_t argc = 0;
+    argv[argc++] = exe_buf;
+    if (args_nul != NULL && args_len > 0) {
+        arg_copy = malloc(args_len + 1);
+        if (arg_copy == NULL) return -ENOMEM;
+        memcpy(arg_copy, args_nul, args_len);
+        arg_copy[args_len] = '\0';
+        size_t pos = 0;
+        while (pos < args_len && argc < 255) {
+            if (arg_copy[pos] == '\0') { pos++; continue; }
+            argv[argc++] = arg_copy + pos;
+            while (pos < args_len && arg_copy[pos] != '\0') pos++;
+            if (pos < args_len) pos++;
+        }
+    }
+    argv[argc] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        free(arg_copy);
+        return -mw_portable_errno(e);
+    }
+    if (pid == 0) {
+        /* Child process: place rpc_child_fd at fd 3 and broker_child_fd at fd 4. */
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+        int rfd = (int)rpc_child_fd;
+        int bfd = (int)broker_child_fd;
+        if (rfd == 4) {
+            int tmp = fcntl(rfd, F_DUPFD, 5);
+            if (tmp < 0) _exit(126);
+            rfd = tmp;
+        }
+        if (bfd == 3) {
+            int tmp = fcntl(bfd, F_DUPFD, 5);
+            if (tmp < 0) _exit(126);
+            bfd = tmp;
+        }
+        if (rfd != 3) {
+            if (dup2(rfd, 3) < 0) _exit(126);
+        }
+        if (bfd != 4) {
+            if (dup2(bfd, 4) < 0) _exit(126);
+        }
+        mw_clear_cloexec_and_block(3);
+        mw_clear_cloexec_and_block(4);
+        /* Close inherited non-CLOEXEC fds >= 5 cleanly (Marrow already sets CLOEXEC on sockets). */
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 64 || max_fd > 4096) max_fd = 1024;
+        for (int fd = 5; fd < (int)max_fd; fd++) (void)close(fd);
+        execv(exe_buf, argv);
+        _exit(127);
+    }
+    free(arg_copy);
+    return (int64_t)pid;
+}
+
+int32_t mw_worker_wait(int64_t pid, int32_t *out_status, size_t cap) {
+    if (pid <= 0) return -EINVAL;
+    int st = 0;
+    pid_t r = waitpid((pid_t)pid, &st, WNOHANG);
+    if (r == 0) return 0;
+    if (r < 0) return -mw_portable_errno(errno);
+    if (out_status != NULL && cap >= 2) {
+        if (WIFEXITED(st)) {
+            out_status[0] = (int32_t)WEXITSTATUS(st);
+            out_status[1] = 0;
+        } else if (WIFSIGNALED(st)) {
+            int sig = WTERMSIG(st);
+            out_status[0] = (int32_t)(128 + sig);
+            out_status[1] = (int32_t)sig;
+        } else {
+            out_status[0] = -1;
+            out_status[1] = 0;
+        }
+    }
+    return 1;
+}
+
+int32_t mw_worker_kill(int64_t pid, int32_t sig) {
+    if (pid <= 0) return -EINVAL;
+    if (kill((pid_t)pid, (int)sig) != 0) return -mw_portable_errno(errno);
+    return 0;
+}
+
+int32_t mw_worker_cancel_signal(int64_t pid) {
+    if (pid <= 0) return -EINVAL;
+    if (kill((pid_t)pid, SIGUSR1) != 0) return -mw_portable_errno(errno);
+    return 0;
 }

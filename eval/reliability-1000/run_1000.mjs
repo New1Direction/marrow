@@ -94,27 +94,82 @@ function safeExec(bin, argv) {
   }
 }
 
-function readDaemonResources(pid) {
+function listProcessTreePids(rootPid) {
   if (IS_LINUX) {
-    const smaps = fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
-    const mPss = /^Pss:\s+(\d+)/m.exec(smaps);
-    const mRss = /^Rss:\s+(\d+)/m.exec(smaps);
-    const st = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-    const mThr = /^Threads:\s+(\d+)/m.exec(st);
-    const fds = fs.readdirSync(`/proc/${pid}/fd`).length;
+    const pids = [rootPid];
+    try {
+      for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        const p = Number(entry);
+        if (p === rootPid) continue;
+        try {
+          const st = fs.readFileSync(`/proc/${p}/status`, 'utf8');
+          const m = /^PPid:\s+(\d+)/m.exec(st);
+          if (m && Number(m[1]) === rootPid) pids.push(p);
+        } catch {}
+      }
+    } catch {}
+    return pids;
+  }
+  const out = safeExec('pgrep', ['-P', String(rootPid)]);
+  const pids = [rootPid];
+  if (out) {
+    for (const line of out.split(/\s+/)) {
+      const p = Number(line);
+      if (Number.isFinite(p) && p > 0) pids.push(p);
+    }
+  }
+  return pids;
+}
+
+function readDaemonResources(pid) {
+  const pids = listProcessTreePids(pid);
+  if (IS_LINUX) {
+    let pssKb = 0;
+    let rssKb = 0;
+    let threads = 0;
+    let fds = 0;
+    for (const p of pids) {
+      try {
+        const smaps = fs.readFileSync(`/proc/${p}/smaps_rollup`, 'utf8');
+        const mPss = /^Pss:\s+(\d+)/m.exec(smaps);
+        const mRss = /^Rss:\s+(\d+)/m.exec(smaps);
+        const st = fs.readFileSync(`/proc/${p}/status`, 'utf8');
+        const mThr = /^Threads:\s+(\d+)/m.exec(st);
+        const fdCount = fs.readdirSync(`/proc/${p}/fd`).length;
+        pssKb += mPss ? Number(mPss[1]) : 0;
+        rssKb += mRss ? Number(mRss[1]) : 0;
+        threads += mThr ? Number(mThr[1]) : 0;
+        fds += fdCount;
+      } catch {}
+    }
     return {
-      pss_mib: round2((mPss ? Number(mPss[1]) : 0) / 1024),
-      rss_mib: round2((mRss ? Number(mRss[1]) : 0) / 1024),
-      threads: mThr ? Number(mThr[1]) : 0,
+      pss_mib: round2(pssKb / 1024),
+      rss_mib: round2(rssKb / 1024),
+      threads,
       fds,
+      procs: pids.length,
     };
   }
-  const rssKb = Number(safeExec('ps', ['-o', 'rss=', '-p', String(pid)]) || 0);
+  const psOut = safeExec('ps', ['-o', 'rss=', '-p', pids.join(',')]);
+  let rssKb = 0;
+  for (const line of psOut.split(/\s+/)) {
+    const v = Number(line);
+    if (Number.isFinite(v)) rssKb += v;
+  }
+  const fpOut = safeExec('footprint', ['-f', 'bytes', '--noCategories', ...pids.map(String)]);
+  let fpBytes = 0;
+  if (fpOut) {
+    for (const m of fpOut.matchAll(/phys_footprint:\s+(\d+)\s*B/g)) {
+      fpBytes += Number(m[1]);
+    }
+  }
   return {
-    pss_mib: round2(rssKb / 1024),
+    pss_mib: fpBytes > 0 ? round2(fpBytes / (1024 * 1024)) : round2(rssKb / 1024),
     rss_mib: round2(rssKb / 1024),
     threads: 0,
     fds: 0,
+    procs: pids.length,
   };
 }
 
@@ -1981,12 +2036,16 @@ async function main() {
       }
     }
 
-    for (let w = 0; w < args.workers; w++) {
-      await setupRpc.call('open', { profile: `p${w + 1}`, url: `${servers.mainOrigin}/c09/login`, snapshot: false });
-      await setupRpc.call('evict', { profile: `p${w + 1}` });
-    }
+    // Open all worker profiles concurrently first so lazy multi-process worker scaling (1 -> 8),
+    // allocator magazines, and per-worker handles are settled before capturing the clean idle START baseline.
+    await Promise.all(Array.from({ length: args.workers }, (_, w) =>
+      setupRpc.call('open', { profile: `p${w + 1}`, url: `${servers.mainOrigin}/c05/widgets?id=warm${w}`, snapshot: true }),
+    ));
+    await Promise.all(Array.from({ length: args.workers }, (_, w) =>
+      setupRpc.call('evict', { profile: `p${w + 1}` }),
+    ));
     await setupRpc.close();
-    await sleep(250);
+    await sleep(300);
 
     // Measure clean idle START baseline (0 open client sockets, 0 live tabs)
     const startRes = readDaemonResources(daemon.pid);

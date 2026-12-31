@@ -22,6 +22,8 @@ pub struct Job {
     pub started_ms: i64 = 0
     /// In-memory secret (e.g. portable export/import passphrase); never serialized to logs or replies.
     pub secret: str = ""
+    /// Optional pre-encoded JSON params payload to avoid re-serializing `params` across IPC.
+    pub raw_params: str = ""
 }
 
 /// A Tier 1 request, run by the fetcher without any page.
@@ -157,6 +159,14 @@ pub fn CheckpointStore.put(mut s: CheckpointStore, profile_id: u64, profile_name
 }
 
 pub fn CheckpointStore.put_ex(mut s: CheckpointStore, forced_id: str, durable: bool, profile_id: u64, profile_name: str, label: str, created_ms: i64, move snap0: marrow.dom.TabSnap) -> Result<CheckpointMeta, str> needs { marrow.js.WasmSys } {
+    let evicted: Vec<str> = []
+    s.put_ex_tracked(forced_id, "", durable, profile_id, profile_name, label, created_ms, move snap0, mut evicted)
+}
+
+pub fn CheckpointStore.put_ex_tracked(
+    mut s: CheckpointStore, forced_id: str, id_prefix: str, durable: bool, profile_id: u64, profile_name: str,
+    label: str, created_ms: i64, move snap0: marrow.dom.TabSnap, mut evicted_out: Vec<str>,
+) -> Result<CheckpointMeta, str> needs { marrow.js.WasmSys } {
     let snap: marrow.dom.TabSnap = snap0
     let bytes: u64 = snap.bytes
     if bytes > s.max_bytes {
@@ -176,6 +186,7 @@ pub fn CheckpointStore.put_ex(mut s: CheckpointStore, forced_id: str, durable: b
         if oldest_id.is_empty() { break }
         if s.entries.remove(oldest_id) is .Some(evicted) {
             let ev: CheckpointEntry = evicted
+            evicted_out.push(ev.meta.checkpoint_id.clone())
             if s.total_bytes >= ev.meta.bytes { s.total_bytes -= ev.meta.bytes } else { s.total_bytes = 0 }
             ev.snap.release()
         }
@@ -185,7 +196,7 @@ pub fn CheckpointStore.put_ex(mut s: CheckpointStore, forced_id: str, durable: b
     } else {
         let cid_n: u64 = s.next_cp_id
         s.next_cp_id += 1
-        "cp$cid_n"
+        if id_prefix.is_empty() { "cp$cid_n" } else { "${id_prefix}$cid_n" }
     }
     s.tick += 1
     let url: str = snap.vm.page.url.clone()
@@ -218,6 +229,7 @@ pub fn CheckpointStore.put_ex(mut s: CheckpointStore, forced_id: str, durable: b
             if dur_cnt <= marrow.vault.MAX_DURABLE_CP_PER_PROFILE || oldest_id.is_empty() { break }
             if s.entries.remove(oldest_id) is .Some(evicted) {
                 let ev: CheckpointEntry = evicted
+                evicted_out.push(ev.meta.checkpoint_id.clone())
                 if s.total_bytes >= ev.meta.bytes { s.total_bytes -= ev.meta.bytes } else { s.total_bytes = 0 }
                 ev.snap.release()
             }
@@ -272,11 +284,13 @@ pub struct LaneInbox {
     pub evict_profiles: Vec<u64>
     pub evict_any: u64
     pub merge_cookies: Vec<(u64, Vec<(str, marrow.vault.Target)>)>
+    pub wal_seqs: Vec<(u64, u64)>
+    pub restores: Vec<(u64, str, bool, u32, u32)>
     pub stopping: bool
 }
 
 pub fn LaneInbox.new() -> LaneInbox {
-    LaneInbox { jobs: std.VecDeque.new(), installs: [], failed_specs: [], cancels: [], evict_profiles: [], evict_any: 0, merge_cookies: [], stopping: false }
+    LaneInbox { jobs: std.VecDeque.new(), installs: [], failed_specs: [], cancels: [], evict_profiles: [], evict_any: 0, merge_cookies: [], wal_seqs: [], restores: [], stopping: false }
 }
 
 /// A pre-encrypted profile blob ready for the batched WAL writer.
@@ -630,6 +644,18 @@ pub struct Config {
     pub auth_token: str = ""
     /// True when `--tls-client-ca` is set for strict mutual TLS client certificate verification.
     pub mtls_enabled: bool = false
+    /// Max isolated worker child processes (`--worker-procs N`, default 8; 0 = legacy in-process threads).
+    pub worker_procs: u64 = 8
+    /// When true (`--isolate-tabs`), each opened tab/profile gets its own dedicated worker process.
+    pub isolate_tabs: bool = false
+    /// True inside a spawned `--worker-child` process.
+    pub worker_child: bool = false
+    pub worker_id: u64 = 0
+    pub rpc_fd: i32 = -1
+    pub broker_fd: i32 = -1
+    pub broker_wake: i32 = -1
+    /// Offline replay tape path (propagated to worker children when `--replay` is active).
+    pub replay_path: str = ""
 }
 
 pub const AUTH_ERR_CODE: i64 = -32019
@@ -797,6 +823,7 @@ pub linear struct Hub {
     pub idem: Shared<Mutex<IdemStore>>
     pub checkpoints: Shared<Mutex<CheckpointStore>>
     pub swarm: SwarmHub
+    pub pool: PoolHub
     pub policy: Shared<Mutex<PolicyStore>>
     /// Fast atomic flag: 0 when no policy is configured (zero lock/alloc overhead on hot path).
     pub policy_active: Shared<std.sync.Atomic<u64>>
@@ -849,6 +876,7 @@ pub fn Hub.new(n_lanes: u64, vaulted: u64, max_checkpoints: u64, max_checkpoint_
         idem: Shared.new_mutex(IdemStore.new()),
         checkpoints: Shared.new_mutex(CheckpointStore.new(max_checkpoints, max_checkpoint_bytes, max_speculative)),
         swarm: SwarmHub.new(),
+        pool: PoolHub.new(),
         policy: Shared.new_mutex(PolicyStore.new()),
         policy_active: Shared.new_atomic(0u64),
         firewall: Shared.new_mutex(marrow.net.FirewallStore.new()),
@@ -892,6 +920,7 @@ pub fn Hub.share(h: Hub) -> Hub {
         idem: h.idem.share(),
         checkpoints: h.checkpoints.share(),
         swarm: h.swarm.share(),
+        pool: h.pool.share(),
         policy: h.policy.share(),
         policy_active: h.policy_active.share(),
         firewall: h.firewall.share(),
@@ -923,7 +952,7 @@ pub fn Hub.share(h: Hub) -> Hub {
 }
 
 pub fn Hub.release(move h: Hub) {
-    let Hub { lanes, wal, outbox, meta, fetches, cdp, idem, checkpoints, swarm, policy, policy_active, firewall, firewall_active, leases, lease_active, wal_done, active, live_count, queued, in_flight, tier1, tier2, errors, spec_count, escalations, demotions, escalation_suggestions, tab_epoch, replay_noflush, replay_cookies, replay_profiles, record_active, requests_total, wal_commits, latency, .. } = move h
+    let Hub { lanes, wal, outbox, meta, fetches, cdp, idem, checkpoints, swarm, pool, policy, policy_active, firewall, firewall_active, leases, lease_active, wal_done, active, live_count, queued, in_flight, tier1, tier2, errors, spec_count, escalations, demotions, escalation_suggestions, tab_epoch, replay_noflush, replay_cookies, replay_profiles, record_active, requests_total, wal_commits, latency, .. } = move h
     Vec.drain_with(move lanes) { move l => Shared.release_mutex(move l) }
     Shared.release_mutex(move wal)
     Shared.release_mutex(move outbox)
@@ -933,6 +962,7 @@ pub fn Hub.release(move h: Hub) {
     Shared.release_mutex(move idem)
     Shared.release_mutex(move checkpoints)
     SwarmHub.release(move swarm)
+    PoolHub.release(move pool)
     Shared.release_mutex(move policy)
     Shared.release_atomic(move policy_active)
     Shared.release_mutex(move firewall)
@@ -978,21 +1008,50 @@ pub fn lane_for(profile: u64, n_lanes: u64) -> u64 { profile % n_lanes }
 /// Pushes one JSON-RPC reply to the reactor outbox and wakes the reactor.
 pub fn Hub.reply(h: Hub, cfg: Config, conn: u64, move text: str) needs { marrow.net.Sys } {
     if conn == 0 { return }
+    if cfg.worker_child {
+        h.worker_flush_caches_and_tape(cfg)
+        h.worker_emit_reply(cfg, conn, text)
+        return
+    }
     h.outbox.with_mutex { mut out => out.push((conn, move text)) }
     marrow.net.Sys.event_set(cfg.wake)
+}
+
+/// Pushes one JSON-RPC reply to the reactor outbox without waking (for calls already inside `reactor`).
+pub fn Hub.reply_nowake(h: Hub, conn: u64, move text: str) {
+    if conn == 0 { return }
+    h.outbox.with_mutex { mut out => out.push((conn, move text)) }
 }
 
 /// Pushes one CDP command reply or event/HTTP message in strict FIFO order on the CDP outbox.
 pub fn Hub.cdp_send(h: Hub, cfg: Config, conn: u64, kind: u8, move text: str) needs { marrow.net.Sys } {
     if conn == 0 { return }
+    if cfg.worker_child {
+        if kind == 0 { h.worker_flush_caches_and_tape_ex(cfg, false) }
+        h.worker_emit_cdp_send(cfg, conn, kind, text)
+        return
+    }
     h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind, text: move text }) }
     marrow.net.Sys.event_set(cfg.wake)
+}
+
+pub fn Hub.cdp_send_nowake(h: Hub, conn: u64, kind: u8, move text: str) {
+    if conn == 0 { return }
+    h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind, text: move text }) }
 }
 
 /// Fans out a CDP push event for `profile` to every session subscribed to `domain_mask`.
 /// Zero work when `cfg.cdp_port == 0` or no session is subscribed.
 pub fn Hub.emit_cdp(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method: str, params: str) needs { marrow.net.Sys } {
     if cfg.cdp_port == 0 { return }
+    if cfg.worker_child {
+        if domain_mask != 0 {
+            let am: u64 = h.pool.cdp_active_mask.with { a => a.load(.Acquire) }
+            if (am & domain_mask.to_u64()) != domain_mask.to_u64() { return }
+        }
+        h.worker_queue_cdp_emit(cfg, profile, domain_mask, method, params)
+        return
+    }
     let sent: bool = h.cdp.with_mutex { mut st => {
         let .Some(keys) = st.profile_sessions.get_view(profile) else { return false }
         let any: bool = false
@@ -1007,11 +1066,66 @@ pub fn Hub.emit_cdp(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method:
     if sent { marrow.net.Sys.event_set(cfg.wake) }
 }
 
+pub fn Hub.emit_cdp_into_cache(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method: str, params: str, mut dst: Vec<OutMsg>) -> Option<(u64, str, u32)> {
+    if cfg.cdp_port == 0 { return .None }
+    h.cdp.with_mutex { mut st => {
+        let .Some(keys) = st.profile_sessions.get_view(profile) else { return .None }
+        let single: Option<(u64, str, u32)> = .None
+        for ki in 0..keys.len() {
+            let .Some(sess) = st.sessions.get_view(keys[ki]) else { continue }
+            if keys.len() == 1 { single = .Some((sess.conn, sess.session_id.clone(), sess.domains)) }
+            if domain_mask != 0 && (sess.domains & domain_mask) != domain_mask { continue }
+            dst.push(OutMsg { conn: sess.conn, kind: 1, text: cdp_event_json(method, params, sess.session_id) })
+        }
+        single
+    } }
+}
+
+pub fn Hub.emit_cdp_into(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method: str, params: str, mut dst: Vec<OutMsg>) {
+    if cfg.cdp_port == 0 { return }
+    let _ = h.cdp.with_mutex { mut st => {
+        let .Some(keys) = st.profile_sessions.get_view(profile) else { return false }
+        for ki in 0..keys.len() {
+            let .Some(sess) = st.sessions.get_view(keys[ki]) else { continue }
+            if domain_mask != 0 && (sess.domains & domain_mask) != domain_mask { continue }
+            dst.push(OutMsg { conn: sess.conn, kind: 1, text: cdp_event_json(method, params, sess.session_id) })
+        }
+        true
+    } }
+}
+
+pub fn Hub.emit_cdp_nowake(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method: str, params: str) {
+    if cfg.cdp_port == 0 { return }
+    let _ = h.cdp.with_mutex { mut st => {
+        let .Some(keys) = st.profile_sessions.get_view(profile) else { return false }
+        for key in keys.clone() {
+            let .Some(sess) = st.sessions.get_view(key) else { continue }
+            if domain_mask != 0 && (sess.domains & domain_mask) != domain_mask { continue }
+            st.outbox.push(OutMsg { conn: sess.conn, kind: 1, text: cdp_event_json(method, params, sess.session_id) })
+        }
+        true
+    } }
+}
+
 /// Emits a CDP event directly to one `(conn, session_id)`.
 pub fn Hub.emit_cdp_to(h: Hub, cfg: Config, conn: u64, session_id: str, method: str, params: str) needs { marrow.net.Sys } {
     if conn == 0 { return }
+    if cfg.worker_child {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.RMSG_CDP_EMIT_TO, session_id.len() + method.len() + params.len() + 24)
+        e.u64(conn)
+        e.str(session_id)
+        e.str(method)
+        e.str(params)
+        h.worker_queue_frame(cfg, e.finish())
+        return
+    }
     h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, session_id) }) }
     marrow.net.Sys.event_set(cfg.wake)
+}
+
+pub fn Hub.emit_cdp_to_nowake(h: Hub, conn: u64, session_id: str, method: str, params: str) {
+    if conn == 0 { return }
+    h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, session_id) }) }
 }
 
 /// Registers a newly upgraded WebSocket connection in `CdpState`.
@@ -1026,6 +1140,7 @@ pub fn Hub.cdp_register_conn(h: Hub, conn: u64, is_browser: bool, page_profile: 
             st.profile_sessions.insert(page_profile, list)
         }
     } }
+    h.pool.cdp_sess_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
 }
 
 /// Cleans up all sessions and connection state when a WebSocket disconnects.
@@ -1048,18 +1163,25 @@ pub fn Hub.cdp_unregister_conn(h: Hub, conn: u64) {
             }
         }
     } }
+    h.pool.cdp_sess_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
 }
 
-/// Updates a session's domain enable bitmask.
-pub fn Hub.cdp_set_domain(h: Hub, conn: u64, session_id: str, bit: u32, on: bool) {
+/// Updates a session's domain enable bitmask and mirrors the global union mask to worker children.
+pub fn Hub.cdp_set_domain(h: Hub, cfg: Config, conn: u64, session_id: str, bit: u32, on: bool) needs { marrow.net.Sys } {
     let key: str = cdp_sess_key(conn, session_id)
-    h.cdp.with_mutex { mut st => {
+    let union_m: u64 = h.cdp.with_mutex { mut st => {
         if st.sessions.remove(key) is .Some(s) {
             let sess: CdpSession = s
             sess.domains = if on { sess.domains | bit } else { sess.domains & (0xFFFF_FFFF ^ bit) }
             st.sessions.insert(key, sess)
         }
+        let u: u32 = 0
+        for sv in st.sessions.values_view() { u = u | sv.domains }
+        u.to_u64()
     } }
+    h.pool.cdp_sess_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
+    let prev_m: u64 = h.pool.cdp_active_mask.with { a => a.swap(union_m, .AcqRel) }
+    if prev_m != union_m { h.dispatch_sync_flags(cfg) }
 }
 
 /// Returns the profile bound to `(conn, session_id)`, or `.None`.
@@ -1135,17 +1257,22 @@ pub fn Hub.cdp_attach_target(h: Hub, cfg: Config, conn: u64, pid: u64, waiting_f
         st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json("Target.attachedToTarget", ev, "") })
         s
     } }
+    h.pool.cdp_sess_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
     marrow.net.Sys.event_set(cfg.wake)
     sid
 }
 
 /// Closes/evicts target `pid`, detaches all sessions bound to it, and notifies discoverers.
 pub fn Hub.cdp_close_target(h: Hub, cfg: Config, pid: u64) -> bool needs { marrow.net.Sys } {
+    if cfg.worker_child {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_CDP_CLOSE_TARGET)
+        e.u64(pid)
+        h.worker_emit_frame(cfg, e.finish())
+        return true
+    }
     let (existed, live_n) = h.meta.with_mutex { mut m => (m.live.remove(pid).is_some(), m.live.len()) }
     h.live_count.with { a => a.store(live_n, .Release) }
-    let lane_id: u64 = lane_for(pid, cfg.threads)
-    h.lanes[lane_id].with_mutex { mut box => box.evict_profiles.push(pid) }
-    marrow.net.Sys.event_set(cfg.lane_wakes[lane_id])
+    h.dispatch_evict(cfg, pid)
     let cdp_had: bool = h.cdp.with_mutex { mut st => {
         let had: bool = st.target_urls.remove(pid).is_some()
         let _ = st.target_titles.remove(pid)
@@ -1182,6 +1309,7 @@ pub fn Hub.cdp_close_target(h: Hub, cfg: Config, pid: u64) -> bool needs { marro
         }
         had
     } }
+    h.pool.cdp_sess_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
     if existed || cdp_had { marrow.net.Sys.event_set(cfg.wake) }
     existed || cdp_had
 }
@@ -1198,14 +1326,23 @@ pub fn Hub.enqueue_wal(h: Hub, cfg: Config, move write: Option<WalWrite>, conn: 
 }
 
 pub fn Hub.enqueue_wal_ex(h: Hub, cfg: Config, move write: Option<WalWrite>, conn: u64, move reply: str, cdp: bool) -> u64 needs { marrow.net.Sys } {
-    let seq: u64 = h.wal.with_mutex { mut w => {
+    if cfg.worker_child {
+        h.worker_flush_caches_and_tape_ex(cfg, !cdp)
+        h.worker_emit_wal_write(cfg, write, conn, reply, cdp)
+        return 0
+    }
+    let seq: u64 = h.enqueue_wal_ex_nowake(move write, conn, move reply, cdp)
+    marrow.net.Sys.event_set(cfg.wal_wake)
+    seq
+}
+
+pub fn Hub.enqueue_wal_ex_nowake(h: Hub, move write: Option<WalWrite>, conn: u64, move reply: str, cdp: bool) -> u64 {
+    h.wal.with_mutex { mut w => {
         let s: u64 = w.next_seq
         w.next_seq += 1
         w.items.push(WalItem { seq: s, write, conn, reply: move reply, cdp })
         s
     } }
-    marrow.net.Sys.event_set(cfg.wal_wake)
-    seq
 }
 
 /// Atomically assigns the WAL sequence number `seq`, injects it between `result_head` and `result_tail`
@@ -1223,7 +1360,28 @@ pub fn Hub.enqueue_wal_split_idem(
     result_head: str, result_tail: str, err_reply: str, idem_profile: u64, idem_key: str,
     idem_key_h: str, idem_method: str, idem_params_h: str, idem_now_ms: i64,
 ) -> (u64, str) needs { marrow.net.Sys } {
-    let (seq, final_result) = h.wal.with_mutex { mut w => {
+    if cfg.worker_child {
+        h.worker_flush_caches_and_tape_ex(cfg, !cdp)
+        h.worker_emit_wal_split(
+            cfg, write, conn, req_id, cdp, cdp_session, result_head, result_tail, err_reply,
+            idem_profile, idem_key, idem_key_h, idem_method, idem_params_h, idem_now_ms,
+        )
+        return (WORKER_WAL_SENTINEL, "")
+    }
+    let res: (u64, str) = h.enqueue_wal_split_idem_nowake(
+        move write, conn, req_id, cdp, cdp_session, result_head, result_tail, err_reply,
+        idem_profile, idem_key, idem_key_h, idem_method, idem_params_h, idem_now_ms,
+    )
+    marrow.net.Sys.event_set(cfg.wal_wake)
+    res
+}
+
+pub fn Hub.enqueue_wal_split_idem_nowake(
+    h: Hub, move write: Option<WalWrite>, conn: u64, req_id: str, cdp: bool, cdp_session: str,
+    result_head: str, result_tail: str, err_reply: str, idem_profile: u64, idem_key: str,
+    idem_key_h: str, idem_method: str, idem_params_h: str, idem_now_ms: i64,
+) -> (u64, str) {
+    h.wal.with_mutex { mut w => {
         let s: u64 = w.next_seq
         w.next_seq += 1
         let res_json: str = if result_tail.is_empty() { result_head.clone() } else { "$result_head$s$result_tail" }
@@ -1248,13 +1406,25 @@ pub fn Hub.enqueue_wal_split_idem(
         w.items.push(WalItem { seq: s, write, conn, reply: move wire, cdp, err_reply: err_reply.clone(), idem_profile, idem_key: idem_key.clone() })
         (s, res_json)
     } }
-    marrow.net.Sys.event_set(cfg.wal_wake)
-    (seq, final_result)
 }
 
 /// Enqueues a pre-encrypted durable checkpoint write on the WAL writer thread, replying once committed.
 pub fn Hub.enqueue_wal_cp(h: Hub, cfg: Config, move cpw0: WalCpWrite, conn: u64, move reply: str, move err_reply: str) -> u64 needs { marrow.net.Sys } {
     let cpw: WalCpWrite = cpw0
+    if cfg.worker_child {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.RMSG_WAL_CP, cpw.blob_sealed.len() + reply.len() + 256)
+        e.str(cpw.cp_id)
+        e.u64(cpw.profile_id)
+        e.i64(cpw.created_ms)
+        e.u64(cpw.plain_bytes)
+        e.bytes(cpw.meta_sealed.view_of())
+        e.bytes(cpw.blob_sealed.view_of())
+        e.u64(conn)
+        e.str(reply)
+        e.str(err_reply)
+        h.worker_emit_frame(cfg, e.finish())
+        return 0
+    }
     let seq: u64 = h.wal.with_mutex { mut w => {
         let s: u64 = w.next_seq
         w.next_seq += 1
@@ -1283,6 +1453,27 @@ pub fn Hub.enqueue_wal_tool_write_idem(
     idem_reply_json: str, idem_now_ms: i64,
 ) -> u64 needs { marrow.net.Sys } {
     let tw: WalToolWrite = tw0
+    if cfg.worker_child {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.RMSG_WAL_TOOL, tw.entry.sealed.len() + reply.len() + 256)
+        e.i64(tw.updated_ms)
+        e.bool(tw.stats_only)
+        e.str(tw.entry.tool_hash)
+        e.str(tw.entry.tool_id)
+        e.u64(tw.entry.plain_bytes)
+        e.bytes(tw.entry.sealed.view_of())
+        e.u64(conn)
+        e.str(reply)
+        e.str(err_reply)
+        e.u64(idem_profile)
+        e.str(idem_key)
+        e.str(idem_key_h)
+        e.str(idem_method)
+        e.str(idem_params_h)
+        e.str(idem_reply_json)
+        e.i64(idem_now_ms)
+        h.worker_emit_frame(cfg, e.finish())
+        return WORKER_WAL_SENTINEL
+    }
     let seq: u64 = h.wal.with_mutex { mut w => {
         let s: u64 = w.next_seq
         w.next_seq += 1
@@ -1339,6 +1530,31 @@ pub fn Hub.enqueue_wal_flow_bundle(
     idem_reply_json: str, idem_now_ms: i64,
 ) -> u64 needs { marrow.net.Sys } {
     let fw: WalFlowWrite = fw0
+    if cfg.worker_child {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.with_cap(marrow.net.RMSG_WAL_FLOW, fw.entry.sealed.len() + reply.len() + 384)
+        e.i64(fw.updated_ms)
+        e.bool(fw.stats_only)
+        e.str(fw.entry.flow_hash)
+        e.str(fw.entry.flow_id)
+        e.u64(fw.entry.plain_bytes)
+        e.bytes(fw.entry.sealed.view_of())
+        match prof_write {
+            .Some(w) => { e.bool(true); enc_wal_write(mut e, w) },
+            .None => e.bool(false),
+        }
+        e.u64(conn)
+        e.str(reply)
+        e.str(err_reply)
+        e.u64(idem_profile)
+        e.str(idem_key)
+        e.str(idem_key_h)
+        e.str(idem_method)
+        e.str(idem_params_h)
+        e.str(idem_reply_json)
+        e.i64(idem_now_ms)
+        h.worker_emit_frame(cfg, e.finish())
+        return WORKER_WAL_SENTINEL
+    }
     let seq: u64 = h.wal.with_mutex { mut w => {
         let s: u64 = w.next_seq
         w.next_seq += 1
@@ -1472,6 +1688,31 @@ pub fn Hub.stats(h: Hub, cfg: Config) -> str needs { marrow.net.Sys, marrow.vaul
     let (cp_n, cp_bytes, spec_n) = h.checkpoints.with_mutex { mut st => {
         (st.entries.len(), st.total_bytes, st.spec_by_id.len())
     } }
+    let (eff_cp_n, eff_cp_bytes) = if cfg.worker_procs > 0 && !cfg.worker_child {
+        let wn: u64 = h.pool.cp_meta.with_mutex { mut m => m.len() }
+        let wb: u64 = h.pool.cp_total_bytes.with { a => a.load(.Relaxed) }
+        (cp_n + wn, cp_bytes + wb)
+    } else {
+        (cp_n, cp_bytes)
+    }
+    let (wp_live, wp_max, wp_iso, wp_crashes, wp_restores, wp_pids_json, wp_workers_json) = h.pool.stats.with_mutex { mut ps => {
+        let pids_j: str = "["
+        let ws_j: str = "["
+        for wi in 0..ps.workers.len() {
+            if wi > 0 { pids_j.push(","); ws_j.push(",") }
+            let w: view WorkerSummary = ps.workers[wi]
+            pids_j.push("${w.pid}")
+            ws_j.push("{\"id\":${w.id},\"pid\":${w.pid},\"in_flight\":${w.in_flight},\"profiles\":[")
+            for pi in 0..w.profiles.len() {
+                if pi > 0 { ws_j.push(",") }
+                ws_j.push("\"p${w.profiles[pi]}\"")
+            }
+            ws_j.push("]}")
+        }
+        pids_j.push("]")
+        ws_j.push("]")
+        (ps.workers.len(), ps.max_procs, ps.isolate_tabs, ps.crashes, ps.restores, pids_j, ws_j)
+    } }
     let (seed_n, cow_n, cow_forks, acs0, rls) = h.swarm.state.with_mutex { mut sw => {
         (sw.sessions.seeds.len(), sw.sessions.workers_by_id.len(), sw.sessions.total_forks, sw.asset_cache.stats(), sw.origin_sched.stats())
     } }
@@ -1493,7 +1734,7 @@ pub fn Hub.stats(h: Hub, cfg: Config) -> str needs { marrow.net.Sys, marrow.vaul
     let active_leases: u64 = h.lease_active.with { a => a.load(.Relaxed) }
     let rss_b: i64 = marrow.vault.Sys.rss_bytes()
     let eff_heap: u64 = adaptive_tab_heap(cfg.limits.heap, cfg.max_tab_heap, live_n, if rss_b > 0 { rss_b.to_u64() } else { 0 }, cfg.max_rss)
-    "{\"rss_bytes\":$rss_b,\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"base_tab_heap_bytes\":${cfg.limits.heap},\"max_tab_heap_bytes\":${cfg.max_tab_heap},\"adaptive_tab_heap_bytes\":$eff_heap,\"uptime_ms\":$up_ms,\"active_workers\":$busy,\"live_workers\":$live_n,\"max_workers\":${cfg.max_workers},\"vaulted_profiles\":$vaulted,\"checkpoints\":$cp_n,\"checkpoint_bytes\":$cp_bytes,\"speculative_profiles\":$spec_n,\"cow_seeds\":$seed_n,\"cow_workers\":$cow_n,\"cow_forks_total\":$cow_forks,\"asset_cache\":{\"entries\":${acs.entries},\"bytes\":${acs.bytes},\"max_bytes\":${acs.max_bytes},\"hits\":${acs.hits},\"misses\":${acs.misses},\"stores\":${acs.stores},\"evictions\":${acs.evictions},\"bypassed_private\":${acs.bypassed_private}},\"unit_cache\":{\"entries\":${ucs.entries},\"bytes\":${ucs.bytes},\"max_bytes\":${ucs.max_bytes},\"hits\":${ucs.hits},\"misses\":${ucs.misses},\"stores\":${ucs.stores},\"evictions\":${ucs.evictions}},\"rate_limiter\":{\"enabled\":${rls.enabled},\"tracked_origins\":${rls.tracked_origins},\"allowed\":${rls.allowed},\"throttled_bucket\":${rls.throttled_bucket},\"throttled_429\":${rls.throttled_429},\"observed_429\":${rls.observed_429},\"total_backoff_ms\":${rls.total_backoff_ms}},\"active_leases\":$active_leases,\"tier1_in_flight\":$in_flight,\"tier1_total\":$tier1,\"tier2_total\":$tier2,\"mounts\":$mounts,\"evictions\":$evictions,\"errors\":$errors,\"queued\":$queued,\"escalations\":$escalations,\"demotions\":$demotions,\"escalation_suggestions\":$escalation_suggestions,\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
+    "{\"rss_bytes\":$rss_b,\"heap_bytes\":${marrow.vault.Sys.heap_bytes()},\"base_tab_heap_bytes\":${cfg.limits.heap},\"max_tab_heap_bytes\":${cfg.max_tab_heap},\"adaptive_tab_heap_bytes\":$eff_heap,\"uptime_ms\":$up_ms,\"active_workers\":$busy,\"live_workers\":$live_n,\"max_workers\":${cfg.max_workers},\"worker_procs_live\":$wp_live,\"worker_procs_max\":$wp_max,\"isolate_tabs\":$wp_iso,\"worker_crashes\":$wp_crashes,\"tab_restores\":$wp_restores,\"worker_pids\":$wp_pids_json,\"workers\":$wp_workers_json,\"vaulted_profiles\":$vaulted,\"checkpoints\":$eff_cp_n,\"checkpoint_bytes\":$eff_cp_bytes,\"speculative_profiles\":$spec_n,\"cow_seeds\":$seed_n,\"cow_workers\":$cow_n,\"cow_forks_total\":$cow_forks,\"asset_cache\":{\"entries\":${acs.entries},\"bytes\":${acs.bytes},\"max_bytes\":${acs.max_bytes},\"hits\":${acs.hits},\"misses\":${acs.misses},\"stores\":${acs.stores},\"evictions\":${acs.evictions},\"bypassed_private\":${acs.bypassed_private}},\"unit_cache\":{\"entries\":${ucs.entries},\"bytes\":${ucs.bytes},\"max_bytes\":${ucs.max_bytes},\"hits\":${ucs.hits},\"misses\":${ucs.misses},\"stores\":${ucs.stores},\"evictions\":${ucs.evictions}},\"rate_limiter\":{\"enabled\":${rls.enabled},\"tracked_origins\":${rls.tracked_origins},\"allowed\":${rls.allowed},\"throttled_bucket\":${rls.throttled_bucket},\"throttled_429\":${rls.throttled_429},\"observed_429\":${rls.observed_429},\"total_backoff_ms\":${rls.total_backoff_ms}},\"active_leases\":$active_leases,\"tier1_in_flight\":$in_flight,\"tier1_total\":$tier1,\"tier2_total\":$tier2,\"mounts\":$mounts,\"evictions\":$evictions,\"errors\":$errors,\"queued\":$queued,\"escalations\":$escalations,\"demotions\":$demotions,\"escalation_suggestions\":$escalation_suggestions,\"swap_us\":{\"p50\":${percentile(sorted, 50)},\"p95\":${percentile(sorted, 95)},\"samples\":${sorted.len()}}}"
 }
 
 /// HTTP `/json` and `/json/list` descriptor array.

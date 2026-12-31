@@ -144,6 +144,8 @@ uint64_t mw_det_random_u64(void);
 void     mw_det_random_bytes(uint8_t *out, size_t n);
 uint64_t mw_det_now_calls(void);
 uint64_t mw_det_rng_calls(void);
+void     mw_det_take_counters(uint64_t *out_pair, size_t cap);
+void     mw_det_add_counters(uint64_t now_delta, uint64_t rng_delta);
 void     mw_tape_rec_clear(void);
 int32_t  mw_tape_rec_push(const uint8_t *line, size_t n);
 uint64_t mw_tape_rec_count(void);
@@ -285,4 +287,14 @@ size_t   mw_sysfont_fc_match(const uint8_t *fam, size_t fam_len, uint32_t weight
                              uint32_t *out_meta, size_t meta_cap);
 uint64_t mw_sysfont_extract(const uint8_t *path, size_t path_len, uint32_t face_idx,
                             const uint32_t *cps, size_t n_cps, uint32_t target_ppem);
+/* Multi-process worker supervision & socketpair IPC primitives (native/net.c). */
+int32_t  mw_socketpair(int32_t *out_fds, size_t cap);
+int64_t  mw_worker_spawn(const uint8_t *exe, size_t exe_len,
+                         const uint8_t *args_nul, size_t args_len,
+                         int32_t rpc_child_fd, int32_t broker_child_fd);
+int32_t  mw_worker_wait(int64_t pid, int32_t *out_status, size_t cap);
+int32_t  mw_worker_kill(int64_t pid, int32_t sig);
+int32_t  mw_worker_cancel_signal(int64_t pid);
+size_t   mw_exe_path(uint8_t *out, size_t cap);
+int64_t  mw_pid(void);
 #endif
