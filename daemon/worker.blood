@@ -2318,7 +2318,15 @@ pub fn serve_worker_child_lane(
         // 1. Drain any buffered outbound frames first so Coordinator gets replies immediately.
         if still_out { still_out = hub.worker_flush_out(cfg) }
 
-        // 2. Non-blocking read of incoming IPC frames from Coordinator.
+        // 2 & 3. Non-blocking read and zero-copy FIFO decode of incoming IPC frames from Coordinator.
+        let new_jobs: std.VecDeque<Job> = std.VecDeque.new()
+        let cancels: Vec<(u64, str)> = []
+        let evicts: Vec<u64> = []
+        let evict_any: u64 = 0
+        let cookies: Vec<(u64, Vec<(str, marrow.vault.Target)>)> = []
+        let restores: Vec<(u64, str, bool, u32, u32)> = []
+        let wake_lane_mask: u64 = 0
+
         if !stopping {
             for _r in 0..32u32 {
                 let n: i64 = marrow.net.Sys.recv(rpc_fd, mut rbuf)
@@ -2333,10 +2341,64 @@ pub fn serve_worker_child_lane(
                 break
             }
             loop {
-                let popped: Option<(u8, Vec<u8>, u64)> = marrow.net.ipc_try_pop_frame(inp, inp_at)
-                let .Some((t, pl, next_at)) = popped else { break }
+                let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp.view_of(), inp_at)
+                let .Some((ftag, pstart, pend, next_at)) = peeked else { break }
                 inp_at = next_at
-                pending_frames.push((t, pl))
+                if ftag == marrow.net.WMSG_JOB && pending_frames.is_empty() {
+                    if dec_job_payload_slice(inp.view_of(), pstart, pend) is .Some((_rseq, job)) {
+                        let jpid: u64 = job.profile
+                        if spawned_lanes > 1 && is_spec_id(jpid) {
+                            let lid: u64 = lane_for(jpid, spawned_lanes)
+                            if lid != 0 {
+                                hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                                hub.lanes[lid].with_mutex { mut box => box.jobs.push_back(move job) }
+                                if lid < 64 { wake_lane_mask = wake_lane_mask | (1u64 << lid) } else { marrow.net.Sys.event_set(cfg.lane_wakes[lid]) }
+                                continue
+                            }
+                        } else if worker_lanes > 1 && !is_spec_id(jpid) && jpid > 0 {
+                            let lid: u64 = if prof_lane.lookup(jpid) is .Some(existing) {
+                                existing
+                            } else if job.cdp {
+                                let picked: u64 = next_rr_lane % worker_lanes
+                                next_rr_lane += 1
+                                prof_lane.insert(jpid, picked)
+                                picked
+                            } else {
+                                prof_lane.insert(jpid, 0)
+                                0
+                            }
+                            if lid != 0 {
+                                if spawned_lanes < worker_lanes {
+                                    let opts: std.sys.Thread.Options = std.sys.Thread.Options { stack_bytes: .Some(8_388_608) }
+                                    for sl in spawned_lanes..worker_lanes {
+                                        let arg: LaneArg = LaneArg { lane: sl, hub: hub.share(), cfg: cfg.clone(), prelude: prelude0.share() }
+                                        match std.sys.Thread.spawn(move arg, opts, { move a => work_lane(move a) }) {
+                                            .Ok(t) => helper_threads.push_linear(move t),
+                                            .Err(e) => {
+                                                let std.sys.Thread.SpawnError { arg: back, .. } = move e
+                                                back.release()
+                                            },
+                                        }
+                                    }
+                                    spawned_lanes = worker_lanes
+                                }
+                                hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                                hub.lanes[lid].with_mutex { mut box => box.jobs.push_back(move job) }
+                                if lid < 64 { wake_lane_mask = wake_lane_mask | (1u64 << lid) } else { marrow.net.Sys.event_set(cfg.lane_wakes[lid]) }
+                                continue
+                            }
+                        }
+                        hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        new_jobs.push_back(move job)
+                    }
+                    continue
+                }
+                let fpl: Vec<u8> = if pend > pstart {
+                    let v: Vec<u8> = Vec.with_capacity(pend - pstart)
+                    v.push_bytes(inp.view_of()[pstart..pend])
+                    v
+                } else { [] }
+                pending_frames.push((ftag, move fpl))
             }
             if inp_at > 0 {
                 if inp_at >= inp.len() { inp.clear(); inp_at = 0 }
@@ -2344,16 +2406,7 @@ pub fn serve_worker_child_lane(
             }
         }
 
-        // 3. Process incoming Coordinator control & job frames.
-        let new_jobs: std.VecDeque<Job> = std.VecDeque.new()
-        let cancels: Vec<(u64, str)> = []
-        let evicts: Vec<u64> = []
-        let evict_any: u64 = 0
-        let cookies: Vec<(u64, Vec<(str, marrow.vault.Target)>)> = []
-        let restores: Vec<(u64, str, bool, u32, u32)> = []
-
         let frames_now: Vec<(u8, Vec<u8>)> = std.mem.take(mut pending_frames)
-        let wake_lane_mask: u64 = 0
         for fi in 0..frames_now.len() {
             let ftag: u8 = frames_now[fi].0
             let fpl: Vec<u8> = std.mem.take(mut frames_now[fi].1)
