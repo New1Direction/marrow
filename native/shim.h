@@ -278,6 +278,9 @@ size_t   mw_font_buf_copy(uint64_t h, uint8_t *out, size_t cap);
 void     mw_font_buf_free(uint64_t h);
 size_t   mw_sysfont_env_dir(uint8_t *out, size_t cap);
 size_t   mw_sysfont_list_dir(const uint8_t *dir, size_t dir_len, uint8_t *out, size_t cap);
+size_t   mw_sysfont_fc_match(const uint8_t *fam, size_t fam_len, uint32_t weight, uint32_t italic,
+                             uint32_t cp, uint8_t *out_path, size_t cap,
+                             uint32_t *out_meta, size_t meta_cap);
 uint64_t mw_sysfont_extract(const uint8_t *path, size_t path_len, uint32_t face_idx,
                             const uint32_t *cps, size_t n_cps, uint32_t target_ppem);
 #endif
