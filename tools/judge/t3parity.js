@@ -860,7 +860,7 @@ function makeCli(sock) {
         '{"jsonrpc":"2.0","method":"notifications/initialized"}',
         JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'snapshot', arguments: { profile: 'p2', format: 'markdown', main_only: true, sanitize: true } } }),
         JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'snapshot', arguments: { profile: 'p2', format: 'tables' } } }),
-        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'snapshot', arguments: { profile: 'p2', scope: 'testid="cart-box"' } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'snapshot', arguments: { profile: 'p2', scope: 'testid="cart-box"', format: 'json' } } }),
         JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p3', url: `${site}/t3-app`, tier: '3', format: 'markdown', main_only: true, sanitize: true } } }),
       ].join('\n') + '\n',
     });

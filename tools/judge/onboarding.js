@@ -429,8 +429,8 @@ const siteSrv = http.createServer((req, res) => {
     callStats.isError,
     JSON.parse(callStats.content[0].text).vaulted_profiles >= 2,
     callOpen.isError,
-    JSON.parse(callOpen.content[0].text).title,
-  ], [false, 2, false, true, false, 'Onboarding Hello']);
+    callOpen.content[0].text.startsWith('Onboarding Hello | '),
+  ], [false, 2, false, true, false, true]);
 
   const badProfFlag = cli(['mcp', '--profile', 'bogus'], {}, ['MARROW_MCP_PROFILE']);
   const badProfEnv = cli(['mcp'], { MARROW_MCP_PROFILE: 'bogus' }, ['MARROW_MCP_PROFILE']);

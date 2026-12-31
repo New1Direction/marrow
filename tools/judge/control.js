@@ -47,7 +47,7 @@ const get = (path, headers = {}) => new Promise((r, j) => http.get({ host: '127.
   const gone = net.connect(sock); gone.write(`{"jsonrpc":"2.0","id":1,"method":"open","params":{"profile":7,"url":"${site}/spa"}}\n`, () => gone.destroy()); await sleep(100); check('survives a vanished client', cli('stats').code, 0);
   // MCP.
   const m = spawnSync(root + '/build/marrow', ['--socket', sock, 'mcp'], { encoding: 'utf8', input: ['{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}', '{"jsonrpc":"2.0","method":"notifications/initialized"}', '{"jsonrpc":"2.0","id":1,"method":"tools/list"}', `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open","arguments":{"profile":"p8","url":"${site}/spa"}}}`, '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":{"profile":"p8","action":"click","ref":"@e77"}}}', '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rm"}}'].join('\n') + '\n' }).stdout.trim().split('\n').map(JSON.parse);
-  check('mcp', [m.length, m[0].result.protocolVersion, m[1].result.tools.length >= 9, m[1].result.tools.every(t => t.inputSchema.type === 'object'), JSON.parse(m[2].result.content[0].text).title, m[3].result.isError, m[4].error.code], [5, '2025-03-26', true, true, 'SPA', true, -32602]);
+  check('mcp', [m.length, m[0].result.protocolVersion, m[1].result.tools.length >= 9, m[1].result.tools.every(t => t.inputSchema.type === 'object'), m[2].result.content[0].text.startsWith('SPA | '), !m[2].result.content[0].text.includes('snap-ref:'), m[3].result.isError, m[4].error.code], [5, '2025-03-26', true, true, true, true, true, -32602]);
   const mcpStale = JSON.parse(m[3].result.content[0].text);
   check('mcp stale ref diagnostics', [mcpStale.reason, mcpStale.stale_ref, mcpStale.ref], ['stale_ref', true, '@e77']);
   // Agent ergonomics: interactive snapshots, diff snapshots, cooperative wait, actionable act errors.
@@ -98,7 +98,7 @@ const get = (path, headers = {}) => new Promise((r, j) => http.get({ host: '127.
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","arguments":{"profile":"p10","idle":true,"timeout_ms":1000}}}',
     '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"snapshot","arguments":{"profile":"p10","interactive":true,"diff":true}}}',
   ].join('\n') + '\n' }).stdout.trim().split('\n').map(JSON.parse);
-  check('mcp wait and interactive diff', [m2.length, JSON.parse(m2[1].result.content[0].text).ok, JSON.parse(m2[2].result.content[0].text).diff, JSON.parse(m2[2].result.content[0].text).interactive], [3, true, true, true]);
+  check('mcp wait and interactive diff', [m2.length, !m2[1].result.isError, m2[1].result.content[0].text.startsWith('ok'), !m2[2].result.isError, !m2[2].result.content[0].text.trim().startsWith('{') && !m2[2].result.content[0].text.includes('snap-ref:')], [3, true, true, true, true]);
   // Fresh 0-profile daemon: MCP open with omitted profile auto-creates default profile p1!
   const emptySock = dir + '/empty.sock', emptyVault = dir + '/empty.db';
   const emptyD = spawn(root + '/build/marrowd', ['--socket', emptySock, '--vault', emptyVault, '--max-workers', '2', '--threads', '1'], { stdio: 'ignore', env: { ...process.env, MARROW_MASTER_KEY: KEY } });
@@ -112,14 +112,14 @@ const get = (path, headers = {}) => new Promise((r, j) => http.get({ host: '127.
   const mAutoStats = spawnSync(root + '/build/marrow', ['--socket', emptySock, 'stats'], { encoding: 'utf8' });
   emptyD.kill('SIGTERM'); await emptyDone;
   const openMsg = mAutoOpen.find(m => m.id === 1);
-  const openBody = JSON.parse(openMsg.result.content[0].text);
+  const openBody = openMsg.result.content[0].text;
   check('mcp empty-vault auto-creates default profile on open', [
     mAutoOpen.length,
     !openMsg.result.isError,
-    openBody.title,
-    openBody.interactive,
+    openBody.startsWith('Sign in | '),
+    openBody.includes('@e1 ') && !openBody.includes('snap-ref:'),
     JSON.parse(mAutoStats.stdout).vaulted_profiles,
-  ], [2, true, 'Sign in', true, 1]);
+  ], [2, true, true, true, 1]);
   // CDP, through Node's own WebSocket.
   const base = new URL(fs.readFileSync(sock + '.cdp', 'utf8').trim()), token = base.pathname.split('/')[1];
   check('cdp needs its token', (await get('/json')).code, 404); check('cdp refuses web pages', (await get(base.pathname, { origin: 'https://evil.example' })).code, 403); check('cdp refuses rebound hosts', (await get(base.pathname, { host: 'evil.example' })).code, 403);

@@ -509,7 +509,7 @@ async function main() {
       Boolean(tl.result.tools.find(t => t.name === 'act').inputSchema.properties.settled),
     ], [true, true, true, true]);
 
-    mcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p3', url: `${baseUrl}/spa` } } });
+    mcp.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open', arguments: { profile: 'p3', url: `${baseUrl}/spa`, format: 'json', safe_refs: true } } });
     const mcpOpen = await mcp.waitMsg(m => m.id === 3);
     const p3Snap = JSON.parse(mcpOpen.result.content[0].text);
     const p3LoadRef = findSafeRef(p3Snap, 'Load Items');
@@ -518,7 +518,7 @@ async function main() {
     const mcpSub = await mcp.waitMsg(m => m.id === 4);
     check('MCP api_subscribe works', [!mcpSub.result.isError, JSON.parse(mcpSub.result.content[0].text).ok], [true, true]);
 
-    mcp.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'act', arguments: { profile: 'p3', action: 'click', ref: p3LoadRef, settled: true, max_ms: 3000, quiet_ms: 50 } } });
+    mcp.send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'act', arguments: { profile: 'p3', action: 'click', ref: p3LoadRef, settled: true, format: 'json', max_ms: 3000, quiet_ms: 50 } } });
     const mcpAct = await mcp.waitMsg(m => m.id === 5);
     const mcpActJson = JSON.parse(mcpAct.result.content[0].text);
     check('MCP act settled:true returns redacted diff + api_captured', [
