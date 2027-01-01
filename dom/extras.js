@@ -404,32 +404,396 @@ class TransformStream {
 }
 
 // ---- Lazy CDP Input Dispatch (loaded only when CDP Input.* is invoked) ----
-const cdpMouse = (id, kind, x, y, btn, btns, clicks, mods) => {
+let _hoverEl = null, _downEl = null, _dragSrc = null, _dragDownX = 0, _dragDownY = 0;
+let _dragging = false, _dragOverEl = null, _dragDT = null, _dragAccepted = false, _dragOverFired = false;
+let _lastMouseX = 0, _lastMouseY = 0, _hasLastMouse = false;
+
+const trust = ev => { Object.defineProperty(ev, 'isTrusted', { value: true, enumerable: true, configurable: false }); return ev; };
+const _elChain = el => {
+  const out = [];
+  for (let c = el; c; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) out.push(c);
+  return out;
+};
+const _commonAnc = (a, b) => {
+  if (!a || !b) return b || a || null;
+  if (a === b) return a;
+  const sa = new Set(_elChain(a));
+  for (let c = b; c; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) if (sa.has(c)) return c;
+  return null;
+};
+const _defaultDropEffect = ea => {
+  if (ea === 'none') return 'none';
+  if (ea === 'move' || ea === 'copyMove' || ea === 'linkMove') return 'move';
+  if (ea === 'link') return 'link';
+  return 'copy';
+};
+const _dropEffectAllowed = (ea, de) => {
+  if (de === 'none') return false;
+  if (!ea || ea === 'all' || ea === 'uninitialized') return true;
+  if (ea === 'none') return false;
+  if (ea === de) return true;
+  if (ea === 'copyMove') return de === 'copy' || de === 'move';
+  if (ea === 'copyLink') return de === 'copy' || de === 'link';
+  if (ea === 'linkMove') return de === 'link' || de === 'move';
+  return false;
+};
+const _opsMaskFromEffect = ea => {
+  if (ea === 'none') return 0;
+  if (ea === 'copy') return 1;
+  if (ea === 'link') return 2;
+  if (ea === 'move') return 16;
+  if (ea === 'copyLink') return 3;
+  if (ea === 'copyMove') return 17;
+  if (ea === 'linkMove') return 18;
+  return 0xFFFF;
+};
+const _effectFromOpsMask = m => {
+  if (m === 0) return 'none';
+  if (m === 1) return 'copy';
+  if (m === 2) return 'link';
+  if (m === 16) return 'move';
+  if (m === 3) return 'copyLink';
+  if (m === 17) return 'copyMove';
+  if (m === 18) return 'linkMove';
+  return 'all';
+};
+const _updateHover = (target, o) => {
+  if (target === _hoverEl) return;
+  const prev = _hoverEl;
+  const ca = prev && target ? _commonAnc(prev, target) : null;
+  $.actOp(9, 0, target && target[ID] !== undefined ? target[ID] : -1);
+  if (prev) {
+    const outO = { ...o, bubbles: true, cancelable: true, relatedTarget: target || null };
+    fire(prev, trust(new W.PointerEvent('pointerout', outO)));
+    fire(prev, trust(new W.MouseEvent('mouseout', outO)));
+    for (let c = prev; c && c !== ca; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) {
+      const lvO = { ...o, bubbles: false, cancelable: false, relatedTarget: target || null };
+      fire(c, trust(new W.PointerEvent('pointerleave', lvO)));
+      fire(c, trust(new W.MouseEvent('mouseleave', lvO)));
+    }
+  }
+  _hoverEl = target;
+  if (target) {
+    const ovO = { ...o, bubbles: true, cancelable: true, relatedTarget: prev || null };
+    fire(target, trust(new W.PointerEvent('pointerover', ovO)));
+    fire(target, trust(new W.MouseEvent('mouseover', ovO)));
+    const enterChain = [];
+    for (let c = target; c && c !== ca; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) enterChain.push(c);
+    for (let i = enterChain.length - 1; i >= 0; i--) {
+      const enO = { ...o, bubbles: false, cancelable: false, relatedTarget: prev || null };
+      fire(enterChain[i], trust(new W.PointerEvent('pointerenter', enO)));
+      fire(enterChain[i], trust(new W.MouseEvent('mouseenter', enO)));
+    }
+  }
+};
+const _findDraggable = el => {
+  for (let c = el; c; c = c.parentElement) {
+    const da = c.getAttribute && c.getAttribute('draggable');
+    if (da === 'true') return c;
+    if (da === 'false') return null;
+    if ((c.localName === 'a' && c.hasAttribute('href')) || c.localName === 'img') return c;
+  }
+  return null;
+};
+const _dtToCdpJson = dt => {
+  const items = [];
+  if (dt && dt._items && dt._items._l) {
+    for (const it of dt._items._l) {
+      if (it.kind === 'string') items.push({ mimeType: it.type, data: String(it._v) });
+    }
+  }
+  return JSON.stringify({ items, dragOperationsMask: _opsMaskFromEffect(dt && dt.effectAllowed) });
+};
+const _dtFromCdpJson = jsonStr => {
+  const dt = new DataTransfer();
+  dt.effectAllowed = 'all';
+  if (jsonStr) {
+    try {
+      const obj = JSON.parse(jsonStr);
+      if (obj && typeof obj.dragOperationsMask === 'number') dt.effectAllowed = _effectFromOpsMask(obj.dragOperationsMask);
+      if (obj && Array.isArray(obj.items)) {
+        for (const it of obj.items) {
+          if (it && typeof it.mimeType === 'string') dt.setData(it.mimeType, String(it.data ?? ''));
+        }
+      }
+    } catch {}
+  }
+  return dt;
+};
+const _scrollWheelAt = (e, dx, dy) => {
+  if (!dx && !dy) return;
+  for (let cur = e; cur && cur !== document.documentElement; cur = cur.parentElement) {
+    if (cur[ID] === undefined) continue;
+    const cx = $.actOp(10, 0, cur[ID], 0), cy = $.actOp(10, 0, cur[ID], 1);
+    if ($.actOp(10, 1, cur[ID], cx + dx, cy + dy)) {
+      fire(cur, new Event('scroll'));
+      return;
+    }
+  }
+  if ($.actOp(5, 1, dx, dy)) {
+    fire(document, new Event('scroll'));
+    fire(W, new Event('scroll'));
+  }
+};
+const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => {
+  const x = Math.floor(rx), y = Math.floor(ry);
   let e = id >= 0 ? wrap(id) : (document.body || document.documentElement);
   if (e && e.nodeType === 9) e = e.body || e.documentElement || e;
   if (!e) return;
   const di = e[ID] !== undefined ? (e[ID] >>> 22) : 0;
   const viewW = di > 0 ? subWin(di) : W;
-  const o = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, button: btn, buttons: btns, detail: clicks, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const sx = di === 0 ? $.actOp(1, 0) : 0, sy = di === 0 ? $.actOp(1, 1) : 0;
+  const r = e[ID] !== undefined ? $.layoutRect(e[ID]) : null;
+  const ox = r ? Math.round(x - r[0] - (e.clientLeft || 0)) : x;
+  const oy = r ? Math.round(y - r[1] - (e.clientTop || 0)) : y;
+  const mvX = (kind === 'mouseMoved' && _hasLastMouse) ? (x - _lastMouseX) : 0;
+  const mvY = (kind === 'mouseMoved' && _hasLastMouse) ? (y - _lastMouseY) : 0;
+  if (kind === 'mouseMoved') { _lastMouseX = x; _lastMouseY = y; _hasLastMouse = true; }
+  const pressure = btns ? 0.5 : 0;
+  const o = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x + sx, pageY: y + sy, screenX: x, screenY: y, offsetX: ox, offsetY: oy, movementX: mvX, movementY: mvY, button: btn, buttons: btns, detail: clicks, pressure, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   if (kind === 'mousePressed') {
-    fire(e, new W.PointerEvent('pointerdown', o)); fire(e, new W.MouseEvent('mousedown', o));
-    const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex]') : null;
-    if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e);
+    $.actOp(13, 1);
+    _updateHover(e, o);
+    if (e[ID] !== undefined) $.actOp(9, 2, e[ID]);
+    _downEl = e;
+    _dragDownX = x; _dragDownY = y; _dragging = false; _dragAccepted = false; _dragOverFired = false;
+    _dragSrc = btn === 0 ? _findDraggable(e) : null;
+    fire(e, trust(new W.PointerEvent('pointerdown', o)));
+    const mdOk = fire(e, trust(new W.MouseEvent('mousedown', o)));
+    if (mdOk) {
+      const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
+      if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e); else focusTo(null);
+    }
+    if (btn === 2) fire(e, trust(new W.MouseEvent('contextmenu', o)));
   } else if (kind === 'mouseReleased') {
-    fire(e, new W.PointerEvent('pointerup', o)); fire(e, new W.MouseEvent('mouseup', o));
-    if (btn === 0) { activate(e, new W.PointerEvent('click', o)); if (clicks >= 2) fire(e, new W.MouseEvent('dblclick', o)); }
+    $.actOp(13, 1);
+    $.actOp(9, 2, -1);
+    _updateHover(e, o);
+    const wasDragging = _dragging;
+    const prevDown = _downEl;
+    if (wasDragging) {
+      const dt = _dragDT || new DataTransfer();
+      if (_dragAccepted && _dragOverEl) fire(_dragOverEl, trust(new DragEvent('drop', { ...o, dataTransfer: dt })));
+      else if (_dragOverEl) fire(_dragOverEl, trust(new DragEvent('dragleave', { ...o, dataTransfer: dt })));
+      if (_dragSrc) fire(_dragSrc, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
+      _dragging = false; _dragSrc = null; _dragOverEl = null; _dragDT = null; _dragAccepted = false; _dragOverFired = false;
+    } else {
+      fire(e, trust(new W.PointerEvent('pointerup', { ...o, pressure: 0 })));
+      fire(e, trust(new W.MouseEvent('mouseup', o)));
+      const clickTarget = prevDown && prevDown.isConnected && e.isConnected ? (_commonAnc(prevDown, e) || e) : e;
+      if (btn === 0) {
+        activate(clickTarget, trust(new W.PointerEvent('click', { ...o, pressure: 0 })));
+        if (clicks >= 2) fire(clickTarget, trust(new W.MouseEvent('dblclick', o)));
+      } else if (btn === 1 || btn === 2) {
+        fire(clickTarget, trust(new W.PointerEvent('auxclick', { ...o, pressure: 0 })));
+      }
+    }
+    _downEl = null;
+    if (!wasDragging) _dragSrc = null;
   } else if (kind === 'mouseMoved') {
-    fire(e, new W.PointerEvent('pointermove', o)); fire(e, new W.MouseEvent('mousemove', o));
+    _updateHover(e, o);
+    fire(e, trust(new W.PointerEvent('pointermove', o)));
+    fire(e, trust(new W.MouseEvent('mousemove', o)));
+    if (_dragSrc && !_dragging && (btns & 1) && (Math.abs(x - _dragDownX) >= 1 || Math.abs(y - _dragDownY) >= 1)) {
+      const dt = new DataTransfer();
+      if (_dragSrc.localName === 'a' && _dragSrc.hasAttribute('href')) {
+        dt.setData('text/uri-list', _dragSrc.href);
+        dt.setData('text/plain', _dragSrc.href);
+      } else if (_dragSrc.localName === 'img' && _dragSrc.hasAttribute('src')) {
+        dt.setData('text/uri-list', _dragSrc.src);
+      }
+      _dragging = true;
+      _dragDT = dt;
+      _dragOverEl = null;
+      _dragAccepted = false;
+      _dragOverFired = false;
+      const dsO = { ...o, clientX: _dragDownX, clientY: _dragDownY, pageX: _dragDownX + sx, pageY: _dragDownY + sy, screenX: _dragDownX, screenY: _dragDownY, dataTransfer: dt };
+      const dsOk = fire(_dragSrc, trust(new DragEvent('dragstart', dsO)));
+      if (!dsOk) {
+        _dragging = false; _dragSrc = null; _dragDT = null;
+      } else if ($.actOp(12, 0)) {
+        $.actOp(12, 1, _dtToCdpJson(dt));
+      } else {
+        _dragOverEl = e;
+        dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+        if (!fire(e, trust(new DragEvent('dragenter', { ...o, dataTransfer: dt })))) _dragAccepted = true;
+      }
+    } else if (_dragging && !$.actOp(12, 0)) {
+      const dt = _dragDT || new DataTransfer();
+      if (_dragSrc) fire(_dragSrc, trust(new DragEvent('drag', { ...o, dataTransfer: dt })));
+      if (e !== _dragOverEl) {
+        const prevOver = _dragOverEl;
+        _dragOverEl = e;
+        dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+        _dragAccepted = !fire(e, trust(new DragEvent('dragenter', { ...o, relatedTarget: prevOver, dataTransfer: dt }))) && _dropEffectAllowed(dt.effectAllowed, dt.dropEffect);
+        if (prevOver) fire(prevOver, trust(new DragEvent('dragleave', { ...o, relatedTarget: e, dataTransfer: dt })));
+      }
+      dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+      _dragOverFired = true;
+      const ovNotCanceled = fire(e, trust(new DragEvent('dragover', { ...o, dataTransfer: dt })));
+      _dragAccepted = !ovNotCanceled && _dropEffectAllowed(dt.effectAllowed, dt.dropEffect);
+    }
   } else if (kind === 'mouseWheel') {
-    fire(e, new W.Event('wheel', { bubbles: true, cancelable: true, composed: true }));
+    _updateHover(e, o);
+    const we = trust(new W.WheelEvent('wheel', { ...o, deltaX: dx || 0, deltaY: dy || 0, deltaZ: 0, deltaMode: 0 }));
+    if (fire(e, we)) _scrollWheelAt(e, dx || 0, dy || 0);
   }
+};
+const cdpDrag = (id, kind, rx, ry, mods, dataJson) => {
+  const x = Math.floor(rx), y = Math.floor(ry);
+  let e = id >= 0 ? wrap(id) : (document.body || document.documentElement);
+  if (e && e.nodeType === 9) e = e.body || e.documentElement || e;
+  const di = e && e[ID] !== undefined ? (e[ID] >>> 22) : 0;
+  const viewW = di > 0 ? subWin(di) : W;
+  const sx = di === 0 ? $.actOp(1, 0) : 0, sy = di === 0 ? $.actOp(1, 1) : 0;
+  const o = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x + sx, pageY: y + sy, screenX: x, screenY: y, button: 0, buttons: 1, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const dt = _dragDT || _dtFromCdpJson(dataJson);
+  if (!_dragDT && dataJson) _dragDT = dt;
+  if (kind === 'dragLeave') {
+    if (_dragOverEl) {
+      fire(_dragOverEl, trust(new DragEvent('dragleave', { ...o, dataTransfer: dt })));
+      _dragOverEl = null;
+    }
+    _dragAccepted = false;
+    _dragOverFired = false;
+    return;
+  }
+  if (kind === 'dragEndOnly') {
+    if (_dragSrc) fire(_dragSrc, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
+    _dragging = false; _dragSrc = null; _dragOverEl = null; _dragDT = null; _dragAccepted = false; _dragOverFired = false; _downEl = null;
+    $.actOp(9, 2, -1);
+    return;
+  }
+  if (kind === 'dragEnter') {
+    _dragging = true;
+    const prevOver = _dragOverEl;
+    _dragOverEl = e;
+    _dragAccepted = false;
+    _dragOverFired = false;
+    if (e) {
+      dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+      if (!fire(e, trust(new DragEvent('dragenter', { ...o, relatedTarget: prevOver, dataTransfer: dt }))) && _dropEffectAllowed(dt.effectAllowed, dt.dropEffect)) {
+        _dragAccepted = true;
+      }
+    }
+    if (prevOver && prevOver !== e) fire(prevOver, trust(new DragEvent('dragleave', { ...o, relatedTarget: e, dataTransfer: dt })));
+  } else if (kind === 'dragOver') {
+    if (_dragSrc) fire(_dragSrc, trust(new DragEvent('drag', { ...o, dataTransfer: dt })));
+    if (e !== _dragOverEl) {
+      const prevOver = _dragOverEl;
+      _dragOverEl = e;
+      _dragAccepted = false;
+      if (e) {
+        dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+        if (!fire(e, trust(new DragEvent('dragenter', { ...o, relatedTarget: prevOver, dataTransfer: dt }))) && _dropEffectAllowed(dt.effectAllowed, dt.dropEffect)) _dragAccepted = true;
+      }
+      if (prevOver) fire(prevOver, trust(new DragEvent('dragleave', { ...o, relatedTarget: e, dataTransfer: dt })));
+    }
+    if (e) {
+      dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+      _dragOverFired = true;
+      const ovNotCanceled = fire(e, trust(new DragEvent('dragover', { ...o, dataTransfer: dt })));
+      _dragAccepted = !ovNotCanceled && _dropEffectAllowed(dt.effectAllowed, dt.dropEffect);
+    }
+  } else if (kind === 'drop') {
+    if (e && !_dragOverFired) {
+      dt.dropEffect = _defaultDropEffect(dt.effectAllowed);
+      _dragOverFired = true;
+      const ovNotCanceled = fire(e, trust(new DragEvent('dragover', { ...o, dataTransfer: dt })));
+      _dragAccepted = !ovNotCanceled && _dropEffectAllowed(dt.effectAllowed, dt.dropEffect);
+    }
+    if (e && _dragAccepted) {
+      fire(e, trust(new DragEvent('drop', { ...o, dataTransfer: dt })));
+    } else if (_dragOverEl) {
+      fire(_dragOverEl, trust(new DragEvent('dragleave', { ...o, dataTransfer: dt })));
+    }
+    if (_dragSrc) fire(_dragSrc, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
+    _dragging = false; _dragSrc = null; _dragOverEl = null; _dragDT = null; _dragAccepted = false; _dragOverFired = false; _downEl = null;
+    $.actOp(9, 2, -1);
+  } else if (kind === 'dragCancel') {
+    if (_dragSrc) fire(_dragSrc, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
+    _dragging = false; _dragSrc = null; _dragOverEl = null; _dragDT = null; _dragAccepted = false; _dragOverFired = false; _downEl = null;
+    $.actOp(9, 2, -1);
+  }
+};
+const cdpSetFiles = (id, flat) => {
+  const el = wrap(id);
+  if (!el) return;
+  const hadFiles = !!(el._fl && el._fl.length > 0);
+  const files = [];
+  if (Array.isArray(flat)) {
+    for (let i = 0; i + 3 < flat.length; i += 4) {
+      const name = String(flat[i] || '');
+      const mime = String(flat[i + 1] || '');
+      const mtime = Number(flat[i + 2] || Date.now());
+      const ab = flat[i + 3];
+      files.push(new W.File(ab ? [ab] : [], name, { type: mime, lastModified: mtime }));
+    }
+  }
+  def(el, { _fl: makeFileList(files) });
+  if (files.length > 0 || hadFiles) {
+    fire(el, trust(new Event('input', { bubbles: true, composed: true })));
+    fire(el, trust(new Event('change', { bubbles: true })));
+  }
+};
+const cdpEmitScroll = ids => {
+  if (!Array.isArray(ids)) return;
+  for (const sid of ids) {
+    if (sid === -1) {
+      fire(document, new Event('scroll'));
+      fire(W, new Event('scroll'));
+    } else {
+      const el = wrap(sid);
+      if (el) fire(el, new Event('scroll'));
+    }
+  }
+};
+const _isTabbable = el => {
+  if (!el || el.nodeType !== 1 || el.disabled || el.hidden || !$.visible(el[ID])) return false;
+  const rawTi = el.getAttribute('tabindex');
+  if (rawTi !== null) { const n = parseInt(rawTi, 10); return !isNaN(n) && n >= 0; }
+  const ln = el.localName;
+  if (ln === 'input' && el.type === 'hidden') return false;
+  if ((ln === 'a' || ln === 'area') && !el.hasAttribute('href')) return false;
+  return /^(a|area|button|input|select|textarea|iframe|summary)$/.test(ln) || el.isContentEditable;
+};
+const _tabOrder = () => {
+  const all = [...document.querySelectorAll('a[href],area[href],button,input,select,textarea,iframe,summary,[tabindex],[contenteditable]')].filter(_isTabbable);
+  const pos = [], zero = [];
+  for (let i = 0; i < all.length; i++) {
+    const ti = parseInt(all[i].getAttribute('tabindex'), 10);
+    if (!isNaN(ti) && ti > 0) pos.push([ti, i, all[i]]);
+    else zero.push(all[i]);
+  }
+  pos.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return [...pos.map(x => x[2]), ...zero];
+};
+const _setInputVal = (e, nextVal, caret) => {
+  const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement;
+  Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, nextVal);
+  if (caret !== undefined) def(e, { _ss: caret, _se: caret });
 };
 const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
   const e = document.activeElement || document.body || document.documentElement; if (!e) return;
   const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
-  const edit = (fn, data, it) => { if (e.disabled || e.readOnly) return; if (e.isContentEditable && !('value' in e)) e.textContent = fn(e.textContent); else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, fn(e.value)); } else return; fire(e, new W.InputEvent('input', { bubbles: true, data, inputType: it, composed: true })); };
+  const isField = e.localName === 'input' || e.localName === 'textarea';
+  const edit = (fn, data, it) => {
+    if (e.disabled || e.readOnly) return;
+    if (e.isContentEditable && !('value' in e)) {
+      const r = fn(e.textContent, e.textContent.length, e.textContent.length);
+      e.textContent = r[0];
+    } else if (isField) {
+      const v = e.value;
+      const ss = Math.max(0, Math.min(v.length, e.selectionStart));
+      const se = Math.max(ss, Math.min(v.length, e.selectionEnd));
+      const r = fn(v, ss, se);
+      _setInputVal(e, r[0], r[1]);
+    } else return;
+    fire(e, trust(new W.InputEvent('input', { bubbles: true, data, inputType: it, composed: true })));
+  };
   if (kind === 'keyDown' || kind === 'rawKeyDown') {
-    if (!fire(e, new W.KeyboardEvent('keydown', o))) return;
+    $.actOp(13, 1);
+    if (!fire(e, trust(new W.KeyboardEvent('keydown', o)))) return;
     if (key === 'Escape') {
       const openPops = $.topLayer(4, 0);
       for (let i = openPops.length - 1; i >= 0; i--) {
@@ -439,21 +803,71 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
       const mid = $.topLayer(5, 0);
       if (mid >= 0) { const md = wrap(mid); if (md) dialogRequestClose(md, undefined, false); return; }
     }
-    if (key === 'Backspace') edit(v => v.slice(0, -1), null, 'deleteContentBackward');
-    else if (key === 'Enter') { if (e.localName === 'textarea') edit(v => v + '\n', '\n', 'insertLineBreak'); else if (e.localName === 'input' && e.form) e.form.requestSubmit(); else if (e.localName === 'button' || e.localName === 'a') e.click(); }
-    else if (text && kind === 'keyDown') { fire(e, new W.KeyboardEvent('keypress', o)); edit(v => v + text, text, 'insertText'); }
+    if (key === 'Tab') {
+      const list = _tabOrder();
+      if (list.length === 0) return;
+      const cur = document.activeElement;
+      const idx = list.indexOf(cur);
+      const back = !!(mods & 8);
+      if (idx < 0) { focusTo(back ? list[list.length - 1] : list[0]); }
+      else {
+        const nxt = back ? idx - 1 : idx + 1;
+        if (nxt < 0 || nxt >= list.length) focusTo(null);
+        else focusTo(list[nxt]);
+      }
+      return;
+    }
+    if ((mods & 2 || mods & 4) && (key === 'a' || key === 'A') && isField) {
+      e.select();
+      return;
+    }
+    if (key === 'ArrowLeft' && isField) {
+      const ss = e.selectionStart, se = e.selectionEnd;
+      const next = (mods & 8) ? Math.max(0, ss - 1) : (ss !== se ? ss : Math.max(0, ss - 1));
+      def(e, { _ss: next, _se: (mods & 8) ? se : next });
+      return;
+    }
+    if (key === 'ArrowRight' && isField) {
+      const len = e.value.length, ss = e.selectionStart, se = e.selectionEnd;
+      const next = (mods & 8) ? Math.min(len, se + 1) : (ss !== se ? se : Math.min(len, se + 1));
+      def(e, { _ss: (mods & 8) ? ss : next, _se: next });
+      return;
+    }
+    if (key === 'Home' && isField) { def(e, { _ss: 0, _se: (mods & 8) ? e.selectionEnd : 0 }); return; }
+    if (key === 'End' && isField) { const len = e.value.length; def(e, { _ss: (mods & 8) ? e.selectionStart : len, _se: len }); return; }
+    if (key === 'Backspace') {
+      edit((v, ss, se) => ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : (ss > 0 ? [v.slice(0, ss - 1) + v.slice(ss), ss - 1] : [v, 0]), null, 'deleteContentBackward');
+    } else if (key === 'Delete') {
+      edit((v, ss, se) => ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : [v.slice(0, ss) + v.slice(ss + 1), ss], null, 'deleteContentForward');
+    } else if (key === 'Enter') {
+      if (e.localName === 'textarea') edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
+      else if (e.localName === 'input' && e.form) e.form.requestSubmit();
+      else if (e.localName === 'button' || e.localName === 'a') e.click();
+    } else if (text && kind === 'keyDown') {
+      if (fire(e, trust(new W.KeyboardEvent('keypress', o)))) {
+        edit((v, ss, se) => [v.slice(0, ss) + text + v.slice(se), ss + text.length], text, 'insertText');
+      }
+    }
   } else if (kind === 'char') {
-    if (fire(e, new W.KeyboardEvent('keypress', o)) && text) edit(v => v + text, text, 'insertText');
+    if (fire(e, trust(new W.KeyboardEvent('keypress', o))) && text) {
+      edit((v, ss, se) => [v.slice(0, ss) + text + v.slice(se), ss + text.length], text, 'insertText');
+    }
   } else if (kind === 'keyUp') {
-    fire(e, new W.KeyboardEvent('keyup', o));
+    fire(e, trust(new W.KeyboardEvent('keyup', o)));
   }
 };
 const cdpInsertText = text => {
   const e = document.activeElement || document.body; if (!e || !text || e.disabled || e.readOnly) return;
   if (e.isContentEditable && !('value' in e)) e.textContent += text;
-  else if (e.localName === 'input' || e.localName === 'textarea') { const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement; Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, e.value + text); }
+  else if (e.localName === 'input' || e.localName === 'textarea') {
+    const v = e.value;
+    const ss = Math.max(0, Math.min(v.length, e.selectionStart));
+    const se = Math.max(ss, Math.min(v.length, e.selectionEnd));
+    _setInputVal(e, v.slice(0, ss) + text + v.slice(se), ss + text.length);
+  }
   else return;
-  fire(e, new W.InputEvent('input', { bubbles: true, data: text, inputType: 'insertText', composed: true })); fire(e, new W.Event('change', { bubbles: true }));
+  fire(e, trust(new W.InputEvent('input', { bubbles: true, data: text, inputType: 'insertText', composed: true })));
+  fire(e, trust(new Event('change', { bubbles: true })));
 };
 
 // ---- WebSocket & EventSource (SSE) ----
@@ -2554,7 +2968,7 @@ return {
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
-  cdpMouse, cdpKey, cdpInsertText,
+  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };

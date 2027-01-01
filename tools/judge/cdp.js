@@ -355,7 +355,7 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
   ws2.events.length = 0;
   const navRes = await ws.send('Page.navigate', { url: site + '/cdp-app' }, sid1);
   const loaderId = navRes.result.loaderId;
-  check('Page.navigate frameId + loaderId', [navRes.result.frameId, Boolean(loaderId), navRes.sessionId], ['main', true, sid1]);
+  check('Page.navigate frameId + loaderId', [navRes.result.frameId, Boolean(loaderId), navRes.sessionId], [targetId1, true, sid1]);
 
   const evs1 = ws.events.filter(e => e.sessionId === sid1);
   const methods1 = evs1.map(e => e.method);
@@ -404,7 +404,7 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
 
   // Page.getFrameTree, getNavigationHistory, bringToFront, createIsolatedWorld
   const ft = (await ws.send('Page.getFrameTree', {}, sid1)).result.frameTree.frame;
-  check('Page.getFrameTree', [ft.id, ft.url.endsWith('/cdp-app')], ['main', true]);
+  check('Page.getFrameTree', [ft.id, ft.url.endsWith('/cdp-app')], [targetId1, true]);
   const hist = (await ws.send('Page.getNavigationHistory', {}, sid1)).result;
   check('Page.getNavigationHistory', [hist.entries.length >= 1, hist.entries[hist.currentIndex].title], [true, 'CDP App']);
   check('Page.bringToFront', (await ws.send('Page.bringToFront', {}, sid1)).result, {});
@@ -600,7 +600,7 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
     Boolean(sameChild),
     sameChild && sameChild.frame.parentId,
     sameChild && sameChild.frame.url.endsWith('/iframe-a'),
-  ], [true, 'main', true]);
+  ], [true, targetId1, true]);
 
   const sfid = sameChild.frame.id;
   const sameCtxEv = ws.events.find(e => e.sessionId === sid1 && e.method === 'Runtime.executionContextCreated' && e.params.context.auxData && e.params.context.auxData.frameId === sfid && e.params.context.auxData.isDefault === true);
@@ -709,7 +709,7 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
   const popAttEv = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.openerId === targetId1, 3000);
   check('window.open emits Page.windowOpen + Target.attachedToTarget with openerId', [
     Boolean(winOpenEv && winOpenEv.params.url.endsWith('/page2') && winOpenEv.params.windowName === 'PopWin'),
-    Boolean(popAttEv && popAttEv.params.targetInfo.openerId === targetId1 && popAttEv.params.targetInfo.openerFrameId === 'main' && popAttEv.params.targetInfo.canAccessOpener === true),
+    Boolean(popAttEv && popAttEv.params.targetInfo.openerId === targetId1 && popAttEv.params.targetInfo.openerFrameId === targetId1 && popAttEv.params.targetInfo.canAccessOpener === true),
   ], [true, true]);
   const popSid = popAttEv.params.sessionId;
   const popTid = popAttEv.params.targetInfo.targetId;
@@ -786,6 +786,43 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
       Boolean(hangEvalRes.error),
       hangMs < 2000,
     ], [true, true, true]);
+  }
+
+  // Wave 2 CDP interactions: :hover, scrollIntoViewIfNeeded, file chooser + DOM.setFileInputFiles, drag & drop
+  {
+    const w2Html = `<!doctype html><html><body style="margin:0">
+      <button id="hov" style="position:absolute;left:10px;top:10px;width:80px;height:30px">Hover</button>
+      <input id="fi" type="file" style="position:absolute;left:10px;top:50px;width:120px;height:30px">
+      <div id="sc" style="position:absolute;left:10px;top:100px;width:100px;height:80px;overflow:auto">
+        <div style="height:400px"></div>
+        <div id="deep" style="height:30px">Deep</div>
+      </div>
+    </body></html>`;
+    await ws.send('Page.setDocumentContent', { frameId: targetId1, html: w2Html }, sid1);
+    await ws.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 30, y: 20 }, sid1);
+    const hovMatch = (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("hov").matches(":hover")', returnByValue: true }, sid1)).result.result.value;
+    check('Wave 2 mouseMoved updates :hover pseudo-class', hovMatch, true);
+
+    const deepObj = (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("deep")' }, sid1)).result.result.objectId;
+    await ws.send('DOM.scrollIntoViewIfNeeded', { objectId: deepObj }, sid1);
+    const scTop = (await ws.send('Runtime.evaluate', { expression: 'document.getElementById("sc").scrollTop', returnByValue: true }, sid1)).result.result.value;
+    check('Wave 2 DOM.scrollIntoViewIfNeeded scrolls overflow container', scTop > 0, true);
+
+    const sampleUpload = dir + '/wave2-upload.txt';
+    fs.writeFileSync(sampleUpload, 'hello-wave2');
+    await ws.send('Page.setInterceptFileChooserDialog', { enabled: true }, sid1);
+    ws.events.length = 0;
+    await ws.send('Runtime.evaluate', { expression: 'document.getElementById("fi").click()', userGesture: true }, sid1);
+    const fcEv = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Page.fileChooserOpened', 3000);
+    check('Wave 2 Page.fileChooserOpened emits backendNodeId + mode', [
+      Boolean(fcEv && fcEv.params.frameId === targetId1 && fcEv.params.mode === 'selectSingle' && fcEv.params.backendNodeId > 0),
+    ], [true]);
+    await ws.send('DOM.setFileInputFiles', { backendNodeId: fcEv.params.backendNodeId, files: [sampleUpload] }, sid1);
+    const upInfo = (await ws.send('Runtime.evaluate', {
+      expression: '(async () => { const f = document.getElementById("fi").files[0]; return f ? [f.name, await f.text()] : null; })()',
+      awaitPromise: true, returnByValue: true,
+    }, sid1)).result.result.value;
+    check('Wave 2 DOM.setFileInputFiles attaches readable File', upInfo, ['wave2-upload.txt', 'hello-wave2']);
   }
 
   // Target.closeTarget & Browser.close keep daemon healthy.
