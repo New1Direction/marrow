@@ -1775,3 +1775,15 @@ int32_t mw_worker_cancel_signal(int64_t pid) {
     if (kill((pid_t)pid, SIGUSR1) != 0) return -mw_portable_errno(errno);
     return 0;
 }
+
+int64_t mw_file_mtime_ms(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (!cstr(path, path_len, p, sizeof p)) return -1;
+    struct stat st;
+    if (stat(p, &st) != 0) return -1;
+#ifdef __APPLE__
+    return (int64_t)st.st_mtimespec.tv_sec * 1000LL + (int64_t)(st.st_mtimespec.tv_nsec / 1000000LL);
+#else
+    return (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000LL);
+#endif
+}

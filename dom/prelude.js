@@ -44,9 +44,12 @@ const sub = (name, base, fields) => ({ [name]: class extends base { constructor(
 const UIEvent = sub('UIEvent', Event, { view: null, detail: 0 });
 const mods = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
 const getModState = function (k) { return k === 'Control' ? !!this.ctrlKey : k === 'Shift' ? !!this.shiftKey : k === 'Alt' ? !!this.altKey : k === 'Meta' ? !!this.metaKey : false; };
-const MouseEvent = sub('MouseEvent', UIEvent, { button: 0, buttons: 0, clientX: 0, clientY: 0, pageX: 0, pageY: 0, screenX: 0, screenY: 0, offsetX: 0, offsetY: 0, relatedTarget: null, ...mods });
+const MouseEvent = sub('MouseEvent', UIEvent, { button: 0, buttons: 0, clientX: 0, clientY: 0, pageX: 0, pageY: 0, screenX: 0, screenY: 0, offsetX: 0, offsetY: 0, movementX: 0, movementY: 0, relatedTarget: null, ...mods });
 def(MouseEvent.prototype, { getModifierState: getModState, initMouseEvent(t, b, c, v, d, sx, sy, cx, cy, ck, ak, sk, mk, btn, rt) { this.initEvent(t, b, c); this.view = v || null; this.detail = d || 0; this.screenX = sx || 0; this.screenY = sy || 0; this.clientX = cx || 0; this.clientY = cy || 0; this.ctrlKey = !!ck; this.altKey = !!ak; this.shiftKey = !!sk; this.metaKey = !!mk; this.button = btn || 0; this.relatedTarget = rt || null; } });
 const PointerEvent = sub('PointerEvent', MouseEvent, { pointerId: 1, pointerType: 'mouse', isPrimary: true, width: 1, height: 1, pressure: 0 });
+const WheelEvent = sub('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
+Object.assign(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
+def(WheelEvent.prototype, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
 const KeyboardEvent = sub('KeyboardEvent', UIEvent, { key: '', code: '', keyCode: 0, which: 0, charCode: 0, repeat: false, isComposing: false, location: 0, ...mods });
 def(KeyboardEvent.prototype, { getModifierState: getModState, DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
 Object.assign(KeyboardEvent, { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
@@ -540,7 +543,19 @@ class Element extends Node {
   closest(s) { for (let e = this; e; e = e.parentElement) if (e.matches(s)) return e; return null; }
   webkitMatchesSelector(s) { return this.matches(s); }
   getBoundingClientRect() { const b = $.layoutRect(this[ID]); return b ? mkRect(b[0], b[1], b[2], b[3]) : rect(); } getClientRects() { const b = $.layoutRect(this[ID]); return b ? [mkRect(b[0], b[1], b[2], b[3])] : []; }
-  scrollIntoView() { if ($.actOp(5, 2, this[ID])) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } }
+  scrollIntoView(arg) {
+    let bm = 0, im = 0;
+    if (arg === true) { bm = 1; im = 0; }
+    else if (arg === false) { bm = 3; im = 0; }
+    else if (arg && typeof arg === 'object') {
+      const m = v => v === 'start' ? 1 : v === 'center' ? 2 : v === 'end' ? 3 : 0;
+      bm = m(arg.block); im = m(arg.inline);
+    }
+    const r = $.actOp(5, 2, this[ID], bm, im);
+    if (!r) return;
+    if (r === -1) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); }
+    else if (Array.isArray(r)) { for (const sid of r) { if (sid === -1) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } else { const el = wrap(sid); if (el) fire(el, new Event('scroll')); } } }
+  }
   scroll(a, b) { this.scrollTo(a, b); }
   scrollTo(a, b) { const x = typeof a === 'object' && a ? Number(a.left ?? this.scrollLeft) : Number(a ?? 0), y = typeof a === 'object' && a ? Number(a.top ?? this.scrollTop) : Number(b ?? 0); this.scrollLeft = x; this.scrollTop = y; }
   scrollBy(a, b) { const dx = typeof a === 'object' && a ? Number(a.left ?? 0) : Number(a ?? 0), dy = typeof a === 'object' && a ? Number(a.top ?? 0) : Number(b ?? 0); this.scrollTo(this.scrollLeft + dx, this.scrollTop + dy); }
@@ -631,8 +646,8 @@ Object.defineProperty(Element.prototype, 'ariaActiveDescendantElement', {
   enumerable: true,
 });
 for (const [i, n] of ['clientWidth', 'clientHeight', 'clientTop', 'clientLeft', 'scrollWidth', 'scrollHeight'].entries()) Object.defineProperty(Element.prototype, n, { get() { return $.layoutMetric(this[ID], i + 4); }, configurable: true });
-Object.defineProperty(Element.prototype, 'scrollTop', { get() { return this === document.documentElement ? $.actOp(1, 1) : (this._sct || 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, $.actOp(1, 0), n)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else def(this, { _sct: Math.max(0, n) }); }, configurable: true });
-Object.defineProperty(Element.prototype, 'scrollLeft', { get() { return this === document.documentElement ? $.actOp(1, 0) : (this._scl || 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, n, $.actOp(1, 1))) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else def(this, { _scl: Math.max(0, n) }); }, configurable: true });
+Object.defineProperty(Element.prototype, 'scrollTop', { get() { return this === document.documentElement ? $.actOp(1, 1) : $.actOp(10, 0, this[ID], 1); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, $.actOp(1, 0), n)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else if ($.actOp(10, 1, this[ID], $.actOp(10, 0, this[ID], 0), n)) { fire(this, new Event('scroll')); } }, configurable: true });
+Object.defineProperty(Element.prototype, 'scrollLeft', { get() { return this === document.documentElement ? $.actOp(1, 0) : $.actOp(10, 0, this[ID], 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, n, $.actOp(1, 1))) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else if ($.actOp(10, 1, this[ID], n, $.actOp(10, 0, this[ID], 1))) { fire(this, new Event('scroll')); } }, configurable: true });
 def(Element.prototype, childNode); def(Element.prototype, parentNode);
 const inline = (e, n, code) => {
   if (code === null) {
@@ -669,7 +684,7 @@ const reflect = (C, strs, bools = [], nums = []) => {
 };
 const urls = (C, names) => { for (const k of names) Object.defineProperty(C.prototype, k, RU[k] || (RU[k] = { get() { const v = _elGetAttr.call(this, k); if (v === null) return ''; try { return new _URL(v, document.baseURI).href; } catch { return v; } }, set(v) { _elSetAttr.call(this, k, v); }, configurable: true, enumerable: true })); };
 let focused = null;
-const focusTo = e => { if (focused === e) return; const old = focused; focused = e; if (old) { fire(old, new FocusEvent('blur')); fire(old, new FocusEvent('focusout', { bubbles: true })); } if (e) { fire(e, new FocusEvent('focus')); fire(e, new FocusEvent('focusin', { bubbles: true })); } };
+const focusTo = e => { if (focused === e) return; const old = focused; focused = e; $.actOp(9, 1, e && e[ID] !== undefined ? e[ID] : -1); if (old) { fire(old, new FocusEvent('blur', { relatedTarget: e })); fire(old, new FocusEvent('focusout', { bubbles: true, relatedTarget: e })); } if (e) { fire(e, new FocusEvent('focus', { relatedTarget: old })); fire(e, new FocusEvent('focusin', { bubbles: true, relatedTarget: old })); } };
 const datasetOf = e => { const key = k => 'data-' + dash(k); return cache(e, '_ds', () => new Proxy({}, { get: (t, k) => typeof k === 'symbol' ? undefined : _elGetAttr.call(e, key(k)) ?? undefined, set: (t, k, v) => { _elSetAttr.call(e, key(k), v); return true; }, has: (t, k) => typeof k === 'string' && _elHasAttr.call(e, key(k)), deleteProperty: (t, k) => { _elRemAttr.call(e, key(k)); return true; }, ownKeys: () => _elAttrNames.call(e).filter(n => n.startsWith('data-')).map(n => camel(n.slice(5))), getOwnPropertyDescriptor: (t, k) => { const v = _elGetAttr.call(e, key(k)); return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; } })); };
 class HTMLElement extends Element {
   constructor() { super(); if (ceActive) { const r = _plat.ceNew(new.target); if (r) return r; } illegal(); }
@@ -686,7 +701,11 @@ class HTMLElement extends Element {
   showPopover(o) { getExtras().popoverShow(this, o); }
   hidePopover() { getExtras().popoverHide(this); }
   togglePopover(f) { return getExtras().popoverToggle(this, f); }
-  focus() { focusTo(this); } blur() { if (focused === this) focusTo(null); }
+  focus() {
+    const ln = this.localName;
+    const ok = this.isConnected && !this.disabled && (this.hasAttribute('tabindex') || this.isContentEditable || ((ln === 'a' || ln === 'area') && this.hasAttribute('href')) || /^(button|input|select|textarea|iframe|summary)$/.test(ln));
+    if (ok) focusTo(this);
+  } blur() { if (focused === this) focusTo(null); }
   click() { if (this.disabled) return; activate(this, new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: W, detail: 1 })); }
 }
 for (const [i, n] of ['offsetWidth', 'offsetHeight', 'offsetTop', 'offsetLeft'].entries()) Object.defineProperty(HTMLElement.prototype, n, { get() { return $.layoutMetric(this[ID], i); }, configurable: true });
@@ -830,9 +849,15 @@ const HTMLInputElement = tag('HTMLInputElement', class extends HTMLElement {
   set files(v) { const FL = getExtras().FileList; if (v !== null && !(v instanceof FL)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'."); def(this, { _fl: v || getExtras().makeFileList([]) }); }
   get list() { return document.getElementById(this.getAttribute('list')); }
   get selectionStart() { return this._ss ?? this.value.length; } set selectionStart(v) { def(this, { _ss: v }); } get selectionEnd() { return this._se ?? this.value.length; } set selectionEnd(v) { def(this, { _se: v }); }
-  setSelectionRange(a, b) { def(this, { _ss: a, _se: b }); } select() {}
+  setSelectionRange(a, b) { const len = this.value.length; const s = Math.max(0, Math.min(len, Number(a) || 0)), e = Math.max(s, Math.min(len, Number(b) || 0)); def(this, { _ss: s, _se: e }); }
+  select() { def(this, { _ss: 0, _se: this.value.length }); }
+  showPicker() {
+    if (this.type !== 'file') return;
+    if (!$.actOp(13, 0)) throw new DOMException("Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires a user gesture.", 'NotAllowedError');
+    $.actOp(11, this[ID], (this.multiple || this.hasAttribute('webkitdirectory')) ? 1 : 0);
+  }
 }, 'input');
-reflect(HTMLInputElement, ['name', 'placeholder', 'autocomplete', 'min', 'max', 'step', 'pattern', 'accept', 'alt', 'formAction', 'formMethod', 'inputMode'], ['disabled', 'required', 'multiple', 'indeterminate'], [['maxLength', -1], ['minLength', -1], ['size', 20]]); urls(HTMLInputElement, ['src']); formControl(HTMLInputElement); validity(HTMLInputElement);
+reflect(HTMLInputElement, ['name', 'placeholder', 'autocomplete', 'min', 'max', 'step', 'pattern', 'accept', 'alt', 'formAction', 'formMethod', 'inputMode'], ['disabled', 'required', 'multiple', 'indeterminate', 'webkitdirectory'], [['maxLength', -1], ['minLength', -1], ['size', 20]]); urls(HTMLInputElement, ['src']); formControl(HTMLInputElement); validity(HTMLInputElement);
 Object.defineProperty(HTMLInputElement.prototype, 'readOnly', RO_DESC);
 const HTMLTextAreaElement = tag('HTMLTextAreaElement', class extends HTMLElement { get type() { return 'textarea'; } get value() { return $.value(this[ID]) ?? this.textContent; } set value(v) { $.setValue(this[ID], str(v)); } get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; } get textLength() { return this.value.length; } get selectionStart() { return this._ss ?? this.value.length; } set selectionStart(v) { def(this, { _ss: v }); } get selectionEnd() { return this._se ?? this.value.length; } set selectionEnd(v) { def(this, { _se: v }); } setSelectionRange(s, e) { def(this, { _ss: s, _se: e }); } select() { def(this, { _ss: 0, _se: this.value.length }); } }, 'textarea');
 reflect(HTMLTextAreaElement, ['name', 'placeholder', 'autocomplete', 'wrap'], ['disabled', 'required'], [['rows', 2], ['cols', 20], ['maxLength', -1], ['minLength', -1]]); formControl(HTMLTextAreaElement); validity(HTMLTextAreaElement);
@@ -1029,6 +1054,7 @@ const activate = (e, ev) => {
       break;
     }
     if ((t === 'button' || t === 'input') && !n.disabled) {
+      if (t === 'input' && n.type === 'file') { if ($.actOp(13, 0)) $.actOp(11, n[ID], (n.multiple || n.hasAttribute('webkitdirectory')) ? 1 : 0); break; }
       if (n.hasAttribute('popovertarget') || n._pte) { getExtras().popoverInvoke(n); break; }
       const f = n.form; if (f && (n.type === 'submit' || n.type === 'image')) f.requestSubmit(n); else if (f && n.type === 'reset') f.reset(); break;
     }
@@ -1229,7 +1255,7 @@ const entriesOf = (f, b) => {
   const out = [];
   for (const e of f.elements) {
     if (ceActive && _plat.formEntries(e, out)) continue;
-    const n = e.name; if (!n || e.disabled || $.disabled(e[ID]) || e.localName === 'fieldset') continue; const t = e.type; if (/^(button|submit|reset|image)$/.test(t)) { if (e === b) out.push([n, e.value]); continue; } if ((t === 'checkbox' || t === 'radio') && !e.checked) continue; if (e.localName === 'select') { for (const o of e.selectedOptions) if (!o.disabled) out.push([n, o.value]); continue; } out.push([n, e.value]);
+    const n = e.name; if (!n || e.disabled || $.disabled(e[ID]) || e.localName === 'fieldset') continue; const t = e.type; if (/^(button|submit|reset|image)$/.test(t)) { if (e === b) out.push([n, e.value]); continue; } if (t === 'file') { const fl = e.files; if (!fl || fl.length === 0) out.push([n, new File([], '', { type: 'application/octet-stream' })]); else for (let fi = 0; fi < fl.length; fi++) out.push([n, fl[fi]]); continue; } if ((t === 'checkbox' || t === 'radio') && !e.checked) continue; if (e.localName === 'select') { for (const o of e.selectedOptions) if (!o.disabled) out.push([n, o.value]); continue; } out.push([n, e.value]);
   }
   return out;
 };
@@ -1658,7 +1684,7 @@ expose({ window: W, self: W,
   get isSecureContext() { return location.protocol === 'https:'; }, get origin() { return location.origin; },
   performance, Performance, crypto: new Crypto(), Crypto,
   fetch, Headers, Request, Response, AbortController, AbortSignal, DOMRect, DOMRectReadOnly, atob, btoa, CSS, CSSStyleDeclaration, DOMException, Storage, History, Navigator, Location, Screen, CustomElementRegistry,
-  Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, RadioNodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, ValidityState, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window, event: undefined,
+  Event, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, RadioNodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, ValidityState, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window, event: undefined,
   getComputedStyle: e => { const id = idOf(e); const api = Object.create(CSSStyleDeclaration.prototype); Object.assign(api, { getPropertyValue(k) { const s = String(k); return $.computedStyle(id, s.startsWith('--') ? s : s.toLowerCase()); }, getPropertyPriority() { return ''; }, setProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, removeProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, item() { return ''; }, [Symbol.iterator]: function* () {} }); const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-'); return new Proxy(api, { get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? '' : k === 'length' ? 0 : k === 'parentRule' ? null : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : t.getPropertyValue(key(k)) }); },
   matchMedia: q => getExtras().matchMedia(q), getSelection: () => getSel(),
   alert(m) { $.actOp(0, 0, m === undefined ? '' : String(m), ''); },
@@ -1677,7 +1703,7 @@ _vwD = _vhD = null;
 // WebIDL §3.7.1, §3.7.3–3.7.4: interface prototype `[Symbol.toStringTag]` & enumerable operations/attributes.
 {
   const done = new Set();
-  for (const C of [EventTarget, Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, Node, NodeList, RadioNodeList, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, ValidityState, CSSStyleDeclaration, CustomElementRegistry, Performance, Headers, Request, Response, AbortSignal, AbortController, FormData, Blob, File, DOMRectReadOnly, DOMRect, Crypto, Storage, History, Navigator, Location, Screen, Window, ...Object.values(TAGS)]) {
+  for (const C of [EventTarget, Event, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, Node, NodeList, RadioNodeList, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, ValidityState, CSSStyleDeclaration, CustomElementRegistry, Performance, Headers, Request, Response, AbortSignal, AbortController, FormData, Blob, File, DOMRectReadOnly, DOMRect, Crypto, Storage, History, Navigator, Location, Screen, Window, ...Object.values(TAGS)]) {
     const p = C && C.prototype;
     if (!p || done.has(p)) continue;
     done.add(p);
@@ -1721,6 +1747,7 @@ const type = (e, v, isClear = false) => {
   return true;
 };
 const clickEl = e => {
+  $.actOp(13, 1);
   const o = { bubbles: true, cancelable: true, composed: true, view: W, detail: 1 };
   for (const t of ['pointerdown', 'mousedown']) fire(e, new (t[0] === 'p' ? PointerEvent : MouseEvent)(t, o));
   const f = e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable],[role="textbox"],[role="combobox"]');
@@ -1797,7 +1824,10 @@ return {
   nodeId(n) { return n && typeof n === 'object' && n[ID] !== undefined ? n[ID] : -1; },
   focus(id) { const e = wrap(id); if (e) focusTo(e); },
   resetEnv(resized) { view = null; lang = null; frozenLang = null; if (resized) fire(W, new Event('resize')); },
-  mouse(id, kind, x, y, btn, btns, clicks, mods) { getExtras().cdpMouse(id, kind, x, y, btn, btns, clicks, mods); },
+  mouse(id, kind, x, y, btn, btns, clicks, mods, dx, dy) { getExtras().cdpMouse(id, kind, x, y, btn, btns, clicks, mods, dx, dy); },
+  drag(id, kind, x, y, mods, dataJson) { getExtras().cdpDrag(id, kind, x, y, mods, dataJson); },
+  setFiles(id, flat) { getExtras().cdpSetFiles(id, flat); },
+  emitScroll(ids) { getExtras().cdpEmitScroll(ids); },
   key(kind, key, code, keyCode, text, mods, repeat) { getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat); },
   insertText(text) { getExtras().cdpInsertText(text); },
   installBinding(name) {
