@@ -2,6 +2,16 @@
 
 All notable changes to Marrow are documented in this file. Versions follow semantic versioning and correspond to annotated git tags on `main`.
 
+## `v0.8.1` — 2027-01-01
+
+### Performance & Memory (`N=50` Mac Apple M4 Parity & +20–26% Linux Speedup, PR #38)
+- **Flat `BootSnap` Object Slots & Copy Headroom (`js/heap.blood`, `js/vm.blood`, `js/ic.blood`):** Packed read-only `BootSnap` `Obj.slots` into a contiguous copy-on-write `Heap.boot_slots` arena (compile-time enforced via `priv slots`) and added `+16` initial capacity headroom for `codes`, `objs`, and `strs` on `copy_from`. Cuts `BootSnap` clone latency from `128 µs` to `80 µs` (`1.6×` faster) and eliminates immediate `Vm.reserve_codes` reallocations on first `eval`.
+- **Batched Worker-to-Coordinator IPC (`net/ipc.blood`, `daemon/pool.blood`, `daemon/worker.blood`):** Added `RMSG_CDP_EMIT_BATCH` (`0x33`) to coalesce per-navigation CDP events into one frame/lock/cache lookup, batched `RMSG_META_UPDATE(kind=1)` URL/title updates in `WorkerPool.handle_io` into one `hub.meta` + one `hub.cdp` lock per tick, routed dirty CDP writes without effects/idempotency through compact `RMSG_WAL_WRITE`, and cached `Tab.page_title()` by `(dom.version, page_gen)`.
+- **Proportional Per-Worker Private Footprint Trimming (`native/shim.c`, `vault/sys.blood`, `daemon/worker.blood`):** Added `mw_private_mem_bytes()` (`TASK_VM_INFO.phys_footprint` on macOS; `/proc/self/statm` `resident - shared` on Linux) so multi-process workers do not double-count shared binary pages, scaled `worker_rss_budget` by active worker count (`min(live_tabs, worker_procs)`), fixed a `pending_trim` `last_rss_ms` spin reset, and enabled once-per-second `Sys.trim()` on active `vm_reboots` under pressure.
+- **Verified Benchmarks (`rounds=5`, default `--worker-procs 8`):**
+  - **Apple M4 (`darwin/arm64`, 3× clean idle runs vs `v0.7.0`, `<= 10%` gate PASS 3/3):** `N=1` medians `+13.76%` (`read`), `+7.22%` (`cart`), `+13.67%` (`state`), `+3.78%` (`react`); `N=50` medians `read -5.37%` (was `-14.41%` in `v0.8.0`), `cart -5.74%` (was `-8.95%`), `state -1.49%` (was `-12.30%`), `react -7.95%` at **`288.13 MiB`** `phys_footprint` (`289.47`, `288.13`, `286.02 MiB` — all `< 300 MiB`, down from `302.49 MiB` in `v0.8.0`).
+  - **Linux (`x86_64` CI vs `v0.8.0`):** `N=1` `read +22.94%`, `cart +25.92%`, `state +19.58%`, `react +3.91%`; `N=50` `read +23.73%`, `cart +6.20%`, `state +19.73%`, `react -0.21%` at **`209.53 MiB`** PSS (`< 300 MiB`).
+
 ## `v0.8.0` — 2026-12-31
 
 ### Crash-Safe Multi-Process Worker Pool & Crash-Loop Quarantine (PR #32, PR #36)
