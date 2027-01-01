@@ -10,6 +10,8 @@ uname -sm
 xcrun --find clang
 tmp=$(mktemp -d /tmp/marrow-test.XXXXXXXX)
 patch="$PWD/marrow-browser.patch"
+expected="$PWD/expected-files.txt"
+shasum -a 256 "$patch"
 cd "$tmp"
 curl -fsSL --retry 3 https://github.com/anomalyco/thorn/releases/download/v0.3.17/thorn-0.3.17-macos-arm64.tar.gz -o thorn.tgz
 echo '58270fe3fb33e310f69fafaf15783db8f723d47ec72cb09f6f0644915460611b  thorn.tgz' | shasum -a 256 -c -
@@ -22,9 +24,15 @@ git -C registry checkout --detach FETCH_HEAD
 git -C registry apply "$patch"
 export HOME="$tmp/home" THORN_REGISTRY="$tmp/registry" THORN_HOME="$tmp/store" THORN_CACHE=0
 mkdir "$HOME" "$THORN_HOME"
-"$thorn" install marrow-browser@0.8.1
-"$thorn" install marrow-browser
+"$thorn" install marrow-browser@0.9.0
 bin="$THORN_HOME/profile/bin"
+root=$(cd -P "$THORN_HOME/profile/outputs/marrow-browser" && pwd -P)
+"$thorn" install marrow-browser
+[[ "$root" == "$(cd -P "$THORN_HOME/profile/outputs/marrow-browser" && pwd -P)" ]]
+(cd "$root" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$dest/installed-files.txt"
+diff -u "$expected" "$dest/installed-files.txt"
+while IFS= read -r f; do test -s "$root/$f"; done < "$expected"
+cat "$dest/installed-files.txt"
 for cmd in marrow marrowd; do
   lipo "$bin/$cmd" -verify_arch arm64
   otool -L "$bin/$cmd"
@@ -44,7 +52,7 @@ test_site() {
   jq -e '.ok and .width > 0 and .height > 0' "$dest/$label-shot.json" >/dev/null || return 1
   sips -g pixelWidth -g pixelHeight "$dest/$label.png"
 }
-passed=0
+default_iana=0
 for mode in default apple; do
   if [[ "$mode" == apple ]]; then
     security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain >"$tmp/roots.pem"
@@ -62,11 +70,15 @@ for mode in default apple; do
   done
   [[ -S "$sock" ]]
   marrow_cli profile create --count 1
-  if test_site https://example.com/ "$mode-example"; then passed=1; fi
-  if test_site https://www.iana.org/help/example-domains "$mode-iana"; then passed=1; fi
-  if test_site https://github.com/ "$mode-github"; then passed=1; fi
+  # IANA must work under the default certificate settings. Probe the other
+  # sites and Apple roots separately for comparison with the previous run.
+  test_site https://example.com/ "$mode-example" || echo "Example Domain probe failed ($mode)"
+  if test_site https://www.iana.org/help/example-domains "$mode-iana" && [[ "$mode" == default ]]; then
+    default_iana=1
+  fi
+  test_site https://github.com/ "$mode-github" || echo "GitHub probe failed ($mode)"
   kill "$pid"
   wait "$pid" || true
   trap - EXIT
 done
-[[ "$passed" == 1 ]]
+[[ "$default_iana" == 1 ]]
