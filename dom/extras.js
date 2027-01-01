@@ -981,6 +981,7 @@ class FrameWindow extends EventTarget {
   requestIdleCallback(f, o) { return W.requestIdleCallback(f, o); }
   cancelIdleCallback(id) { W.cancelIdleCallback(id); }
   scrollTo() {} scrollBy() {} scroll() {} focus() {} blur() {} close() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
+  open(u, t, f) { return W._openFrom(u, t, f, this._fid, this._doc.baseURI); }
   reportError(e) { report(e); }
   setTimeout(f, ms, ...a) { const fw = this; return setTimeout(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
   setInterval(f, ms, ...a) { const fw = this; return setInterval(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
@@ -1107,6 +1108,7 @@ const getParentProxy = () => parentCrossProxy || (parentCrossProxy = getCrossPro
 const subDoc = d => (subDocs && subDocs.get(d)) || document;
 const subWin = d => (subWins && subWins.get(d)) || W;
 const subLoc = d => (subWins && subWins.get(d) ? subWins.get(d).location : W.location);
+const fidOfSubDoc = d => (subWins && subWins.get(d) ? subWins.get(d)._fid : 0);
 const navSubDoc = (di, u, m, body, ct) => { const fw = subWins && subWins.get(di); if (fw) $.frame(7, fw._fid, u, m, body, ct); };
 const frameAllowsForm = di => { const fw = subWins && subWins.get(di); const el = fw && fw._el; return !(el && el.hasAttribute('sandbox') && !el.sandbox.contains('allow-forms')); };
 const inlineFrame = (e, n, code) => {
@@ -2551,7 +2553,7 @@ return {
   FileList, makeFileList, DataTransfer, DataTransferItem, DataTransferItemList, DragEvent, ClipboardEvent, Lock, LockManager, getLocks,
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
-  iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
+  iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
   cdpMouse, cdpKey, cdpInsertText,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
