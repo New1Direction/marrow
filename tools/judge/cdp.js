@@ -610,6 +610,15 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
   const childRealm = (await ws.send('Runtime.evaluate', { expression: 'window.realmVal', contextId: sameCtxEv.params.context.id, returnByValue: true }, sid1)).result.result.value;
   check('same-origin iframe multi-realm isolation', [topRealm, childRealm], ['top', 'frame-a']);
 
+  // Regression: same-origin iframe evaluation crossing the 5ms cooperative slice inside a
+  // sliceable built-in (Array.prototype.sort) must preserve vm.native_cont across resume_sliced.
+  const slicedSortRes = (await ws.send('Runtime.evaluate', {
+    expression: '(() => { const t0 = Date.now(); let a = 0; while (Date.now() - t0 < 8) a++; const arr = ["not","is","where","has","scope","light","visible","text","text-is","text-matches"]; arr.sort(); return arr.join("|"); })()',
+    contextId: sameCtxEv.params.context.id,
+    returnByValue: true,
+  }, sid1)).result.result.value;
+  check('same-origin iframe preserves native_cont across cooperative slice (Array.sort)', slicedSortRes, 'has|is|light|not|scope|text|text-is|text-matches|visible|where');
+
   const ownerRes = (await ws.send('DOM.getFrameOwner', { frameId: sfid }, sid1)).result;
   const ownerDesc = (await ws.send('DOM.describeNode', { backendNodeId: ownerRes.backendNodeId }, sid1)).result.node;
   check('DOM.getFrameOwner + DOM.describeNode contentFrame', [
