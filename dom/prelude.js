@@ -51,6 +51,8 @@ const WheelEvent = sub('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ:
 Object.assign(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
 def(WheelEvent.prototype, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
 const KeyboardEvent = sub('KeyboardEvent', UIEvent, { key: '', code: '', keyCode: 0, which: 0, charCode: 0, repeat: false, isComposing: false, location: 0, ...mods });
+Object.assign(KeyboardEvent, { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
+Object.assign(KeyboardEvent.prototype, { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
 def(KeyboardEvent.prototype, { getModifierState: getModState, DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
 Object.assign(KeyboardEvent, { DOM_KEY_LOCATION_STANDARD: 0, DOM_KEY_LOCATION_LEFT: 1, DOM_KEY_LOCATION_RIGHT: 2, DOM_KEY_LOCATION_NUMPAD: 3 });
 const FocusEvent = sub('FocusEvent', UIEvent, { relatedTarget: null });
@@ -67,7 +69,7 @@ const ProgressEvent = sub('ProgressEvent', Event, { lengthComputable: false, loa
 const StorageEvent = sub('StorageEvent', Event, { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
 
 let _rep = false;
-const report = e => { console.error('Uncaught', e); if (_rep) return; _rep = true; try { const ev = new ErrorEvent('error', { cancelable: true, message: e && e.message ? String(e.message) : String(e), error: e }); fire(W, ev); } catch {} finally { _rep = false; } };
+const report = e => { const cdpHandled = $.actOp(18, e); if (!cdpHandled) console.error('Uncaught', e); if (_rep) return; _rep = true; try { const ev = new ErrorEvent('error', { cancelable: true, message: e && e.message ? String(e.message) : String(e), error: e }); fire(W, ev); } catch {} finally { _rep = false; } };
 const invoke = (t, ev, phase, raw) => {
   if (!raw && _ex) return _ex.invokeFramed(t, ev, phase, invoke);
   const all = t[LS] && t[LS].get(ev.type);
@@ -307,6 +309,57 @@ const adoptDocId = (pId, n) => {
   def(n, { [OD]: null });
   return newId;
 };
+const _cspAllows = (dir, url, isInline) => {
+  const metas = document.querySelectorAll('meta[http-equiv]');
+  if (!metas || !metas.length) return true;
+  for (let i = 0; i < metas.length; i++) {
+    const he = (metas[i].getAttribute('http-equiv') || '').trim().toLowerCase();
+    if (he !== 'content-security-policy') continue;
+    const content = metas[i].getAttribute('content') || '';
+    const parts = content.split(';');
+    let rule = null, defRule = null;
+    for (const p of parts) {
+      const toks = p.trim().split(/\s+/).filter(Boolean);
+      if (!toks.length) continue;
+      const d = toks[0].toLowerCase();
+      if (d === dir) rule = toks.slice(1);
+      else if (d === 'default-src') defRule = toks.slice(1);
+    }
+    const srcs = rule || defRule;
+    if (!srcs) continue;
+    if (isInline) {
+      if (!srcs.some(s => s.toLowerCase() === "'unsafe-inline'")) return false;
+    } else if (url) {
+      let resolved;
+      try { resolved = new URL(url, location.href); } catch { return false; }
+      let ok = false;
+      for (const s0 of srcs) {
+        const s = s0.toLowerCase();
+        if (s === "'none'") { ok = false; break; }
+        if (s === '*') { ok = true; break; }
+        if (s === "'self'" && resolved.origin === location.origin) { ok = true; break; }
+        if (s === resolved.origin.toLowerCase() || s === resolved.protocol.toLowerCase() || s === resolved.host.toLowerCase()) { ok = true; break; }
+      }
+      if (!ok) return false;
+    }
+  }
+  return true;
+};
+const _notifyStyleLink = n => {
+  if (!n || !n.isConnected) return;
+  if (n.localName === 'style') {
+    const ok = _cspAllows('style-src', '', true);
+    if (!ok) n._cspBlocked = true;
+    setTimeout(() => fire(n, new Event(ok ? 'load' : 'error')), 0);
+  } else if (n.localName === 'link') {
+    const rel = (n.getAttribute('rel') || '').toLowerCase();
+    const href = n.getAttribute('href') || '';
+    if (rel.split(/\s+/).includes('stylesheet') && href && !_cspAllows('style-src', href, false)) {
+      n._cspBlocked = true;
+      setTimeout(() => fire(n, new Event('error')), 0);
+    }
+  }
+};
 const insert = (parent, n, before) => {
   const p = idOf(parent);
   let c = idOf(n);
@@ -326,6 +379,7 @@ const insert = (parent, n, before) => {
     if (rc === -1) throw new DOMException('The new child element contains the parent.', 'HierarchyRequestError');
     if (rc === -2) throw new DOMException('The node before which the new node is to be inserted is not a child of this node.', 'NotFoundError');
     if (rc === 1) placed(n);
+    _notifyStyleLink(n);
     return n;
   }
   if ($.within(p, c)) throw new DOMException('The new child element contains the parent.', 'HierarchyRequestError');
@@ -346,6 +400,7 @@ const insert = (parent, n, before) => {
       _ex.mutated(parent, { type: 'childList', addedNodes: listOf([n]), removedNodes: listOf([]), previousSibling: n.previousSibling, nextSibling: ref });
     }
     placed(n);
+    _notifyStyleLink(n);
     if (shadowCount > 0) { if (oldP && oldP !== parent) _ex.notifySlotTree(oldP); _ex.notifySlotTree(parent); }
     return n;
   }
@@ -1602,7 +1657,12 @@ let lang = null, frozenLang = null;
 const getLang = () => lang || (lang = $.languages(), frozenLang = Object.freeze(lang), lang);
 class Navigator {} class Location {} class Screen {}
 // Automation is declared, as the WebDriver specification asks: this is not a person's browser.
-for (const [k, v] of Object.entries({ appName: 'Netscape', appCodeName: 'Mozilla', product: 'Gecko', platform: 'Linux x86_64', vendor: '', onLine: true, cookieEnabled: true, doNotTrack: null, webdriver: true, hardwareConcurrency: 1, maxTouchPoints: 0 })) Object.defineProperty(Navigator.prototype, k, { value: v, writable: false, enumerable: true, configurable: true });
+for (const [k, v] of Object.entries({ appName: 'Netscape', appCodeName: 'Mozilla', product: 'Gecko', platform: 'Linux x86_64', vendor: '', cookieEnabled: true, doNotTrack: null, webdriver: true, hardwareConcurrency: 1 })) Object.defineProperty(Navigator.prototype, k, { value: v, writable: false, enumerable: true, configurable: true });
+Object.defineProperties(Navigator.prototype, {
+  onLine: { get() { return !!$.actOp(16, 0); }, enumerable: true, configurable: true },
+  maxTouchPoints: { get() { return $.actOp(16, 1) | 0; }, enumerable: true, configurable: true },
+  geolocation: { get() { return getExtras().navProp(this, 'geolocation'); }, enumerable: true, configurable: true },
+});
 Object.defineProperties(Navigator.prototype, {
   plugins: { value: Object.freeze([]), writable: false, enumerable: true, configurable: true },
   mimeTypes: { value: Object.freeze([]), writable: false, enumerable: true, configurable: true },
@@ -1625,23 +1685,15 @@ def(Navigator.prototype, {
 const navigator = Object.create(Navigator.prototype);
 if (W.console) {
   const _c = W.console; let _cnts = null, _tms = null;
-  const _cAdd = {
-    assert(cond, ...a) { if (!cond) _c.error('Assertion failed:', ...a); },
-    dir(o) { _c.log(o); },
-    dirxml(...a) { _c.log(...a); },
-    table(d) { _c.log(d); },
-    trace(...a) { _c.log('Trace:', ...a, new Error().stack); },
-    count(l = 'default') { const m = _cnts || (_cnts = new Map()), k = String(l), n = (m.get(k) || 0) + 1; m.set(k, n); _c.log(`${k}: ${n}`); },
+  const _nTimeEnd = _c.timeEnd, _nCount = _c.count;
+  def(_c, {
+    dirxml(...a) { _c.dir ? _c.dir(...a) : _c.log(...a); },
+    count(l = 'default') { const m = _cnts || (_cnts = new Map()), k = String(l), n = (m.get(k) || 0) + 1; m.set(k, n); if (_nCount) _nCount.call(_c, `${k}: ${n}`); else _c.log(`${k}: ${n}`); },
     countReset(l = 'default') { if (_cnts) _cnts.delete(String(l)); },
     time(l = 'default') { const m = _tms || (_tms = new Map()), k = String(l); if (!m.has(k)) m.set(k, $.now()); },
-    timeLog(l = 'default', ...a) { const s = _tms && _tms.get(String(l)); if (s !== undefined) _c.log(`${l}: ${$.now() - s}ms`, ...a); },
-    timeEnd(l = 'default') { const k = String(l), s = _tms && _tms.get(k); if (s !== undefined) { _tms.delete(k); _c.log(`${k}: ${$.now() - s}ms`); } },
-    group(...a) { if (a.length) _c.log(...a); },
-    groupCollapsed(...a) { if (a.length) _c.log(...a); },
-    groupEnd() {},
-    clear() {}
-  };
-  for (const k of Object.keys(_cAdd)) if (typeof _c[k] !== 'function') def(_c, { [k]: _cAdd[k] });
+    timeLog(l = 'default', ...a) { const s = _tms && _tms.get(String(l)); if (s !== undefined) _c.log(`${l}: ${$.now() - s} ms`, ...a); },
+    timeEnd(l = 'default') { const k = String(l), s = _tms && _tms.get(k); if (s !== undefined) { _tms.delete(k); if (_nTimeEnd) _nTimeEnd.call(_c, `${k}: ${$.now() - s} ms`); else _c.log(`${k}: ${$.now() - s} ms`); } },
+  });
 }
 let view = null;
 const getView = () => view || (view = $.viewport());
@@ -1668,7 +1720,7 @@ const _openFrom = (u, t, f, fid, base) => {
   }
   const idx = $.actOp(2, resolved, t === undefined || t === null ? '_blank' : String(t), feat, ((fid | 0) << 1) | (noOp ? 1 : 0));
   if (!idx || noOp) return null;
-  const h = { closed: false, location: { href: resolved }, close() { if (!h.closed) { h.closed = true; $.actOp(6, idx); } }, focus: _noop, blur: _noop, postMessage: _noop };
+  const h = { closed: false, location: { href: resolved }, console: W.console, close() { if (!h.closed) { h.closed = true; $.actOp(6, idx); } }, focus: _noop, blur: _noop, postMessage: _noop };
   return h;
 };
 expose({ window: W, self: W,
@@ -1680,7 +1732,8 @@ expose({ window: W, self: W,
   get name() { return $.frame(2); }, set name(v) { $.frame(3, String(v)); },
   get closed() { return false; }, get document() { return document; }, navigator, history: new History(),
   localStorage: storage(0), sessionStorage: storage(1),
-  customElements: new CustomElementRegistry(), screen, devicePixelRatio: 1,
+  customElements: new CustomElementRegistry(), screen,
+  get devicePixelRatio() { return $.actOp(16, 2) || 1; },
   get scrollX() { return $.actOp(1, 0); }, get scrollY() { return $.actOp(1, 1); }, get pageXOffset() { return $.actOp(1, 0); }, get pageYOffset() { return $.actOp(1, 1); },
   get isSecureContext() { return location.protocol === 'https:'; }, get origin() { return location.origin; },
   performance, Performance, crypto: new Crypto(), Crypto,
@@ -1783,8 +1836,8 @@ return {
     return getExtras().ext(op, a, b, c, d, e, f);
   },
   ready(s) { ready = s; fire(document, new Event('readystatechange')); if (s === 'interactive') fire(document, new Event('DOMContentLoaded', { bubbles: true })); if (s === 'complete') { fire(W, new Event('load')); fire(W, new Event('pageshow')); } },
-  current(id) { current = id < 0 ? null : wrap(id); }, scriptEvent(id, ok) { fire(wrap(id), new Event(ok ? 'load' : 'error')); },
-  rejected(p, r) { const ev = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(W, ev)) console.error('Uncaught (in promise)', r); },
+  current(id) { current = id < 0 ? null : wrap(id); }, scriptEvent(id, ok) { const el = wrap(id); if (el && !el._cspBlocked) fire(el, new Event(ok ? 'load' : 'error')); },
+  rejected(p, r) { const ev = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(W, ev)) { if (!$.actOp(18, r)) console.error('Uncaught (in promise)', r); } },
   click(id) { return clickEl(wrap(id)); },
   type(id, v) { return type(wrap(id), v, false); },
   clear(id) { return type(wrap(id), '', true); },
@@ -1829,8 +1882,16 @@ return {
   drag(id, kind, x, y, mods, dataJson) { getExtras().cdpDrag(id, kind, x, y, mods, dataJson); },
   setFiles(id, flat) { getExtras().cdpSetFiles(id, flat); },
   emitScroll(ids) { getExtras().cdpEmitScroll(ids); },
-  key(kind, key, code, keyCode, text, mods, repeat) { getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat); },
+  key(kind, key, code, keyCode, text, mods, repeat) { return getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat); },
   insertText(text) { getExtras().cdpInsertText(text); },
+  mediaChanged() { if (_ex) _ex.cdpMediaChanged(); },
+  geoUpdate() { if (_ex) _ex.cdpGeoUpdate(); },
+  permChanged() { if (_ex) _ex.cdpPermChanged(); },
+  onlineChanged(isOnline) { fire(W, new Event(isOnline ? 'online' : 'offline')); },
+  touchChanged(enabled) {
+    if (enabled) { if (!('ontouchstart' in W)) W.ontouchstart = null; }
+    else { try { delete W.ontouchstart; } catch {} }
+  },
   installBinding(name) {
     const fn = function (payload) {
       if (arguments.length !== 1 || typeof payload !== 'string') {

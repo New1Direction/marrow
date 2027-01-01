@@ -864,6 +864,56 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
     ], ['XHR', 'cool!', 'v1, v2', 'v1\nv2', 6, false]);
   }
 
+  // Wave 5A: Emulation.setEmulatedMedia (CSS + matchMedia + reload persistence), Browser.grantPermissions
+  // (explicit grant + unlisted denied + onchange + reset + isolated clipboard), Emulation.setGeolocationOverride,
+  // and idle CDP background timer firing Runtime.exceptionThrown + Runtime.consoleAPICalled (objectId + epoch ts).
+  {
+    await ws.send('Emulation.setEmulatedMedia', {
+      media: 'print',
+      features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+    }, sid1);
+    const medRes = await ws.send('Runtime.evaluate', {
+      expression: 'JSON.stringify([matchMedia("print").matches, matchMedia("(prefers-color-scheme: dark)").matches])',
+      returnByValue: true,
+    }, sid1);
+    check('Wave 5A Emulation.setEmulatedMedia matchMedia', medRes.result && medRes.result.result && medRes.result.result.value, '[true,true]');
+
+    await ws.send('Browser.grantPermissions', { browserContextId: bc1, permissions: ['geolocation', 'clipboardReadWrite'] });
+    await ws.send('Emulation.setGeolocationOverride', { latitude: 37.77, longitude: -122.42, accuracy: 5 }, sid1);
+    const permRes = await ws.send('Runtime.evaluate', {
+      expression: `(async () => {
+        const g = await navigator.permissions.query({ name: 'geolocation' });
+        const n = await navigator.permissions.query({ name: 'notifications' });
+        await navigator.clipboard.writeText('isolated-ok');
+        const clip = await navigator.clipboard.readText();
+        const pos = await new Promise((res, rej) => navigator.geolocation.getCurrentPosition(p => res([p.coords.latitude, p.coords.longitude]), rej));
+        return JSON.stringify([g.state, n.state, clip, pos[0], pos[1]]);
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    }, sid1);
+    check('Wave 5A permissions + isolated clipboard + geolocation', permRes.result && permRes.result.result && permRes.result.result.value, '["granted","denied","isolated-ok",37.77,-122.42]');
+    await ws.send('Browser.resetPermissions', { browserContextId: bc1 });
+    const rstPerm = await ws.send('Runtime.evaluate', {
+      expression: 'navigator.permissions.query({ name: "geolocation" }).then(r => r.state)',
+      awaitPromise: true,
+      returnByValue: true,
+    }, sid1);
+    check('Wave 5A Browser.resetPermissions restores prompt', rstPerm.result && rstPerm.result.result && rstPerm.result.result.value, 'prompt');
+
+    const excWait = ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Runtime.exceptionThrown' && e.params && e.params.exceptionDetails && e.params.exceptionDetails.exception && String(e.params.exceptionDetails.exception.description || '').includes('idle-boom'), 3000);
+    const conWait = ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Runtime.consoleAPICalled' && e.params && e.params.type === 'dir', 3000);
+    await ws.send('Runtime.evaluate', {
+      expression: 'console.dir({ a: 1 }); setTimeout(() => { const e = new Error("idle-boom"); e.name = "CustomErr"; throw e; }, 5);',
+    }, sid1);
+    const [excEv, conEv] = await Promise.all([excWait, conWait]);
+    check('Wave 5A idle setTimeout emits Runtime.exceptionThrown with CustomErr', [
+      Boolean(excEv),
+      Boolean(excEv && excEv.params.exceptionDetails.exception.preview && excEv.params.exceptionDetails.exception.preview.properties.some(p => p.name === 'name' && p.value === 'CustomErr')),
+      Boolean(conEv && conEv.params.timestamp > 1_600_000_000_000 && conEv.params.args[0] && conEv.params.args[0].objectId),
+    ], [true, true, true]);
+  }
+
   // Target.closeTarget & Browser.close keep daemon healthy.
   check('Target.closeTarget', (await ws.send('Target.closeTarget', { targetId: targetId1 })).result.success, true);
 
