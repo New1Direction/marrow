@@ -790,12 +790,133 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
 
   // Target.closeTarget & Browser.close keep daemon healthy.
   check('Target.closeTarget', (await ws.send('Target.closeTarget', { targetId: targetId1 })).result.success, true);
+
+  // Target.attachToBrowserTarget creates an independent browser CDP session (`bs<N>`).
+  {
+    const attB = await ws.send('Target.attachToBrowserTarget');
+    const bsid = attB.result && attB.result.sessionId;
+    check('Target.attachToBrowserTarget returns bs sessionId', Boolean(bsid && bsid.startsWith('bs')), true);
+    const bVer = await ws.send('Browser.getVersion', {}, bsid);
+    check('browser session handles Browser.getVersion', bVer.result && bVer.result.product, 'Marrow/0.1');
+    await ws.send('Target.setDiscoverTargets', { discover: true }, bsid);
+    const bt = (await ws.send('Target.createTarget', { url: 'about:blank' }, bsid)).result.targetId;
+    const bsEv = await ws.waitEvent(e => e.sessionId === bsid && e.method === 'Target.targetCreated' && e.params.targetInfo.targetId === bt, 3000);
+    check('browser session receives Target.targetCreated', Boolean(bsEv), true);
+    await ws.send('Target.closeTarget', { targetId: bt }, bsid);
+    await ws.send('Target.detachFromTarget', { sessionId: bsid });
+  }
+
   check('Browser.close succeeds', (await ws.send('Browser.close')).result, {});
   for (let i = 0; i < 40 && !ws.closed; i++) await sleep(20);
   check('Browser.close closes WS cleanly', Boolean(ws.closed), true);
   check('daemon stays healthy after CDP client closes', cli('stats').code, 0);
 
   check('clean daemon stop', await stopDaemon(), 0);
+
+  // Chromium-compatible launch: --remote-debugging-pipe (stdio fds 3/4), --remote-debugging-port=0,
+  // DevToolsActivePort, ProcessSingleton lock, and `marrow` CLI execv forwarding.
+  {
+    const udd = dir + '/compat-udd';
+    fs.mkdirSync(udd, { recursive: true });
+    const compatEnv = { PATH: process.env.PATH, HOME: udd, LANG: 'C.UTF-8', TZ: 'UTC' };
+    try {
+      // Spawn via `marrow` (tests CLI -> marrowd execv forwarding preserving fds 3 & 4!).
+      const proc = spawn(root + '/build/marrow', [
+        '--headless', '--no-sandbox', '--disable-gpu', '--remote-debugging-pipe',
+        '--remote-debugging-port=0', `--user-data-dir=${udd}`, 'about:blank',
+      ], { env: compatEnv, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+      let stderrText = '';
+      proc.stderr.on('data', d => { stderrText += d.toString('utf8'); });
+      const pipeIn = proc.stdio[3];
+      const pipeOut = proc.stdio[4];
+      let pBuf = Buffer.alloc(0);
+      const pMsgs = [];
+      const pWaiters = [];
+      pipeOut.on('data', chunk => {
+        pBuf = Buffer.concat([pBuf, chunk]);
+        let idx;
+        while ((idx = pBuf.indexOf(0)) !== -1) {
+          const msg = JSON.parse(pBuf.subarray(0, idx).toString('utf8'));
+          pBuf = pBuf.subarray(idx + 1);
+          pMsgs.push(msg);
+          for (let wi = pWaiters.length - 1; wi >= 0; wi--) {
+            if (pWaiters[wi].pred(msg)) {
+              const w = pWaiters.splice(wi, 1)[0];
+              clearTimeout(w.t);
+              w.resolve(msg);
+            }
+          }
+        }
+      });
+      const pipeWait = (pred, ms = 5000) => {
+        const hit = pMsgs.find(pred);
+        if (hit) return Promise.resolve(hit);
+        return new Promise((resolve, reject) => {
+          const w = { pred, resolve, t: setTimeout(() => reject(new Error('pipe timeout')), ms) };
+          pWaiters.push(w);
+        });
+      };
+      let pidSeq = 1;
+      const pipeSend = (method, params = {}, sessionId) => {
+        const id = pidSeq++;
+        const payload = { id, method, params };
+        if (sessionId) payload.sessionId = sessionId;
+        pipeIn.write(JSON.stringify(payload) + '\0');
+        return pipeWait(m => m.id === id);
+      };
+
+      const v1 = await pipeSend('Browser.getVersion');
+      check('compat pipe Browser.getVersion reports Headless + major >= 100', [
+        Boolean(v1.result && v1.result.userAgent && v1.result.userAgent.includes('Headless')),
+        Number((v1.result.product.split('/')[1] || '0').split('.')[0]) >= 100,
+      ], [true, true]);
+
+      // Persistent context created initial about:blank target p1 and wrote DevToolsActivePort.
+      const tgs = await pipeSend('Target.getTargets');
+      check('compat launch without --no-startup-window has initial about:blank target', tgs.result.targetInfos.some(t => t.url === 'about:blank'), true);
+      for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
+      const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');
+      const dPort = Number(ap[0]);
+      check('DevToolsActivePort + stderr DevTools listening line', [
+        dPort > 0,
+        ap[1] && ap[1].startsWith('/devtools/browser/'),
+        stderrText.includes(`DevTools listening on ws://127.0.0.1:${dPort}/devtools/browser/`),
+      ], [true, true, true]);
+
+      // Tokenless loopback /json/version works in compat mode while still rejecting Origin & bad Host!
+      const cReq = (p, hdrs = {}) => new Promise((resolve, reject) => {
+        const r = http.request({ host: '127.0.0.1', port: dPort, path: p, headers: hdrs }, res => {
+          let b = ''; res.on('data', d => { b += d; }); res.on('end', () => resolve({ code: res.statusCode, body: b }));
+        });
+        r.on('error', reject); r.end();
+      });
+      check('compat loopback /json/version works and still rejects Origin/Host', [
+        (await cReq('/json/version')).code,
+        (await cReq('/json/version', { Origin: 'https://evil.example' })).code,
+        (await cReq('/json/version', { Host: 'evil.example' })).code,
+      ], [200, 403, 403]);
+
+      // ProcessSingleton blocks a concurrent second launch on the same userDataDir.
+      const dup = await new Promise(resolve => {
+        const p2 = spawn(root + '/build/marrowd', ['--headless', `--user-data-dir=${udd}`, '--no-startup-window'], { env: compatEnv, stdio: ['ignore', 'ignore', 'pipe'] });
+        let e2 = '';
+        p2.stderr.on('data', d => { e2 += d.toString('utf8'); });
+        p2.on('exit', code => resolve({ code, err: e2 }));
+      });
+      check('ProcessSingleton rejects concurrent userDataDir launch', [
+        dup.code === 21,
+        dup.err.includes('Failed to create a ProcessSingleton for your profile directory.'),
+      ], [true, true]);
+
+      // Browser.close exits marrowd cleanly with code 0.
+      const closeExit = new Promise(resolve => proc.once('exit', code => resolve(code)));
+      await pipeSend('Browser.close');
+      pipeIn.end();
+      check('compat Browser.close exits marrowd cleanly (0)', await closeExit, 0);
+    } finally {
+      try { fs.rmSync(udd, { recursive: true, force: true }); } catch {}
+    }
+  }
   // Secrets check on logs & vault!
   const logText = fs.readFileSync(log, 'latin1');
   const dbText = fs.readFileSync(vault, 'latin1');

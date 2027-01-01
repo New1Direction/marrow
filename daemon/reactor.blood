@@ -10,6 +10,8 @@ priv enum Kind {
     /// An HTTP request on the CDP port, before any upgrade.
     Http
     WebSocket
+    /// NUL-delimited CDP over stdio pipe fds (`--remote-debugging-pipe`).
+    CdpPipe
     /// Loopback Prometheus `/metrics` & `/healthz` HTTP request.
     Metrics
 }
@@ -17,6 +19,8 @@ priv enum Kind {
 priv struct Conn {
     id: u64
     fd: i32
+    /// Separate write fd for `Kind.CdpPipe` (`-1` for bidirectional sockets).
+    write_fd: i32 = -1
     kind: Kind
     inp: Vec<u8>
     inp_at: u64
@@ -26,6 +30,8 @@ priv struct Conn {
     pending: u64
     /// Close once every answer is sent.
     closing: bool
+    /// Trigger daemon drain+exit once this connection closes (Chromium launch lifecycle).
+    exit_on_close: bool = false
     /// The profile a direct `/devtools/page/pN` CDP client is bound to (0 for browser-level WS).
     profile: u64
     /// True for `/devtools/browser/...` WebSocket connections.
@@ -65,7 +71,7 @@ const TLS_HANDSHAKE_TIMEOUT_MS: i64 = 10_000
 const TLS_AUTH_TIMEOUT_MS: i64 = 15_000
 const TLS_IDLE_TIMEOUT_MS: i64 = 300_000
 
-pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_listener: i32, tls_ctx: u64, stop: i32) needs { std.sys.Env, std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
+pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_listener: i32, tls_ctx: u64, stop: i32, pipe_in_fd: i32, pipe_out_fd: i32) needs { std.sys.Env, std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys } {
     let hub: view Hub = w.hub
     let cfg: view Config = w.cfg
     let reader: marrow.vault.Vault = marrow.vault.Vault.open_reader(cfg.vault, cfg.vault_key) catch { _ => {
@@ -76,6 +82,18 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
     let conns: Vec<Conn> = []
     let conn_idx: Map<u64, u64> = Map.new()
     let next: u64 = 1
+    if pipe_in_fd >= 0 && pipe_out_fd >= 0 {
+        let pid_conn: u64 = next
+        next += 1
+        conns.push(Conn {
+            id: pid_conn, fd: pipe_in_fd, write_fd: pipe_out_fd, kind: Kind.CdpPipe,
+            inp: [], inp_at: 0, out: [], out_at: 0, pending: 0, closing: false,
+            exit_on_close: cfg.cdp_exit_on_close, profile: 0, ws_browser: true,
+            ws_frag_op: 0, ws_frag_buf: [], ws_close_sent: false, routes: Map.new(),
+        })
+        conn_idx.insert(pid_conn, 0)
+        hub.cdp_register_conn(pid_conn, true, 0)
+    }
     let draining: i64 = 0
     let read_buf: Vec<u8> = Vec.filled(16384, 0)
     let fds: Vec<i32> = Vec.with_capacity(64)
@@ -93,16 +111,27 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
         fds.push(cdp)
         fds.push(metrics_fd)
         fds.push(tls_listener)
+        let active_pipe_out: i32 = -1
+        for c in conns {
+            if c.kind == Kind.CdpPipe && c.write_fd >= 0 && c.out_at < c.out.len() {
+                active_pipe_out = c.write_fd
+                break
+            }
+        }
+        fds.push(active_pipe_out)
         events.push(if draining == 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
         events.push(1)
         events.push(1)
         events.push(if cdp >= 0 && draining == 0 { 1 } else { 0 })
         events.push(if metrics_fd >= 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
         events.push(if tls_listener >= 0 && draining == 0 && conns.len() < MAX_CONNS { 1 } else { 0 })
+        events.push(if active_pipe_out >= 0 { 2 } else { 0 })
         let has_tls_conns: bool = false
         for c in conns {
             fds.push(c.fd)
-            if c.tls != 0 {
+            if c.kind == Kind.CdpPipe {
+                events.push(if c.closing || c.out.len() - c.out_at > MAX_BACKLOG { 0 } else { 1 })
+            } else if c.tls != 0 {
                 has_tls_conns = true
                 if c.tls_handshaking {
                     events.push(if c.tls_want != 0 { c.tls_want } else { 1 })
@@ -132,7 +161,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
             hub.meta.with_mutex { mut m => m.stopping = true }
         }
         for i in 0..conns.len() {
-            let e: u8 = events[i + 6]
+            let e: u8 = events[i + 7]
             if conns[i].tls != 0 && conns[i].tls_handshaking {
                 if e != 0 { conns[i].step_tls_handshake(loop_now) }
             } else {
@@ -165,7 +194,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
             pool.flush_all()
         }
         let replies: Vec<(u64, str)> = hub.outbox.with_mutex { mut out => std.mem.take(mut out) }
-        let cdp_msgs: Vec<OutMsg> = if cfg.cdp_port != 0 {
+        let cdp_msgs: Vec<OutMsg> = if cfg.cdp_enabled() {
             hub.cdp.with_mutex { mut st => std.mem.take(mut st.outbox) }
         } else { [] }
         if pool.enabled {
@@ -173,7 +202,7 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
             if touched_hub_out {
                 let extra_r: Vec<(u64, str)> = hub.outbox.with_mutex { mut out => if out.is_empty() { [] } else { std.mem.take(mut out) } }
                 for ei in 0..extra_r.len() { replies.push((extra_r[ei].0, extra_r[ei].1.clone())) }
-                if cfg.cdp_port != 0 {
+                if cfg.cdp_enabled() {
                     let extra_c: Vec<OutMsg> = hub.cdp.with_mutex { mut st => if st.outbox.is_empty() { [] } else { std.mem.take(mut st.outbox) } }
                     for ei in 0..extra_c.len() { cdp_msgs.push(OutMsg { conn: extra_c[ei].conn, kind: extra_c[ei].kind, text: extra_c[ei].text.clone() }) }
                 }
@@ -190,7 +219,10 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
                         1 => conns[i].push_ws_event(m.text),
                         2 => conns[i].http("200 OK", m.text),
                         3 => conns[i].http("500 Internal Server Error", m.text),
-                        4 => conns[i].ws_close(1000),
+                        4 => {
+                            if cfg.cdp_exit_on_close { conns[i].exit_on_close = true }
+                            conns[i].ws_close(1000)
+                        },
                         _ => {},
                     }
                 }
@@ -205,10 +237,15 @@ pub fn reactor(move w: LaneArg, listener: i32, cdp: i32, metrics_fd: i32, tls_li
                 continue
             }
             let gone_id: u64 = conns[i].id
-            let was_ws: bool = conns[i].kind == Kind.WebSocket
+            let was_cdp: bool = conns[i].kind == Kind.WebSocket || conns[i].kind == Kind.CdpPipe
+            let trigger_exit: bool = conns[i].exit_on_close || (conns[i].kind == Kind.CdpPipe && cfg.cdp_exit_on_close)
             let _ = try conns.remove(i)
             removed_conn = true
-            if cfg.cdp_port != 0 && was_ws { hub.cdp_unregister_conn(gone_id) }
+            if cfg.cdp_enabled() && was_cdp { hub.cdp_unregister_conn(gone_id) }
+            if trigger_exit && draining == 0 {
+                draining = marrow.net.Sys.now_ms()
+                hub.meta.with_mutex { mut m => m.stopping = true }
+            }
         }
         if removed_conn {
             conn_idx.clear()
@@ -274,6 +311,10 @@ priv fn Conn.shut(mut c: Conn) needs { marrow.net.Sys } {
         marrow.net.Sys.tls_free(c.tls)
         c.tls = 0
     }
+    if c.write_fd >= 0 && c.write_fd != c.fd {
+        marrow.net.Sys.close(c.write_fd)
+    }
+    c.write_fd = -1
     if c.fd >= 0 { marrow.net.Sys.close(c.fd) }
     c.fd = -1
 }
@@ -320,7 +361,11 @@ priv fn Conn.read(mut c: Conn, mut buf: Vec<u8>, now_ms: i64) needs { marrow.net
             }
             return c.shut()
         }
-        let n: i64 = marrow.net.Sys.recv(c.fd, mut buf)
+        let n: i64 = if c.kind == Kind.CdpPipe {
+            marrow.net.Sys.fd_read(c.fd, mut buf)
+        } else {
+            marrow.net.Sys.recv(c.fd, mut buf)
+        }
         if n > 0 {
             c.inp.push_bytes(buf.view_of()[0..n.to_u64()])
             if n.to_u64() < buf.len() || c.inp.len() - c.inp_at > MAX_LINE + 65536 { return }
@@ -330,6 +375,7 @@ priv fn Conn.read(mut c: Conn, mut buf: Vec<u8>, now_ms: i64) needs { marrow.net
         // A client that finished sending still gets the answers it is owed.
         if n < 0 { return c.shut() }
         c.closing = true
+        if c.kind == Kind.CdpPipe { c.ws_close_sent = true }
         return
     }
 }
@@ -355,7 +401,11 @@ priv fn Conn.write(mut c: Conn, now_ms: i64) needs { marrow.net.Sys } {
             }
             return c.shut()
         }
-        let n: i64 = marrow.net.Sys.send(c.fd, slice)
+        let n: i64 = if c.kind == Kind.CdpPipe {
+            if c.write_fd < 0 { -9 } else { marrow.net.Sys.fd_write(c.write_fd, slice) }
+        } else {
+            marrow.net.Sys.send(c.fd, slice)
+        }
         if n > 0 {
             c.out_at += n.to_u64()
             continue
@@ -412,22 +462,44 @@ priv fn Conn.reply(mut c: Conn, text: str) {
         }
         return ws_frame(mut c.out, 1, text)
     }
+    if c.kind == Kind.CdpPipe {
+        if c.out.len() - c.out_at > MAX_BACKLOG {
+            c.closing = true
+            c.ws_close_sent = true
+            return
+        }
+        c.out.push_str(text)
+        c.out.push(0)
+        return
+    }
     c.out.push_str(text)
     c.out.push('\n')
 }
 
 /// Queues an asynchronous CDP push event without modifying `c.pending`.
 priv fn Conn.push_ws_event(mut c: Conn, text: str) needs { marrow.net.Sys } {
-    if c.kind != Kind.WebSocket || c.closing { return }
+    if (c.kind != Kind.WebSocket && c.kind != Kind.CdpPipe) || c.closing { return }
     if c.out.len() - c.out_at > MAX_BACKLOG {
         // Drop stalled WS clients rather than letting them backpressure lanes or reactor.
         c.shut()
+        return
+    }
+    if c.kind == Kind.CdpPipe {
+        c.out.push_str(text)
+        c.out.push(0)
         return
     }
     ws_frame(mut c.out, 1, text)
 }
 
 priv fn Conn.ws_close(mut c: Conn, code: u16) {
+    if c.kind == Kind.CdpPipe {
+        c.ws_close_sent = true
+        c.closing = true
+        c.inp.clear()
+        c.inp_at = 0
+        return
+    }
     if c.kind != Kind.WebSocket {
         c.closing = true
         return
@@ -685,6 +757,7 @@ priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Conf
             }
             c.frames(reader, hub, cfg, mut pool)
         },
+        .CdpPipe => c.handle_cdp_pipe(reader, hub, cfg, mut pool),
         .Metrics => {
             if c.inp_at > 0 {
                 c.inp.drop_front(c.inp_at)
@@ -692,6 +765,35 @@ priv fn Conn.handle(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Conf
             }
             c.serve_metrics(hub, is_draining)
         },
+    }
+}
+
+priv fn Conn.handle_cdp_pipe(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Config, mut pool: WorkerPool) needs { std.sys.Stdio, marrow.net.Sys, marrow.vault.Sys } {
+    loop {
+        if c.closing { break }
+        let nul: Option<u64> = find_byte(c.inp, c.inp_at, 0)
+        let .Some(at) = nul else {
+            if c.inp.len() - c.inp_at > MAX_LINE {
+                c.shut()
+                return
+            }
+            break
+        }
+        let from: u64 = c.inp_at
+        c.inp_at = at + 1
+        if at == from { continue }
+        let msg: Vec<u8> = c.inp.slice(from, at)
+        c.pending += 1
+        let profile: u64 = c.profile
+        let cid: u64 = c.id
+        receive_cdp(reader, hub, cfg, cid, profile, msg, mut c.cdp_last_ep, mut c.cdp_last_sid, mut c.cdp_last_pid, mut pool)
+    }
+    if c.inp_at == c.inp.len() {
+        c.inp.clear()
+        c.inp_at = 0
+    } else if c.inp_at >= 4096 {
+        c.inp.drop_front(c.inp_at)
+        c.inp_at = 0
     }
 }
 
@@ -2340,11 +2442,21 @@ priv fn Conn.upgrade(mut c: Conn, reader: marrow.vault.Vault, hub: Hub, cfg: Con
     let path: str = raw_path[0..q_at].clone()
     let query: str = if q_at < raw_path.len() { raw_path[q_at + 1..].clone() } else { "" }
     let prefix: str = "/${cfg.token}/"
-    if !same_secret(path, prefix) { return c.http("404 Not Found", "{}") }
-    let rest: str = path[prefix.len()..].clone()
+    let rest: str = ""
+    if same_secret(path, prefix) {
+        rest = path[prefix.len()..].clone()
+    } else if cfg.cdp_compat && path.starts_with("/") {
+        rest = path[1..].clone()
+    } else {
+        return c.http("404 Not Found", "{}")
+    }
     while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
 
     if rest == "json/version" {
+        if cfg.cdp_compat {
+            let ws_url: str = "ws://127.0.0.1:${cfg.cdp_port}/devtools/browser/${cfg.token}"
+            return c.http("200 OK", "{\"Browser\":\"${cdp_compat_product()}\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"${cdp_compat_ua()}\",\"V8-Version\":\"0.0\",\"WebKit-Version\":\"0.0\",\"webSocketDebuggerUrl\":\"$ws_url\"}")
+        }
         let ws_url: str = "ws://127.0.0.1:${cfg.cdp_port}/${cfg.token}/devtools/browser/marrow"
         return c.http("200 OK", "{\"Browser\":\"Marrow/0.1\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"${marrow.vault.USER_AGENT}\",\"V8-Version\":\"0.0\",\"WebKit-Version\":\"0.0\",\"webSocketDebuggerUrl\":\"$ws_url\"}")
     }
@@ -2734,6 +2846,7 @@ priv fn receive_cdp(
             let is_coord: bool = fmethod.starts_with("Browser.")
                 || fmethod.starts_with("Target.")
                 || fmethod.starts_with("Storage.")
+                || fsid.starts_with("bs")
                 || fmethod == "Page.setLifecycleEventsEnabled"
                 || fmethod == "Runtime.runIfWaitingForDebugger"
             if !is_coord {
@@ -2807,10 +2920,16 @@ priv fn receive_cdp(
     let need_params: bool = method.starts_with("Browser.") || method.starts_with("Target.") || method.starts_with("Storage.") || method == "Page.setLifecycleEventsEnabled"
     let params: std.json.Value = if need_params { child(v, "params") } else { std.json.Value.Null }
 
+    let is_browser_sess: bool = !session_id.is_empty() && hub.cdp.with_mutex { mut st => st.browser_sessions.contains(cdp_sess_key(conn, session_id)) }
+
     // ---- Browser domain ----
     match method {
         "Browser.getVersion" => {
-            let body: str = "{\"protocolVersion\":\"1.3\",\"product\":\"Marrow/0.1\",\"revision\":\"0\",\"userAgent\":\"${marrow.vault.USER_AGENT}\",\"jsVersion\":\"0.0\"}"
+            let body: str = if cfg.cdp_compat {
+                "{\"protocolVersion\":\"1.3\",\"product\":\"${cdp_compat_product()}\",\"revision\":\"0\",\"userAgent\":\"${cdp_compat_ua()}\",\"jsVersion\":\"0.0\"}"
+            } else {
+                "{\"protocolVersion\":\"1.3\",\"product\":\"Marrow/0.1\",\"revision\":\"0\",\"userAgent\":\"${marrow.vault.USER_AGENT}\",\"jsVersion\":\"0.0\"}"
+            }
             hub.cdp_send(cfg, conn, 0, cdp_reply_ok(id, session_id, body))
             return
         },
@@ -2834,7 +2953,13 @@ priv fn receive_cdp(
         },
         "Browser.close" => {
             let to_close: Vec<u64> = hub.cdp.with_mutex { mut st => {
-                if st.conns.get_view(conn) is .Some(ci) { ci.created_profiles.clone() } else { [] }
+                if cfg.cdp_exit_on_close {
+                    let all: Vec<u64> = []
+                    for pid in st.target_urls.keys_view() { all.push(pid) }
+                    all
+                } else if st.conns.get_view(conn) is .Some(ci) {
+                    ci.created_profiles.clone()
+                } else { [] }
             } }
             for pid in to_close { let _ = hub.cdp_close_target(cfg, pid) }
             hub.cdp_send(cfg, conn, 0, cdp_reply_ok(id, session_id, "{}"))
@@ -2844,7 +2969,7 @@ priv fn receive_cdp(
 
         // ---- Storage domain (browser / BrowserContext cookie jar) ----
         "Storage.getCookies" => {
-            if !session_id.is_empty() || direct_profile > 0 {
+            if (!session_id.is_empty() && !is_browser_sess) || direct_profile > 0 {
                 // Fall through to target-bound session handler below.
             } else {
                 let raw_ctx_id: str = text_param(params, "browserContextId")
@@ -2883,7 +3008,7 @@ priv fn receive_cdp(
             }
         },
         "Storage.setCookies" => {
-            if !session_id.is_empty() || direct_profile > 0 {
+            if (!session_id.is_empty() && !is_browser_sess) || direct_profile > 0 {
                 // Fall through to target-bound session handler below.
             } else {
                 let raw_ctx_id: str = text_param(params, "browserContextId")
@@ -2948,7 +3073,7 @@ priv fn receive_cdp(
             }
         },
         "Storage.clearCookies" => {
-            if !session_id.is_empty() || direct_profile > 0 {
+            if (!session_id.is_empty() && !is_browser_sess) || direct_profile > 0 {
                 // Fall through to target-bound session handler below.
             } else {
                 let raw_ctx_id: str = text_param(params, "browserContextId")
@@ -3013,11 +3138,45 @@ priv fn receive_cdp(
             hub.cdp_send(cfg, conn, 0, cdp_reply_ok(id, session_id, "{\"targetInfo\":$info}"))
             return
         },
+        "Target.attachToBrowserTarget" => {
+            let bsid: str = hub.cdp.with_mutex { mut st => {
+                let n: u64 = st.next_session
+                st.next_session += 1
+                let sid: str = "bs$n"
+                let key: str = cdp_sess_key(conn, sid)
+                st.browser_sessions.insert(key, CdpBrowserSession {
+                    conn, session_id: sid.clone(), discover: false, reported: Set.new(),
+                })
+                sid
+            } }
+            hub.cdp_send(cfg, conn, 0, cdp_reply_ok(id, session_id, "{\"sessionId\":\"$bsid\"}"))
+            return
+        },
         "Target.setDiscoverTargets" => {
             let discover: bool = if params.get_view("discover") is .Some(b) { b.as_bool() ?? false } else { false }
             let existing: Vec<(u64, str)> = if discover { hub.snapshot_targets() } else { [] }
             hub.cdp.with_mutex { mut st => {
-                if st.conns.remove(conn) is .Some(ci) {
+                if is_browser_sess {
+                    let bkey: str = cdp_sess_key(conn, session_id)
+                    if st.browser_sessions.remove(bkey) is .Some(bs0) {
+                        let bs: CdpBrowserSession = bs0
+                        bs.discover = discover
+                        if discover {
+                            for row in existing {
+                                let pid: u64 = row.0
+                                if bs.reported.insert(pid) {
+                                    let title: str = st.target_titles.lookup(pid) ?? ""
+                                    let ctx: str = st.target_ctx.lookup(pid) ?? ""
+                                    let att: bool = if st.profile_sessions.get_view(pid) is .Some(l) { !l.is_empty() } else { false }
+                                    let (op_pid, op_fid, can_op) = st.target_openers.lookup(pid) ?? (0u64, "", false)
+                                    let ti: str = build_target_info_ex(pid, row.1, title, att, ctx, op_pid, op_fid, can_op)
+                                    st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json("Target.targetCreated", "{\"targetInfo\":$ti}", bs.session_id) })
+                                }
+                            }
+                        }
+                        st.browser_sessions.insert(bkey, bs)
+                    }
+                } else if st.conns.remove(conn) is .Some(ci) {
                     let info: CdpConnInfo = ci
                     info.discover = discover
                     if discover {
@@ -3134,23 +3293,30 @@ priv fn receive_cdp(
             let h: u32 = (number_param(params, "height") ?? 0).to_u32()
             let proxy: str = ""
             let init_cookies: Vec<marrow.vault.Cookie> = []
+            let init_local_storage: Vec<marrow.vault.StorageItem> = []
             if !ctx_id.is_empty() {
-                let found_ctx: Option<(str, Vec<marrow.vault.Cookie>)> = hub.cdp.with_mutex { mut st => {
-                    if st.contexts.get_view(ctx_id) is .Some(ci) { .Some((ci.proxy.clone(), ci.cookies.clone())) } else { .None }
+                let found_ctx: Option<(str, Vec<marrow.vault.Cookie>, Vec<marrow.vault.StorageItem>)> = hub.cdp.with_mutex { mut st => {
+                    if st.contexts.get_view(ctx_id) is .Some(ci) { .Some((ci.proxy.clone(), ci.cookies.clone(), ci.local_storage.clone())) } else { .None }
                 } }
-                let .Some(pair) = found_ctx else {
+                let .Some(triple) = found_ctx else {
                     hub.cdp_send(cfg, conn, 0, cdp_reply_err(id, session_id, Failure { code: -32000, message: "Failed to find browser context with id $ctx_id" }))
                     return
                 }
-                proxy = pair.0
-                init_cookies = pair.1
+                proxy = triple.0
+                init_cookies = triple.1
+                init_local_storage = triple.2
             } else {
-                init_cookies = hub.cdp.with_mutex { mut st => st.default_cookies.clone() }
+                let (dc, dls) = hub.cdp.with_mutex { mut st => (st.default_cookies.clone(), st.default_local_storage.clone()) }
+                init_cookies = dc
+                init_local_storage = dls
+            }
+            if proxy.is_empty() && !cfg.default_proxy.is_empty() {
+                proxy = cfg.default_proxy.clone()
             }
             let now: i64 = marrow.net.Sys.unix_ms() / 1000
             hub.wal.with_mutex { mut wal => wal.target_creates.push(CreateTargetReq {
                 conn, req_id: id, session_id, url: if url.is_empty() { "about:blank" } else { url },
-                browser_context_id: ctx_id, proxy, width: w, height: h, is_http: false, now, init_cookies,
+                browser_context_id: ctx_id, proxy, width: w, height: h, is_http: false, now, init_cookies, init_local_storage,
             }) }
             marrow.net.Sys.event_set(cfg.wal_wake)
             return
@@ -3193,6 +3359,13 @@ priv fn receive_cdp(
                     }
                     let ev: str = "{\"sessionId\":\"${d.1}\",\"targetId\":\"p${d.2}\"}"
                     st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json("Target.detachedFromTarget", ev, "") })
+                }
+                if !want_sid.is_empty() {
+                    let bkey: str = cdp_sess_key(conn, want_sid)
+                    if st.browser_sessions.remove(bkey).is_some() {
+                        let ev: str = "{\"sessionId\":${quoted(want_sid)}}"
+                        st.outbox.push(OutMsg { conn, kind: 1, text: cdp_event_json("Target.detachedFromTarget", ev, "") })
+                    }
                 }
             } }
             hub.pool.cdp_sess_epoch.with { a => { let _ = a.fetch_add(1, .AcqRel) } }
@@ -3257,6 +3430,16 @@ priv fn receive_cdp(
             return
         },
         _ => {},
+    }
+
+    // ---- Browser-level session fallback (`Target.attachToBrowserTarget`) ----
+    if is_browser_sess {
+        if method == "Security.setIgnoreCertificateErrors" || method == "Browser.setDownloadBehavior" {
+            hub.cdp_send(cfg, conn, 0, cdp_reply_ok(id, session_id, "{}"))
+            return
+        }
+        hub.cdp_send(cfg, conn, 0, cdp_reply_err(id, session_id, Failure { code: -32601, message: "'$method' wasn't found" }))
+        return
     }
 
     // ---- Target-bound domains routed by flattened `sessionId` or direct `/devtools/page/pN` ----
