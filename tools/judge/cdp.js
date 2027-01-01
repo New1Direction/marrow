@@ -76,6 +76,31 @@ const server = http.createServer((req, res) => {
     res.end('<!doctype html><html><head><title>Page Two</title></head><body><h2>Second</h2></body></html>');
     return;
   }
+  if (req.url === '/iframe-host') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>Iframe Host</title></head><body>
+      <h1 id="top">Top</h1>
+      <iframe id="same" name="sameFrame" src="/iframe-a"></iframe>
+      <iframe id="denied" src="/iframe-deny"></iframe>
+      <script>window.realmVal = 'top';</script>
+    </body></html>`);
+    return;
+  }
+  if (req.url === '/iframe-a') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>Frame A</title></head><body><p id="fa">FrameA</p><script>window.realmVal = 'frame-a';</script></body></html>`);
+    return;
+  }
+  if (req.url === '/iframe-b') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>Frame B</title></head><body><p id="fb">FrameB-Body</p><script>window.realmVal = 'frame-b';</script></body></html>`);
+    return;
+  }
+  if (req.url === '/iframe-deny') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'X-Frame-Options': 'DENY' });
+    res.end(`<!doctype html><html><body><script>window.deniedRan = true;</script>Denied</body></html>`);
+    return;
+  }
   res.writeHead(404); res.end('not found');
 });
 
@@ -562,6 +587,63 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
   await sleep(50);
   const listAfterClose = JSON.parse((await httpReq('GET', `/${token}/json/list`)).body);
   check('Page.close destroys target without resurrecting it', listAfterClose.some(t => t.id === targetId3), false);
+
+  // 11. Multi-frame CDP iframe lifecycle, realm isolation, DOM.getFrameOwner, child Page.navigate, Network.getResponseBody & X-Frame-Options
+  ws.events.length = 0;
+  await ws.send('Page.navigate', { url: site + '/iframe-host' }, sid1);
+  const ftree = (await ws.send('Page.getFrameTree', {}, sid1)).result.frameTree;
+  const sameChild = (ftree.childFrames || []).find(c => c.frame.name === 'sameFrame');
+  check('Page.getFrameTree exposes child frames', [
+    Boolean(sameChild),
+    sameChild && sameChild.frame.parentId,
+    sameChild && sameChild.frame.url.endsWith('/iframe-a'),
+  ], [true, 'main', true]);
+
+  const sfid = sameChild.frame.id;
+  const sameCtxEv = ws.events.find(e => e.sessionId === sid1 && e.method === 'Runtime.executionContextCreated' && e.params.context.auxData && e.params.context.auxData.frameId === sfid && e.params.context.auxData.isDefault === true);
+  check('same-origin iframe executionContextCreated emitted', Boolean(sameCtxEv && sameCtxEv.params.context.id > 0), true);
+
+  const topRealm = (await ws.send('Runtime.evaluate', { expression: 'window.realmVal', returnByValue: true }, sid1)).result.result.value;
+  const childRealm = (await ws.send('Runtime.evaluate', { expression: 'window.realmVal', contextId: sameCtxEv.params.context.id, returnByValue: true }, sid1)).result.result.value;
+  check('same-origin iframe multi-realm isolation', [topRealm, childRealm], ['top', 'frame-a']);
+
+  const ownerRes = (await ws.send('DOM.getFrameOwner', { frameId: sfid }, sid1)).result;
+  const ownerDesc = (await ws.send('DOM.describeNode', { backendNodeId: ownerRes.backendNodeId }, sid1)).result.node;
+  check('DOM.getFrameOwner + DOM.describeNode contentFrame', [
+    ownerRes.backendNodeId > 0,
+    ownerDesc.localName,
+    ownerDesc.frameId,
+    Boolean(ownerDesc.contentDocument && ownerDesc.contentDocument.nodeId > 0),
+  ], [true, 'iframe', sfid, true]);
+
+  // X-Frame-Options: DENY console error emitted and denied script did not execute.
+  const xfoConsole = ws.events.some(e => e.sessionId === sid1 && e.method === 'Runtime.consoleAPICalled' && JSON.stringify(e.params.args).includes('X-Frame-Options'));
+  check('X-Frame-Options DENY logs refusal console error', xfoConsole, true);
+
+  // Navigate child frame directly via Page.navigate({ frameId }) + fetch its Network.getResponseBody.
+  ws.events.length = 0;
+  const childNav = await ws.send('Page.navigate', { frameId: sfid, url: site + '/iframe-b' }, sid1);
+  const childNavEv = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Page.frameNavigated' && e.params.frame.id === sfid && e.params.frame.url.endsWith('/iframe-b'), 3000);
+  const childRespEv = ws.events.find(e => e.sessionId === sid1 && e.method === 'Network.responseReceived' && e.params.frameId === sfid && e.params.response.url.endsWith('/iframe-b'));
+  const childCtx2 = ws.events.find(e => e.sessionId === sid1 && e.method === 'Runtime.executionContextCreated' && e.params.context.auxData && e.params.context.auxData.frameId === sfid && e.params.context.auxData.isDefault === true);
+  const bodyB = childRespEv ? (await ws.send('Network.getResponseBody', { requestId: childRespEv.params.requestId }, sid1)).result : null;
+  const childRealmB = childCtx2 ? (await ws.send('Runtime.evaluate', { expression: 'window.realmVal', contextId: childCtx2.params.context.id, returnByValue: true }, sid1)).result.result.value : null;
+  check('child Page.navigate + Network.getResponseBody + updated realm', [
+    Boolean(childNav.result && childNav.result.loaderId),
+    Boolean(childNavEv),
+    Boolean(bodyB && bodyB.body.includes('FrameB-Body')),
+    childRealmB,
+  ], [true, true, true, 'frame-b']);
+
+  // Detach iframe emits Page.frameDetached and invalidates DOM.getFrameOwner.
+  ws.events.length = 0;
+  await ws.send('Runtime.evaluate', { expression: 'document.getElementById("same").remove()' }, sid1);
+  const detEv = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Page.frameDetached' && e.params.frameId === sfid, 2000);
+  const deadOwner = await ws.send('DOM.getFrameOwner', { frameId: sfid }, sid1);
+  check('iframe detach emits frameDetached + DOM.getFrameOwner error', [
+    Boolean(detEv),
+    Boolean(deadOwner.error && deadOwner.error.message.includes('Frame with the given id was not found')),
+  ], [true, true]);
 
   // Dispose BrowserContext destroys its targets.
   ws.events.length = 0;
