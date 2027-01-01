@@ -348,6 +348,35 @@ int64_t mw_rss_bytes(void) {
 #endif
 }
 
+int64_t mw_private_mem_bytes(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t vm_info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
+                                 (task_info_t)&vm_info, &count);
+    if (kr == KERN_SUCCESS && vm_info.phys_footprint > 0) {
+        return (int64_t)vm_info.phys_footprint;
+    }
+    return mw_rss_bytes();
+#else
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "r");
+    if (f == NULL) {
+        close(fd);
+        return -1;
+    }
+    long total = 0, rss = 0, shared = 0;
+    int got = fscanf(f, "%ld %ld %ld", &total, &rss, &shared);
+    fclose(f);
+    if (got == 3) {
+        long priv = rss > shared ? (rss - shared) : rss;
+        return (int64_t)priv * sysconf(_SC_PAGESIZE);
+    }
+    return got >= 2 ? (int64_t)rss * sysconf(_SC_PAGESIZE) : -1;
+#endif
+}
+
 int64_t mw_heap_bytes(void) {
 #ifdef __APPLE__
     malloc_statistics_t stats;
