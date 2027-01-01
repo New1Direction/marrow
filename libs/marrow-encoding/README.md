@@ -16,7 +16,13 @@ Standalone, zero-dependency, **100% pure Blood** implementation of the [WHATWG E
 
 ## Install
 
-Add `marrow_encoding` to your project's `package.blood` (Blood `0.0.25+`):
+Install with `blood pkg add` (Blood `0.0.25+`):
+
+```sh
+blood pkg add github:New1Direction/marrow@v0.9.0 --path libs/marrow-encoding --name marrow_encoding
+```
+
+Or add `marrow_encoding` directly to your project's `package.blood`:
 
 ```blood
 Package {
@@ -29,7 +35,7 @@ Package {
             name: "marrow_encoding",
             source: .Git {
                 url: "https://github.com/New1Direction/marrow.git",
-                tag: "marrow-encoding-v0.1.0",
+                tag: "v0.9.0",
                 path: "libs/marrow-encoding",
             },
             caps: [],
