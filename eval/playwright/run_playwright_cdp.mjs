@@ -261,8 +261,8 @@ async function runSuiteForEngine({ suiteName, engine, args, workDir, fakeBrowser
     baseEnv.CRPATH = args.chromeBin;
   } else {
     baseEnv.MARROW_DAEMON_BIN = args.marrowdBin;
-    // Never let explicit browserType.launch() fall back to Chrome when running Marrow.
-    baseEnv.CRPATH = fakeBrowserBin;
+    // Direct Playwright executablePath launch of Marrow Tier 2 (never falls back to Chrome).
+    baseEnv.CRPATH = args.marrowdBin;
   }
 
   let totalSeconds = 0;

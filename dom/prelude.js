@@ -565,6 +565,71 @@ class Element extends Node {
   isObscured() { return $.isObscured(this[ID]); }
 }
 const _elGetAttr = Element.prototype.getAttribute, _elSetAttr = Element.prototype.setAttribute, _elRemAttr = Element.prototype.removeAttribute, _elHasAttr = Element.prototype.hasAttribute, _elToggleAttr = Element.prototype.toggleAttribute, _elAttrNames = Element.prototype.getAttributeNames;
+for (const [prop, attr] of [
+  ['ariaLabelledByElements', 'aria-labelledby'],
+  ['ariaDescribedByElements', 'aria-describedby'],
+  ['ariaControlsElements', 'aria-controls'],
+  ['ariaOwnsElements', 'aria-owns'],
+  ['ariaDetailsElements', 'aria-details'],
+  ['ariaErrorMessageElements', 'aria-errormessage'],
+  ['ariaFlowToElements', 'aria-flowto'],
+]) Object.defineProperty(Element.prototype, prop, {
+  get() {
+    if (this._ariaRefs && (attr in this._ariaRefs)) {
+      const list = this._ariaRefs[attr];
+      return list ? list.filter(x => x && x.isConnected) : null;
+    }
+    const raw = _elGetAttr.call(this, attr);
+    if (raw === null) return null;
+    const root = this.getRootNode ? this.getRootNode() : document;
+    const out = [];
+    for (const id of raw.split(/[ \t\n\f\r]+/)) {
+      if (!id) continue;
+      const hit = root && root.getElementById ? root.getElementById(id) : document.getElementById(id);
+      if (hit) out.push(hit);
+    }
+    return out;
+  },
+  set(v) {
+    if (!this._ariaRefs) def(this, { _ariaRefs: Object.create(null) });
+    if (v === null || v === undefined) {
+      delete this._ariaRefs[attr];
+      _elRemAttr.call(this, attr);
+      return;
+    }
+    const arr = Array.from(v).filter(x => x instanceof Element);
+    this._ariaRefs[attr] = arr;
+    _elSetAttr.call(this, attr, '');
+  },
+  configurable: true,
+  enumerable: true,
+});
+Object.defineProperty(Element.prototype, 'ariaActiveDescendantElement', {
+  get() {
+    if (this._ariaRefs && ('aria-activedescendant' in this._ariaRefs)) {
+      const el = this._ariaRefs['aria-activedescendant'];
+      return el && el.isConnected ? el : null;
+    }
+    const id = _elGetAttr.call(this, 'aria-activedescendant');
+    if (!id) return null;
+    const root = this.getRootNode ? this.getRootNode() : document;
+    return (root && root.getElementById ? root.getElementById(id) : document.getElementById(id)) || null;
+  },
+  set(v) {
+    if (!this._ariaRefs) def(this, { _ariaRefs: Object.create(null) });
+    if (v === null || v === undefined) {
+      delete this._ariaRefs['aria-activedescendant'];
+      _elRemAttr.call(this, 'aria-activedescendant');
+      return;
+    }
+    if (v instanceof Element) {
+      this._ariaRefs['aria-activedescendant'] = v;
+      _elSetAttr.call(this, 'aria-activedescendant', '');
+    }
+  },
+  configurable: true,
+  enumerable: true,
+});
 for (const [i, n] of ['clientWidth', 'clientHeight', 'clientTop', 'clientLeft', 'scrollWidth', 'scrollHeight'].entries()) Object.defineProperty(Element.prototype, n, { get() { return $.layoutMetric(this[ID], i + 4); }, configurable: true });
 Object.defineProperty(Element.prototype, 'scrollTop', { get() { return this === document.documentElement ? $.actOp(1, 1) : (this._sct || 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, $.actOp(1, 0), n)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else def(this, { _sct: Math.max(0, n) }); }, configurable: true });
 Object.defineProperty(Element.prototype, 'scrollLeft', { get() { return this === document.documentElement ? $.actOp(1, 0) : (this._scl || 0); }, set(v) { const n = Number(v) || 0; if (this === document.documentElement) { if ($.actOp(5, 0, n, $.actOp(1, 1))) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } } else def(this, { _scl: Math.max(0, n) }); }, configurable: true });

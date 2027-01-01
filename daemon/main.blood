@@ -115,13 +115,150 @@ priv fn validate_auth_token(tok: str) fails { Failure } {
     }
 }
 
+priv fn is_chromium_compat_args(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--remote-debugging-pipe"
+            || a == "--remote-debugging-port" || a.starts_with("--remote-debugging-port=")
+            || a == "--user-data-dir" || a.starts_with("--user-data-dir=")
+            || a == "--headless" || a.starts_with("--headless=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_eq_or_next(args: Vec<str>, name: str) -> Option<str> {
+    let pfx: str = "$name="
+    for i in 0..args.len() {
+        if args[i].starts_with(pfx) { return .Some(args[i][pfx.len()..].clone()) }
+        if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+priv fn normalize_cli_proxy(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return "" }
+    // Handle Chrome's `http=host:port;https=host:port` or plain `host:port` or full URI.
+    if (try s.find("://")).ok().is_some() { return s }
+    let first: str = match (try s.find(";")).ok() {
+        .Some(at) => s[0..at].trim().clone(),
+        .None => s,
+    }
+    if (try first.find("=")).ok() is .Some(eq) {
+        let scheme: str = marrow.vault.ascii_lower(first[0..eq].trim())
+        let rest: str = first[eq + 1..].trim().clone()
+        if (try rest.find("://")).ok().is_some() { return rest }
+        let use_scheme: str = if scheme == "socks5" || scheme == "socks" { "socks5h" } else if scheme == "https" { "https" } else { "http" }
+        return "$use_scheme://$rest"
+    }
+    "http://$first"
+}
+
+priv fn find_chromium_startup_url(args: Vec<str>) -> str {
+    let two_arg_flags: Vec<str> = [
+        "--socket", "--vault", "--max-workers", "--threads", "--worker-procs", "--worker-child",
+        "--max-rss-mb", "--js-heap-mb", "--max-tab-heap-mb", "--settle-ms", "--script-timeout-ms",
+        "--cdp-port", "--metrics-port", "--max-checkpoints", "--max-checkpoint-mb", "--max-speculative",
+        "--listen", "--tls-cert", "--tls-key", "--tls-client-ca", "--auth-token-file",
+        "--tier3-bin", "--tier3-cdp", "--escalate-domains", "--policy", "--seed-tools",
+        "--record", "--replay", "--replay-seed",
+        "--remote-debugging-port", "--user-data-dir", "--proxy-server", "--proxy-bypass-list",
+    ]
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if two_arg_flags.contains(a) {
+            i += 2
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1
+            continue
+        }
+        return a.clone()
+    }
+    ""
+}
+
+priv fn short_hash_hex(s: str) -> str needs { marrow.net.Sys } {
+    let dig: Vec<u8> = Vec.filled(32, 0)
+    marrow.net.Sys.sha256(std.bytes.of_str(s), mut dig)
+    let out: Vec<u8> = []
+    for i in 0..8u64 { out.push_hex(dig[i].to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn load_or_create_dir_key(dir: str) -> str needs { std.sys.Fs, marrow.vault.Sys } fails { Failure } {
+    let kf: str = "$dir/.marrow_key"
+    if (try std.sys.Fs.read(kf)).ok() is .Some(raw) {
+        let k: str = std.text.from_utf8_lossy(raw).trim().clone()
+        if k.len() >= 16 { return k }
+    }
+    let rb: Vec<u8> = Vec.filled(24, 0)
+    let _ = marrow.vault.Sys.random(mut rb)
+    let hex: Vec<u8> = []
+    for b in rb { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let key: str = std.text.from_utf8_lossy(hex)
+    std.sys.Fs.write(kf, std.bytes.of_str("$key\n")) catch { e => fail Failure { code: 1, message: "cannot write $kf: $e" } }
+    let _ = marrow.vault.Sys.chmod_private(std.bytes.of_str(kf))
+    key
+}
+
 priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Threads, marrow.net.Sys, marrow.vault.Sys, marrow.js.WasmSys, HeavySys, HeavyBrowserAdapter } fails { Failure } {
-    known(args)?
     if args.contains("--worker-child") {
+        known(args)?
         let wid: u64 = flag(args, "--worker-child", 0)?
         run_worker_child(wid)?
         return
     }
+    let cdp_compat: bool = is_chromium_compat_args(args)
+    if !cdp_compat {
+        known(args)?
+    }
+    let cdp_pipe: bool = cdp_compat && args.contains("--remote-debugging-pipe")
+    let pipe_in_fd: i32 = -1
+    let pipe_out_fd: i32 = -1
+    if cdp_pipe {
+        // Immediately duplicate Playwright's debugging pipe fds (3=read, 4=write) above fd 4 with
+        // FD_CLOEXEC and close raw 3 & 4 BEFORE opening any files/sockets/workers so child workers
+        // NEVER inherit the debugging pipe fds!
+        pipe_in_fd = marrow.net.Sys.dup_cloexec(3)
+        pipe_out_fd = marrow.net.Sys.dup_cloexec(4)
+        marrow.net.Sys.close(3)
+        marrow.net.Sys.close(4)
+        if pipe_in_fd < 0 || pipe_out_fd < 0 {
+            if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+            if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
+            fail Failure { code: 2, message: "--remote-debugging-pipe requires open stdio pipe fds 3 and 4" }
+        }
+        let _ = marrow.net.Sys.set_nonblock(pipe_in_fd)
+        let _ = marrow.net.Sys.set_nonblock(pipe_out_fd)
+    }
+    let has_remote_debug_port: bool = false
+    let remote_debug_port: u32 = 0
+    if cdp_compat {
+        if flag_eq_or_next(args, "--remote-debugging-port") is .Some(pstr) {
+            let pval: u64 = std.num.parse_u64(pstr.trim()) catch { _ => {
+                if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+                if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
+                fail Failure { code: 2, message: "--remote-debugging-port needs a whole number" }
+            } }
+            if pval > 65535 {
+                if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+                if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
+                fail Failure { code: 2, message: "--remote-debugging-port must be 0..65535" }
+            }
+            has_remote_debug_port = true
+            remote_debug_port = pval.to_u32()
+        }
+    }
+    let user_data_dir: str = if cdp_compat { (flag_eq_or_next(args, "--user-data-dir") ?? "").trim().clone() } else { "" }
+    let no_startup_window: bool = cdp_compat && args.contains("--no-startup-window")
+    let startup_url: str = if cdp_compat { find_chromium_startup_url(args) } else { "" }
+    let default_proxy: str = if cdp_compat {
+        if flag_eq_or_next(args, "--proxy-server") is .Some(raw_p) { normalize_cli_proxy(raw_p) } else { "" }
+    } else { "" }
     let listen_addr: str = option(args, "--listen", "").trim().clone()
     let tls_cert: str = option(args, "--tls-cert", "")
     let tls_key: str = option(args, "--tls-key", "")
@@ -162,12 +299,43 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         }
         validate_auth_token(auth_token)?
     }
-    let key: str = std.sys.Env.var("MARROW_MASTER_KEY") ?? { fail Failure { code: 2, message: "MARROW_MASTER_KEY is not set" } }
     marrow.net.Sys.init()
     let _ = marrow.vault.Sys.umask_private()
     if std.sys.Env.var("MARROW_CA_FILE") is .Some(ca) { if marrow.net.Sys.tls_trust(std.bytes.of_str(ca)) != 0 { fail Failure { code: 2, message: "cannot read MARROW_CA_FILE" } } }
     let home: str = std.sys.Env.var("HOME") ?? "."
-    let path: str = option(args, "--vault", "$home/.marrow/vault.db")
+    let singleton_lock_fd: i32 = -1
+    let temp_data_dir: str = ""
+    let effective_data_dir: str = user_data_dir.clone()
+    if cdp_compat && effective_data_dir.is_empty() {
+        temp_data_dir = "/tmp/marrow-cdp-${marrow.net.Sys.pid()}"
+        effective_data_dir = temp_data_dir.clone()
+    }
+    if !effective_data_dir.is_empty() {
+        std.sys.Fs.make_dir_all(effective_data_dir) catch { e => {
+            if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+            if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
+            fail Failure { code: 1, message: "cannot create user-data-dir $effective_data_dir: $e" }
+        } }
+        let lock_path: str = "$effective_data_dir/SingletonLock"
+        singleton_lock_fd = marrow.net.Sys.flock_exclusive(std.bytes.of_str(lock_path))
+        if singleton_lock_fd == -11 {
+            if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+            if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
+            std.sys.Stdio.eprintln("Failed to create a ProcessSingleton for your profile directory.")
+            fail Failure { code: 21, message: "Failed to create a ProcessSingleton for your profile directory." }
+        }
+    }
+    let key: str = if std.sys.Env.var("MARROW_MASTER_KEY") is .Some(k) {
+        k
+    } else if cdp_compat && !effective_data_dir.is_empty() {
+        load_or_create_dir_key(effective_data_dir)?
+    } else {
+        if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+        if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
+        fail Failure { code: 2, message: "MARROW_MASTER_KEY is not set" }
+    }
+    let default_vault: str = if !effective_data_dir.is_empty() { "$effective_data_dir/vault.db" } else { "$home/.marrow/vault.db" }
+    let path: str = option(args, "--vault", default_vault)
     if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
     let max_workers: u64 = std.num.clamp(flag(args, "--max-workers", 64)?, 1, 4096)
     let ncpu: u64 = marrow.net.Sys.ncpu()
@@ -278,12 +446,24 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     let default_max_tab_mb: u64 = if has_js_heap && !has_max_tab_heap { base_heap_mb } else { std.num.max(96, base_heap_mb) }
     let max_tab_heap_mb: u64 = std.num.max(std.num.clamp(flag(args, "--max-tab-heap-mb", default_max_tab_mb)?, 8, 512), base_heap_mb)
     let script_timeout_ms: i64 = std.num.clamp(flag(args, "--script-timeout-ms", 5000)?, 100, 300_000).to_i64()
+    let default_sock: str = if !effective_data_dir.is_empty() {
+        let cand: str = "$effective_data_dir/m.sock"
+        if cand.len() <= 96 { cand } else { "/tmp/mw-${short_hash_hex(effective_data_dir)}.sock" }
+    } else {
+        "/tmp/marrowd.sock"
+    }
+    let requested_cdp_port: u32 = if has_remote_debug_port { remote_debug_port } else { flag(args, "--cdp-port", 0)?.to_u32() }
+    let want_cdp_tcp: bool = has_remote_debug_port || requested_cdp_port != 0
     let cfg: Config = Config {
-        socket: option(args, "--socket", "/tmp/marrowd.sock"), vault: path.clone(), max_workers,
+        socket: option(args, "--socket", default_sock), vault: path.clone(), max_workers,
         threads: n_lanes,
         max_rss: flag(args, "--max-rss-mb", 450)? * 1_048_576,
         max_tab_heap: max_tab_heap_mb * 1_048_576,
-        cdp_port: flag(args, "--cdp-port", 0)?.to_u32(),
+        cdp_port: requested_cdp_port,
+        cdp_pipe,
+        cdp_compat,
+        cdp_exit_on_close: cdp_compat,
+        default_proxy: default_proxy.clone(),
         metrics_port: flag(args, "--metrics-port", 0)?.to_u32(),
         limits: marrow.dom.Limits { heap: base_heap_mb * 1_048_576, settle_ms: flag(args, "--settle-ms", 1500)?.to_i64(), script_timeout_ms, wasm_enabled: !no_wasm },
         wake: marrow.net.Sys.event_new(), fetch_wake: marrow.net.Sys.event_new(), wal_wake: marrow.net.Sys.event_new(),
@@ -322,13 +502,20 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         marrow.vault.Vault.close(move vault)
         fail Failure { code: 1, message: if listener == -98 { "another marrowd is already listening on ${cfg.socket}" } else { "cannot listen on ${cfg.socket} (errno ${-listener})" } }
     }
-    let cdp: i32 = if cfg.cdp_port == 0 { -1 } else { marrow.net.Sys.listen_tcp(cfg.cdp_port) }
-    if cfg.cdp_port != 0 && cdp < 0 {
+    let cdp: i32 = if !want_cdp_tcp { -1 } else { marrow.net.Sys.listen_tcp(cfg.cdp_port) }
+    if want_cdp_tcp && cdp < 0 {
         if tls_listener >= 0 { marrow.net.Sys.close(tls_listener) }
         if tls_ctx != 0 { marrow.net.Sys.tls_server_ctx_free(tls_ctx) }
         marrow.net.Sys.close(listener)
         marrow.vault.Vault.close(move vault)
+        if singleton_lock_fd >= 0 { marrow.net.Sys.close(singleton_lock_fd) }
+        if pipe_in_fd >= 0 { marrow.net.Sys.close(pipe_in_fd) }
+        if pipe_out_fd >= 0 { marrow.net.Sys.close(pipe_out_fd) }
         fail Failure { code: 1, message: "cannot listen on CDP port ${cfg.cdp_port}" }
+    }
+    if cdp >= 0 && cfg.cdp_port == 0 {
+        let bound_p: i32 = marrow.net.Sys.port(cdp)
+        if bound_p > 0 { cfg.cdp_port = bound_p.to_u32() }
     }
     let metrics_fd: i32 = if cfg.metrics_port == 0 { -1 } else { marrow.net.Sys.listen_tcp(cfg.metrics_port) }
     if cfg.metrics_port != 0 && metrics_fd < 0 {
@@ -356,15 +543,105 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     if cfg.auto_escalate || !cfg.escalate_domains.is_empty() {
         std.sys.Stdio.eprintln("marrowd: policy auto-escalation active (auto_escalate=${cfg.auto_escalate}, auto_demote=${cfg.auto_demote}, domain_rules=${cfg.escalate_domains.len()})")
     }
-    // The token goes to a 0600 file, not to logs.
+    // The token goes to a 0600 file, not to logs (except in Chromium compat mode where Playwright
+    // reads `DevTools listening on <wsURL>` from stderr and `<userDataDir>/DevToolsActivePort`).
     if cdp >= 0 {
         let at: str = "${cfg.socket}.cdp"
-        std.sys.Fs.write(at, std.bytes.of_str("http://127.0.0.1:${cfg.cdp_port}/${cfg.token}/json\n")) catch { _ => {} }
+        let cdp_file_url: str = if cfg.cdp_compat {
+            "http://127.0.0.1:${cfg.cdp_port}/json\n"
+        } else {
+            "http://127.0.0.1:${cfg.cdp_port}/${cfg.token}/json\n"
+        }
+        std.sys.Fs.write(at, std.bytes.of_str(cdp_file_url)) catch { _ => {} }
         let _ = marrow.vault.Sys.chmod_private(std.bytes.of_str(at))
-        std.sys.Stdio.eprintln("marrowd: CDP endpoint written to $at")
+        if cfg.cdp_compat {
+            if !user_data_dir.is_empty() {
+                let ap_path: str = "$user_data_dir/DevToolsActivePort"
+                std.sys.Fs.write(ap_path, std.bytes.of_str("${cfg.cdp_port}\n/devtools/browser/${cfg.token}\n")) catch { _ => {} }
+                let _ = marrow.vault.Sys.chmod_private(std.bytes.of_str(ap_path))
+            }
+            std.sys.Stdio.eprintln("DevTools listening on ws://127.0.0.1:${cfg.cdp_port}/devtools/browser/${cfg.token}")
+        } else {
+            std.sys.Stdio.eprintln("marrowd: CDP endpoint written to $at")
+        }
+    }
+
+    // Hydrate persisted userDataDir state and create initial default page for persistent contexts.
+    let init_default_pid: u64 = 0
+    let init_default_url: str = ""
+    let hydrate_cookies: Vec<marrow.vault.Cookie> = []
+    let hydrate_ls: Vec<marrow.vault.StorageItem> = []
+    if cfg.cdp_compat {
+        let now_s: i64 = marrow.net.Sys.unix_ms() / 1000
+        if vaulted > 0 {
+            let jar: marrow.vault.Jar = marrow.vault.Jar.new()
+            let ls_idx: Map<str, u64> = Map.new()
+            let cur_id: u64 = 0
+            let seen: u64 = 0
+            while seen < 256 {
+                let nxt: Option<u64> = (try vault.next_profile_id(cur_id)).ok() ?? .None
+                let .Some(pid) = nxt else { break }
+                cur_id = pid
+                seen += 1
+                if (try vault.load(pid)).ok() is .Some(prof) {
+                    for c in prof.jar.cookies {
+                        // Persist non-session cookies or all stored cookies across persistent launches.
+                        jar.store(c.clone(), now_s)
+                    }
+                    for item in prof.local_storage {
+                        let lk: str = "${item.origin}\0${item.key}"
+                        if ls_idx.lookup(lk) is .Some(idx) {
+                            hydrate_ls[idx] = item.clone()
+                        } else {
+                            ls_idx.insert(lk, hydrate_ls.len())
+                            hydrate_ls.push(item.clone())
+                        }
+                    }
+                }
+            }
+            hydrate_cookies = jar.cookies
+        }
+        if !no_startup_window {
+            let url0: str = if !startup_url.is_empty() { startup_url.clone() } else { "about:blank" }
+            let pid0: u64 = if vaulted > 0 {
+                ((try vault.next_profile_id(0)).ok() ?? .None) ?? 0
+            } else { 0 }
+            if pid0 == 0 {
+                if (try vault.create_one(cfg.default_proxy, 0, 0, now_s)).ok() is .Some(new_id) {
+                    pid0 = new_id
+                    vaulted += 1
+                }
+            }
+            if pid0 > 0 {
+                if (try vault.load(pid0)).ok() is .Some(p0) {
+                    let prof: marrow.vault.Profile = p0
+                    prof.jar = marrow.vault.Jar.new()
+                    for c in hydrate_cookies { prof.jar.store(c.clone(), now_s) }
+                    prof.local_storage = hydrate_ls.clone()
+                    prof.session_storage.clear()
+                    prof.last_url = ""
+                    if !cfg.default_proxy.is_empty() && prof.proxy_uri.is_empty() {
+                        prof.proxy_uri = cfg.default_proxy.clone()
+                    }
+                    let _ = try vault.save(prof, now_s)
+                }
+                init_default_pid = pid0
+                init_default_url = url0
+            }
+        }
     }
 
     let hub: Hub = Hub.new(n_lanes, vaulted, cfg.max_checkpoints, cfg.max_checkpoint_bytes, cfg.max_speculative)
+    if cfg.cdp_compat {
+        hub.cdp.with_mutex { mut st => {
+            st.default_cookies = hydrate_cookies
+            st.default_local_storage = hydrate_ls
+            if init_default_pid > 0 {
+                st.target_urls.insert(init_default_pid, init_default_url.clone())
+                st.target_titles.insert(init_default_pid, "")
+            }
+        } }
+    }
     // Preload AES-256-GCM encrypted shared Adaptive Toolsmith recipes from `vault.db` into RAM.
     if (try vault.tool_load_all()).ok() is .Some(saved_tools) {
         if !saved_tools.is_empty() {
@@ -555,7 +832,15 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         }
     }
 
-    reactor(LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, metrics_fd, tls_listener, tls_ctx, stop)
+    if init_default_pid > 0 && !init_default_url.is_empty() && init_default_url != "about:blank" {
+        let nav_str: str = "{\"url\":${quoted(init_default_url)},\"referrer\":\"\",\"has_opener\":false,\"close_after_init\":false,\"is_popup\":false}"
+        let nav_json: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(nav_str), 16) catch { _ => std.json.Value.Null }
+        hub.dispatch_job(cfg, Job {
+            conn: 0, id: "", method: "cdp_init_nav", profile: init_default_pid, params: nav_json, cdp: true, cdp_session: "",
+        })
+    }
+
+    reactor(LaneArg { lane: 0, hub: hub.share(), cfg: cfg.clone(), prelude: prelude.share() }, listener, cdp, metrics_fd, tls_listener, tls_ctx, stop, pipe_in_fd, pipe_out_fd)
 
     // Shut down lanes/broker and fetcher first so every live dirty tab is flushed to the WAL writer.
     hub.fetches.with_mutex { mut box => box.stopping = true }
@@ -592,6 +877,16 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
     if tls_ctx != 0 { marrow.net.Sys.tls_server_ctx_free(tls_ctx) }
     if cdp >= 0 { marrow.net.Sys.close(cdp) }
     if metrics_fd >= 0 { marrow.net.Sys.close(metrics_fd) }
+    if singleton_lock_fd >= 0 { marrow.net.Sys.close(singleton_lock_fd) }
     std.sys.Fs.remove(cfg.socket) catch { _ => {} }
+    if !temp_data_dir.is_empty() {
+        std.sys.Fs.remove("$temp_data_dir/SingletonLock") catch { _ => {} }
+        std.sys.Fs.remove("$temp_data_dir/.marrow_key") catch { _ => {} }
+        std.sys.Fs.remove("$temp_data_dir/vault.db") catch { _ => {} }
+        std.sys.Fs.remove("$temp_data_dir/vault.db-wal") catch { _ => {} }
+        std.sys.Fs.remove("$temp_data_dir/vault.db-shm") catch { _ => {} }
+        std.sys.Fs.remove("$temp_data_dir/m.sock.cdp") catch { _ => {} }
+        std.sys.Fs.remove(temp_data_dir) catch { _ => {} }
+    }
     std.sys.Stdio.eprintln("marrowd: stopped cleanly")
 }

@@ -111,24 +111,27 @@ module.exports = [async ({ playwright }, use) => {
       if (!marrowdBin || !fs.existsSync(marrowdBin)) {
         throw new Error(`MARROW_DAEMON_BIN not found: ${marrowdBin || '(unset)'}`);
       }
-      const cdpPort = await getFreePort();
-      const sock = path.join(dir, 'm.sock');
-      const vault = path.join(dir, 'v.db');
-      const cdpFile = `${sock}.cdp`;
       const env = {
         PATH: process.env.PATH,
         HOME: dir,
         LANG: 'C.UTF-8',
         TZ: 'UTC',
-        MARROW_MASTER_KEY: crypto.randomBytes(24).toString('hex'),
       };
       // Strictly Tier-2 only: NO --tier3-bin, NO --tier3-cdp, NO --auto-escalate.
+      // Launch via Chromium-compatible flags matching the Chrome control arm below.
       child = spawn(
         marrowdBin,
-        ['--socket', sock, '--vault', vault, '--cdp-port', String(cdpPort), '--threads', '2', '--max-workers', '8'],
+        [
+          '--headless',
+          '--remote-debugging-port=0',
+          `--user-data-dir=${dir}`,
+          '--threads', '2',
+          '--max-workers', '8',
+          'about:blank',
+        ],
         { env, stdio: ['ignore', 'ignore', 'pipe'] },
       );
-      endpoint = await waitFileNonEmpty(cdpFile, child, 15000);
+      endpoint = await readChromeEndpoint(child, 15000);
     } else {
       const chromeBin = process.env.CHROME_BIN || process.env.CRPATH;
       if (!chromeBin || !fs.existsSync(chromeBin)) {

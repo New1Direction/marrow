@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1603,6 +1604,63 @@ size_t mw_exe_path(uint8_t *out, size_t cap) {
 
 int64_t mw_pid(void) {
     return (int64_t)getpid();
+}
+
+int32_t mw_is_macos(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t mw_dup_cloexec(int32_t fd) {
+    if (fd < 0) return -EINVAL;
+    int nfd = fcntl((int)fd, F_DUPFD_CLOEXEC, 5);
+    return nfd < 0 ? -mw_portable_errno(errno) : (int32_t)nfd;
+}
+
+int32_t mw_flock_exclusive(const uint8_t *path, size_t len) {
+    char p[4096];
+    if (!cstr(path, len, p, sizeof p)) return -EINVAL;
+    int fd = open(p, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -mw_portable_errno(errno);
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int e = errno;
+        close(fd);
+        return -mw_portable_errno(e);
+    }
+    return (int32_t)fd;
+}
+
+int32_t mw_execv_path(const uint8_t *exe, size_t exe_len,
+                      const uint8_t *args_nul, size_t args_len) {
+    if (exe == NULL || exe_len == 0 || exe_len >= 4096) return -EINVAL;
+    char exe_buf[4096];
+    memcpy(exe_buf, exe, exe_len);
+    exe_buf[exe_len] = '\0';
+    char *arg_copy = NULL;
+    char *argv[512];
+    size_t argc = 0;
+    argv[argc++] = exe_buf;
+    if (args_nul != NULL && args_len > 0) {
+        arg_copy = malloc(args_len + 1);
+        if (arg_copy == NULL) return -ENOMEM;
+        memcpy(arg_copy, args_nul, args_len);
+        arg_copy[args_len] = '\0';
+        size_t pos = 0;
+        while (pos < args_len && argc < 511) {
+            if (arg_copy[pos] == '\0') { pos++; continue; }
+            argv[argc++] = arg_copy + pos;
+            while (pos < args_len && arg_copy[pos] != '\0') pos++;
+            if (pos < args_len) pos++;
+        }
+    }
+    argv[argc] = NULL;
+    execv(exe_buf, argv);
+    int e = errno;
+    free(arg_copy);
+    return -mw_portable_errno(e);
 }
 
 static void mw_clear_cloexec_and_block(int fd) {
