@@ -9,7 +9,13 @@ Standalone, pure-Blood Unicode CLDR `48.2.0` / UTS 35 / IANA `tzdata2026a` / Uni
 
 ## Install
 
-Add `marrow_intl` to your project's `package.blood` (Blood `0.0.25+`):
+Install with `blood pkg add` (Blood `0.0.25+`), then add the transitive `time` grant shown below to `package.blood`:
+
+```sh
+blood pkg add github:New1Direction/marrow@v0.9.0 --path libs/marrow-intl --name marrow_intl --caps Fs
+```
+
+Or add `marrow_intl` directly to your project's `package.blood`:
 
 ```blood
 Package {
@@ -22,7 +28,7 @@ Package {
             name: "marrow_intl",
             source: .Git {
                 url: "https://github.com/New1Direction/marrow.git",
-                tag: "marrow-intl-v0.1.0",
+                tag: "v0.9.0",
                 path: "libs/marrow-intl",
             },
             caps: [.Fs],

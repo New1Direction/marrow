@@ -12,7 +12,13 @@ Standalone, zero-dependency, **100% pure Blood** OpenType text shaping, Unicode 
 
 ## Install
 
-Add `marrow_shape` to your project's `package.blood` (Blood `0.0.25+`):
+Install with `blood pkg add` (Blood `0.0.25+`):
+
+```sh
+blood pkg add github:New1Direction/marrow@v0.9.0 --path libs/marrow-shape --name marrow_shape
+```
+
+Or add `marrow_shape` directly to your project's `package.blood`:
 
 ```blood
 Package {
@@ -25,7 +31,7 @@ Package {
             name: "marrow_shape",
             source: .Git {
                 url: "https://github.com/New1Direction/marrow.git",
-                tag: "marrow-shape-v0.1.0",
+                tag: "v0.9.0",
                 path: "libs/marrow-shape",
             },
             caps: [],

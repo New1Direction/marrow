@@ -21,7 +21,13 @@ Pure-Blood (`caps: []`, zero FFI, zero native dependencies) deterministic CPU 2D
 
 ## Install
 
-Add `marrow_raster` to your project's `package.blood` (Blood `0.0.25+`):
+Install with `blood pkg add` (Blood `0.0.25+`):
+
+```sh
+blood pkg add github:New1Direction/marrow@v0.9.0 --path libs/marrow-raster --name marrow_raster
+```
+
+Or add `marrow_raster` directly to your project's `package.blood`:
 
 ```blood
 Package {
@@ -34,7 +40,7 @@ Package {
             name: "marrow_raster",
             source: .Git {
                 url: "https://github.com/New1Direction/marrow.git",
-                tag: "marrow-raster-v0.1.0",
+                tag: "v0.9.0",
                 path: "libs/marrow-raster",
             },
             caps: [],
