@@ -747,6 +747,31 @@ pub fn Hub.worker_queue_cdp_emit(h: Hub, cfg: Config, profile: u64, domain_mask:
     } }
 }
 
+/// Directly encodes a batch of CDP events for one profile into a single `RMSG_CDP_EMIT_BATCH` frame
+/// (one `cdp_active_mask` check, one `worker_out` mutex lock, one Coordinator `cdp_emit_cache` lookup).
+pub fn Hub.worker_queue_cdp_emit_batch(h: Hub, cfg: Config, profile: u64, evs: Vec<(u32, str, str)>) {
+    if !cfg.worker_child || cfg.rpc_fd < 0 || evs.is_empty() { return }
+    let am: u64 = h.pool.cdp_active_mask.with { a => a.load(.Acquire) }
+    let count: u32 = 0
+    for ev in evs {
+        if ev.0 == 0 || (am & ev.0.to_u64()) == ev.0.to_u64() { count += 1 }
+    }
+    if count == 0 { return }
+    h.pool.worker_out.with_mutex { mut out => {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.append_start(std.mem.take(mut out), marrow.net.RMSG_CDP_EMIT_BATCH)
+        e.u64(profile)
+        e.u32(count)
+        for ev in evs {
+            if ev.0 == 0 || (am & ev.0.to_u64()) == ev.0.to_u64() {
+                e.u32(ev.0)
+                e.str(ev.1)
+                e.str(ev.2)
+            }
+        }
+        out = e.finish()
+    } }
+}
+
 /// Directly encodes an `RMSG_CDP_SEND` frame into `worker_out` and flushes in one batched `send()`.
 pub fn Hub.worker_emit_cdp_send(h: Hub, cfg: Config, conn: u64, kind: u8, text: str) needs { marrow.net.Sys } {
     if !cfg.worker_child || cfg.rpc_fd < 0 { return }
@@ -2976,6 +3001,7 @@ pub fn WorkerPool.handle_io(
     let crashed_wids: Vec<u64> = []
     let need_wal_wake: bool = false
     let touched_hub_out: bool = false
+    let meta_urls: Vec<(u64, str, bool, str)> = []
     let n_w: u64 = p.workers.len()
     for i in 0..n_w {
         if base_idx + i >= events.len() { break }
@@ -3005,7 +3031,7 @@ pub fn WorkerPool.handle_io(
                 let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp_buf.view_of(), inp_at)
                 let .Some((tag, pstart, pend, next_at)) = peeked else { break }
                 inp_at = next_at
-                p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut rpc_out, mut cdp_out, mut need_wal_wake, mut touched_hub_out)
+                p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut rpc_out, mut cdp_out, mut meta_urls, mut need_wal_wake, mut touched_hub_out)
             }
             if inp_at > 0 {
                 if inp_at >= inp_buf.len() {
@@ -3020,6 +3046,34 @@ pub fn WorkerPool.handle_io(
             p.workers[i].inp_at = inp_at
         }
         if p.workers[i].dead { crashed_wids.push(p.workers[i].id) }
+    }
+    if !meta_urls.is_empty() {
+        let live_cdp: Vec<(u64, str, bool, str)> = hub.meta.with_mutex { mut m => {
+            let out_cdp: Vec<(u64, str, bool, str)> = []
+            for mu in move meta_urls {
+                let (mpid, murl, mhas_t, mtitle) = move mu
+                if m.live.remove(mpid) is .Some(e0) {
+                    let e: LiveEntry = e0
+                    m.tick += 1
+                    e.used = m.tick
+                    if !murl.is_empty() { e.url = murl.clone() }
+                    m.live.insert(mpid, e)
+                    if cfg.cdp_port != 0 && (mhas_t || !murl.is_empty()) {
+                        out_cdp.push((mpid, move murl, mhas_t, move mtitle))
+                    }
+                }
+            }
+            out_cdp
+        } }
+        if !live_cdp.is_empty() {
+            hub.cdp.with_mutex { mut st => {
+                for lc in move live_cdp {
+                    let (mpid, murl, mhas_t, mtitle) = move lc
+                    if !murl.is_empty() { st.target_urls.insert(mpid, move murl) }
+                    if mhas_t { st.target_titles.insert(mpid, move mtitle) }
+                }
+            } }
+        }
     }
     if need_wal_wake { marrow.net.Sys.event_set(cfg.wal_wake) }
     for i in 0..p.workers.len() {
@@ -3053,6 +3107,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
     cfg: Config,
     mut rpc_out: Vec<(u64, str)>,
     mut cdp_out: Vec<OutMsg>,
+    mut meta_urls: Vec<(u64, str, bool, str)>,
     mut need_wal_wake: bool,
     mut touched_hub_out: bool,
 ) needs { marrow.net.Sys } {
@@ -3119,6 +3174,54 @@ priv fn WorkerPool.handle_worker_msg_slice(
                 }
             } else if hub.emit_cdp_into_cache(cfg, pid, mask, method, params, mut cdp_out) is .Some(single) {
                 p.cdp_emit_cache.insert(pid, single)
+            }
+        },
+        marrow.net.RMSG_CDP_EMIT_BATCH => {
+            let pid: u64 = d.u64(buf) ?? return
+            let n: u32 = d.u32(buf) ?? return
+            if n == 0 { return }
+            let cur_ep: u64 = hub.pool.cdp_sess_epoch.with { a => a.load(.Acquire) }
+            if p.cdp_emit_ep != cur_ep {
+                p.cdp_emit_cache.clear()
+                p.cdp_emit_ep = cur_ep
+            }
+            if p.cdp_emit_cache.get_view(pid) is .Some(ent) {
+                let conn: u64 = ent.0
+                let sid: str = ent.1.clone()
+                let doms: u32 = ent.2
+                for _i in 0..n {
+                    let mask: u32 = d.u32(buf) ?? return
+                    let method: str = d.str(buf) ?? return
+                    let params: str = d.str(buf) ?? return
+                    if mask == 0 || (doms & mask) == mask {
+                        cdp_out.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, sid) })
+                    }
+                }
+            } else {
+                let first_mask: u32 = d.u32(buf) ?? return
+                let first_method: str = d.str(buf) ?? return
+                let first_params: str = d.str(buf) ?? return
+                if hub.emit_cdp_into_cache(cfg, pid, first_mask, first_method, first_params, mut cdp_out) is .Some(single) {
+                    let conn: u64 = single.0
+                    let sid: str = single.1.clone()
+                    let doms: u32 = single.2
+                    p.cdp_emit_cache.insert(pid, single)
+                    for _i in 1..n {
+                        let mask: u32 = d.u32(buf) ?? return
+                        let method: str = d.str(buf) ?? return
+                        let params: str = d.str(buf) ?? return
+                        if mask == 0 || (doms & mask) == mask {
+                            cdp_out.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, sid) })
+                        }
+                    }
+                } else {
+                    for _i in 1..n {
+                        let mask: u32 = d.u32(buf) ?? return
+                        let method: str = d.str(buf) ?? return
+                        let params: str = d.str(buf) ?? return
+                        hub.emit_cdp_into(cfg, pid, mask, method, params, mut cdp_out)
+                    }
+                }
             }
         },
         marrow.net.RMSG_CDP_EMIT_TO => {
@@ -3216,22 +3319,7 @@ priv fn WorkerPool.handle_worker_msg_slice(
                 let url: str = d.str(buf) ?? ""
                 let has_t: bool = d.bool(buf) ?? false
                 let title: str = d.str(buf) ?? ""
-                let was_live: bool = hub.meta.with_mutex { mut m => {
-                    if m.live.remove(pid) is .Some(e0) {
-                        let e: LiveEntry = e0
-                        m.tick += 1
-                        e.used = m.tick
-                        if !url.is_empty() { e.url = url.clone() }
-                        m.live.insert(pid, e)
-                        true
-                    } else { false }
-                } }
-                if was_live && cfg.cdp_port != 0 && (has_t || !url.is_empty()) {
-                    hub.cdp.with_mutex { mut st => {
-                        if !url.is_empty() { st.target_urls.insert(pid, url) }
-                        if has_t { st.target_titles.insert(pid, title) }
-                    } }
-                }
+                meta_urls.push((pid, url, has_t, title))
                 return
             }
             let pl: Vec<u8> = Vec.with_capacity(pend - pstart)
@@ -3893,6 +3981,7 @@ pub fn WorkerPool.shutdown(mut p: WorkerPool, hub: Hub, cfg: Config) needs { mar
                 }
                 let shut_rpc: Vec<(u64, str)> = []
                 let shut_cdp: Vec<OutMsg> = []
+                let shut_meta: Vec<(u64, str, bool, str)> = []
                 let shut_wal: bool = false
                 let shut_touched: bool = false
                 let inp_buf: Vec<u8> = std.mem.take(mut p.workers[i].inp)
@@ -3901,7 +3990,7 @@ pub fn WorkerPool.shutdown(mut p: WorkerPool, hub: Hub, cfg: Config) needs { mar
                     let peeked: Option<(u8, u64, u64, u64)> = marrow.net.ipc_try_peek_frame(inp_buf.view_of(), inp_at)
                     let .Some((tag, pstart, pend, next_at)) = peeked else { break }
                     inp_at = next_at
-                    p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut shut_rpc, mut shut_cdp, mut shut_wal, mut shut_touched)
+                    p.handle_worker_msg_slice(i, tag, inp_buf.view_of(), pstart, pend, hub, cfg, mut shut_rpc, mut shut_cdp, mut shut_meta, mut shut_wal, mut shut_touched)
                 }
                 p.workers[i].inp = inp_buf
                 p.workers[i].inp_at = inp_at

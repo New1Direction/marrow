@@ -53,6 +53,8 @@ int32_t  mw_file_executable(const uint8_t *path, size_t path_len);
 size_t   mw_uname_os(uint8_t *out, size_t cap);
 size_t   mw_uname_arch(uint8_t *out, size_t cap);
 int64_t  mw_rss_bytes(void);
+/* Private dirty/compressed memory bytes (macOS phys_footprint; Linux statm resident - shared). */
+int64_t  mw_private_mem_bytes(void);
 /* Bytes malloc has handed out and not had back, mapped blocks included. */
 int64_t  mw_heap_bytes(void);
 
