@@ -340,6 +340,7 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
     const r = await ws.send(m, {}, sid1);
     check(`enable ${m}`, [r.sessionId, r.error], [sid1, undefined]);
   }
+  await ws.send('Fetch.disable', {}, sid1);
   await ws.send('Page.setLifecycleEventsEnabled', { enabled: true }, sid1);
   const initCtxEv = await ws.waitEvent(e => e.method === 'Runtime.executionContextCreated' && e.sessionId === sid1);
   check('Runtime.enable emits executionContextCreated', Boolean(initCtxEv && initCtxEv.params.context.id >= 1), true);
@@ -644,6 +645,88 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
     Boolean(detEv),
     Boolean(deadOwner.error && deadOwner.error.message.includes('Frame with the given id was not found')),
   ], [true, true]);
+
+  // 12. CDP Fetch domain interception (fulfill, continue with overrides, fail, disable) + Popups (opener, noopener, window.close)
+  await ws.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, sid1);
+  ws.events.length = 0;
+  const mockHitsBefore = seenRequests.filter(r => r.url === '/fetch-mock').length;
+  const fulfillEval = ws.send('Runtime.evaluate', { expression: 'fetch("/fetch-mock").then(r => r.json())', awaitPromise: true, returnByValue: true }, sid1);
+  const paused1 = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Fetch.requestPaused' && e.params.request.url.endsWith('/fetch-mock'), 3000);
+  check('Fetch.requestPaused fires for matching fetch', Boolean(paused1 && paused1.params.requestId && paused1.params.networkId), true);
+  await ws.send('Fetch.fulfillRequest', {
+    requestId: paused1.params.requestId,
+    responseCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+    body: Buffer.from(JSON.stringify({ mocked: true })).toString('base64'),
+  }, sid1);
+  const fulfillRes = await fulfillEval;
+  const mockHitsAfter = seenRequests.filter(r => r.url === '/fetch-mock').length;
+  check('Fetch.fulfillRequest returns synthetic body with zero upstream hits', [
+    fulfillRes.result && fulfillRes.result.result && fulfillRes.result.result.value && fulfillRes.result.result.value.mocked,
+    mockHitsAfter - mockHitsBefore,
+  ], [true, 0]);
+
+  ws.events.length = 0;
+  const contEval = ws.send('Runtime.evaluate', { expression: 'fetch("/api/data").then(r => r.json())', awaitPromise: true, returnByValue: true }, sid1);
+  const paused2 = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Fetch.requestPaused' && e.params.request.url.endsWith('/api/data'), 3000);
+  await ws.send('Fetch.continueRequest', {
+    requestId: paused2.params.requestId,
+    headers: [{ name: 'X-Cdp-Test', value: 'from-fetch-continue' }],
+  }, sid1);
+  const contRes = await contEval;
+  check('Fetch.continueRequest applies header override upstream', contRes.result && contRes.result.result && contRes.result.result.value && contRes.result.result.value.custom, 'from-fetch-continue');
+
+  ws.events.length = 0;
+  const failEval = ws.send('Runtime.evaluate', { expression: 'fetch("/fetch-fail").then(() => "ok", () => "aborted")', awaitPromise: true, returnByValue: true }, sid1);
+  const paused3 = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Fetch.requestPaused' && e.params.request.url.endsWith('/fetch-fail'), 3000);
+  await ws.send('Fetch.failRequest', { requestId: paused3.params.requestId, errorReason: 'BlockedByClient' }, sid1);
+  const failRes = await failEval;
+  const failNetEv = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Network.loadingFailed' && e.params.errorText === 'net::ERR_BLOCKED_BY_CLIENT', 2000);
+  check('Fetch.failRequest rejects fetch + emits ERR_BLOCKED_BY_CLIENT', [
+    failRes.result && failRes.result.result && failRes.result.result.value,
+    Boolean(failNetEv),
+  ], ['aborted', true]);
+
+  await ws.send('Fetch.disable', {}, sid1);
+  const unpausedRes = await ws.send('Runtime.evaluate', { expression: 'fetch("/api/data").then(r => r.status)', awaitPromise: true, returnByValue: true }, sid1);
+  check('Fetch.disable resumes unpaused fetches', unpausedRes.result && unpausedRes.result.result && unpausedRes.result.result.value, 200);
+
+  // CDP Popup with live opener + features + window.close()
+  ws.events.length = 0;
+  await ws.send('Runtime.evaluate', { expression: `window.open("${site}/page2", "PopWin", "width=640,height=480")` }, sid1);
+  const winOpenEv = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Page.windowOpen', 3000);
+  const popAttEv = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.openerId === targetId1, 3000);
+  check('window.open emits Page.windowOpen + Target.attachedToTarget with openerId', [
+    Boolean(winOpenEv && winOpenEv.params.url.endsWith('/page2') && winOpenEv.params.windowName === 'PopWin'),
+    Boolean(popAttEv && popAttEv.params.targetInfo.openerId === targetId1 && popAttEv.params.targetInfo.openerFrameId === 'main' && popAttEv.params.targetInfo.canAccessOpener === true),
+  ], [true, true]);
+  const popSid = popAttEv.params.sessionId;
+  const popTid = popAttEv.params.targetInfo.targetId;
+  await ws.send('Runtime.enable', {}, popSid);
+  await ws.send('Page.enable', {}, popSid);
+  await ws.send('Runtime.runIfWaitingForDebugger', {}, popSid);
+  const popInfo = (await ws.send('Runtime.evaluate', { expression: 'JSON.stringify({ op: !!window.opener, h2: (document.querySelector("h2") || {}).textContent || "" })', returnByValue: true }, popSid)).result.result.value;
+  check('popup inherits opener and loads target URL after runIfWaitingForDebugger', JSON.parse(popInfo), { op: true, h2: 'Second' });
+
+  ws.events.length = 0;
+  await ws.send('Runtime.evaluate', { expression: 'window.close()' }, popSid);
+  const popDestroyed = await ws.waitEvent(e => e.method === 'Target.targetDestroyed' && e.params.targetId === popTid, 3000);
+  check('popup window.close() destroys target', Boolean(popDestroyed), true);
+
+  // CDP Popup with noopener
+  ws.events.length = 0;
+  await ws.send('Runtime.evaluate', { expression: 'window.open("about:blank", "", "noopener")' }, sid1);
+  const noOpAtt = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.openerId === targetId1 && e.params.targetInfo.targetId !== popTid, 3000);
+  const noOpSid = noOpAtt.params.sessionId;
+  const noOpTid = noOpAtt.params.targetInfo.targetId;
+  await ws.send('Runtime.enable', {}, noOpSid);
+  await ws.send('Runtime.runIfWaitingForDebugger', {}, noOpSid);
+  const noOpVal = (await ws.send('Runtime.evaluate', { expression: '!!window.opener', returnByValue: true }, noOpSid)).result.result.value;
+  check('noopener popup has canAccessOpener=false and window.opener=null', [
+    noOpAtt.params.targetInfo.canAccessOpener,
+    noOpVal,
+  ], [false, false]);
+  await ws.send('Target.closeTarget', { targetId: noOpTid });
 
   // Dispose BrowserContext destroys its targets.
   ws.events.length = 0;

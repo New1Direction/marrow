@@ -408,7 +408,7 @@ pub struct CreateReq {
     pub started_ms: i64 = 0
 }
 
-/// An async CDP `Target.createTarget` or HTTP `/json/new` request executed on the WAL writer thread.
+/// An async CDP `Target.createTarget`, HTTP `/json/new`, or JS popup request executed on the WAL writer thread.
 pub struct CreateTargetReq {
     pub conn: u64
     pub req_id: str
@@ -421,6 +421,20 @@ pub struct CreateTargetReq {
     pub is_http: bool
     pub now: i64
     pub init_cookies: Vec<marrow.vault.Cookie> = []
+    pub is_popup: bool = false
+    pub opener_pid: u64 = 0
+    pub opener_frame_id: str = ""
+    pub can_access_opener: bool = false
+    pub close_after_init: bool = false
+    pub referrer: str = ""
+}
+
+/// Deferred popup initial navigation held until `Runtime.runIfWaitingForDebugger` arrives on the popup session.
+pub struct CdpPopupNav {
+    pub url: str
+    pub referrer: str
+    pub has_opener: bool
+    pub close_after_init: bool
 }
 
 /// A `profile.import` request executed atomically on the single SQLite WAL writer thread.
@@ -569,6 +583,10 @@ pub struct CdpState {
     pub target_titles: Map<u64, str>
     pub target_viewports: Map<u64, (u32, u32)>
     pub target_urls: Map<u64, str>
+    /// Popup opener metadata: `pid -> (opener_pid, opener_frame_id, can_access_opener)`.
+    pub target_openers: Map<u64, (u64, str, bool)> = Map.new()
+    /// Popup initial nav deferred until `Runtime.runIfWaitingForDebugger` arrives.
+    pub pending_popup_nav: Map<u64, CdpPopupNav> = Map.new()
     pub active_target: u64
     pub next_session: u64
     pub next_context: u64
@@ -1192,17 +1210,30 @@ pub fn Hub.cdp_resolve_profile(h: Hub, conn: u64, session_id: str) -> Option<u64
     } }
 }
 
-/// Builds a CDP `Target.TargetInfo` JSON object for profile `pid`.
-pub fn build_target_info(pid: u64, url: str, title: str, attached: bool, ctx_id: str) -> str {
+/// Builds a CDP `Target.TargetInfo` JSON object for profile `pid`, optionally including popup opener fields.
+pub fn build_target_info_ex(
+    pid: u64, url: str, title: str, attached: bool, ctx_id: str,
+    opener_pid: u64, opener_frame_id: str, can_access_opener: bool,
+) -> str {
     let eff_ctx: str = if ctx_id.is_empty() { "default" } else { ctx_id }
     let out: str = "{\"targetId\":\"p$pid\",\"type\":\"page\",\"title\":"
     marrow.dom.json_str(mut out, title)
     out.push(",\"url\":")
     marrow.dom.json_str(mut out, if url.is_empty() { "about:blank" } else { url })
-    out.push(",\"attached\":${if attached { "true" } else { "false" }},\"canAccessOpener\":false,\"browserContextId\":")
+    out.push(",\"attached\":${if attached { "true" } else { "false" }},\"canAccessOpener\":${if can_access_opener { "true" } else { "false" }}")
+    if opener_pid > 0 {
+        out.push(",\"openerId\":\"p$opener_pid\",\"openerFrameId\":")
+        marrow.dom.json_str(mut out, if opener_frame_id.is_empty() { "main" } else { opener_frame_id })
+    }
+    out.push(",\"browserContextId\":")
     marrow.dom.json_str(mut out, eff_ctx)
     out.push("}")
     out
+}
+
+/// Builds a CDP `Target.TargetInfo` JSON object for profile `pid`.
+pub fn build_target_info(pid: u64, url: str, title: str, attached: bool, ctx_id: str) -> str {
+    build_target_info_ex(pid, url, title, attached, ctx_id, 0, "", false)
 }
 
 /// Collects a snapshot of all known live/CDP targets `(pid, url)`.
@@ -1237,7 +1268,8 @@ pub fn Hub.cdp_target_info_json(h: Hub, pid: u64, fallback_url: str) -> str {
         let title: str = st.target_titles.lookup(pid) ?? ""
         let ctx: str = st.target_ctx.lookup(pid) ?? ""
         let attached: bool = if st.profile_sessions.get_view(pid) is .Some(l) { !l.is_empty() } else { false }
-        build_target_info(pid, url, title, attached, ctx)
+        let (op_pid, op_fid, can_op) = st.target_openers.lookup(pid) ?? (0u64, "", false)
+        build_target_info_ex(pid, url, title, attached, ctx, op_pid, op_fid, can_op)
     } }
 }
 
@@ -1278,6 +1310,8 @@ pub fn Hub.cdp_close_target(h: Hub, cfg: Config, pid: u64) -> bool needs { marro
         let had: bool = st.target_urls.remove(pid).is_some()
         let _ = st.target_titles.remove(pid)
         let _ = st.target_viewports.remove(pid)
+        let _ = st.target_openers.remove(pid)
+        let _ = st.pending_popup_nav.remove(pid)
         if st.target_ctx.remove(pid) is .Some(ctx_id) {
             if st.contexts.remove(ctx_id) is .Some(c) {
                 let ci: CdpContextInfo = c
@@ -1761,6 +1795,68 @@ pub fn targets(h: Hub, cfg: Config) -> str {
     } }
 }
 
+/// Spawns a new CDP popup target linked to `opener_pid` (in its same browser context).
+/// Works transparently from both in-process lanes and `--worker-procs N` child processes.
+pub fn Hub.cdp_spawn_popup(
+    h: Hub, cfg: Config, opener_pid: u64, url: str, referrer: str,
+    opener_frame_id: str, can_access_opener: bool, close_after_init: bool, width: u32, height: u32,
+) needs { marrow.net.Sys } {
+    if cfg.worker_child {
+        let e: marrow.net.IpcEnc = marrow.net.IpcEnc.new(marrow.net.RMSG_CDP_POPUP)
+        e.u64(opener_pid)
+        e.str(url)
+        e.str(referrer)
+        e.str(opener_frame_id)
+        e.bool(can_access_opener)
+        e.bool(close_after_init)
+        e.u32(width)
+        e.u32(height)
+        h.worker_emit_frame(cfg, e.finish())
+        return
+    }
+    let (ctx_id, proxy, init_cookies, owner_conn, vp_w, vp_h) = h.cdp.with_mutex { mut st => {
+        let cid: str = st.target_ctx.lookup(opener_pid) ?? ""
+        let px: str = ""
+        let ck: Vec<marrow.vault.Cookie> = []
+        if !cid.is_empty() {
+            if st.contexts.get_view(cid) is .Some(ci) {
+                px = ci.proxy.clone()
+                ck = ci.cookies.clone()
+            }
+        } else {
+            ck = st.default_cookies.clone()
+        }
+        let oconn: u64 = 0
+        if st.profile_sessions.get_view(opener_pid) is .Some(keys) {
+            for k in keys {
+                if st.sessions.get_view(k) is .Some(sess) {
+                    oconn = sess.conn
+                    break
+                }
+            }
+        }
+        let def_vp: (u32, u32) = st.target_viewports.lookup(opener_pid) ?? (0u32, 0u32)
+        let w: u32 = if width > 0u32 { width } else { def_vp.0 }
+        let hh: u32 = if height > 0u32 { height } else { def_vp.1 }
+        (cid, px, ck, oconn, w, hh)
+    } }
+    let now: i64 = marrow.net.Sys.unix_ms() / 1000
+    let init_url: str = if url.is_empty() { "about:blank" } else { url.clone() }
+    h.wal.with_mutex { mut w => w.target_creates.push(CreateTargetReq {
+        conn: owner_conn, req_id: "", session_id: "", url: init_url,
+        browser_context_id: ctx_id, proxy, width: vp_w, height: vp_h, is_http: false, now, init_cookies,
+        is_popup: true, opener_pid,
+        opener_frame_id: if opener_frame_id.is_empty() { "main" } else { opener_frame_id.clone() },
+        can_access_opener, close_after_init, referrer: referrer.clone(),
+    }) }
+    marrow.net.Sys.event_set(cfg.wal_wake)
+}
+
+/// Pops any deferred popup initial navigation for `pid` when `Runtime.runIfWaitingForDebugger` arrives.
+pub fn Hub.cdp_take_pending_popup_nav(h: Hub, pid: u64) -> Option<CdpPopupNav> {
+    h.cdp.with_mutex { mut st => st.pending_popup_nav.remove(pid) }
+}
+
 /// CDP `Target.getTargets` `targetInfos` JSON array.
 pub fn target_infos(h: Hub) -> str {
     let rows: Vec<(u64, str)> = h.snapshot_targets()
@@ -1773,9 +1869,10 @@ pub fn target_infos(h: Hub) -> str {
             let title: str = st.target_titles.lookup(k) ?? ""
             let ctx: str = st.target_ctx.lookup(k) ?? ""
             let attached: bool = if st.profile_sessions.get_view(k) is .Some(l) { !l.is_empty() } else { false }
+            let (op_pid, op_fid, can_op) = st.target_openers.lookup(k) ?? (0u64, "", false)
             if !first { out.push(",") }
             first = false
-            out.push(build_target_info(k, url, title, attached, ctx))
+            out.push(build_target_info_ex(k, url, title, attached, ctx, op_pid, op_fid, can_op))
         }
         out.push("]")
         out

@@ -1,0 +1,289 @@
+/// CDP `Fetch` domain request interception (`Fetch.enable`, `Fetch.requestPaused`,
+/// `Fetch.fulfillRequest`, `Fetch.continueRequest`, `Fetch.failRequest`, `Fetch.disable`).
+///
+/// Zero overhead when unused: `Tab.fetch_enabled` defaults to `false` and both
+/// `fetch_patterns` and `paused_fetches` stay empty 0-capacity `Vec`s.
+namespace marrow.dom
+
+pub struct FetchPattern {
+    pub url_pattern: str
+    pub resource_type: str
+    pub request_stage: str
+}
+
+pub struct PausedFetch {
+    pub fetch_id: str
+    pub net_id: u64
+    pub cdp_req_id: str
+    pub frame_id: u32
+    pub resource_type: str
+    pub req: marrow.net.Request
+    pub timeout_ms: i64
+    pub block_private_ips: bool
+    pub allowed_private_hosts: Vec<str>
+    pub redirected_from_id: str
+}
+
+/// CDP `Fetch.RequestPattern.urlPattern` glob matcher (`*` = 0+ chars, `?` = 1 char, `\` escapes).
+pub fn fetch_url_matches(pattern: str, url: str) -> bool {
+    if pattern.is_empty() || pattern == "*" { return true }
+    let p: [u8] = pattern
+    let s: [u8] = url
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_pi: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let star_si: u64 = 0
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '\\' && pi + 1 < p.len() {
+            if s[si] == p[pi + 1] {
+                pi += 2
+                si += 1
+                continue
+            }
+        } else if pi < p.len() && p[pi] == '?' {
+            pi += 1
+            si += 1
+            continue
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = pi
+            star_si = si
+            pi += 1
+            continue
+        } else if pi < p.len() && p[pi] == s[si] {
+            pi += 1
+            si += 1
+            continue
+        }
+        if star_pi != 0xFFFF_FFFF_FFFF_FFFF {
+            pi = star_pi + 1
+            star_si += 1
+            si = star_si
+            continue
+        }
+        return false
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1 }
+    pi == p.len()
+}
+
+/// Maps CDP `Network.ErrorReason` names to Chromium `net::ERR_*` strings expected by Playwright.
+pub fn cdp_fetch_err_reason(reason: str) -> str {
+    match reason {
+        "Failed" => "net::ERR_FAILED",
+        "Aborted" => "net::ERR_ABORTED",
+        "TimedOut" => "net::ERR_TIMED_OUT",
+        "AccessDenied" => "net::ERR_ACCESS_DENIED",
+        "ConnectionClosed" => "net::ERR_CONNECTION_CLOSED",
+        "ConnectionReset" => "net::ERR_CONNECTION_RESET",
+        "ConnectionRefused" => "net::ERR_CONNECTION_REFUSED",
+        "ConnectionAborted" => "net::ERR_CONNECTION_ABORTED",
+        "ConnectionFailed" => "net::ERR_CONNECTION_FAILED",
+        "NameNotResolved" => "net::ERR_NAME_NOT_RESOLVED",
+        "InternetDisconnected" => "net::ERR_INTERNET_DISCONNECTED",
+        "AddressUnreachable" => "net::ERR_ADDRESS_UNREACHABLE",
+        "BlockedByClient" => "net::ERR_BLOCKED_BY_CLIENT",
+        "BlockedByResponse" => "net::ERR_BLOCKED_BY_RESPONSE",
+        _ => if reason.starts_with("net::") { reason.clone() } else { "net::ERR_FAILED" },
+    }
+}
+
+/// Formats a `NetError` for CDP `Network.loadingFailed` / `Page.navigate.errorText`, preserving
+/// exact `net::ERR_*` strings from `Fetch.failRequest`.
+pub fn cdp_net_err_text(e: marrow.net.NetError) -> str {
+    if e is .Protocol(s) {
+        if s.starts_with("net::") { return s.clone() }
+    }
+    if e == marrow.net.NetError.Timeout { return "net::ERR_TIMED_OUT" }
+    "$e"
+}
+
+/// Formats a `TabError` for CDP `Page.navigate.errorText`.
+pub fn cdp_tab_err_text(e: TabError) -> str {
+    if e is .Net(ne) { return cdp_net_err_text(ne) }
+    "$e"
+}
+
+/// Returns `true` when `Fetch.enable` is active and `(url, resource_type)` matches a Request pattern.
+/// Fast-path O(1) false return when `t.fetch_enabled == false`.
+pub fn Tab.should_intercept_request(t: Tab, url: str, resource_type: str) -> bool {
+    if !t.fetch_enabled || !t.cdp_active { return false }
+    if url.starts_with("data:") || url.starts_with("about:") || url.starts_with("blob:") || url.starts_with("javascript:") {
+        return false
+    }
+    if t.fetch_patterns.is_empty() { return true }
+    for pat in t.fetch_patterns {
+        if !pat.request_stage.is_empty() && !std.text.eq_ignore_ascii_case(pat.request_stage, "Request") {
+            continue
+        }
+        if !pat.resource_type.is_empty() && !std.text.eq_ignore_ascii_case(pat.resource_type, resource_type) {
+            continue
+        }
+        if fetch_url_matches(pat.url_pattern, url) { return true }
+    }
+    false
+}
+
+/// Emits `Fetch.requestPaused` and registers a paused flight under a reserved `t.client` net id.
+/// Caller MUST emit `Network.requestWillBeSent` with `cdp_req_id` immediately beforehand so
+/// `networkId` correlates cleanly in Playwright's `CRNetworkManager`.
+pub fn Tab.pause_cdp_fetch(
+    mut t: Tab, req: marrow.net.Request, cdp_req_id: str, fid: u32, resource_type: str,
+    timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>,
+    redirected_from_id: str,
+) -> u64 needs { marrow.net.Sys } {
+    let net_id: u64 = t.client.alloc_paused()
+    let fid_seq: u64 = t.next_fetch_id
+    t.next_fetch_id += 1
+    let fetch_id: str = "fetch-$fid_seq"
+
+    let out: str = "{\"requestId\":\""
+    out.push(fetch_id)
+    out.push("\",\"request\":{\"url\":")
+    json_str(mut out, req.url)
+    out.push(",\"method\":")
+    json_str(mut out, req.method)
+    out.push(",\"headers\":")
+    out.push(cdp_headers_json(req.headers))
+    if !req.body.is_empty() {
+        let body_txt: str = std.text.from_utf8_lossy(req.body.clone())
+        let body_b64: str = marrow.net.base64(req.body.view_of())
+        out.push(",\"hasPostData\":true,\"postData\":")
+        json_str(mut out, body_txt)
+        out.push(",\"postDataEntries\":[{\"bytes\":")
+        json_str(mut out, body_b64)
+        out.push("}]")
+    }
+    out.push("},\"frameId\":\"${cdp_frame_id(fid)}\",\"resourceType\":\"$resource_type\"")
+    if !cdp_req_id.is_empty() {
+        out.push(",\"networkId\":")
+        json_str(mut out, cdp_req_id)
+    }
+    if !redirected_from_id.is_empty() {
+        out.push(",\"redirectedRequestId\":")
+        json_str(mut out, redirected_from_id)
+    }
+    out.push("}")
+    t.push_cdp(CDP_FETCH, "Fetch.requestPaused", out)
+
+    t.paused_fetches.push(PausedFetch {
+        fetch_id, net_id, cdp_req_id: cdp_req_id.clone(), frame_id: fid, resource_type: resource_type.clone(),
+        req: req.clone(), timeout_ms, block_private_ips, allowed_private_hosts: allowed_private_hosts.clone(),
+        redirected_from_id: redirected_from_id.clone(),
+    })
+    net_id
+}
+
+/// Drops any paused-fetch record bound to `net_id` (e.g. when a frame/tab cancels a flight).
+pub fn Tab.drop_paused_fetch_by_net(mut t: Tab, net_id: u64) {
+    if t.paused_fetches.is_empty() { return }
+    let i: u64 = 0
+    while i < t.paused_fetches.len() {
+        if t.paused_fetches[i].net_id == net_id {
+            let _ = try t.paused_fetches.remove(i)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Completes a paused `Fetch.requestPaused` with a synthetic response (`Fetch.fulfillRequest`).
+/// Returns `false` if `fetch_id` is unknown or already resolved.
+pub fn Tab.cdp_fetch_fulfill(mut t: Tab, fetch_id: str, status: u32, headers: Vec<(str, str)>, body: Vec<u8>) -> bool {
+    let idx_opt: Option<u64> = t.paused_fetches.find_index({ pf => pf.fetch_id == fetch_id })
+    let .Some(idx) = idx_opt else { return false }
+    let pf: PausedFetch = t.paused_fetches.remove(idx) catch { _ => return false }
+    let resp: marrow.net.Response = marrow.net.Response {
+        status,
+        headers: headers.clone(),
+        body: body.clone(),
+        url: pf.req.url.clone(),
+        http2: false,
+    }
+    t.client.fulfill_paused(pf.net_id, move resp)
+    true
+}
+
+/// Continues a paused `Fetch.requestPaused` onto the real network with optional overrides (`Fetch.continueRequest`).
+/// Always enforces Marrow's firewall and SSRF checks before touching DNS or sockets.
+pub fn Tab.cdp_fetch_continue(
+    mut t: Tab, fetch_id: str,
+    new_url: Option<str>, new_method: Option<str>,
+    new_headers: Option<Vec<(str, str)>>, new_body: Option<Vec<u8>>,
+) -> bool needs { marrow.net.Sys } {
+    let idx_opt: Option<u64> = t.paused_fetches.find_index({ pf => pf.fetch_id == fetch_id })
+    let .Some(idx) = idx_opt else { return false }
+    let pf: PausedFetch = t.paused_fetches.remove(idx) catch { _ => return false }
+    let req: marrow.net.Request = pf.req
+    if new_url is .Some(u) { if !u.is_empty() { req.url = u.clone() } }
+    if new_method is .Some(m) { if !m.is_empty() { req.method = std.text.ascii_upper_str(m) } }
+    if new_headers is .Some(hdrs) {
+        // Preserve Cookie header from the jar if caller omitted it (matches Chromium 145 / Playwright #41428).
+        let has_cookie: bool = false
+        for h in hdrs { if std.text.eq_ignore_ascii_case(h.0, "cookie") { has_cookie = true; break } }
+        let out_h: Vec<(str, str)> = []
+        for h in hdrs { out_h.push((h.0.clone(), h.1.clone())) }
+        if !has_cookie {
+            for old_h in req.headers {
+                if std.text.eq_ignore_ascii_case(old_h.0, "cookie") {
+                    out_h.push((old_h.0.clone(), old_h.1.clone()))
+                }
+            }
+        }
+        req.headers = out_h
+    }
+    if new_body is .Some(b) { req.body = b.clone() }
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+        }
+    }
+    t.client.continue_paused(pf.net_id, move req, t.who.proxy.clone(), pf.timeout_ms, pf.block_private_ips, pf.allowed_private_hosts)
+    true
+}
+
+/// Aborts a paused `Fetch.requestPaused` with `reason` (`Fetch.failRequest`).
+pub fn Tab.cdp_fetch_fail(mut t: Tab, fetch_id: str, reason: str) -> bool {
+    let idx_opt: Option<u64> = t.paused_fetches.find_index({ pf => pf.fetch_id == fetch_id })
+    let .Some(idx) = idx_opt else { return false }
+    let pf: PausedFetch = t.paused_fetches.remove(idx) catch { _ => return false }
+    let err_txt: str = cdp_fetch_err_reason(reason)
+    t.client.fail_paused(pf.net_id, marrow.net.NetError.Protocol(err_txt))
+    true
+}
+
+/// Disables `Fetch` interception and automatically continues any still-paused requests.
+pub fn Tab.cdp_fetch_disable(mut t: Tab) needs { marrow.net.Sys } {
+    t.fetch_enabled = false
+    t.fetch_patterns.clear()
+    if t.paused_fetches.is_empty() { return }
+    let rem: Vec<PausedFetch> = std.mem.take(mut t.paused_fetches)
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+        }
+    }
+    for pf in move rem {
+        t.client.continue_paused(pf.net_id, move pf.req, t.who.proxy.clone(), pf.timeout_ms, pf.block_private_ips, pf.allowed_private_hosts)
+    }
+}
+
+test "fetch_url_matches supports CDP glob wildcards and escapes" {
+    assert fetch_url_matches("*", "https://example.com/a/b?c=1")
+    assert fetch_url_matches("", "https://example.com/anything")
+    assert fetch_url_matches("**/a.html", "http://localhost:8907/a.html")
+    assert fetch_url_matches("*.js", "https://cdn.example.com/app.js")
+    assert !fetch_url_matches("*.js", "https://cdn.example.com/app.css")
+    assert fetch_url_matches("http://localhost:????/empty.html", "http://localhost:8907/empty.html")
+    assert !fetch_url_matches("http://localhost:????/empty.html", "http://localhost:89077/empty.html")
+    assert fetch_url_matches("https://example.com/q\\?a=1", "https://example.com/q?a=1")
+    assert !fetch_url_matches("https://example.com/q\\?a=1", "https://example.com/qXa=1")
+}
+
+test "cdp_fetch_err_reason maps CDP Network.ErrorReason to Chromium net::ERR_*" {
+    assert cdp_fetch_err_reason("Aborted") == "net::ERR_ABORTED"
+    assert cdp_fetch_err_reason("BlockedByClient") == "net::ERR_BLOCKED_BY_CLIENT"
+    assert cdp_fetch_err_reason("ConnectionRefused") == "net::ERR_CONNECTION_REFUSED"
+    assert cdp_fetch_err_reason("NameNotResolved") == "net::ERR_NAME_NOT_RESOLVED"
+    assert cdp_fetch_err_reason("TimedOut") == "net::ERR_TIMED_OUT"
+    assert cdp_fetch_err_reason("Failed") == "net::ERR_FAILED"
+}

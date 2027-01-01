@@ -135,6 +135,7 @@ priv struct ImgFlight {
     req: marrow.net.Request
     hops: u32
     started_ms: i64
+    cdp_req_id: str = ""
 }
 
 pub struct Tab {
@@ -157,6 +158,8 @@ pub struct Tab {
     priv by_ref: Vec<u32>
     pub limits: Limits
     pub status: u32
+    /// True when this tab was opened as a popup with a live `window.opener` (preserved across navigations).
+    pub has_opener: bool = false
     /// A script hit its budget or heap cap, so no more scripts run on this page.
     pub halted: bool
     /// Incremented on every document commit so diff/error checks know when a new page replaced the old one.
@@ -189,11 +192,19 @@ pub struct Tab {
     pub obj_frames: Map<u64, u32> = Map.new()
     /// Bounded ring of recent CDP HTTP response bodies (`(requestId, body)`) for `Network.getResponseBody` (0 heap when unused).
     pub cdp_resp_bodies: Vec<(str, Vec<u8>)> = []
+    /// True once `Network.enable` is active on this CDP tab (gates `Network.*` serialization & body buffering).
+    pub cdp_net_enabled: bool = false
     pub compiled_scripts: Map<str, (str, str)>
     pub next_script_id: u64
     pub cdp_events: Vec<(u32, str, str)>
     pub cdp_bindings: Vec<(str, str)>
     pub cdp_binding_calls: u64 = 0
+    /// CDP `Fetch` domain request interception & `Network.setCacheDisabled` (inert/empty at rest -> 0 overhead).
+    pub fetch_enabled: bool = false
+    pub fetch_patterns: Vec<FetchPattern> = []
+    pub paused_fetches: Vec<PausedFetch> = []
+    pub next_fetch_id: u64 = 1
+    pub cache_disabled: bool = false
     /// Speculative exploration & side-effect firewall (inert with zero overhead when `.Live` / `false`).
     pub net_policy: NetPolicy = .Live
     pub speculative: bool = false
@@ -598,7 +609,14 @@ priv fn Tab.request_image_url(mut t: Tab, orig_url: str, cur_url: str, hops: u32
     let site: marrow.vault.Site = if same_site { .Same } else { .CrossResource }
     t.apply_extra_headers(mut req)
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, site, false)
-    let net_id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
+    let cdp_req_id: str = ""
+    if t.cdp_active {
+        cdp_req_id = "req-${t.next_req_id}"
+        t.next_req_id += 1
+        t.emit_net_req(cdp_req_id, req, "Image")
+    }
+    let net_id: u64 = t.send_client_req_cdp(req.clone(), t.subresource_timeout(), 0, cdp_req_id, "Image", "") catch { e => {
+        if !cdp_req_id.is_empty() { t.emit_net_fail(cdp_req_id, "Image", cdp_net_err_text(e)) }
         if e is .PolicyBlocked(rule, pm, pu) {
             t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
         }
@@ -606,7 +624,7 @@ priv fn Tab.request_image_url(mut t: Tab, orig_url: str, cur_url: str, hops: u32
         return
     } }
     t.img_flights.push(ImgFlight {
-        net_id, orig_url: orig_url.clone(), req, hops, started_ms: marrow.net.Sys.det_now_ms(),
+        net_id, orig_url: orig_url.clone(), req, hops, started_ms: marrow.net.Sys.det_now_ms(), cdp_req_id,
     })
 }
 
@@ -686,6 +704,7 @@ pub fn Tab.land_img_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
         let .Some(i) = t.img_flights.find_index({ f => f.net_id == id }) else { continue }
         let f: ImgFlight = t.img_flights.remove(i) catch { _ => continue }
         let (r, from_cache) = t.client.take_ex(id) catch { e => {
+            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, "Image", cdp_net_err_text(e)) }
             if e is .PolicyBlocked(rule, pm, pu) {
                 t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
             }
@@ -704,6 +723,7 @@ pub fn Tab.land_img_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
             t.request_image_url(f.orig_url, next.url, f.hops + 1)
             continue
         }
+        if !f.cdp_req_id.is_empty() { t.emit_net_resp(f.cdp_req_id, r, "Image") }
         if r.status < 200 || r.status >= 300 || r.body.len() > IMG_MAX_BYTES {
             t.record_img_broken(f.orig_url)
             continue
@@ -942,7 +962,7 @@ pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms:
     if block_priv {
         t.client.check_ssrf(req, t.who.proxy, true, allow_priv)?
     }
-    if marrow.net.Sys.det_mode() == 0 {
+    if !t.cache_disabled && !t.fetch_enabled && marrow.net.Sys.det_mode() == 0 {
         if marrow.js.Host.net_cache_lookup(req) is .Some(cached) {
             return t.client.push_cached_response(move cached)
         }
@@ -955,6 +975,31 @@ pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms:
         return t.client.send_checked(move req, t.who.proxy, timeout_ms, true, allow_priv)?
     }
     t.client.send(move req, t.who.proxy, timeout_ms)?
+}
+
+/// Like `Tab.send_client_req`, but intercepts matching requests via CDP `Fetch.requestPaused`
+/// when `t.fetch_enabled` is active. Fast-path delegates straight to `send_client_req` when disabled.
+pub fn Tab.send_client_req_cdp(
+    mut t: Tab, move req: marrow.net.Request, timeout_ms: i64,
+    fid: u32, cdp_req_id: str, resource_type: str, redirected_from_id: str,
+) -> u64 needs { marrow.js.Host, marrow.net.Sys } fails { marrow.net.NetError } {
+    if !t.fetch_enabled || !t.should_intercept_request(req.url, resource_type) {
+        return t.send_client_req(move req, timeout_ms)?
+    }
+    let block_priv: bool = false
+    let allow_priv: Vec<str> = []
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+        }
+        if t.guard[0].policy is .Some(pol) {
+            if pol.block_private_ips {
+                block_priv = true
+                allow_priv = pol.allow_domains.clone()
+            }
+        }
+    }
+    t.pause_cdp_fetch(req, cdp_req_id, fid, resource_type, timeout_ms, block_priv, allow_priv, redirected_from_id)
 }
 
 /// Checks `t.net_policy` and `t.guard` policy for in-page sub-requests (WebSocket, EventSource, iframes, workers).
@@ -1270,6 +1315,7 @@ pub fn Tab.cancel_inflight(mut t: Tab) needs { marrow.net.Sys } {
     for imf in t.img_flights { t.client.cancel(imf.net_id) }
     t.img_flights.clear()
     t.reset_font_loader()
+    t.paused_fetches.clear()
     t.pending_mod_scripts.clear()
     t.vm.page.calls.clear()
     t.vm.page.scripts.clear()
@@ -1501,7 +1547,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
     if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
-        t.finish_css_loads()
+        if !t.fetch_enabled { t.finish_css_loads() }
     }
     if has_img_or_style || !t.vm.page.ext_sheets.is_empty() {
         t.scan_and_fetch_images()
@@ -1629,8 +1675,24 @@ pub fn Tab.emit_net_req(mut t: Tab, req_id: str, req: marrow.net.Request, kind: 
     t.emit_net_req_for_frame(req_id, req, kind, 0, "loader-${t.loader_seq}")
 }
 
+pub fn Tab.emit_net_req_preflight(mut t: Tab, req_id: str, req: marrow.net.Request) needs { marrow.net.Sys } {
+    if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return }
+    let ts: str = cdp_ts()
+    let wall: str = cdp_wall_ts()
+    let out: str = "{\"requestId\":\"$req_id\",\"loaderId\":\"loader-${t.loader_seq}\",\"documentURL\":"
+    json_str(mut out, t.vm.page.url)
+    out.push(",\"request\":{\"url\":")
+    json_str(mut out, req.url)
+    out.push(",\"method\":")
+    json_str(mut out, req.method)
+    out.push(",\"headers\":")
+    out.push(cdp_headers_json(req.headers))
+    out.push("},\"timestamp\":$ts,\"wallTime\":$wall,\"initiator\":{\"type\":\"preflight\"},\"type\":\"Preflight\",\"frameId\":\"main\"}")
+    t.push_cdp(CDP_NETWORK, "Network.requestWillBeSent", out)
+}
+
 pub fn Tab.emit_net_req_for_frame(mut t: Tab, req_id: str, req: marrow.net.Request, kind: str, fid: u32, loader_id: str) needs { marrow.net.Sys } {
-    if !t.cdp_active || req_id.is_empty() { return }
+    if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return }
     let ts: str = cdp_ts()
     let wall: str = cdp_wall_ts()
     let doc_u: str = if kind == "Document" { req.url.clone() } else if fid == 0 { t.vm.page.url.clone() } else if t.frame_index(fid) is .Some(fi) { t.frames[fi].url.clone() } else { t.vm.page.url.clone() }
@@ -1642,7 +1704,46 @@ pub fn Tab.emit_net_req_for_frame(mut t: Tab, req_id: str, req: marrow.net.Reque
     json_str(mut out, req.method)
     out.push(",\"headers\":")
     out.push(cdp_headers_json(req.headers))
+    if !req.body.is_empty() {
+        let body_txt: str = std.text.from_utf8_lossy(req.body.clone())
+        let body_b64: str = marrow.net.base64(req.body.view_of())
+        out.push(",\"hasPostData\":true,\"postData\":")
+        json_str(mut out, body_txt)
+        out.push(",\"postDataEntries\":[{\"bytes\":")
+        json_str(mut out, body_b64)
+        out.push("}]")
+    }
     out.push("},\"timestamp\":$ts,\"wallTime\":$wall,\"initiator\":{\"type\":\"other\"},\"type\":\"$kind\",\"frameId\":\"${cdp_frame_id(fid)}\"}")
+    t.push_cdp(CDP_NETWORK, "Network.requestWillBeSent", out)
+}
+
+pub fn Tab.emit_net_req_redirect_for_frame(
+    mut t: Tab, req_id: str, req: marrow.net.Request, redir_resp: marrow.net.Response,
+    kind: str, fid: u32, loader_id: str,
+) needs { marrow.net.Sys } {
+    if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return }
+    let ts: str = cdp_ts()
+    let wall: str = cdp_wall_ts()
+    let doc_u: str = if kind == "Document" { req.url.clone() } else if fid == 0 { t.vm.page.url.clone() } else if t.frame_index(fid) is .Some(fi) { t.frames[fi].url.clone() } else { t.vm.page.url.clone() }
+    let ct: str = marrow.net.header(redir_resp.headers, "content-type") ?? "text/plain"
+    let mime: str = ct[0..(ct.find(";") ?? ct.len())].trim().clone()
+    let out: str = "{\"requestId\":\"$req_id\",\"loaderId\":\"$loader_id\",\"documentURL\":"
+    json_str(mut out, doc_u)
+    out.push(",\"request\":{\"url\":")
+    json_str(mut out, req.url)
+    out.push(",\"method\":")
+    json_str(mut out, req.method)
+    out.push(",\"headers\":")
+    out.push(cdp_headers_json(req.headers))
+    out.push("},\"timestamp\":$ts,\"wallTime\":$wall,\"initiator\":{\"type\":\"other\"},\"redirectResponse\":{\"url\":")
+    json_str(mut out, redir_resp.url)
+    out.push(",\"status\":${redir_resp.status},\"statusText\":")
+    json_str(mut out, reason(redir_resp.status))
+    out.push(",\"headers\":")
+    out.push(cdp_headers_json(redir_resp.headers))
+    out.push(",\"mimeType\":")
+    json_str(mut out, mime)
+    out.push(",\"encodedDataLength\":${redir_resp.body.len()}},\"type\":\"$kind\",\"frameId\":\"${cdp_frame_id(fid)}\"}")
     t.push_cdp(CDP_NETWORK, "Network.requestWillBeSent", out)
 }
 
@@ -1651,11 +1752,11 @@ pub fn Tab.emit_net_resp(mut t: Tab, req_id: str, resp: marrow.net.Response, kin
 }
 
 pub fn Tab.emit_net_resp_for_frame(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str, fid: u32, loader_id: str) needs { marrow.net.Sys } {
-    if !t.cdp_active || req_id.is_empty() { return }
+    if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return }
     let ts: str = cdp_ts()
     let ct: str = marrow.net.header(resp.headers, "content-type") ?? "text/plain"
     let mime: str = ct[0..(ct.find(";") ?? ct.len())].trim().clone()
-    if resp.body.len() <= 2_097_152 {
+    if t.cdp_net_enabled && resp.body.len() <= 2_097_152 {
         if t.cdp_resp_bodies.len() >= 32 { let _ = try t.cdp_resp_bodies.remove(0) }
         t.cdp_resp_bodies.push((req_id.clone(), resp.body.clone()))
     }
@@ -1673,11 +1774,15 @@ pub fn Tab.emit_net_resp_for_frame(mut t: Tab, req_id: str, resp: marrow.net.Res
 }
 
 pub fn Tab.emit_net_fail(mut t: Tab, req_id: str, kind: str, why: str) needs { marrow.net.Sys } {
-    if !t.cdp_active || req_id.is_empty() { return }
+    t.emit_net_fail_ex(req_id, kind, why, false)
+}
+
+pub fn Tab.emit_net_fail_ex(mut t: Tab, req_id: str, kind: str, why: str, canceled: bool) needs { marrow.net.Sys } {
+    if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return }
     let ts: str = cdp_ts()
     let out: str = "{\"requestId\":\"$req_id\",\"timestamp\":$ts,\"type\":\"$kind\",\"errorText\":"
     json_str(mut out, why)
-    out.push(",\"canceled\":false}")
+    out.push(",\"canceled\":${if canceled { "true" } else { "false" }}}")
     t.push_cdp(CDP_NETWORK, "Network.loadingFailed", out)
 }
 
@@ -1767,7 +1872,7 @@ priv fn Tab.relief_gc_if_needed(mut t: Tab) needs { marrow.js.Host } {
     }
 }
 
-priv fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host } {
+pub fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host } {
     if t.init_scripts.is_empty() || t.halted { return }
     let list: Vec<(str, str, str)> = t.init_scripts.clone()
     for entry in list {
@@ -2028,11 +2133,36 @@ priv fn Tab.follow(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } fails { 
     }
 }
 
-/// Follows any JS-queued page navigation (e.g. form submission or `location.href` from CDP eval)
-/// and synchronizes any newly attached/removed/navigated child iframes immediately.
+/// Launches any queued `fetch()` / XHR calls and cancels aborted ones immediately.
+pub fn Tab.drain_page_fetches(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    if !t.vm.page.calls.is_empty() {
+        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
+    }
+    if !t.blocked_fetches.is_empty() {
+        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
+    }
+    if !t.vm.page.aborted.is_empty() {
+        for id in std.mem.take(mut t.vm.page.aborted) {
+            if id & FAILED != 0 {
+                t.fail_fetch(id & (FAILED - 1))
+            } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
+                let f: Flight = t.flights.remove(i) catch { _ => continue }
+                t.drop_paused_fetch_by_net(f.id)
+                t.client.cancel(f.id)
+                if !f.cdp_req_id.is_empty() { t.emit_net_fail_ex(f.cdp_req_id, "Fetch", "net::ERR_ABORTED", true) }
+            }
+        }
+    }
+}
+
+/// Follows any JS-queued page navigation (e.g. form submission or `location.href` from CDP eval),
+/// launches un-awaited `fetch()` / XHR requests, and synchronizes newly attached/navigated child iframes immediately.
 pub fn Tab.follow_pending(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     if t.vm.page.nav.is_some() {
         let _ = try t.follow()
+    }
+    if !t.vm.page.calls.is_empty() || !t.blocked_fetches.is_empty() || !t.vm.page.aborted.is_empty() {
+        t.drain_page_fetches()
     }
     if !t.vm.page.frame_cmds.is_empty() || !t.frames.is_empty() {
         t.scan_iframes(false)
@@ -2124,6 +2254,7 @@ priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: 
     page.dialog_seq = old.page.dialog_seq
     page.dialogs = std.mem.take(mut old.page.dialogs)
     page.popup_reqs = std.mem.take(mut old.page.popup_reqs)
+    page.has_opener = t.has_opener
     page.download_reqs = std.mem.take(mut old.page.download_reqs)
     page.validation_seq = old.page.validation_seq
     page.last_validation_errors = std.mem.take(mut old.page.last_validation_errors)
@@ -2223,7 +2354,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
-        t.finish_css_loads()
+        if !t.fetch_enabled { t.finish_css_loads() }
     } else {
         t.css_scan_nodes = t.vm.page.dom.nodes_added
         t.css_scan_attrs = t.vm.page.dom.attrs_changed
@@ -2788,7 +2919,7 @@ priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marr
     t.cancel_stalled_subresources_ex(false)
 }
 
-priv fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { marrow.js.Host } {
+pub fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { marrow.js.Host } {
     let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
     let source: str = ""
     let url: str = t.vm.page.url.clone()
@@ -3028,17 +3159,48 @@ priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_cred
 }
 
 priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, mod_id: u32, mod_creds: bool, crossed: bool) needs { marrow.js.Host, marrow.net.Sys } {
+    t.dispatch_ex_cdp(call, move req, stage, hops, script, mod_id, mod_creds, crossed, "", .None)
+}
+
+priv fn Tab.dispatch_ex_cdp(
+    mut t: Tab, call: Call, move req: marrow.net.Request, stage: u8, hops: u32, script: u32, mod_id: u32, mod_creds: bool, crossed: bool,
+    reuse_cdp_req_id: str, redir_resp: Option<marrow.net.Response>,
+) needs { marrow.js.Host, marrow.net.Sys } {
     let own: str = t.vm.page.origin()
     let kept: Vec<(str, str)> = []
     for h in req.headers { if h.0 != "Origin" && h.0 != "Referer" { kept.push((h.0.clone(), h.1.clone())) } }
     req.headers = kept
     if (crossed && call.mode == 1) || (req.method != "GET" && req.method != "HEAD") { req.headers.push(("Origin", own.clone())) }
     let secure_down: bool = t.vm.page.url.starts_with("https:") && !req.url.starts_with("https:")
-    if !secure_down { req.headers.push(("Referer", if crossed { "$own/" } else { t.vm.page.url[0..(t.vm.page.url.find("#") ?? t.vm.page.url.len())].clone() })) }
+    if !secure_down && own != "null" && !t.vm.page.url.starts_with("about:") {
+        req.headers.push(("Referer", if crossed { "$own/" } else { t.vm.page.url[0..(t.vm.page.url.find("#") ?? t.vm.page.url.len())].clone() }))
+    }
     let site: marrow.vault.Site = if site_between(t.vm.page.url, req.url) { .Same } else { .CrossResource }
     t.apply_extra_headers(mut req)
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, call.credentials && stage == 0)
-    let id: u64 = t.send_client_req(req.clone(), t.subresource_timeout()) catch { e => {
+    let cdp_req_id: str = reuse_cdp_req_id.clone()
+    let kind_str: str = if stage == 1 { "Preflight" } else if script != NIL || mod_id != marrow.js.NONE { "Script" } else { "Fetch" }
+    if t.cdp_active && stage == 0 {
+        if redir_resp is .Some(rr) && !cdp_req_id.is_empty() {
+            t.emit_net_req_redirect_for_frame(cdp_req_id, req, rr, kind_str, 0, "loader-${t.loader_seq}")
+        } else {
+            cdp_req_id = "req-${t.next_req_id}"
+            t.next_req_id += 1
+            t.emit_net_req(cdp_req_id, req, kind_str)
+        }
+    } else if t.cdp_active && stage == 1 && t.fetch_enabled {
+        cdp_req_id = "req-${t.next_req_id}"
+        t.next_req_id += 1
+        t.emit_net_req_preflight(cdp_req_id, req)
+    }
+    let id: u64 = try {
+        if redir_resp.is_some() {
+            t.send_client_req(req.clone(), t.subresource_timeout())?
+        } else {
+            t.send_client_req_cdp(req.clone(), t.subresource_timeout(), 0, cdp_req_id, kind_str, "")?
+        }
+    } catch { e => {
+        if !cdp_req_id.is_empty() { t.emit_net_fail(cdp_req_id, kind_str, cdp_net_err_text(e)) }
         if e is .PolicyBlocked(rule, pm, pu) {
             let su: str = scrub_origin_path(pu)
             let is_dry: bool = t.is_dry_run()
@@ -3060,13 +3222,6 @@ priv fn Tab.dispatch_ex(mut t: Tab, call: Call, move req: marrow.net.Request, st
         }
         return t.reject_ex(call, script, mod_id)
     } }
-    let cdp_req_id: str = ""
-    if t.cdp_active && stage == 0 {
-        cdp_req_id = "req-${t.next_req_id}"
-        t.next_req_id += 1
-        let kind: str = if script != NIL || mod_id != marrow.js.NONE { "Script" } else { "Fetch" }
-        t.emit_net_req(cdp_req_id, req, kind)
-    }
     t.flights.push(Flight { id, call: call.clone(), req, stage, hops, script, mod_id, mod_creds, crossed, cdp_req_id, started_ms: marrow.net.Sys.det_now_ms() })
 }
 
@@ -3094,7 +3249,7 @@ priv fn listed(value: str, name: str) -> bool {
 }
 
 /// Handles every finished request. Script bodies go to `bodies`; fetches go to the page.
-priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
+pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
     for id in t.client.ready() {
         if t.is_frame_flight(id) || t.is_worker_flight(id) || t.is_css_flight(id) || t.is_img_flight(id) || t.is_font_flight(id) { continue }
         let .Some(i) = t.flights.find_index({ f => f.id == id }) else {
@@ -3111,7 +3266,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             } else {
                 t.vm.log.push("Request to ${scrub_origin_path(f.req.url)} failed: $e")
             }
-            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, net_kind, if is_to { "Subresource timed out" } else { "$e" }) }
+            if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, net_kind, if is_to { "net::ERR_TIMED_OUT" } else { cdp_net_err_text(e) }) }
             if f.mod_id != marrow.js.NONE {
                 t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, if is_to { "Subresource timed out (${scrub_origin_path(f.req.url)})" } else { "Failed to fetch module ${scrub_origin_path(f.req.url)}: $e" })
             } else if f.script == NIL {
@@ -3162,7 +3317,7 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
             // A same-origin request that wanders off becomes a CORS request.
             if away && call.mode == 0 { call.mode = 1 }
             if f.mod_id != marrow.js.NONE && away && !f.mod_creds { call.credentials = false }
-            t.dispatch_ex(call, next.clone(), 0, f.hops + 1, f.script, f.mod_id, f.mod_creds, away)
+            t.dispatch_ex_cdp(call, next.clone(), 0, f.hops + 1, f.script, f.mod_id, f.mod_creds, away, f.cdp_req_id, .Some(r))
             continue
         }
         marrow.net.decompress(mut r) catch { _ => r.body.clear() }
@@ -3233,8 +3388,9 @@ priv fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, 
         let exposed: str = marrow.net.header(r.headers, "access-control-expose-headers") ?? ""
         let flat: Vec<marrow.js.Val> = []
         for h in r.headers {
-            let safe: bool = match h.0 { "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true, _ => false }
-            if h.0 == "set-cookie" || (f.crossed && !safe && !listed(exposed, h.0) && !(exposed == "*" && !f.call.credentials)) { continue }
+            let hlow: str = marrow.vault.ascii_lower(h.0)
+            let safe: bool = match hlow { "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true, _ => false }
+            if hlow == "set-cookie" || (f.crossed && !safe && !listed(exposed, hlow) && !(exposed == "*" && !f.call.credentials)) { continue }
             flat.push(t.vm.h.str(h.0))
             flat.push(t.vm.h.str(h.1))
         }
@@ -3620,14 +3776,7 @@ pub fn Tab.settle(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
                 return
             }
         }
-        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
-        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
-        for id in std.mem.take(mut t.vm.page.aborted) {
-            if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
-                let f: Flight = t.flights.remove(i) catch { _ => continue }
-                t.client.cancel(f.id)
-            }
-        }
+        t.drain_page_fetches()
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
         t.maybe_scan_dynamic_css()
         t.pump_modules()
@@ -4032,6 +4181,13 @@ priv fn drop_pins(mut vm: marrow.js.Vm, keep: u64) { if vm.pinned.len() > keep {
 // ---- Non-blocking async progression for sharded daemon lanes ----
 
 priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64, page_origin: str, channel: str) -> Option<u64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    t.send_doc_hop_cdp(mut req, same, until, page_origin, channel, "", "")?
+}
+
+priv fn Tab.send_doc_hop_cdp(
+    mut t: Tab, mut req: marrow.net.Request, same: bool, until: i64, page_origin: str, channel: str,
+    cdp_req_id: str, redirected_from_id: str,
+) -> Option<u64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     if !t.check_net_nav_req(req, page_origin, channel)? {
         return .None
     }
@@ -4039,8 +4195,12 @@ priv fn Tab.send_doc_hop(mut t: Tab, mut req: marrow.net.Request, same: bool, un
     let site: marrow.vault.Site = if same { .Same } else if req.method == "GET" { .CrossNavigation } else { .CrossResource }
     t.apply_extra_headers(mut req)
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now, site, true)
+    if t.cdp_active && !cdp_req_id.is_empty() && redirected_from_id.is_empty() {
+        t.emit_net_req(cdp_req_id, req, "Document")
+    }
     let left: i64 = std.num.max(until - marrow.net.Sys.now_ms(), 1)
-    let id: u64 = t.send_client_req(req.clone(), left) catch { e => {
+    let id: u64 = t.send_client_req_cdp(req.clone(), left, 0, cdp_req_id, "Document", redirected_from_id) catch { e => {
+        if !cdp_req_id.is_empty() { t.emit_net_fail(cdp_req_id, "Document", cdp_net_err_text(e)) }
         if e is .PolicyBlocked(rule, pm, pu) {
             if t.is_dry_run() {
                 t.record_dry_intercept(pm, pu, "policy_blocked", rule, false, "")
@@ -4076,11 +4236,6 @@ priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs
     let same: bool = from.is_empty() || site_between(from, req.url)
     let po: str = if !from.is_empty() { marrow.net.canonical_origin(from) } else { "" }
     let ch: str = if !from.is_empty() && n.method != "GET" { "form" } else { "navigation" }
-    let .Some(id) = t.send_doc_hop(mut req, same, until, po, ch)? else {
-        // Intercepted cleanly in dry-run preview or transactional firewall mode (0 requests sent).
-        r.stage = 0
-        return
-    }
     let req_id: str = ""
     if t.cdp_active {
         if !from.is_empty() {
@@ -4088,7 +4243,11 @@ priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs
             t.push_cdp(CDP_PAGE, "Page.frameStartedLoading", "{\"frameId\":\"main\"}")
         }
         req_id = "loader-${t.loader_seq}"
-        t.emit_net_req(req_id, req, "Document")
+    }
+    let .Some(id) = t.send_doc_hop_cdp(mut req, same, until, po, ch, req_id, "")? else {
+        // Intercepted cleanly in dry-run preview or transactional firewall mode (0 requests sent).
+        r.stage = 0
+        return
     }
     r.stage = 1
     r.doc_req = req
@@ -4501,12 +4660,12 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         let (resp, from_cache) = t.client.take_ex(r.doc_id) catch { e => {
             t.vm.page.effects.record_net(r.doc_req.method, r.doc_req.url, 0, true)
-            if !r.doc_cdp_req_id.is_empty() { t.emit_net_fail(r.doc_cdp_req_id, "Document", "$e") }
+            if !r.doc_cdp_req_id.is_empty() { t.emit_net_fail(r.doc_cdp_req_id, "Document", cdp_net_err_text(e)) }
             fail .Net(e)
         } }
         if !from_cache {
             marrow.js.Host.net_rate_observe(r.doc_req.url, resp.status, marrow.net.header(resp.headers, "retry-after"))
-            if marrow.net.Sys.det_mode() == 0 && resp.status == 200 {
+            if !t.cache_disabled && !t.fetch_enabled && marrow.net.Sys.det_mode() == 0 && resp.status == 200 {
                 marrow.js.Host.net_cache_store(r.doc_req, resp)
             }
         }
@@ -4519,7 +4678,10 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             if r.doc_hop >= 20 { fail .Net(.TooManyRedirects) }
             let orig_po: str = marrow.net.canonical_origin(r.doc_nav_url)
             r.doc_req = next.clone()
-            let .Some(next_id) = t.send_doc_hop(mut r.doc_req, r.doc_same, r.doc_until, orig_po, "redirect")? else {
+            if t.cdp_active && !r.doc_cdp_req_id.is_empty() {
+                t.emit_net_req_redirect_for_frame(r.doc_cdp_req_id, r.doc_req, resp, "Document", 0, "loader-${t.loader_seq}")
+            }
+            let .Some(next_id) = t.send_doc_hop_cdp(mut r.doc_req, r.doc_same, r.doc_until, orig_po, "redirect", r.doc_cdp_req_id, r.doc_cdp_req_id)? else {
                 r.stage = 0
                 return .None
             }
@@ -4861,15 +5023,8 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             r.stage = 0
             continue
         }
-        if !t.vm.page.calls.is_empty() { for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) } }
-        if !t.blocked_fetches.is_empty() { for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) } }
-        if !t.vm.page.aborted.is_empty() {
-            for id in std.mem.take(mut t.vm.page.aborted) {
-                if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
-                    let f: Flight = t.flights.remove(i) catch { _ => continue }
-                    t.client.cancel(f.id)
-                }
-            }
+        if !t.vm.page.calls.is_empty() || !t.blocked_fetches.is_empty() || !t.vm.page.aborted.is_empty() {
+            t.drain_page_fetches()
         }
         if !t.vm.page.scripts.is_empty() { for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) } }
         if r.had_style_el || t.vm.page.dom.nodes_added != t.css_scan_nodes || t.vm.page.dom.attrs_changed != t.css_scan_attrs {
@@ -5206,14 +5361,7 @@ pub fn Tab.step_wait(mut t: Tab, mut w: WaitRun) -> Option<i64> needs { marrow.j
         for k in w.bodies.keys_view().to_vec() {
             t.run_script(k, mut w.bodies)
         }
-        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
-        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
-        for id in std.mem.take(mut t.vm.page.aborted) {
-            if id & FAILED != 0 { t.fail_fetch(id & (FAILED - 1)) } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
-                let f: Flight = t.flights.remove(i) catch { _ => continue }
-                t.client.cancel(f.id)
-            }
-        }
+        t.drain_page_fetches()
         for id in std.mem.take(mut t.vm.page.scripts) { t.inserted(id) }
         t.maybe_scan_dynamic_css()
         t.pump_modules()
@@ -5313,23 +5461,8 @@ pub fn Tab.quiesce_drain_io(mut t: Tab, mut bodies: Map<u32, str>) -> bool needs
         t.run_script(k, mut bodies)
         did_work = true
     }
-    if !t.vm.page.calls.is_empty() {
-        for c in std.mem.take(mut t.vm.page.calls) { t.launch(c, NIL) }
-        did_work = true
-    }
-    if !t.blocked_fetches.is_empty() {
-        for bf in std.mem.take(mut t.blocked_fetches) { t.fail_fetch_reason(bf.0, bf.1) }
-        did_work = true
-    }
-    if !t.vm.page.aborted.is_empty() {
-        for id in std.mem.take(mut t.vm.page.aborted) {
-            if id & FAILED != 0 {
-                t.fail_fetch(id & (FAILED - 1))
-            } else if t.flights.find_index({ f => f.call.id == id && f.script == NIL }) is .Some(i) {
-                let f: Flight = t.flights.remove(i) catch { _ => continue }
-                t.client.cancel(f.id)
-            }
-        }
+    if !t.vm.page.calls.is_empty() || !t.blocked_fetches.is_empty() || !t.vm.page.aborted.is_empty() {
+        t.drain_page_fetches()
         did_work = true
     }
     if !t.vm.page.scripts.is_empty() {

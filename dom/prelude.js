@@ -953,7 +953,12 @@ const activate = (e, ev) => {
         }
         $.actOp(3, dlUrl, n.getAttribute('download') || '');
       }
-      else if ((n.getAttribute('target') || '').toLowerCase() === '_blank') { $.actOp(2, h, '_blank'); }
+      else if ((n.getAttribute('target') || '').toLowerCase() === '_blank') {
+        const rel = (n.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+        const hasOp = rel.includes('opener') && !rel.includes('noopener') && !rel.includes('noreferrer');
+        const fid = di > 0 && _ex ? _ex.fidOfSubDoc(di) : 0;
+        $.actOp(2, h, '_blank', '', (fid << 1) | (hasOp ? 0 : 1));
+      }
       else if (di > 0 && _ex) { _ex.navSubDoc(di, new _URL(n.getAttribute('href'), n.ownerDocument.baseURI).href, 'GET', '', ''); }
       else go(h, false);
       break;
@@ -1555,9 +1560,30 @@ Object.defineProperty(W, 'location', { get: () => location, set: v => { location
 const screen = new Screen();
 let _vwD = { get: _vw, enumerable: true, configurable: true }, _vhD = { get: _vh, enumerable: true, configurable: true };
 Object.defineProperties(screen, { width: _vwD, height: _vhD, availWidth: _vwD, availHeight: _vhD, colorDepth: { value: 24, writable: true, enumerable: true, configurable: true }, pixelDepth: { value: 24, writable: true, enumerable: true, configurable: true }, orientation: { get() { return cache(this, '_ori', () => new (getExtras().ScreenOrientation)()); }, enumerable: true, configurable: true } });
+let _openerProxy = null;
+const _openFrom = (u, t, f, fid, base) => {
+  let resolved = 'about:blank';
+  if (u !== undefined && u !== null && String(u) !== '') {
+    try { resolved = new _URL(String(u), base).href; } catch { resolved = String(u); }
+  }
+  const feat = f === undefined || f === null ? '' : String(f);
+  let noOp = false;
+  if (feat) {
+    for (const part of feat.split(',')) {
+      const k = part.split('=')[0].trim().toLowerCase();
+      if (k === 'noopener' || k === 'noreferrer') { noOp = true; break; }
+    }
+  }
+  const idx = $.actOp(2, resolved, t === undefined || t === null ? '_blank' : String(t), feat, ((fid | 0) << 1) | (noOp ? 1 : 0));
+  if (!idx || noOp) return null;
+  const h = { closed: false, location: { href: resolved }, close() { if (!h.closed) { h.closed = true; $.actOp(6, idx); } }, focus: _noop, blur: _noop, postMessage: _noop };
+  return h;
+};
 expose({ window: W, self: W,
   get frames() { return getExtras().getFramesProxy(); },
-  parent: W, top: W, frameElement: null, opener: null,
+  parent: W, top: W, frameElement: null,
+  get opener() { return $.actOp(7) ? (_openerProxy || (_openerProxy = { closed: false, focus: _noop, blur: _noop, close: _noop, postMessage: _noop })) : null; },
+  set opener(v) { Object.defineProperty(W, 'opener', { value: v, writable: true, enumerable: true, configurable: true }); },
   get length() { return $.frame(10); },
   get name() { return $.frame(2); }, set name(v) { $.frame(3, String(v)); },
   get closed() { return false; }, get document() { return document; }, navigator, history: new History(),
@@ -1574,17 +1600,9 @@ expose({ window: W, self: W,
   confirm(m) { return !!$.actOp(0, 1, m === undefined ? '' : String(m), ''); },
   prompt(m, d) { return $.actOp(0, 2, m === undefined ? '' : String(m), d === undefined ? '' : String(d)); },
   print: _noop,
-  open(u, t) {
-    let resolved = 'about:blank';
-    if (u !== undefined && u !== null && String(u) !== '') {
-      try { resolved = new _URL(String(u), document.baseURI).href; } catch { resolved = String(u); }
-    }
-    const ok = $.actOp(2, resolved, t === undefined ? '_blank' : String(t));
-    if (!ok) return null;
-    const h = { closed: false, location: { href: resolved }, close() { h.closed = true; }, focus: _noop, blur: _noop, postMessage: _noop };
-    return h;
-  },
-  close: _noop, stop: _noop, focus: _noop, blur: _noop,
+  open(u, t, f) { return _openFrom(u, t, f, 0, document.baseURI); },
+  _openFrom,
+  close() { $.actOp(8); }, stop: _noop, focus: _noop, blur: _noop,
   scrollTo(a, b) { const x = typeof a === 'object' && a ? Number(a.left ?? $.actOp(1, 0)) : Number(a ?? 0), y = typeof a === 'object' && a ? Number(a.top ?? $.actOp(1, 1)) : Number(b ?? 0); if ($.actOp(5, 0, x, y)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } },
   scrollBy(a, b) { const dx = typeof a === 'object' && a ? Number(a.left ?? 0) : Number(a ?? 0), dy = typeof a === 'object' && a ? Number(a.top ?? 0) : Number(b ?? 0); if ($.actOp(5, 1, dx, dy)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); } },
   scroll(a, b) { W.scrollTo(a, b); }, moveTo: _noop, resizeTo: _noop, reportError: report,
