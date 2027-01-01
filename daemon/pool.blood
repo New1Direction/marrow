@@ -2718,6 +2718,25 @@ pub fn WorkerPool.dispatch_cdp_fast(
     p.dispatch_cdp_now(hub, cfg, conn, id, profile, cdp_session, raw_bytes)
 }
 
+/// Routes `Target.closeTarget` into the owning worker's FIFO queue when `profile` is currently
+/// assigned to a live worker, preserving strict wire ordering behind already-queued CDP commands
+/// (e.g. HAR utility-world evaluations) without spawning a new worker for untouched targets.
+pub fn WorkerPool.dispatch_cdp_close_target(
+    mut p: WorkerPool, hub: Hub, cfg: Config, conn: u64, id: str, profile: u64, cdp_session: str,
+) -> bool needs { std.sys.Stdio, marrow.net.Sys } {
+    if !p.enabled { return false }
+    p.drain_inbox(hub, cfg)
+    let .Some(wid) = p.profile_to_worker.lookup(profile) else { return false }
+    let .Some(idx) = p.find_slot(wid) else { return false }
+    if p.workers[idx].dead { return false }
+    hub.queued.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+    p.dispatch_run_job_now(Job {
+        conn, id: id.clone(), method: "cdp_close_target", profile,
+        params: std.json.Value.Null, cdp: true, cdp_session: cdp_session.clone(),
+    }, 0, hub, cfg)
+    true
+}
+
 pub fn WorkerPool.flush_all(mut p: WorkerPool) needs { marrow.net.Sys } {
     if !p.enabled { return }
     for i in 0..p.workers.len() {
@@ -3232,9 +3251,9 @@ priv fn WorkerPool.handle_worker_msg_slice(
             if conn != 0 { cdp_out.push(OutMsg { conn, kind: 1, text: cdp_event_json(method, params, sid) }) }
         },
         marrow.net.RMSG_CDP_CLOSE_TARGET => {
-            touched_hub_out = true
             let pid: u64 = d.u64(buf) ?? return
-            let _ = hub.cdp_close_target(cfg, pid)
+            let _ = hub.cdp_close_target_into(cfg, pid, mut cdp_out, false)
+            p.unassign_profile(pid, hub, cfg)
         },
         marrow.net.RMSG_CDP_POPUP => {
             let opener_pid: u64 = d.u64(buf) ?? return
@@ -3707,23 +3726,31 @@ priv fn WorkerPool.handle_worker_crash(
     } }
 
     // 1. Identify culprit profile(s) (actively running in-flight, dedicated worker owner, or most recently active).
+    //    Exclude profiles the client was actively closing via `Target.closeTarget`.
+    let closing_pids: Vec<u64> = []
+    for inf in inflight {
+        if inf.method == "cdp_close_target" && inf.profile > 0 && !closing_pids.contains(inf.profile) {
+            closing_pids.push(inf.profile)
+        }
+    }
     let culprits: Vec<u64> = []
     for inf in inflight {
-        if inf.profile > 0 && !is_ephemeral_id(inf.profile) && !culprits.contains(inf.profile) {
+        if inf.method == "cdp_close_target" { continue }
+        if inf.profile > 0 && !is_ephemeral_id(inf.profile) && !closing_pids.contains(inf.profile) && !culprits.contains(inf.profile) {
             culprits.push(inf.profile)
         }
     }
-    if dead_dedicated != 0 && !is_ephemeral_id(dead_dedicated) && !culprits.contains(dead_dedicated) {
+    if dead_dedicated != 0 && !is_ephemeral_id(dead_dedicated) && !closing_pids.contains(dead_dedicated) && !culprits.contains(dead_dedicated) {
         culprits.push(dead_dedicated)
     }
     if culprits.is_empty() {
-        if dead_last_active != 0 && !is_ephemeral_id(dead_last_active) && affected.contains(dead_last_active) {
+        if dead_last_active != 0 && !is_ephemeral_id(dead_last_active) && !closing_pids.contains(dead_last_active) && affected.contains(dead_last_active) {
             culprits.push(dead_last_active)
         } else {
             let best_pid: u64 = 0
             let best_lru: u64 = 0
             for pid in affected {
-                if pid == 0 || is_ephemeral_id(pid) { continue }
+                if pid == 0 || is_ephemeral_id(pid) || closing_pids.contains(pid) { continue }
                 let tick: u64 = p.profile_lru.lookup(pid) ?? 0
                 if best_pid == 0 || tick >= best_lru {
                     best_lru = tick
@@ -3739,6 +3766,10 @@ priv fn WorkerPool.handle_worker_crash(
     let neighbor_items: Vec<(u64, str, bool, u32, u32)> = []
     for pid in affected {
         let _ = p.profile_to_worker.remove(pid)
+        if closing_pids.contains(pid) {
+            let _ = hub.cdp_close_target(cfg, pid)
+            continue
+        }
         if is_spec_id(pid) {
             unregister_spec(hub, pid)
             let _ = hub.meta.with_mutex { mut m => m.live.remove(pid) }
@@ -3852,6 +3883,13 @@ priv fn WorkerPool.handle_worker_crash(
     // 4. Fail EVERY in-flight request immediately — NEVER replay clicks, form submits, or purchases!
     for inf in inflight {
         hub.queued.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+        if inf.method == "cdp_close_target" {
+            let _ = hub.cdp_close_target(cfg, inf.profile)
+            if inf.conn != 0 {
+                hub.cdp_send(cfg, inf.conn, 0, cdp_reply_ok(inf.id, inf.cdp_session, "{\"success\":true}"))
+            }
+            continue
+        }
         hub.errors.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         hub.observe_duration(cfg, inf.started_ms)
         let is_q: bool = quarantined_now.contains(inf.profile)
