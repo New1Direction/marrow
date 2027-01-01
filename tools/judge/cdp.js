@@ -120,6 +120,7 @@ class WsClient {
     this.nextId = 1;
     this.pending = new Map();
     this.events = [];
+    this.wireLog = [];
     this.pongs = [];
     this.closed = null;
     this.waiters = [];
@@ -175,6 +176,7 @@ class WsClient {
       }
       if (op === 1) {
         const msg = JSON.parse(payload.toString());
+        this.wireLog.push(msg);
         if (msg.id !== undefined && this.pending.has(msg.id)) {
           const { resolve } = this.pending.get(msg.id);
           this.pending.delete(msg.id);
@@ -732,6 +734,50 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
   ws.events.length = 0;
   await ws.send('Target.disposeBrowserContext', { browserContextId: bc2 });
   check('disposeBrowserContext emits targetDestroyed', Boolean(await ws.waitEvent(e => e.method === 'Target.targetDestroyed' && e.params.targetId === targetId2)), true);
+
+  // Regression: Target.closeTarget must stay FIFO-ordered behind already-queued CDP commands
+  // on the same target (e.g. HAR title evaluation before Target.detachedFromTarget), while still
+  // aborting hung async promises without deadlocking.
+  {
+    const ordT = (await ws.send('Target.createTarget', { url: 'about:blank' })).result.targetId;
+    const ordAtt = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.targetId === ordT, 3000);
+    const ordSid = ordAtt.params.sessionId;
+    await ws.send('Runtime.enable', {}, ordSid);
+    await ws.send('Page.enable', {}, ordSid);
+    await ws.send('Page.navigate', { url: site + '/page2' }, ordSid);
+    ws.wireLog.length = 0;
+    const evalP = ws.send('Runtime.evaluate', {
+      expression: '(() => { let s = 0; for (let i = 0; i < 4000; i++) s += i; return document.title + ":" + s; })()',
+      returnByValue: true,
+    }, ordSid);
+    const closeP = ws.send('Target.closeTarget', { targetId: ordT });
+    const [evalRes, closeRes] = await Promise.all([evalP, closeP]);
+    const idxEval = ws.wireLog.findIndex(m => m.id === evalRes.id);
+    const idxDetach = ws.wireLog.findIndex(m => m.method === 'Target.detachedFromTarget' && m.params && m.params.targetId === ordT);
+    const idxClose = ws.wireLog.findIndex(m => m.id === closeRes.id);
+    check('Target.closeTarget delivers prior Runtime.evaluate before detachedFromTarget', [
+      evalRes.result && evalRes.result.result && evalRes.result.result.value,
+      closeRes.result && closeRes.result.success,
+      idxEval >= 0 && idxDetach > idxEval && idxClose > idxDetach,
+    ], ['Page Two:7998000', true, true]);
+
+    // Hung awaitPromise must still abort promptly when Target.closeTarget arrives.
+    const hangT = (await ws.send('Target.createTarget', { url: 'about:blank' })).result.targetId;
+    const hangAtt = await ws.waitEvent(e => e.method === 'Target.attachedToTarget' && e.params.targetInfo.targetId === hangT, 3000);
+    const hangSid = hangAtt.params.sessionId;
+    await ws.send('Runtime.enable', {}, hangSid);
+    const hangEval = ws.send('Runtime.evaluate', { expression: 'new Promise(() => {})', awaitPromise: true }, hangSid);
+    await sleep(30);
+    const tHang0 = Date.now();
+    const hangClose = await ws.send('Target.closeTarget', { targetId: hangT });
+    const hangEvalRes = await hangEval;
+    const hangMs = Date.now() - tHang0;
+    check('Target.closeTarget aborts hung awaitPromise without deadlocking', [
+      hangClose.result && hangClose.result.success,
+      Boolean(hangEvalRes.error),
+      hangMs < 2000,
+    ], [true, true, true]);
+  }
 
   // Target.closeTarget & Browser.close keep daemon healthy.
   check('Target.closeTarget', (await ws.send('Target.closeTarget', { targetId: targetId1 })).result.success, true);
