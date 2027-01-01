@@ -35,7 +35,10 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["marrow_intl", "time"], caps: [.Fs] }
+        // Blood 0.0.29+ (required by Blood Bank):
+        Grant { via: ["marrow_intl", "time"], source: .Blood, caps: [.Fs] }
+        // Blood 0.0.25–0.0.26: omit `source: .Blood`:
+        // Grant { via: ["marrow_intl", "time"], caps: [.Fs] }
     ]
 }
 ```
