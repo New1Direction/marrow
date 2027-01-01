@@ -185,6 +185,10 @@ pub struct Tab {
     pub next_req_id: u64
     pub next_obj_id: u64
     pub obj_groups: Map<str, Vec<u64>>
+    /// Maps main-VM CDP handle `seq -> frame_id` (`> 0`) for handles allocated inside same-origin child iframes (empty when unused).
+    pub obj_frames: Map<u64, u32> = Map.new()
+    /// Bounded ring of recent CDP HTTP response bodies (`(requestId, body)`) for `Network.getResponseBody` (0 heap when unused).
+    pub cdp_resp_bodies: Vec<(str, Vec<u8>)> = []
     pub compiled_scripts: Map<str, (str, str)>
     pub next_script_id: u64
     pub cdp_events: Vec<(u32, str, str)>
@@ -206,6 +210,8 @@ pub struct Tab {
     priv frame_refs: Option<Map<u64, u32>>
     priv by_ref_frame: Vec<u32>
     priv next_frame_gen: u64 = 1
+    /// Cross-origin child frame currently holding keyboard focus over CDP (`0` = main VM / same-origin frames).
+    pub focused_frame_id: u32 = 0
     /// Live cooperative Web Workers and in-flight worker requests (empty when unused -> zero idle overhead).
     pub workers: Vec<WorkerSlot>
     priv worker_flights: Vec<WorkerFlight>
@@ -664,7 +670,7 @@ priv fn Tab.has_rendered_body_text(t: Tab) -> bool {
 /// already-rendered SSR pages cleanly to `<= 350 ms`.
 priv fn Tab.effective_settle_budget(t: Tab) -> (i64, bool) {
     let full: i64 = std.num.min(t.subresource_budget() + t.limits.settle_ms, t.limits.load_ms)
-    if t.css_flights.is_empty() && t.has_rendered_body_text() {
+    if t.css_flights.is_empty() && t.frame_flights.is_empty() && t.has_rendered_body_text() {
         let cap: i64 = std.num.min(t.limits.settle_ms, 350i64)
         if cap < full { return (cap, true) }
     }
@@ -1333,26 +1339,66 @@ pub fn Tab.cdp_activate(mut t: Tab) {
     if t.vm.page.url == "about:blank" && t.vm.page.dom.nodes.len() <= 1 {
         t.vm.page.dom = parse("<html><head></head><body></body></html>", true)
     }
+    if !t.frames.is_empty() {
+        let fids: Vec<u32> = []
+        for fr in t.frames { fids.push(fr.frame_id) }
+        for fid in fids { t.ensure_frame_cdp_ready(fid) }
+    }
 }
 
 /// Moves buffered `vm.cdp_console` and `vm.page.cdp_bindings_out` entries into `t.cdp_events`.
 pub fn Tab.flush_vm_bindings(mut t: Tab) {
-    if !t.cdp_active || t.vm.page.cdp_bindings_out.is_empty() { return }
+    if !t.cdp_active { return }
+    if !t.frames.is_empty() {
+        for i in 0..t.frames.len() {
+            if t.frames[i].child_vm is .Some(_) {
+                if std.mem.replace(mut t.frames[i].child_vm, .None) is .Some(m) {
+                    let cvm: marrow.js.Vm = m
+                    if !cvm.page.cdp_bindings_out.is_empty() {
+                        for cb in move std.mem.take(mut cvm.page.cdp_bindings_out) {
+                            if t.vm.page.cdp_bindings_out.len() < 1000 {
+                                t.vm.page.cdp_bindings_out.push(move cb)
+                            }
+                        }
+                    }
+                    t.frames[i].child_vm = .Some(cvm)
+                }
+            }
+        }
+    }
+    if t.vm.page.cdp_bindings_out.is_empty() { return }
     for b in std.mem.take(mut t.vm.page.cdp_bindings_out) {
         if t.cdp_events.len() >= 1000 { break }
+        let bfid: u32 = b.0
+        let bname: str = b.1
+        let bpayload: str = b.2
         let ctx_id: u64 = t.ctx_seq
-        for reg in t.cdp_bindings {
-            if reg.0 == b.0 && !reg.1.is_empty() {
-                for w in t.isolated_worlds {
-                    if w.1 == reg.1 { ctx_id = w.0; break }
+        if bfid > 0 {
+            if t.frame_index(bfid) is .Some(fidx) {
+                if t.frames[fidx].ctx_id != 0 { ctx_id = t.frames[fidx].ctx_id }
+                for reg in t.cdp_bindings {
+                    if reg.0 == bname && !reg.1.is_empty() {
+                        for w in t.frames[fidx].isolated_worlds {
+                            if w.1 == reg.1 { ctx_id = w.0; break }
+                        }
+                        break
+                    }
                 }
-                break
+            }
+        } else {
+            for reg in t.cdp_bindings {
+                if reg.0 == bname && !reg.1.is_empty() {
+                    for w in t.isolated_worlds {
+                        if w.1 == reg.1 { ctx_id = w.0; break }
+                    }
+                    break
+                }
             }
         }
         let out: str = "{\"name\":"
-        json_str(mut out, b.0)
+        json_str(mut out, bname)
         out.push(",\"payload\":")
-        json_str(mut out, b.1)
+        json_str(mut out, bpayload)
         out.push(",\"executionContextId\":$ctx_id}")
         t.cdp_events.push((CDP_RUNTIME, "Runtime.bindingCalled", out))
         t.cdp_binding_calls += 1
@@ -1365,18 +1411,40 @@ pub fn Tab.install_cdp_bindings(mut t: Tab) needs { marrow.js.Host } {
     for b in list {
         let nv: marrow.js.Val = t.vm.h.str(b.0)
         let _ = t.hook("installBinding", [nv])
+        if !t.frames.is_empty() { t.install_cdp_binding_in_frames(b.0) }
     }
 }
 
 /// Moves buffered `vm.cdp_console` entries into `t.cdp_events` in exact chronological order.
 pub fn Tab.flush_vm_console(mut t: Tab) needs { marrow.net.Sys } {
-    if !t.vm.page.cdp_bindings_out.is_empty() { t.flush_vm_bindings() }
-    if !t.cdp_active || t.vm.cdp_console.is_empty() { return }
-    let ts: str = cdp_ts()
-    for c in std.mem.take(mut t.vm.cdp_console) {
-        if t.cdp_events.len() >= 1000 { break }
-        let params: str = "{\"type\":\"${c.0}\",\"args\":${c.1},\"executionContextId\":${t.ctx_seq},\"timestamp\":$ts}"
-        t.cdp_events.push((CDP_RUNTIME, "Runtime.consoleAPICalled", params))
+    if !t.vm.page.cdp_bindings_out.is_empty() || !t.frames.is_empty() { t.flush_vm_bindings() }
+    if !t.cdp_active { return }
+    if !t.vm.cdp_console.is_empty() {
+        let ts: str = cdp_ts()
+        for c in std.mem.take(mut t.vm.cdp_console) {
+            if t.cdp_events.len() >= 1000 { break }
+            let params: str = "{\"type\":\"${c.0}\",\"args\":${c.1},\"executionContextId\":${t.ctx_seq},\"timestamp\":$ts}"
+            t.cdp_events.push((CDP_RUNTIME, "Runtime.consoleAPICalled", params))
+        }
+    }
+    if !t.frames.is_empty() {
+        let ts2: str = cdp_ts()
+        for i in 0..t.frames.len() {
+            if t.frames[i].child_vm is .Some(_) {
+                let fctx: u64 = if t.frames[i].ctx_id != 0 { t.frames[i].ctx_id } else { t.ctx_seq }
+                if std.mem.replace(mut t.frames[i].child_vm, .None) is .Some(m) {
+                    let cvm: marrow.js.Vm = m
+                    if !cvm.cdp_console.is_empty() {
+                        for c in std.mem.take(mut cvm.cdp_console) {
+                            if t.cdp_events.len() >= 1000 { break }
+                            let params: str = "{\"type\":\"${c.0}\",\"args\":${c.1},\"executionContextId\":$fctx,\"timestamp\":$ts2}"
+                            t.cdp_events.push((CDP_RUNTIME, "Runtime.consoleAPICalled", params))
+                        }
+                    }
+                    t.frames[i].child_vm = .Some(cvm)
+                }
+            }
+        }
     }
 }
 
@@ -1392,14 +1460,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
     t.font_scan_gen = 0
     t.refs = Map.new()
     t.by_ref = []
-    t.frames = []
-    t.frame_flights = []
-    t.frame_refs = .None
-    t.by_ref_frame = []
-    t.vm.page.sub_doms = []
-    t.vm.page.sub_urls = []
-    t.vm.page.frame_links = []
-    t.vm.page.frame_cmds = []
+    t.close_frames()
 
     let has_css_tag: bool = false
     let has_font_tag: bool = false
@@ -1423,7 +1484,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
                     if stxt.contains("(") { has_img_or_style = true }
                 } else if nd.name == "img" {
                     has_img_or_style = true
-                } else if nd.name == "iframe" {
+                } else if nd.name == "iframe" || nd.name == "frame" {
                     has_f = true
                 } else if nd.name == "script" {
                     has_script = true
@@ -1437,6 +1498,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
         }
         scan_n = t.vm.page.dom.following(scan_n, 0)
     }
+    if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
         t.finish_css_loads()
@@ -1510,7 +1572,7 @@ pub fn Tab.console_lines(t: Tab) -> Vec<str> {
     out
 }
 
-priv fn Tab.push_cdp(mut t: Tab, domain: u32, method: str, params: str) {
+pub fn Tab.push_cdp(mut t: Tab, domain: u32, method: str, params: str) {
     if !t.cdp_active || t.cdp_events.len() >= 1000 { return }
     t.cdp_events.push((domain, method.clone(), params.clone()))
 }
@@ -1557,34 +1619,47 @@ pub fn Tab.context_created_json(t: Tab, ctx_id: u64, name: str, is_default: bool
     out
 }
 
-priv fn Tab.emit_lifecycle(mut t: Tab, name: str) needs { marrow.net.Sys } {
+pub fn Tab.emit_lifecycle(mut t: Tab, name: str) needs { marrow.net.Sys } {
     if !t.cdp_active { return }
     let ts: str = cdp_ts()
     t.push_cdp(CDP_PAGE | CDP_LIFECYCLE, "Page.lifecycleEvent", "{\"frameId\":\"main\",\"loaderId\":\"loader-${t.loader_seq}\",\"name\":\"$name\",\"timestamp\":$ts}")
 }
 
 pub fn Tab.emit_net_req(mut t: Tab, req_id: str, req: marrow.net.Request, kind: str) needs { marrow.net.Sys } {
+    t.emit_net_req_for_frame(req_id, req, kind, 0, "loader-${t.loader_seq}")
+}
+
+pub fn Tab.emit_net_req_for_frame(mut t: Tab, req_id: str, req: marrow.net.Request, kind: str, fid: u32, loader_id: str) needs { marrow.net.Sys } {
     if !t.cdp_active || req_id.is_empty() { return }
     let ts: str = cdp_ts()
     let wall: str = cdp_wall_ts()
-    let out: str = "{\"requestId\":\"$req_id\",\"loaderId\":\"loader-${t.loader_seq}\",\"documentURL\":"
-    json_str(mut out, if kind == "Document" { req.url } else { t.vm.page.url })
+    let doc_u: str = if kind == "Document" { req.url.clone() } else if fid == 0 { t.vm.page.url.clone() } else if t.frame_index(fid) is .Some(fi) { t.frames[fi].url.clone() } else { t.vm.page.url.clone() }
+    let out: str = "{\"requestId\":\"$req_id\",\"loaderId\":\"$loader_id\",\"documentURL\":"
+    json_str(mut out, doc_u)
     out.push(",\"request\":{\"url\":")
     json_str(mut out, req.url)
     out.push(",\"method\":")
     json_str(mut out, req.method)
     out.push(",\"headers\":")
     out.push(cdp_headers_json(req.headers))
-    out.push("},\"timestamp\":$ts,\"wallTime\":$wall,\"initiator\":{\"type\":\"other\"},\"type\":\"$kind\",\"frameId\":\"main\"}")
+    out.push("},\"timestamp\":$ts,\"wallTime\":$wall,\"initiator\":{\"type\":\"other\"},\"type\":\"$kind\",\"frameId\":\"${cdp_frame_id(fid)}\"}")
     t.push_cdp(CDP_NETWORK, "Network.requestWillBeSent", out)
 }
 
 pub fn Tab.emit_net_resp(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str) needs { marrow.net.Sys } {
+    t.emit_net_resp_for_frame(req_id, resp, kind, 0, "loader-${t.loader_seq}")
+}
+
+pub fn Tab.emit_net_resp_for_frame(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str, fid: u32, loader_id: str) needs { marrow.net.Sys } {
     if !t.cdp_active || req_id.is_empty() { return }
     let ts: str = cdp_ts()
     let ct: str = marrow.net.header(resp.headers, "content-type") ?? "text/plain"
     let mime: str = ct[0..(ct.find(";") ?? ct.len())].trim().clone()
-    let out: str = "{\"requestId\":\"$req_id\",\"loaderId\":\"loader-${t.loader_seq}\",\"timestamp\":$ts,\"type\":\"$kind\",\"response\":{\"url\":"
+    if resp.body.len() <= 2_097_152 {
+        if t.cdp_resp_bodies.len() >= 32 { let _ = try t.cdp_resp_bodies.remove(0) }
+        t.cdp_resp_bodies.push((req_id.clone(), resp.body.clone()))
+    }
+    let out: str = "{\"requestId\":\"$req_id\",\"loaderId\":\"$loader_id\",\"timestamp\":$ts,\"type\":\"$kind\",\"response\":{\"url\":"
     json_str(mut out, resp.url)
     out.push(",\"status\":${resp.status},\"statusText\":")
     json_str(mut out, reason(resp.status))
@@ -1592,7 +1667,7 @@ pub fn Tab.emit_net_resp(mut t: Tab, req_id: str, resp: marrow.net.Response, kin
     out.push(cdp_headers_json(resp.headers))
     out.push(",\"mimeType\":")
     json_str(mut out, mime)
-    out.push(",\"encodedDataLength\":${resp.body.len()}},\"frameId\":\"main\"}")
+    out.push(",\"encodedDataLength\":${resp.body.len()}},\"frameId\":\"${cdp_frame_id(fid)}\"}")
     t.push_cdp(CDP_NETWORK, "Network.responseReceived", out)
     t.push_cdp(CDP_NETWORK, "Network.loadingFinished", "{\"requestId\":\"$req_id\",\"timestamp\":$ts,\"encodedDataLength\":${resp.body.len()}}")
 }
@@ -1919,6 +1994,7 @@ pub fn Tab.open_popup(mut t: Tab, url: str, referrer: str) needs { marrow.js.Hos
         let _ = t.capture_download(r.url, r.headers, r.body, "", t.download_dir)
         return
     }
+    if !t.cdp_resp_bodies.is_empty() { t.cdp_resp_bodies.clear() }
     let raw_ct: str = marrow.net.header(r.headers, "content-type") ?? "text/html"
     let kind: str = marrow.vault.ascii_lower(raw_ct)
     let mime: str = mime_of(kind, r.body)
@@ -1952,14 +2028,24 @@ priv fn Tab.follow(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } fails { 
     }
 }
 
-/// Follows any JS-queued page navigation (e.g. form submission or `location.href` from CDP eval).
+/// Follows any JS-queued page navigation (e.g. form submission or `location.href` from CDP eval)
+/// and synchronizes any newly attached/removed/navigated child iframes immediately.
 pub fn Tab.follow_pending(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     if t.vm.page.nav.is_some() {
         let _ = try t.follow()
     }
+    if !t.vm.page.frame_cmds.is_empty() || !t.frames.is_empty() {
+        t.scan_iframes(false)
+        t.land_frame_flights()
+        let _ = t.pump_frames_cmds_only()
+    }
 }
 
 priv fn Tab.navigate(mut t: Tab, n: Nav, from: str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
+    if t.cdp_active {
+        t.loader_seq += 1
+        t.push_cdp(CDP_PAGE, "Page.frameStartedLoading", "{\"frameId\":\"main\"}")
+    }
     let req: marrow.net.Request = marrow.net.Request { method: n.method.clone(), url: n.url.clone(), headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")], body: std.bytes.of_str(n.body) }
     if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
     if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
@@ -1971,6 +2057,7 @@ priv fn Tab.navigate(mut t: Tab, n: Nav, from: str) needs { marrow.js.Host, marr
         let _ = t.capture_download(r.url, r.headers, r.body, "", t.download_dir)
         return
     }
+    if !t.cdp_resp_bodies.is_empty() { t.cdp_resp_bodies.clear() }
     let raw_ct: str = marrow.net.header(r.headers, "content-type") ?? "text/html"
     let kind: str = marrow.vault.ascii_lower(raw_ct)
     let mime: str = mime_of(kind, r.body)
@@ -2079,6 +2166,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
         for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
     }
     t.obj_groups = Map.new()
+    t.obj_frames = Map.new()
     t.ctx_seq = t.next_ctx_id
     t.next_ctx_id += 1
     let page: Page = t.reset_vm_for_nav(url, referrer, content_type, source.len())
@@ -2117,7 +2205,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
                     if stxt.contains("(") { has_img_or_style = true }
                 } else if nd.name == "img" {
                     has_img_or_style = true
-                } else if nd.name == "iframe" {
+                } else if nd.name == "iframe" || nd.name == "frame" {
                     has_f = true
                 } else if nd.name == "script" {
                     has_script = true
@@ -2132,6 +2220,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
         }
         scan_n = t.vm.page.dom.following(scan_n, 0)
     }
+    if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
         t.finish_css_loads()
@@ -3994,6 +4083,10 @@ priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs
     }
     let req_id: str = ""
     if t.cdp_active {
+        if !from.is_empty() {
+            t.loader_seq += 1
+            t.push_cdp(CDP_PAGE, "Page.frameStartedLoading", "{\"frameId\":\"main\"}")
+        }
         req_id = "loader-${t.loader_seq}"
         t.emit_net_req(req_id, req, "Document")
     }
@@ -4072,6 +4165,7 @@ pub fn Tab.start_open_cdp(mut t: Tab, url: str, referrer: str) -> AsyncRun needs
     t.loader_seq += 1
     t.push_cdp(CDP_PAGE, "Page.frameStartedLoading", "{\"frameId\":\"main\"}")
     if url == "about:blank" || url.is_empty() {
+        if !t.cdp_resp_bodies.is_empty() { t.cdp_resp_bodies.clear() }
         let r: AsyncRun = AsyncRun.done()
         r.nav_hops = 10
         r.emit_idle = true
@@ -4079,6 +4173,7 @@ pub fn Tab.start_open_cdp(mut t: Tab, url: str, referrer: str) -> AsyncRun needs
         return r
     }
     if url.starts_with("data:") {
+        if !t.cdp_resp_bodies.is_empty() { t.cdp_resp_bodies.clear() }
         let html: str = decode_data_html(url) ?? "<html><head></head><body></body></html>"
         let r: AsyncRun = AsyncRun.done()
         r.nav_hops = 10
@@ -4096,6 +4191,7 @@ pub fn Tab.start_open_cdp(mut t: Tab, url: str, referrer: str) -> AsyncRun needs
 /// Replaces document markup in place for `Page.setDocumentContent`, returning an `AsyncRun` to settle scripts.
 pub fn Tab.start_set_content(mut t: Tab, html: str) -> AsyncRun needs { marrow.js.Host, marrow.net.Sys } {
     t.cdp_activate()
+    if !t.cdp_resp_bodies.is_empty() { t.cdp_resp_bodies.clear() }
     t.loader_seq += 1
     t.push_cdp(CDP_PAGE, "Page.frameStartedLoading", "{\"frameId\":\"main\"}")
     let r: AsyncRun = AsyncRun.done()
@@ -4258,6 +4354,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
         for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
     }
     t.obj_groups = Map.new()
+    t.obj_frames = Map.new()
     t.ctx_seq = t.next_ctx_id
     t.next_ctx_id += 1
     let page: Page = t.reset_vm_for_nav(url, referrer, content_type, source.len())
@@ -4299,7 +4396,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
                     if stxt.contains("(") { has_img_or_style = true }
                 } else if nd.name == "img" {
                     has_img_or_style = true
-                } else if nd.name == "iframe" {
+                } else if nd.name == "iframe" || nd.name == "frame" {
                     has_f = true
                 } else if nd.name == "script" {
                     has_script = true
@@ -4316,6 +4413,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
         scan_n = t.vm.page.dom.following(scan_n, 0)
     }
     r.had_style_el = had_style_el
+    if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
     } else {
@@ -4430,6 +4528,9 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         t.vm.page.effects.record_nav_status(resp.status)
         marrow.net.decompress(mut resp) catch { e => fail .Net(e) }
+        if resp.status != 204 && !is_attachment_disposition(resp.headers) && !t.cdp_resp_bodies.is_empty() {
+            t.cdp_resp_bodies.clear()
+        }
         if !r.doc_cdp_req_id.is_empty() { t.emit_net_resp(r.doc_cdp_req_id, resp, "Document") }
         if resp.status == 204 {
             r.stage = 0

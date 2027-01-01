@@ -405,8 +405,12 @@ class TransformStream {
 
 // ---- Lazy CDP Input Dispatch (loaded only when CDP Input.* is invoked) ----
 const cdpMouse = (id, kind, x, y, btn, btns, clicks, mods) => {
-  const e = id >= 0 ? wrap(id) : (document.body || document.documentElement); if (!e) return;
-  const o = { bubbles: true, cancelable: true, composed: true, view: W, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, button: btn, buttons: btns, detail: clicks, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  let e = id >= 0 ? wrap(id) : (document.body || document.documentElement);
+  if (e && e.nodeType === 9) e = e.body || e.documentElement || e;
+  if (!e) return;
+  const di = e[ID] !== undefined ? (e[ID] >>> 22) : 0;
+  const viewW = di > 0 ? subWin(di) : W;
+  const o = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, button: btn, buttons: btns, detail: clicks, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   if (kind === 'mousePressed') {
     fire(e, new W.PointerEvent('pointerdown', o)); fire(e, new W.MouseEvent('mousedown', o));
     const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex]') : null;
@@ -1010,6 +1014,13 @@ for (const k of (
     set(v) { Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true }); }
   });
 }
+Object.defineProperties(FrameWindow.prototype, {
+  undefined: { value: undefined, writable: false, enumerable: false, configurable: false },
+  NaN: { value: NaN, writable: false, enumerable: false, configurable: false },
+  Infinity: { value: Infinity, writable: false, enumerable: false, configurable: false },
+  eval: { value: W.eval, writable: true, enumerable: false, configurable: true },
+  console: { get() { return W.console; }, enumerable: false, configurable: true },
+});
 const makeFrameLocation = (fid, subDoc) => {
   const goFrame = u => { $.frame(7, fid, new _URL(String(u), subDoc.baseURI).href, 'GET', '', ''); };
   const loc = {};
@@ -1434,6 +1445,29 @@ const ext = (op, a, b, c, d, e, f) => {
   else if (op === 10) onWorkerErr(a, b);
   else if (op === 11) deliverToWorker(a);
   else if (op === 12) onBroadcastMsg(a, b, c);
+  else if (op === 13) {
+    const fw = frameWins && frameWins.get(a);
+    if (fw && typeof b === 'string' && b) {
+      const fn = function (payload) {
+        if (arguments.length !== 1 || typeof payload !== 'string') {
+          throw new TypeError('binding should be called with a single string argument');
+        }
+        $.plat(453, b, payload, a);
+      };
+      Object.defineProperty(fw, b, { value: fn, writable: true, configurable: true, enumerable: true });
+    }
+  } else if (op === 14) {
+    const prevFid = activeFrameWin ? activeFrameWin._fid : 0;
+    if (a > 0) {
+      const fw = frameWins && frameWins.get(a);
+      activeFrameWin = fw || null;
+      if (fw && b >= 0) def(fw._doc, { _cs: wrap(b) });
+    } else {
+      if (activeFrameWin && b === -2) def(activeFrameWin._doc, { _cs: null });
+      activeFrameWin = null;
+    }
+    return prevFid;
+  }
 };
 
 // ---- Lazy Form Submission, XHR & Observers ----

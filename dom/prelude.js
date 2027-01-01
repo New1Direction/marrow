@@ -286,7 +286,7 @@ const placed = n => { // Newly connected scripts run, iframes register, and cust
         }
         $.script(id);
       }
-      else if (name === 'iframe') { $.frame(5, id); }
+      else if (name === 'iframe' || name === 'frame') { $.frame(5, id); }
     }
   }
   if (ceActive) _plat.ceConnect(root);
@@ -510,9 +510,9 @@ class Element extends Node {
   get namespaceURI() { const c = $.ns(this[ID]) & 0x7F; return c === 0 ? 'http://www.w3.org/1999/xhtml' : c === 1 ? 'http://www.w3.org/2000/svg' : c === 2 ? 'http://www.w3.org/1998/Math/MathML' : c === 3 ? null : $.hyd(3, this[ID]); }
   _k(n) { n = String(n); return ($.ns(this[ID]) & 0x7F) === 0 ? n.toLowerCase() : n; }
   getAttribute(n) { return $.attr(this[ID], this._k(n)); } hasAttribute(n) { return $.attr(this[ID], this._k(n)) !== null; } hasAttributes() { return $.attrs(this[ID]).length > 0; }
-  setAttribute(n, v) { const raw = String(n), vs = String(v); if (!hasObs && !ceActive && shadowCount === 0) { const rc = $.setAttr(this[ID], raw, vs, 1); if (rc === 0) return; if (rc === -1) throw new DOMException(`'${this._k(raw)}' is not a valid attribute name.`, 'InvalidCharacterError'); const k = this._k(raw); if (rc === 2 && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (rc === 1) this._changed(k, null, vs); return; } n = this._k(raw); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe'; const watch = hasObs || (ceActive && _plat.ceWatch(this[ID], n)); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
-  removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; $.removeAttr(this[ID], n); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe'; if (hasObs || isF || (ceActive && _plat.ceWatch(this[ID], n)) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
-  _changed(n, old, v) { if (hasObs) _ex.mutated(this, { type: 'attributes', attributeName: n, oldValue: old }); if (ceActive) _plat.ceAttr(this, n, old, v); if (n.length > 2 && n[0] === 'o' && n[1] === 'n' && EVENTS_SET.has(n.slice(2))) inline(this, n.slice(2), v); if ((n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && this.localName === 'iframe' && this.isConnected) $.frame(5, this[ID]); if (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot'))) _ex.slotAttrChanged(this, n); }
+  setAttribute(n, v) { const raw = String(n), vs = String(v); if (!hasObs && !ceActive && shadowCount === 0) { const rc = $.setAttr(this[ID], raw, vs, 1); if (rc === 0) return; if (rc === -1) throw new DOMException(`'${this._k(raw)}' is not a valid attribute name.`, 'InvalidCharacterError'); const k = this._k(raw); if (rc === 2 && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (rc === 1) this._changed(k, null, vs); return; } n = this._k(raw); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); const watch = hasObs || (ceActive && _plat.ceWatch(this[ID], n)); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
+  removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; $.removeAttr(this[ID], n); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); if (hasObs || isF || (ceActive && _plat.ceWatch(this[ID], n)) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
+  _changed(n, old, v) { if (hasObs) _ex.mutated(this, { type: 'attributes', attributeName: n, oldValue: old }); if (ceActive) _plat.ceAttr(this, n, old, v); if (n.length > 2 && n[0] === 'o' && n[1] === 'n' && EVENTS_SET.has(n.slice(2))) inline(this, n.slice(2), v); if ((n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame') && this.isConnected) $.frame(5, this[ID]); if (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot'))) _ex.slotAttrChanged(this, n); }
   toggleAttribute(n, f) { const has = _elHasAttr.call(this, n); if (f === undefined ? !has : f) { if (!has) _elSetAttr.call(this, n, ''); return true; } _elRemAttr.call(this, n); return false; }
   getAttributeNS(x, n) { return $.hyd(4, this[ID], x == null ? '' : String(x), String(n)); }
   hasAttributeNS(x, n) { return $.hyd(5, this[ID], x == null ? '' : String(x), String(n)); }
@@ -529,7 +529,7 @@ class Element extends Node {
   get slot() { return _elGetAttr.call(this, 'slot') || ''; } set slot(v) { _elSetAttr.call(this, 'slot', v); } get assignedSlot() { return shadowCount > 0 ? _ex.assignedSlot(this) : null; }
   get part() { return cache(this, '_pt', () => new DOMTokenList(this, 'part')); } set part(v) { this.setAttribute('part', str(v)); }
   get innerHTML() { return $.html(this[ID], false); }
-  set innerHTML(v) { const dis = ceActive && $.within(this[ID], -1); const old = hasObs ? this.childNodes : null; if (dis) { for (let c = $.first(this[ID]); c >= 0; c = $.next(c)) _plat.ceDisconnect(c); } $.setHtml(this[ID], str(v)); if (hasObs) mutated(this, { type: 'childList', addedNodes: this.childNodes, removedNodes: old }); if (ceActive) { if ($.within(this[ID], -1)) _plat.ceConnect(this[ID]); else _plat.ceUpgradeTree(this[ID]); } for (const e of this.querySelectorAll('iframe')) placed(e); if (shadowCount > 0) _ex.notifySlotTree(this); }
+  set innerHTML(v) { const dis = ceActive && $.within(this[ID], -1); const old = hasObs ? this.childNodes : null; if (dis) { for (let c = $.first(this[ID]); c >= 0; c = $.next(c)) _plat.ceDisconnect(c); } $.setHtml(this[ID], str(v)); if (hasObs) mutated(this, { type: 'childList', addedNodes: this.childNodes, removedNodes: old }); if (ceActive) { if ($.within(this[ID], -1)) _plat.ceConnect(this[ID]); else _plat.ceUpgradeTree(this[ID]); } for (const e of this.querySelectorAll('iframe,frame')) placed(e); if (shadowCount > 0) _ex.notifySlotTree(this); }
   get outerHTML() { return $.html(this[ID], true); }
   set outerHTML(v) { const p = this.parentNode; if (!p) return; if (p.nodeType === 9) throw new DOMException('This element has no parent node or its parent is a Document.', 'NoModificationAllowedError'); const ctx = p.nodeType === 1 ? p : (document.body || document.documentElement || this); const f = wrap($.fragment(ctx[ID], str(v))); this.replaceWith(f); }
   insertAdjacentHTML(w, h) { const p = String(w).toLowerCase(); if (p !== 'beforebegin' && p !== 'afterbegin' && p !== 'beforeend' && p !== 'afterend') throw new DOMException('invalid position', 'SyntaxError'); if ((p === 'beforebegin' || p === 'afterend') && (!this.parentNode || this.parentNode.nodeType === 9)) throw new DOMException('The element has no parent.', 'NoModificationAllowedError'); const ctx = (p === 'afterbegin' || p === 'beforeend') ? this : (this.parentNode.nodeType === 1 ? this.parentNode : (document.body || document.documentElement || this)); const f = wrap($.fragment(ctx[ID], String(h))); this._adj(p, f); }
@@ -835,7 +835,8 @@ const HTMLIFrameElement = tag('HTMLIFrameElement', class extends HTMLElement {
   get contentDocument() { return getExtras().iframeDoc(this); }
 }, 'iframe'); reflect(HTMLIFrameElement, ['name', 'allow', 'srcdoc', 'width', 'height', 'loading'], ['credentialless']); urls(HTMLIFrameElement, ['src']);
 const HTMLFrameElement = tag('HTMLFrameElement', class extends HTMLElement {
-  get contentWindow() { return null; } get contentDocument() { return null; }
+  get contentWindow() { return getExtras().iframeWin(this); }
+  get contentDocument() { return getExtras().iframeDoc(this); }
 }, 'frame'); reflect(HTMLFrameElement, ['name']); urls(HTMLFrameElement, ['src']);
 const EMPTY_TR = { length: 0, start() { throw new DOMException('IndexSizeError', 'IndexSizeError'); }, end() { throw new DOMException('IndexSizeError', 'IndexSizeError'); } };
 const HTMLMediaElement = class HTMLMediaElement extends HTMLElement {
@@ -1017,14 +1018,16 @@ class Document extends Node {
   getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y))); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y)).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand() { return false; } queryCommandSupported() { return false; }
   write(...a) {
     const html = a.join('');
-    if ((this[ID] >>> 22) === 0 && this._docOpen) {
+    const di = this[ID] >>> 22;
+    if (this._docOpen) {
       this._docBuf = (this._docBuf || '') + html;
-      $.plat(451, this._docBuf);
-      clearMainNodes();
+      $.plat(451, this._docBuf, di);
+      if (di === 0) clearMainNodes();
+      else { for (const k of [...nodes.keys()]) if ((k >>> 22) === di && (k & 0x3FFFFF) !== 0) nodes.delete(k); }
       return;
     }
     if (!html) return;
-    const at = (this[ID] >>> 22) === 0 && current && current.isConnected ? current : null;
+    const at = di === 0 && current && current.isConnected ? current : null;
     const p = at ? at.parentNode : (this.body || this.documentElement);
     if (!p) return;
     const ctx = p.nodeType === 1 ? p : (this.body || this.documentElement || p);
@@ -1033,22 +1036,27 @@ class Document extends Node {
   }
   writeln(...a) { this.write(...a, '\n'); }
   open() {
-    if ((this[ID] >>> 22) === 0) {
-      this._docOpen = true;
-      this._docBuf = '';
-      $.plat(450);
+    const di = this[ID] >>> 22;
+    this._docOpen = true;
+    this._docBuf = '';
+    $.plat(450, di);
+    if (di === 0) {
       clearMainNodes();
       ready = 'loading';
+    } else {
+      for (const k of [...nodes.keys()]) if ((k >>> 22) === di && (k & 0x3FFFFF) !== 0) nodes.delete(k);
     }
     return this;
   }
   close() {
-    if ((this[ID] >>> 22) === 0 && this._docOpen) {
+    const di = this[ID] >>> 22;
+    if (this._docOpen) {
       this._docOpen = false;
       const buf = this._docBuf || '';
       this._docBuf = '';
-      $.plat(452, buf);
-      clearMainNodes();
+      $.plat(452, buf, di);
+      if (di === 0) clearMainNodes();
+      else { for (const k of [...nodes.keys()]) if ((k >>> 22) === di && (k & 0x3FFFFF) !== 0) nodes.delete(k); }
     }
   }
 }
