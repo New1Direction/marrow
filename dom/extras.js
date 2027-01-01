@@ -409,9 +409,13 @@ let _dragging = false, _dragOverEl = null, _dragDT = null, _dragAccepted = false
 let _lastMouseX = 0, _lastMouseY = 0, _hasLastMouse = false;
 
 const trust = ev => { Object.defineProperty(ev, 'isTrusted', { value: true, enumerable: true, configurable: false }); return ev; };
+const _aliveEl = el => { try { return el && el.isConnected ? el : null; } catch { return null; } };
 const _elChain = el => {
   const out = [];
-  for (let c = el; c; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) out.push(c);
+  for (let c = _aliveEl(el); c; ) {
+    out.push(c);
+    try { c = c.parentElement || (c.parentNode && c.parentNode.host) || null; } catch { c = null; }
+  }
   return out;
 };
 const _commonAnc = (a, b) => {
@@ -458,18 +462,19 @@ const _effectFromOpsMask = m => {
   return 'all';
 };
 const _updateHover = (target, o) => {
-  if (target === _hoverEl) return;
-  const prev = _hoverEl;
+  const prev = _aliveEl(_hoverEl);
+  if (target === prev) { _hoverEl = target; return; }
   const ca = prev && target ? _commonAnc(prev, target) : null;
   $.actOp(9, 0, target && target[ID] !== undefined ? target[ID] : -1);
   if (prev) {
     const outO = { ...o, bubbles: true, cancelable: true, relatedTarget: target || null };
     fire(prev, trust(new W.PointerEvent('pointerout', outO)));
     fire(prev, trust(new W.MouseEvent('mouseout', outO)));
-    for (let c = prev; c && c !== ca; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) {
+    for (let c = prev; c && c !== ca; ) {
       const lvO = { ...o, bubbles: false, cancelable: false, relatedTarget: target || null };
       fire(c, trust(new W.PointerEvent('pointerleave', lvO)));
       fire(c, trust(new W.MouseEvent('mouseleave', lvO)));
+      try { c = c.parentElement || (c.parentNode && c.parentNode.host) || null; } catch { c = null; }
     }
   }
   _hoverEl = target;
@@ -478,7 +483,10 @@ const _updateHover = (target, o) => {
     fire(target, trust(new W.PointerEvent('pointerover', ovO)));
     fire(target, trust(new W.MouseEvent('mouseover', ovO)));
     const enterChain = [];
-    for (let c = target; c && c !== ca; c = c.parentElement || (c.parentNode && c.parentNode.host) || null) enterChain.push(c);
+    for (let c = target; c && c !== ca; ) {
+      enterChain.push(c);
+      try { c = c.parentElement || (c.parentNode && c.parentNode.host) || null; } catch { c = null; }
+    }
     for (let i = enterChain.length - 1; i >= 0; i--) {
       const enO = { ...o, bubbles: false, cancelable: false, relatedTarget: prev || null };
       fire(enterChain[i], trust(new W.PointerEvent('pointerenter', enO)));
@@ -570,17 +578,19 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     $.actOp(9, 2, -1);
     _updateHover(e, o);
     const wasDragging = _dragging;
-    const prevDown = _downEl;
+    const prevDown = _aliveEl(_downEl);
     if (wasDragging) {
       const dt = _dragDT || new DataTransfer();
-      if (_dragAccepted && _dragOverEl) fire(_dragOverEl, trust(new DragEvent('drop', { ...o, dataTransfer: dt })));
-      else if (_dragOverEl) fire(_dragOverEl, trust(new DragEvent('dragleave', { ...o, dataTransfer: dt })));
-      if (_dragSrc) fire(_dragSrc, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
+      const overAlive = _aliveEl(_dragOverEl);
+      const srcAlive = _aliveEl(_dragSrc);
+      if (_dragAccepted && overAlive) fire(overAlive, trust(new DragEvent('drop', { ...o, dataTransfer: dt })));
+      else if (overAlive) fire(overAlive, trust(new DragEvent('dragleave', { ...o, dataTransfer: dt })));
+      if (srcAlive) fire(srcAlive, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
       _dragging = false; _dragSrc = null; _dragOverEl = null; _dragDT = null; _dragAccepted = false; _dragOverFired = false;
     } else {
       fire(e, trust(new W.PointerEvent('pointerup', { ...o, pressure: 0 })));
       fire(e, trust(new W.MouseEvent('mouseup', o)));
-      const clickTarget = prevDown && prevDown.isConnected && e.isConnected ? (_commonAnc(prevDown, e) || e) : e;
+      const clickTarget = prevDown && _aliveEl(e) ? (_commonAnc(prevDown, e) || e) : e;
       if (btn === 0) {
         activate(clickTarget, trust(new W.PointerEvent('click', { ...o, pressure: 0 })));
         if (clicks >= 2) fire(clickTarget, trust(new W.MouseEvent('dblclick', o)));
