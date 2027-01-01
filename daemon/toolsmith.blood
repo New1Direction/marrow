@@ -40,6 +40,137 @@ priv fn route_tool_delete(hub: Hub, cfg: Config, conn: u64, id: str, params: std
     .None
 }
 
+const MAX_PACK_FILE_BYTES: u64 = 4_194_304
+
+priv fn route_tool_export(hub: Hub, is_remote: bool, params: std.json.Value) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    let out_path: str = text_param(params, "out").trim().clone()
+    if is_remote && !out_path.is_empty() {
+        fail Failure { code: -32602, message: "server-side out path is forbidden on remote TLS connections" }
+    }
+    let tid: str = text_param(params, "id").trim().clone()
+    if tid.is_empty() { tid = text_param(params, "tool_id").trim().clone() }
+    let raw_origin: str = text_param(params, "origin").trim().clone()
+    let filter_origin: str = if raw_origin.is_empty() { "" } else { marrow.net.canonical_origin(raw_origin) }
+    let include_degraded: bool = if params.get_view("include_degraded") is .Some(v) { v.as_bool() ?? false } else { false }
+    let tools: Vec<marrow.vault.DomainTool> = if !tid.is_empty() {
+        let found: Option<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.get(tid) }
+        match found {
+            .Some(t) => if t.verified { [t] } else { fail Failure { code: -32602, message: "tool $tid is not verified and cannot be exported" } },
+            .None => fail Failure { code: -32001, message: "no such tool: $tid" },
+        }
+    } else {
+        let raw_list: Vec<marrow.vault.DomainTool> = hub.swarm.state.with_mutex { mut sw => sw.tools.list(filter_origin, include_degraded) }
+        let kept: Vec<marrow.vault.DomainTool> = []
+        for t in raw_list { if t.verified { kept.push(t.clone_full()) } }
+        kept
+    }
+    let now_ms: u64 = marrow.net.Sys.unix_ms().to_u64()
+    let (pack_json, pack_sha) = marrow.vault.format_toolpack_json(tools, now_ms)
+    if !out_path.is_empty() {
+        let payload: str = "$pack_json\n"
+        match write_file_private_nofollow(out_path, std.bytes.of_str(payload)) {
+            .Ok(nb) => return .Some("{\"schema\":${quoted(marrow.vault.TOOLPACK_SCHEMA)},\"count\":${tools.len()},\"pack_sha256\":${quoted(pack_sha)},\"out\":${quoted(out_path)},\"bytes\":$nb}"),
+            .Err(msg) => fail Failure { code: -32001, message: msg },
+        }
+    }
+    .Some("{\"schema\":${quoted(marrow.vault.TOOLPACK_SCHEMA)},\"count\":${tools.len()},\"pack_sha256\":${quoted(pack_sha)},\"pack\":$pack_json}")
+}
+
+priv fn route_tool_import(hub: Hub, cfg: Config, conn: u64, is_remote: bool, id: str, params: std.json.Value, req_start: i64) -> Option<str> needs { marrow.net.Sys, marrow.vault.Sys } fails { Failure } {
+    if params.get_view("profile").is_some() {
+        let (pid, _pname) = need_profile_ex(hub, params)?
+        hub.check_lease(pid, params)?
+        if is_spec_id(pid) || is_cow_id(pid) {
+            fail speculative_blocked_failure(if is_cow_id(pid) { "cow_worker" } else { "speculative" }, "TOOL_IMPORT", "tool_registry")
+        }
+    }
+    let src_path: str = text_param(params, "path").trim().clone()
+    if is_remote && !src_path.is_empty() {
+        fail Failure { code: -32602, message: "server-side path is forbidden on remote TLS connections; pass inline pack JSON" }
+    }
+    let pack_val: std.json.Value = if params.get_view("pack") is .Some(pv) {
+        pv.to_owned()
+    } else if !src_path.is_empty() {
+        let raw_b: Vec<u8> = match read_file_nofollow(src_path, MAX_PACK_FILE_BYTES) {
+            .Ok(b) => b,
+            .Err(m) => fail Failure { code: -32001, message: m },
+        }
+        std.json.decode_value_bytes(raw_b.view_of(), 256) catch { _ => fail Failure { code: -32602, message: "tool pack file is not valid JSON" } }
+    } else if params.get_view("schema").is_some() && params.get_view("tools").is_some() {
+        params.clone()
+    } else {
+        fail Failure { code: -32602, message: "tool.import requires pack (JSON object) or path (file path)" }
+    }
+    let overwrite: bool = bool_param(params, "overwrite", false)
+    let now_ms: u64 = marrow.net.Sys.unix_ms().to_u64()
+    let (parsed_tools, pack_sha) = match marrow.vault.parse_toolpack_json(pack_val, now_ms) {
+        .Ok(pair) => pair,
+        .Err(e) => fail Failure { code: -32602, message: e },
+    }
+    // Determine which entries will be imported/overwritten/skipped and pre-seal BEFORE mutating state.
+    let imported_n: u64 = 0
+    let overwritten_n: u64 = 0
+    let skipped_n: u64 = 0
+    let to_apply: Vec<marrow.vault.DomainTool> = []
+    let skipped_ids: Vec<str> = []
+    let applied_ids: Vec<str> = []
+    hub.swarm.state.with_mutex { mut sw => {
+        for t in parsed_tools {
+            let exists: bool = sw.tools.get(t.id).is_some()
+            if exists && !overwrite {
+                skipped_n += 1
+                skipped_ids.push(t.id.clone())
+            } else {
+                if exists { overwritten_n += 1 } else { imported_n += 1 }
+                applied_ids.push(t.id.clone())
+                to_apply.push(t.clone_full())
+            }
+        }
+    } }
+    let sealed_writes: Vec<WalToolWrite> = []
+    let replay_nf: bool = hub.replay_noflush.with({ a => a.load(.Acquire) }) != 0
+    let now_i64: i64 = now_ms.to_i64()
+    if !replay_nf {
+        for t in to_apply {
+            let sealed: marrow.vault.SealedDomainTool = marrow.vault.seal_domain_tool(cfg.vault_key, t) catch { e =>
+                fail Failure { code: -32001, message: vault_text(e) }
+            }
+            sealed_writes.push(WalToolWrite { seq: 0, updated_ms: now_i64, stats_only: false, entry: sealed })
+        }
+    }
+    // Upsert into shared in-memory registry and broadcast flags to all worker processes.
+    let total_reg: u64 = 0
+    if !to_apply.is_empty() {
+        let (next_fl, reg_len, err_opt) = hub.swarm.state.with_mutex { mut sw => {
+            let e_str: str = ""
+            for t in to_apply {
+                if sw.tools.upsert(t) is .Err(m) { e_str = m; break }
+            }
+            (sw.pack_flags(), sw.tools.len(), e_str)
+        } }
+        if !err_opt.is_empty() { fail Failure { code: -32602, message: err_opt } }
+        hub.swarm.flags.with { a => a.store(next_fl, .Release) }
+        hub.dispatch_sync_flags(cfg)
+        total_reg = reg_len
+    } else {
+        total_reg = hub.swarm.state.with_mutex { mut sw => sw.tools.len() }
+    }
+    let id_q: Vec<str> = []
+    for aid in applied_ids { id_q.push(quoted(aid)) }
+    let sk_q: Vec<str> = []
+    for sid in skipped_ids { sk_q.push(quoted(sid)) }
+    let durable_flag: bool = !replay_nf
+    let body: str = "{\"schema\":${quoted(marrow.vault.TOOLPACK_SCHEMA)},\"imported\":$imported_n,\"overwritten\":$overwritten_n,\"skipped\":$skipped_n,\"registry_count\":$total_reg,\"pack_sha256\":${quoted(pack_sha)},\"ids\":[${std.text.join(id_q, ",")}],\"skipped_ids\":[${std.text.join(sk_q, ",")}],\"durable\":$durable_flag}"
+    if sealed_writes.is_empty() {
+        hub.observe_duration(cfg, req_start)
+        return .Some(body)
+    }
+    let wire: str = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+    let err_wire: str = error_text(id, Failure { code: -32001, message: "tool pack persistence failed" }, false)
+    let _ = hub.enqueue_wal_tool_pack(cfg, move sealed_writes, conn, move wire, move err_wire)
+    .None
+}
+
 // ---- Worker Lane Helpers ----
 
 priv fn count_non_ws_worker(s: str) -> u64 {

@@ -40,7 +40,8 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | `--vault PATH` | `MARROW_VAULT` | AES-256-GCM SQLite WAL vault (`$HOME/.marrow/vault.db`, mode `0600`) |
 | `--max-workers N` | — | Max concurrently mounted profiles (`64`, range `1..4096`) |
 | `--threads N` | — | Sharded worker lanes (default `clamp(ncpu + ncpu/2, 4, 24)`, range `1..256`) |
-| `--worker-procs N` | — | Isolated worker child process pool cap (`8` default; starts with `1` idle worker and scales lazily up to `N` as tabs open; `0` selects legacy single-process mode) |
+| `--worker-procs N` | — | Isolated worker child process pool cap (`8` default; starts with `0` idle workers and scales lazily on first tab up to `N`; `0` selects legacy single-process mode) |
+| `--seed-tools FILE` | — | Preload a verified portable tool/flow pack (`marrow.toolpack.v1`, `marrow.flowpack.v1`, or `marrow.pack.v1`) into the encrypted vault at startup (repeatable; fail-closed on SHA-256 tamper or credential/SSRF violation) |
 | `--isolate-tabs` | — | Dedicate one isolated OS worker process per mounted tab (`49/49` crash survival; empty workers are reclaimed on `evict`) |
 | `--max-rss-mb N` | — | Soft RSS ceiling for idle vaulted tab eviction (`450` MiB) |
 | `--js-heap-mb N` | — | Base per-tab JS heap limit under load (`32` MiB) |
@@ -132,6 +133,8 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | `marrow tool test P (ID \| --file F \| --json J) [--url URL] [--lease-token TOK]` | Live self-test a saved or candidate recipe without mutating speculative profiles |
 | `marrow tool run P ID [URL] [--lease-token TOK]` | Execute a verified domain tool under full firewall, SSRF, and origin-pinning checks |
 | `marrow tool adapt P URL [--no-shared-tools] [--lease-token TOK]` | End-to-end saved-tool reuse, bounded discovery, self-test, auto-repair, or honest `blocked_human_required` stop |
+| `marrow tool export [--origin O] [--id ID] [--include-degraded] [-o FILE]` | Export verified, secret-free tools as a SHA-256-verified `marrow.toolpack.v1` JSON pack (mode `0600` when writing `--out`) |
+| `marrow tool import (FILE \| --file F \| --json J) [--overwrite]` | Verify SHA-256 hashes and re-validate every entry through `validate_domain_tool` before importing into the shared AES-256-GCM registry |
 
 ### Saved Workflow Recipes (`marrow flow` — `login` | `search` | `checkout`)
 
@@ -142,6 +145,8 @@ There is no key recovery if `MARROW_MASTER_KEY` is lost.
 | `marrow flow create P (--file F \| --json J) [--param k=v]... [--secret-env k=ENV]... [--lease-token TOK]` | Validate, live self-test (preview-only with `0` live orders on `checkout`), and save an encrypted parameterized workflow recipe |
 | `marrow flow test P (ID \| --file F \| --json J) [--param k=v]... [--secret-env k=ENV]... [--dry-run] [--lease-token TOK]` | Live self-test a saved or candidate workflow recipe (`read_only` on `checkout` — rejects `--approve` with `-32602`, `0` live orders) |
 | `marrow flow run P [ID] [--origin O --kind K] [--param k=v]... [--secret-env k=ENV]... [--dry-run] [--approve --idempotency-key KEY] [--lease-token TOK]` | Execute a saved parameterized workflow (`checkout` returns `requires_approval: true` preview with `0` mutations unless `--approve` AND durable `--idempotency-key` are supplied) |
+| `marrow flow export [--origin O] [--kind K] [--id ID] [--include-degraded] [-o FILE]` | Export verified, secret-free workflow recipes as a SHA-256-verified `marrow.flowpack.v1` JSON pack (mode `0600` when writing `--out`) |
+| `marrow flow import (FILE \| --file F \| --json J) [--overwrite]` | Verify SHA-256 hashes and re-validate every entry through `validate_workflow_recipe` before importing into the shared AES-256-GCM registry |
 
 ### Swarm Leases, CoW Auth Forking & Checkpoints
 

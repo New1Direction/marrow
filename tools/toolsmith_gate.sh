@@ -1250,6 +1250,121 @@ const scanVaultPlaintext = needles => {
         !mcpOptOutText.includes('"answered_by":"saved_tool"'),
         !mcpOptOutText.includes('"tool_reused":true'),
       ], [true, true, true, true, true, true]);
+
+      // =====================================================================
+      // 7. PORTABLE TOOLSMITH PACKS: export -> --seed-tools -> import -> restart -> tamper/SSRF rejection
+      // =====================================================================
+      const packPath = path.join(dir, 'exported-tools.json');
+      const expRes = await cli(['tool', 'export', '--out', packPath]);
+      const packStat = fs.existsSync(packPath) ? (fs.statSync(packPath).mode & 0o777) : -1;
+      const packRaw = fs.existsSync(packPath) ? fs.readFileSync(packPath, 'utf8') : '';
+      const packObj = (() => { try { return JSON.parse(packRaw); } catch { return null; } })();
+      check('7a. tool export writes mode-0600 marrow.toolpack.v1 with SHA-256 and zero leaked secrets', [
+        expRes.code,
+        expRes.json && expRes.json.schema,
+        Boolean(expRes.json && expRes.json.count >= 2),
+        Boolean(expRes.json && typeof expRes.json.pack_sha256 === 'string' && expRes.json.pack_sha256.length === 64),
+        packStat,
+        Boolean(packObj && packObj.schema === 'marrow.toolpack.v1' && packObj.pack_sha256 === expRes.json.pack_sha256),
+        packRaw.includes('sk_live_'),
+        packRaw.includes('sess_secret_'),
+      ], [0, 'marrow.toolpack.v1', true, true, 0o600, true, false, false]);
+
+      // Start a brand-new clean daemon pre-seeded via `--seed-tools packPath`!
+      const sock2 = path.join(dir, 'm2.sock');
+      const vault2 = path.join(dir, 'v2.db');
+      const cliOn = (s, args) => new Promise(resolve => {
+        const proc = spawn(path.join(root, 'build/marrow'), ['--socket', s, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = ''; let err = '';
+        proc.stdout.setEncoding('utf8'); proc.stdout.on('data', c => { out += c; });
+        proc.stderr.setEncoding('utf8'); proc.stderr.on('data', c => { err += c; });
+        const t = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 15000);
+        proc.on('exit', code => {
+          clearTimeout(t);
+          out = out.trim(); err = err.trim();
+          const parse = x => { try { return JSON.parse(x); } catch { return null; } };
+          resolve({ code, out, err, json: parse(out), errJson: parse(err) });
+        });
+      });
+      const startCleanDaemon = async (s, v, extraArgs = []) => {
+        try { fs.unlinkSync(s); } catch {}
+        const d2 = spawn(path.join(root, 'build/marrowd'), ['--socket', s, '--vault', v, '--threads', '2', ...extraArgs], {
+          env: { ...process.env, MARROW_MASTER_KEY: KEY },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        let errBuf = '';
+        d2.stderr.setEncoding('utf8');
+        d2.stderr.on('data', c => { errBuf += c; });
+        for (let i = 0; i < 150; i++) {
+          if (fs.existsSync(s) || d2.exitCode !== null) break;
+          await sleep(20);
+        }
+        return { proc: d2, getErr: () => errBuf };
+      };
+
+      let dSeed = await startCleanDaemon(sock2, vault2, ['--seed-tools', packPath]);
+      try {
+        await cliOn(sock2, ['profile', 'create', '--count', '1']);
+        const listSeed = await cliOn(sock2, ['tool', 'list']);
+        const useSeed = await cliOn(sock2, ['open', 'p1', `${rssSrv.origin}/articles`]);
+        // Wrong-page protection STILL holds on seeded tools!
+        const wrongSeed = await cliOn(sock2, ['open', 'p1', `${sitemapOnlySrv.origin}/products/999`]);
+        // Restart clean daemon WITHOUT --seed-tools -> seeded tools survived encrypted in vault2!
+        dSeed.proc.kill('SIGKILL');
+        await new Promise(r => dSeed.proc.on('exit', r));
+        dSeed = await startCleanDaemon(sock2, vault2, []);
+        const listSeedAfter = await cliOn(sock2, ['tool', 'list']);
+        check('7b. Clean daemon --seed-tools inherits verified tools, auto-reuses with 0 probes, enforces wrong-page checks, and persists across SIGKILL', [
+          listSeed.code, listSeed.json && listSeed.json.count === expRes.json.count,
+          useSeed.code, Boolean(useSeed.json && useSeed.json.tool_reused && useSeed.json.probes_tried === 0),
+          useSeed.out.includes('Engineering Feed'),
+          wrongSeed.code, Boolean(wrongSeed.json && wrongSeed.json.adapted),
+          listSeedAfter.code, listSeedAfter.json && listSeedAfter.json.count === expRes.json.count,
+        ], [0, true, 0, true, true, 0, false, 0, true]);
+      } finally {
+        try { dSeed.proc.kill('SIGTERM'); } catch {}
+      }
+
+      // Clean third daemon: `marrow tool import` (import, skip without --overwrite, overwrite with --overwrite, persist across SIGKILL)
+      // + negative controls: tampered pack_sha256, tampered recipe, SSRF pack!
+      const sock3 = path.join(dir, 'm3.sock');
+      const vault3 = path.join(dir, 'v3.db');
+      let dImp = await startCleanDaemon(sock3, vault3, []);
+      try {
+        const imp1 = await cliOn(sock3, ['tool', 'import', packPath]);
+        const impSkip = await cliOn(sock3, ['tool', 'import', packPath]);
+        const impOv = await cliOn(sock3, ['tool', 'import', packPath, '--overwrite']);
+        dImp.proc.kill('SIGKILL');
+        await new Promise(r => dImp.proc.on('exit', r));
+        dImp = await startCleanDaemon(sock3, vault3, []);
+        const listImpAfter = await cliOn(sock3, ['tool', 'list']);
+
+        const tamperPath = path.join(dir, 'tampered-tools.json');
+        fs.writeFileSync(tamperPath, packRaw.replace(expRes.json.pack_sha256, '0'.repeat(64)));
+        const impTamper = await cliOn(sock3, ['tool', 'import', tamperPath]);
+
+        const ssrfPackPath = path.join(dir, 'ssrf-tools.json');
+        const badTool = Object.assign({}, packObj.tools[0], { endpoint_template: 'http://169.254.169.254/latest' });
+        fs.writeFileSync(ssrfPackPath, JSON.stringify({ schema: 'marrow.toolpack.v1', pack_sha256: expRes.json.pack_sha256, tools: [badTool] }));
+        const impSsrf = await cliOn(sock3, ['tool', 'import', ssrfPackPath]);
+
+        // Fail-closed startup on tampered --seed-tools!
+        const sockBad = path.join(dir, 'mbad.sock');
+        const vaultBad = path.join(dir, 'vbad.db');
+        const dBad = await startCleanDaemon(sockBad, vaultBad, ['--seed-tools', tamperPath]);
+        if (dBad.proc.exitCode === null) await new Promise(r => dBad.proc.on('exit', r));
+        check('7c. tool import handles skip/overwrite/SIGKILL persistence and rejects tampered/SSRF packs (incl. --seed-tools fail-closed)', [
+          imp1.code, imp1.json && imp1.json.imported === expRes.json.count && imp1.json.durable === true,
+          impSkip.code, impSkip.json && impSkip.json.imported === 0 && impSkip.json.skipped === expRes.json.count,
+          impOv.code, impOv.json && impOv.json.overwritten === expRes.json.count && impOv.json.durable === true,
+          listImpAfter.code, listImpAfter.json && listImpAfter.json.count === expRes.json.count,
+          impTamper.code !== 0, impTamper.errJson && impTamper.errJson.error && impTamper.errJson.error.code,
+          impSsrf.code !== 0, impSsrf.errJson && impSsrf.errJson.error && impSsrf.errJson.error.code,
+          dBad.proc.exitCode !== 0 && !fs.existsSync(sockBad),
+        ], [0, true, 0, true, 0, true, 0, true, true, -32602, true, -32602, true]);
+      } finally {
+        try { dImp.proc.kill('SIGTERM'); } catch {}
+      }
     } finally {
       relShopSrv.srv.close();
       redirHomeSrv.srv.close();
