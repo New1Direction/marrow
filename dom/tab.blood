@@ -186,6 +186,15 @@ pub struct Tab {
     pub ctx_seq: u64
     pub next_ctx_id: u64
     pub isolated_worlds: Vec<(u64, str)>
+    /// Maps isolated world `ctx_id -> global_obj_id` in its owning VM (empty at rest -> 0 overhead).
+    pub isolated_world_globals: Map<u64, u32> = Map.new()
+    /// Maps main-VM CDP handle `seq -> isolated world ctx_id` so `callFunctionOn({ objectId })` stays in its world.
+    pub obj_worlds: Map<u64, u64> = Map.new()
+    /// Active isolated world `ctx_id` for handle allocation during `evaluate` / `callFunctionOn` / `resolveNode`.
+    pub cur_iso_ctx_id: u64 = 0
+    /// Pending `beforeunload` dialog action (`0` = none, `1` = `Page.close`, `2` = JS navigation).
+    pub cdp_beforeunload_action: u8 = 0
+    pub cdp_beforeunload_nav: Option<Nav> = .None
     pub nav_history: Vec<(u64, str, str)>
     pub nav_index: i64
     pub next_nav_entry: u64
@@ -201,6 +210,8 @@ pub struct Tab {
     pub compiled_scripts: Map<str, (str, str)>
     pub next_script_id: u64
     pub cdp_events: Vec<(u32, str, str)>
+    /// Buffered CDP events emitted on dedicated Web Worker sessions `(worker_id, method, params)` (empty at rest -> 0 allocs).
+    pub cdp_worker_events: Vec<(u32, str, str)> = []
     pub cdp_bindings: Vec<(str, str)>
     pub cdp_binding_calls: u64 = 0
     /// CDP `Fetch` domain request interception & `Network.setCacheDisabled` (inert/empty at rest -> 0 overhead).
@@ -1550,9 +1561,11 @@ pub fn Tab.install_cdp_bindings(mut t: Tab) needs { marrow.js.Host } {
     if t.cdp_bindings.is_empty() || !t.awake { return }
     let list: Vec<(str, str)> = t.cdp_bindings.clone()
     for b in list {
-        let nv: marrow.js.Val = t.vm.h.str(b.0)
-        let _ = t.hook("installBinding", [nv])
-        if !t.frames.is_empty() { t.install_cdp_binding_in_frames(b.0) }
+        if b.1.is_empty() {
+            let nv: marrow.js.Val = t.vm.h.str(b.0)
+            let _ = t.hook("installBinding", [nv])
+            if !t.frames.is_empty() { t.install_cdp_binding_in_frames(b.0) }
+        }
     }
 }
 
@@ -2031,6 +2044,84 @@ pub fn Tab.apply_extra_headers(t: Tab, mut req: marrow.net.Request) {
     }
 }
 
+/// Fires a cancelable `beforeunload` event on `window` when CDP is active and user activation is set.
+/// Returns `true` when a handler requested a leave-page confirmation dialog.
+pub fn Tab.check_beforeunload(mut t: Tab) -> bool needs { marrow.js.Host } {
+    if !t.cdp_active || !t.awake || t.halted || !t.vm.page.user_activation { return false }
+    let res: marrow.js.Val = t.cdp_hook("beforeUnload", [])
+    res == marrow.js.TRUE
+}
+
+/// Returns the isolated-world global object ID for `cid`, or `marrow.js.NONE` for main worlds.
+pub fn Tab.isolated_world_global(t: Tab, cid: u64) -> u32 {
+    if cid == 0 || cid == t.ctx_seq { return marrow.js.NONE }
+    t.isolated_world_globals.lookup(cid) ?? marrow.js.NONE
+}
+
+/// Creates (or returns) a pristine isolated-world global object for `(fid, cid, wname)` and installs
+/// any matching `Runtime.addBinding` bindings on it.
+pub fn Tab.ensure_isolated_world_global(mut t: Tab, fid: u32, cid: u64, wname: str) -> u32 needs { marrow.js.Host, marrow.net.Sys } {
+    if cid == 0 || cid == t.ctx_seq { return marrow.js.NONE }
+    if t.isolated_world_globals.lookup(cid) is .Some(existing) {
+        if existing != marrow.js.NONE { return existing }
+    }
+    let host_fid: u32 = if fid == 0 { 0 } else if t.frame_index(fid) is .Some(fi) {
+        if t.frames[fi].same_origin { t.frames[fi].owner_host_frame_id } else { fid }
+    } else { 0 }
+    let pin_key: u64 = 0x8000_0000_0000_0000u64 | cid
+    if host_fid == 0 {
+        t.wake()
+        let tw: marrow.js.Val = if fid == 0 {
+            marrow.js.UNDEF
+        } else {
+            let fw: u32 = t.cdp_frame_win_obj(fid)
+            if fw != marrow.js.NONE { marrow.js.Val.obj_id(fw) } else { marrow.js.UNDEF }
+        }
+        let gval: marrow.js.Val = t.cdp_hook("makeIsolatedWorld", [tw])
+        if !gval.is_obj() { return marrow.js.NONE }
+        let gid: u32 = gval.id()
+        t.vm.cdp_handles.insert(pin_key, gval)
+        t.isolated_world_globals.insert(cid, gid)
+        for b in t.cdp_bindings.clone() {
+            if b.1.is_empty() || (!wname.is_empty() && b.1 == wname) {
+                let _ = t.cdp_hook("installBinding", [t.vm.h.str(b.0), gval])
+            }
+        }
+        return gid
+    }
+    if !t.ensure_frame_js_ready(fid) { return marrow.js.NONE }
+    let tw_c: marrow.js.Val = if fid != host_fid {
+        if t.frame_index(fid) is .Some(ti) {
+            let fw: u32 = t.frames[ti].frame_win_obj
+            if fw != marrow.js.NONE { marrow.js.Val.obj_id(fw) } else { marrow.js.UNDEF }
+        } else { marrow.js.UNDEF }
+    } else { marrow.js.UNDEF }
+    let gval_c: marrow.js.Val = t.cdp_child_hook(host_fid, "makeIsolatedWorld", [tw_c])
+    if !gval_c.is_obj() { return marrow.js.NONE }
+    let gid_c: u32 = gval_c.id()
+    if t.frame_index(host_fid) is .Some(hi) {
+        if std.mem.replace(mut t.frames[hi].child_vm, .None) is .Some(m) {
+            let cvm: marrow.js.Vm = m
+            cvm.cdp_handles.insert(pin_key, gval_c)
+            t.frames[hi].child_vm = .Some(cvm)
+        }
+    }
+    t.isolated_world_globals.insert(cid, gid_c)
+    for b in t.cdp_bindings.clone() {
+        if b.1.is_empty() || (!wname.is_empty() && b.1 == wname) {
+            if t.frame_index(host_fid) is .Some(hi2) {
+                if std.mem.replace(mut t.frames[hi2].child_vm, .None) is .Some(m2) {
+                    let cvm2: marrow.js.Vm = m2
+                    let bsv: marrow.js.Val = cvm2.h.str(b.0)
+                    t.frames[hi2].child_vm = .Some(cvm2)
+                    let _ = t.cdp_child_hook(host_fid, "installBinding", [bsv, gval_c])
+                }
+            }
+        }
+    }
+    gid_c
+}
+
 priv fn Tab.create_init_worlds(mut t: Tab) {
     if !t.cdp_active || t.init_scripts.is_empty() { return }
     let seen: Set<str> = Set.new()
@@ -2088,11 +2179,29 @@ priv fn Tab.relief_gc_if_needed(mut t: Tab) needs { marrow.js.Host } {
     }
 }
 
-pub fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host } {
+pub fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     if t.init_scripts.is_empty() || t.halted { return }
     let list: Vec<(str, str, str)> = t.init_scripts.clone()
     for entry in list {
         if entry.1.trim().is_empty() { continue }
+        if !entry.2.is_empty() {
+            let target_cid: u64 = 0
+            for w in t.isolated_worlds {
+                if w.1 == entry.2 { target_cid = w.0; break }
+            }
+            if target_cid != 0 {
+                let iso_g: u32 = t.ensure_isolated_world_global(0, target_cid, entry.2)
+                if iso_g != marrow.js.NONE {
+                    t.arm_script_budget()
+                    let _ = t.vm.run_script_in_global(entry.1.clone(), "marrow:init:${entry.0}", iso_g) catch { e => {
+                        if e.fatal { t.halted = true }
+                        marrow.js.UNDEF
+                    } }
+                    if t.vm.page.nav.is_some() || t.halted { return }
+                    continue
+                }
+            }
+        }
         t.evaluate(entry.1.clone(), "marrow:init:${entry.0}")
         if t.vm.page.nav.is_some() || t.halted { return }
     }
@@ -2512,6 +2621,7 @@ priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: 
     page.geo_override = old.page.geo_override
     page.permissions = std.mem.take(mut old.page.permissions)
     page.clipboard_text = std.mem.take(mut old.page.clipboard_text)
+    page.bg_override = old.page.bg_override
     page.url = url.clone()
     page.referrer = referrer.clone()
     page.started = marrow.net.Sys.det_now_ms()
@@ -2553,6 +2663,11 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     }
     t.obj_groups = Map.new()
     t.obj_frames = Map.new()
+    t.obj_worlds = Map.new()
+    t.isolated_world_globals = Map.new()
+    t.cur_iso_ctx_id = 0
+    t.cdp_beforeunload_action = 0
+    t.cdp_beforeunload_nav = .None
     t.ctx_seq = t.next_ctx_id
     t.next_ctx_id += 1
     let page: Page = t.reset_vm_for_nav(url, referrer, content_type, source.len())
@@ -4930,6 +5045,11 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     }
     t.obj_groups = Map.new()
     t.obj_frames = Map.new()
+    t.obj_worlds = Map.new()
+    t.isolated_world_globals = Map.new()
+    t.cur_iso_ctx_id = 0
+    t.cdp_beforeunload_action = 0
+    t.cdp_beforeunload_nav = .None
     t.ctx_seq = t.next_ctx_id
     t.next_ctx_id += 1
     let page: Page = t.reset_vm_for_nav(url, referrer, content_type, source.len())

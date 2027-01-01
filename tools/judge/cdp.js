@@ -1034,6 +1034,94 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
       const secOn = await pipeSend('Security.setIgnoreCertificateErrors', { ignore: true }, w4Sid);
       const secOff = await pipeSend('Security.setIgnoreCertificateErrors', { ignore: false }, w4Sid);
       check('Wave 4 Security.setIgnoreCertificateErrors toggles cleanly', [!secOn.error, !secOff.error], [true, true]);
+
+      // Wave 6A: JPEG + WebP + omitBackground screenshot encoding.
+      const w6Ct = await pipeSend('Target.createTarget', { url: 'about:blank' });
+      const w6Tid = w6Ct.result.targetId;
+      const w6At = await pipeSend('Target.attachToTarget', { targetId: w6Tid, flatten: true });
+      const w6Sid = w6At.result.sessionId;
+      await pipeSend('Page.enable', {}, w6Sid);
+      await pipeSend('Runtime.enable', {}, w6Sid);
+      await pipeSend('Network.enable', {}, w6Sid);
+      await pipeSend('Page.setDocumentContent', { frameId: w6Tid, html: '<style>body{background:rgb(255,0,0);margin:0;width:120px;height:80px}</style><div id=x>hi</div>' }, w6Sid);
+      const jpgShot = await pipeSend('Page.captureScreenshot', { format: 'jpeg', quality: 80 }, w6Sid);
+      const webpShot = await pipeSend('Page.captureScreenshot', { format: 'webp' }, w6Sid);
+      await pipeSend('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } }, w6Sid);
+      const alphaShot = await pipeSend('Page.captureScreenshot', { format: 'png' }, w6Sid);
+      await pipeSend('Emulation.setDefaultBackgroundColorOverride', {}, w6Sid);
+      const jpgBuf = Buffer.from(jpgShot.result.data || '', 'base64');
+      const webpBuf = Buffer.from(webpShot.result.data || '', 'base64');
+      const pngBuf = Buffer.from(alphaShot.result.data || '', 'base64');
+      check('Wave 6A JPEG/WebP/omitBackground captureScreenshot headers', [
+        jpgBuf.length > 100 && jpgBuf[0] === 0xff && jpgBuf[1] === 0xd8 && jpgBuf[jpgBuf.length - 2] === 0xff && jpgBuf[jpgBuf.length - 1] === 0xd9,
+        webpBuf.length > 20 && webpBuf.slice(0, 4).toString('ascii') === 'RIFF' && webpBuf.slice(8, 12).toString('ascii') === 'WEBP',
+        pngBuf.length > 50 && pngBuf.slice(0, 4).toString('hex') === '89504e47',
+      ], [true, true, true]);
+
+      // Wave 6B: Dedicated Web Worker CDP session + evaluate + offline propagation + detach.
+      const w6wSpawn = pipeSend('Runtime.evaluate', {
+        expression: `window.__w6 = new Worker(URL.createObjectURL(new Blob(['self.val = 41;'], { type: 'application/javascript' }))); 'ok'`,
+        returnByValue: true,
+      }, w6Sid);
+      const w6Attach = await pipeWait(m => m.method === 'Target.attachedToTarget' && m.params && m.params.targetInfo && m.params.targetInfo.type === 'worker');
+      await w6wSpawn;
+      const w6WSid = w6Attach.params.sessionId;
+      await pipeSend('Runtime.enable', {}, w6WSid);
+      await pipeWait(m => m.method === 'Inspector.workerScriptLoaded' && m.sessionId === w6WSid);
+      const w6Eval = await pipeSend('Runtime.evaluate', { expression: 'self.val + 1', returnByValue: true }, w6WSid);
+      await pipeSend('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, w6Sid);
+      const w6Off = await pipeSend('Runtime.evaluate', { expression: 'navigator.onLine', returnByValue: true }, w6WSid);
+      await pipeSend('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, w6Sid);
+      const w6Term = pipeSend('Runtime.evaluate', { expression: 'window.__w6.terminate()', returnByValue: true }, w6Sid);
+      const w6Detach = await pipeWait(m => m.method === 'Target.detachedFromTarget' && m.params && m.params.sessionId === w6WSid);
+      await w6Term;
+      check('Wave 6B dedicated Web Worker attach/eval/offline/detach', [
+        w6Eval.result && w6Eval.result.result && w6Eval.result.result.value === 42,
+        w6Off.result && w6Off.result.result && w6Off.result.result.value === false,
+        Boolean(w6Detach && w6Detach.params.sessionId === w6WSid),
+      ], [true, true, true]);
+
+      // Wave 6C: Cooperative async prompt/confirm + beforeunload Page.close dismiss/accept.
+      const dlgEval = pipeSend('Runtime.evaluate', { expression: `prompt('who?', 'bot')`, returnByValue: true }, w6Sid);
+      const dlgOpen = await pipeWait(m => m.method === 'Page.javascriptDialogOpening' && m.sessionId === w6Sid);
+      await pipeSend('Page.handleJavaScriptDialog', { accept: true, promptText: 'marrow' }, w6Sid);
+      const dlgRes = await dlgEval;
+      await pipeSend('Runtime.evaluate', { expression: `window.onbeforeunload = () => 'leave?';`, userGesture: true }, w6Sid);
+      const buClose1 = pipeSend('Page.close', {}, w6Sid);
+      const buOpen1 = await pipeWait(m => m.method === 'Page.javascriptDialogOpening' && m.params && m.params.type === 'beforeunload');
+      await buClose1;
+      await pipeSend('Page.handleJavaScriptDialog', { accept: false }, w6Sid);
+      const stillAlive = await pipeSend('Runtime.evaluate', { expression: '1 + 2', returnByValue: true }, w6Sid);
+      check('Wave 6C cooperative prompt and beforeunload dismiss keeps tab alive', [
+        dlgOpen.params.type === 'prompt' && dlgOpen.params.message === 'who?' && dlgOpen.params.defaultPrompt === 'bot',
+        dlgRes.result && dlgRes.result.result && dlgRes.result.result.value === 'marrow',
+        buOpen1.params.type === 'beforeunload',
+        stillAlive.result && stillAlive.result.result && stillAlive.result.result.value === 3,
+      ], [true, true, true, true]);
+
+      // Wave 6D: Isolated world separation + pristine Array/JSON/Node/MutationObserver when main world mutates them.
+      await pipeSend('Runtime.evaluate', { expression: `window.onbeforeunload = null; delete window.Array; delete window.Node; JSON.stringify = () => 'broken'; window.sharedLeak = 99;` }, w6Sid);
+      const iso1 = await pipeSend('Page.createIsolatedWorld', { frameId: w6Tid, worldName: 'pw_iso' }, w6Sid);
+      const iso2 = await pipeSend('Page.createIsolatedWorld', { frameId: w6Tid, worldName: 'pw_iso' }, w6Sid);
+      const cid1 = iso1.result.executionContextId;
+      const cid2 = iso2.result.executionContextId;
+      await pipeSend('Runtime.evaluate', { contextId: cid1, expression: 'window.isoOnly = 777;' }, w6Sid);
+      const isoCheck1 = await pipeSend('Runtime.evaluate', {
+        contextId: cid1,
+        expression: `JSON.stringify([Array.isArray([]), typeof Node === 'function', typeof MutationObserver === 'function', typeof window.sharedLeak === 'undefined', window.isoOnly])`,
+        returnByValue: true,
+      }, w6Sid);
+      const isoCheck2 = await pipeSend('Runtime.evaluate', {
+        contextId: cid2,
+        expression: `typeof window.isoOnly`,
+        returnByValue: true,
+      }, w6Sid);
+      await pipeSend('Target.closeTarget', { targetId: w6Tid });
+      check('Wave 6D isolated worlds have distinct globals and pristine intrinsics', [
+        cid1 !== cid2,
+        isoCheck1.result && isoCheck1.result.result && isoCheck1.result.result.value === '[true,true,true,true,777]',
+        isoCheck2.result && isoCheck2.result.result && isoCheck2.result.result.value === 'undefined',
+      ], [true, true, true]);
       for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
       const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');
       const dPort = Number(ap[0]);

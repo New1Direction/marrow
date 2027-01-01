@@ -2248,7 +2248,10 @@ priv fn Lane.poll_active_sockets_ex(mut lane: Lane, wake_fd: i32, rpc_fd: i32, w
             let qrem: i64 = lane.active[k].quiesce_run.next_poll_wait(poll_now)
             wait = std.num.min(wait, std.num.max(qrem, 0))
         }
-        if lane.active[k].kind == 14 || lane.active[k].run.is_sliced() {
+        if lane.active[k].kind == 14 {
+            let waiting_dlg: bool = if lane.slots.get_view(pid) is .Some(sl_d) { sl_d.tab.vm.is_waiting_js_dialog() } else { false }
+            if !waiting_dlg { wait = 0 }
+        } else if lane.active[k].run.is_sliced() {
             wait = 0
         }
         let has_q: bool = if is_dry {
@@ -3153,6 +3156,18 @@ priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config)
             }
         }
     }
+    if !t.vm.page.cdp_dialogs_open.is_empty() {
+        let doc_u: str = quoted(t.vm.page.url)
+        for dlg in std.mem.take(mut t.vm.page.cdp_dialogs_open) {
+            let ev: str = "{\"url\":$doc_u,\"message\":${quoted(dlg.1)},\"type\":${quoted(dlg.0)},\"hasBrowserHandler\":true,\"defaultPrompt\":${quoted(dlg.2)}}"
+            hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.javascriptDialogOpening", ev)
+        }
+    }
+    if !t.cdp_worker_events.is_empty() {
+        for wev in std.mem.take(mut t.cdp_worker_events) {
+            hub.emit_cdp(cfg, pid, 0u32, "@w:w-$pid-${wev.0}:${wev.1}", wev.2)
+        }
+    }
     if !t.vm.cdp_console.is_empty() {
         let ts: str = marrow.js.num_to_str(marrow.net.Sys.det_unix_ms().to_f64())
         for c in std.mem.take(mut t.vm.cdp_console) {
@@ -3197,6 +3212,7 @@ priv fn cdp_skips_resume(method: str) -> bool {
         | "Emulation.setUserAgentOverride" | "Emulation.setTimezoneOverride"
         | "Emulation.setEmulatedMedia" | "Emulation.setGeolocationOverride"
         | "Emulation.clearGeolocationOverride" | "Emulation.setTouchEmulationEnabled"
+        | "Emulation.setDefaultBackgroundColorOverride"
         | "Browser.grantPermissions" | "Browser.resetPermissions" | "Browser.setPermission"
         | "Accessibility.enable" | "Accessibility.disable"
         | "Security.enable" | "Security.disable" | "Security.setIgnoreCertificateErrors"
@@ -3213,6 +3229,7 @@ priv fn is_fetch_reentrant_cdp(method: str) -> bool {
         "Fetch.fulfillRequest" | "Fetch.continueRequest" | "Fetch.failRequest"
         | "Fetch.continueResponse" | "Fetch.continueWithAuth"
         | "Fetch.enable" | "Fetch.disable"
+        | "Page.handleJavaScriptDialog"
         | "Network.setCacheDisabled" | "Network.setExtraHTTPHeaders" => true,
         _ => false,
     }
@@ -5388,7 +5405,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             let bcalls_before: u64 = s.tab.cdp_binding_calls
             let exec_res: Result<CdpExec, Failure> = try cdp_start(mut s.tab, job.params, job.conn, job.cdp_session)
             if did_hf { marrow.dom.dehydrate_page_fonts(mut s.tab.vm.page) }
-            if cdp_method == "Runtime.enable" && exec_res.is_ok() {
+            if cdp_method == "Runtime.enable" && exec_res.is_ok() && !job.cdp_session.starts_with("w-") {
                 // Deliver executionContextCreated for main frame and all live child frames before replying `{}`.
                 let ev: str = s.tab.context_created_json(s.tab.ctx_seq, "", true)
                 hub.emit_cdp_to(cfg, job.conn, job.cdp_session, "Runtime.executionContextCreated", ev)
@@ -5443,8 +5460,8 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     drain_cdp_events(pid, mut s.tab, hub, cfg)
                     lane.close_heavy(pid)
                     s.close_all_tabs()
-                    let _ = hub.cdp_close_target(cfg, pid)
                     lane.complete_job(job, .Ok("{}"), hub, cfg)
+                    let _ = hub.cdp_close_target(cfg, pid)
                 },
                 .Ok(.Nav { run, frame_id, loader_id, return_empty }) => {
                     lane.slots.insert(pid, s)
@@ -6937,6 +6954,11 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             lane.complete_job(aj.job, .Err(Failure { code: -32000, message: "Execution context was destroyed." }), hub, cfg)
             return .None
         }
+        if s.tab.vm.is_waiting_js_dialog() {
+            drain_cdp_events(pid, mut s.tab, hub, cfg)
+            lane.slots.insert(pid, s)
+            return .Some(aj)
+        }
         let s_res: Result<Option<CdpExec>, Failure> = try cdp_step_eval_sliced_in(
             mut s.tab, aj.cdp_eval_frame_id, aj.eval_keep, aj.cdp_by_val, aj.cdp_await_p, aj.cdp_group, aj.cdp_silent,
         )
@@ -7287,6 +7309,14 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
 priv fn Lane.start_bg_cdp_nav(mut lane: Lane, pid: u64, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     let .Some(found) = lane.slots.remove(pid) else { return }
     let s: LaneSlot = found
+    if s.tab.vm.page.nav.is_some() && s.tab.check_beforeunload() {
+        s.tab.cdp_beforeunload_nav = std.mem.replace(mut s.tab.vm.page.nav, .None)
+        s.tab.cdp_beforeunload_action = 2u8
+        s.tab.vm.page.cdp_dialogs_open.push(("beforeunload", "", ""))
+        drain_cdp_events(pid, mut s.tab, hub, cfg)
+        lane.slots.insert(pid, s)
+        return
+    }
     let nav_res: Result<Option<(marrow.dom.AsyncRun, str, str)>, marrow.dom.TabError> = try s.tab.start_pending_nav()
     drain_cdp_events(pid, mut s.tab, hub, cfg)
     lane.slots.insert(pid, s)

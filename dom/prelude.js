@@ -165,7 +165,7 @@ const hDesc = n => (HD || (HD = Object.create(null)))[n] || (HD[n] = { configura
     if (this[RAW_ON] && (n in this[RAW_ON])) delete this[RAW_ON][n];
     if (!this[HANDLERS]) Object.defineProperty(this, HANDLERS, { value: {}, writable: true, configurable: true });
     const h = this[HANDLERS], fresh = !(n in h); h[n] = typeof f === 'function' ? f : null;
-    if (fresh) this.addEventListener(n, function (ev) { let g = h[n]; if (!g && this[RAW_ON] && (n in this[RAW_ON])) g = compileRaw(this, n); if (!g) return; const r = n === 'error' && this === W ? g.call(this, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : g.call(this, ev); if (r === false) ev.preventDefault(); });
+    if (fresh) this.addEventListener(n, function (ev) { let g = h[n]; if (!g && this[RAW_ON] && (n in this[RAW_ON])) g = compileRaw(this, n); if (!g) return; const r = n === 'error' && this === W ? g.call(this, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : g.call(this, ev); if (n === 'beforeunload') { if (r !== null && r !== undefined) { ev._buPrompt = true; if (ev.returnValue === '') ev.returnValue = String(r); } } else if (r === false) ev.preventDefault(); });
   } });
 const handlers = (proto, names) => { for (const n of names) Object.defineProperty(proto, 'on' + n, hDesc(n)); };
 const EVENTS = 'abort animationend animationstart auxclick beforeinput beforetoggle blur cancel change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop error focus focusin focusout input invalid keydown keypress keyup load loadend loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress readystatechange reset resize scroll select submit timeout toggle touchcancel touchend touchmove touchstart transitionend wheel'.split(' ');
@@ -1828,6 +1828,74 @@ const ariaOptionsFor = e => {
   if (found.length === 0) addFrom(e);
   return found;
 };
+const _ISO_FWD = ['document', 'location', 'navigator', 'screen', 'history', 'performance', 'crypto', 'visualViewport', 'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'devicePixelRatio', 'closed', 'name', 'frameElement', 'parent', 'top', 'opener', 'frames', 'length', 'origin', 'isSecureContext', 'customElements'];
+const _ISO_FWD_SET = new Set(['window', 'self', 'globalThis', 'JSON', 'Math', 'Reflect', ..._ISO_FWD]);
+const _ISO_FN_NAMES = ['getComputedStyle', 'matchMedia', 'getSelection', 'scrollTo', 'scrollBy', 'scroll', 'focus', 'blur', 'open', 'close', 'alert', 'confirm', 'prompt', 'addEventListener', 'removeEventListener', 'dispatchEvent', 'postMessage', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask', 'fetch', 'atob', 'btoa', 'structuredClone', 'reportError'];
+const _ISO_FN_SET = new Set(_ISO_FN_NAMES);
+const _ISO_SNAP = Object.create(null);
+const _ISO_GETTERS = Object.create(null);
+const _ISO_FUNCS = Object.create(null);
+for (const k of Object.getOwnPropertyNames(W)) {
+  if (_ISO_FWD_SET.has(k)) continue;
+  if (_ISO_FN_SET.has(k)) { try { if (typeof W[k] === 'function') _ISO_FUNCS[k] = W[k]; } catch {} continue; }
+  if (k in LAZY_MAP) continue;
+  const d = Object.getOwnPropertyDescriptor(W, k);
+  if (d && 'value' in d) _ISO_SNAP[k] = d.value;
+  else if (d && typeof d.get === 'function') _ISO_GETTERS[k] = d.get;
+}
+const _ISO_JSON = Object.create(null);
+_ISO_JSON.parse = JSON.parse; _ISO_JSON.stringify = JSON.stringify;
+const _ISO_MATH = Object.create(null);
+for (const k of Object.getOwnPropertyNames(Math)) _ISO_MATH[k] = Math[k];
+const _ISO_REFLECT = Object.create(null);
+for (const k of Object.getOwnPropertyNames(Reflect)) _ISO_REFLECT[k] = Reflect[k];
+const _makeIsoWorld = targetWin => {
+  const tw = targetWin || W;
+  const g = Object.create(Object.prototype);
+  for (const k of Object.getOwnPropertyNames(_ISO_SNAP)) {
+    const imm = k === 'undefined' || k === 'NaN' || k === 'Infinity';
+    Object.defineProperty(g, k, { value: _ISO_SNAP[k], writable: !imm, enumerable: false, configurable: !imm });
+  }
+  for (const k of Object.getOwnPropertyNames(_ISO_GETTERS)) {
+    const getter = _ISO_GETTERS[k];
+    Object.defineProperty(g, k, {
+      configurable: true, enumerable: false,
+      get() { return getter.call(tw); },
+      set(v) { Object.defineProperty(g, k, { value: v, writable: true, enumerable: false, configurable: true }); },
+    });
+  }
+  for (const k of Object.getOwnPropertyNames(LAZY_MAP)) {
+    if (_ISO_FWD_SET.has(k) || (k in _ISO_SNAP)) continue;
+    const loader = LAZY_MAP[k];
+    Object.defineProperty(g, k, {
+      configurable: true, enumerable: false,
+      get() { const v = loader()[k]; Object.defineProperty(g, k, { value: v, writable: true, enumerable: false, configurable: true }); return v; },
+      set(v) { Object.defineProperty(g, k, { value: v, writable: true, enumerable: false, configurable: true }); },
+    });
+  }
+  const jObj = Object.create(Object.prototype);
+  jObj.parse = _ISO_JSON.parse; jObj.stringify = _ISO_JSON.stringify;
+  Object.defineProperty(g, 'JSON', { value: jObj, writable: true, enumerable: false, configurable: true });
+  const mObj = Object.create(Object.prototype);
+  for (const k of Object.getOwnPropertyNames(_ISO_MATH)) mObj[k] = _ISO_MATH[k];
+  Object.defineProperty(g, 'Math', { value: mObj, writable: true, enumerable: false, configurable: true });
+  const rObj = Object.create(Object.prototype);
+  for (const k of Object.getOwnPropertyNames(_ISO_REFLECT)) rObj[k] = _ISO_REFLECT[k];
+  Object.defineProperty(g, 'Reflect', { value: rObj, writable: true, enumerable: false, configurable: true });
+  Object.defineProperty(g, 'window', { value: g, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(g, 'self', { value: g, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(g, 'globalThis', { value: g, writable: true, enumerable: false, configurable: true });
+  for (const k of _ISO_FWD) {
+    Object.defineProperty(g, k, { get() { return tw[k]; }, set(v) { tw[k] = v; }, enumerable: true, configurable: true });
+  }
+  for (const k of _ISO_FN_NAMES) {
+    const fn = _ISO_FUNCS[k] || tw[k];
+    if (typeof fn === 'function') {
+      Object.defineProperty(g, k, { value(...a) { return fn.apply(tw, a); }, writable: true, enumerable: false, configurable: true });
+    }
+  }
+  return g;
+};
 return {
   onTimer, onFetch, readBlob: readBlobUrl,
   ext(op, a, b, c, d, e, f) {
@@ -1892,14 +1960,23 @@ return {
     if (enabled) { if (!('ontouchstart' in W)) W.ontouchstart = null; }
     else { try { delete W.ontouchstart; } catch {} }
   },
-  installBinding(name) {
+  beforeUnload() {
+    const ev = new Event('beforeunload', { cancelable: true });
+    Object.defineProperty(ev, 'returnValue', { value: '', writable: true, configurable: true, enumerable: true });
+    fire(W, ev);
+    return !!(ev.defaultPrevented || ev._buPrompt || (ev.returnValue !== '' && ev.returnValue !== false && ev.returnValue !== null && ev.returnValue !== undefined));
+  },
+  makeIsolatedWorld(targetWin) {
+    return _makeIsoWorld(targetWin);
+  },
+  installBinding(name, targetObj) {
     const fn = function (payload) {
       if (arguments.length !== 1 || typeof payload !== 'string') {
         throw new TypeError('binding should be called with a single string argument');
       }
       $.plat(453, name, payload);
     };
-    Object.defineProperty(W, name, { value: fn, writable: true, configurable: true, enumerable: true });
+    Object.defineProperty(targetObj || W, name, { value: fn, writable: true, configurable: true, enumerable: true });
   }
 };
 })
