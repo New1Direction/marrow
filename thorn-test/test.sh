@@ -26,7 +26,7 @@ mkdir "$HOME" "$THORN_HOME"
 "$thorn" install marrow-browser
 bin="$THORN_HOME/profile/bin"
 for cmd in marrow marrowd; do
-  lipo -verify_arch arm64 "$bin/$cmd"
+  lipo "$bin/$cmd" -verify_arch arm64
   otool -L "$bin/$cmd"
 done
 export MARROW_MASTER_KEY=$(openssl rand -hex 32)
