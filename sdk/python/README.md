@@ -9,10 +9,10 @@ Zero-dependency native Python 3.10+ SDK (sync `Marrow` + async `AsyncMarrow`) fo
 
 ## Install
 
-Install directly from GitHub Releases (verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.7.0/SHA256SUMS)):
+Install directly from GitHub Releases (verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.8.0/SHA256SUMS)):
 
 ```sh
-python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.7.0/marrow-browser-0.7.0.tar.gz
+python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.8.0/marrow-browser-0.8.0.tar.gz
 ```
 
 Requires `marrow` and `marrowd` installed on `PATH` (see [root Install](../../README.md#install)).
