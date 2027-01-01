@@ -55,9 +55,18 @@ priv fn quoted(s: str) -> str {
     out
 }
 
+/// Bit flag on `CdpExec.Eval.frame_id` denoting a dedicated Web Worker slot (`wid = frame_id & 0x7FFF_FFFF`).
+const WORKER_FID_BIT: u32 = 0x8000_0000
+
 /// Checks whether the JS execution context for an active CDP `Eval` is still alive.
 pub fn cdp_eval_context_alive(t: marrow.dom.Tab, eval_fid: u32, before_gen: u64) -> bool {
     if eval_fid == 0 { return t.page_gen == before_gen }
+    if (eval_fid & WORKER_FID_BIT) != 0 {
+        if t.page_gen != before_gen { return false }
+        let wid: u32 = eval_fid & 0x7FFF_FFFF
+        let .Some(widx) = t.worker_index(wid) else { return false }
+        return !t.workers[widx].terminated && !t.workers[widx].halted && t.workers[widx].vm.is_some()
+    }
     let .Some(idx) = t.frame_index(eval_fid) else { return false }
     if t.frames[idx].same_origin && t.frames[idx].owner_host_frame_id == 0 {
         return t.page_gen == before_gen
@@ -67,7 +76,7 @@ pub fn cdp_eval_context_alive(t: marrow.dom.Tab, eval_fid: u32, before_gen: u64)
 
 /// Returns the generation counter to snapshot when starting an async CDP `Eval` in `eval_fid`.
 pub fn cdp_eval_gen(t: marrow.dom.Tab, eval_fid: u32) -> u64 {
-    if eval_fid == 0 { return t.page_gen }
+    if eval_fid == 0 || (eval_fid & WORKER_FID_BIT) != 0 { return t.page_gen }
     if t.frame_index(eval_fid) is .Some(idx) {
         if t.frames[idx].same_origin && t.frames[idx].owner_host_frame_id == 0 {
             return t.page_gen
@@ -81,6 +90,12 @@ pub fn cdp_eval_gen(t: marrow.dom.Tab, eval_fid: u32) -> u64 {
 pub fn cdp_eval_promise_settled(t: marrow.dom.Tab, eval_fid: u32, val: marrow.js.Val) -> bool {
     if eval_fid == 0 {
         return !t.vm.is_promise(val) || t.vm.promise_state(val).0 != 0
+    }
+    if (eval_fid & WORKER_FID_BIT) != 0 {
+        let wid: u32 = eval_fid & 0x7FFF_FFFF
+        let .Some(widx) = t.worker_index(wid) else { return true }
+        let .Some(wvm) = t.workers[widx].vm else { return true }
+        return !wvm.is_promise(val) || wvm.promise_state(val).0 != 0
     }
     let .Some(idx) = t.frame_index(eval_fid) else { return true }
     if t.frames[idx].same_origin && t.frames[idx].owner_host_frame_id == 0 {
@@ -97,6 +112,16 @@ pub fn cdp_release_eval_pin(mut t: marrow.dom.Tab, eval_fid: u32, keep: u64) {
     if keep == 0 { return }
     if eval_fid == 0 {
         let _ = t.vm.cdp_handles.remove(keep)
+        return
+    }
+    if (eval_fid & WORKER_FID_BIT) != 0 {
+        let wid: u32 = eval_fid & 0x7FFF_FFFF
+        let .Some(widx) = t.worker_index(wid) else { return }
+        if std.mem.replace(mut t.workers[widx].vm, .None) is .Some(m) {
+            let wvm: marrow.js.Vm = m
+            let _ = wvm.cdp_handles.remove(keep)
+            t.workers[widx].vm = .Some(wvm)
+        }
         return
     }
     let .Some(idx) = t.frame_index(eval_fid) else { return }
@@ -201,16 +226,46 @@ priv fn parse_tab_frame_id(t: marrow.dom.Tab, s: str) -> Option<u32> {
 }
 
 /// Executes or initiates a target-bound CDP method on a mounted `Tab`.
-pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _session_id: str) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, session_id: str) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
     let method: str = text_param(message, "method")
     let p: std.json.Value = child(message, "params")
     t.cdp_activate()
+    if parse_worker_session_id(session_id) is .Some((_wpid, wid)) {
+        return cdp_worker_start(mut t, wid, method, p)?
+    }
     match method {
         // ---- Page domain ----
         "Page.enable" | "Page.disable" | "Page.setBypassCSP"
         | "Page.setFontFamilies" | "Page.setAdBlockingEnabled"
         | "Page.stopLoading" | "Page.addBinding" | "Page.removeBinding" | "Page.setDownloadBehavior"
-        | "Page.handleJavaScriptDialog" | "Page.bringToFront" => .Done("{}"),
+        | "Page.bringToFront" => .Done("{}"),
+
+        "Page.handleJavaScriptDialog" => {
+            let accept: bool = cdp_bool(p, "accept", false)
+            let ptxt: str = text_param(p, "promptText")
+            if t.cdp_beforeunload_action != 0 {
+                let act: u8 = t.cdp_beforeunload_action
+                t.cdp_beforeunload_action = 0
+                let pending_nav: Option<marrow.dom.Nav> = std.mem.replace(mut t.cdp_beforeunload_nav, .None)
+                let ev: str = "{\"result\":${if accept { "true" } else { "false" }},\"userInput\":${quoted(ptxt)}}"
+                t.cdp_events.push((marrow.dom.CDP_PAGE, "Page.javascriptDialogClosed", ev))
+                if accept {
+                    if act == 1u8 { return .CloseTarget }
+                    if act == 2u8 {
+                        if pending_nav is .Some(n) {
+                            t.vm.page.nav = .Some(n)
+                        }
+                    }
+                }
+                return .Done("{}")
+            }
+            let resolved: bool = t.vm.resolve_js_dialog(accept, ptxt.clone())
+            if resolved {
+                let ev: str = "{\"result\":${if accept { "true" } else { "false" }},\"userInput\":${quoted(ptxt)}}"
+                t.cdp_events.push((marrow.dom.CDP_PAGE, "Page.javascriptDialogClosed", ev))
+            }
+            .Done("{}")
+        },
 
         "Page.setInterceptFileChooserDialog" => {
             t.intercept_file_chooser = cdp_bool(p, "enabled", false)
@@ -234,7 +289,15 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
             .Done("{}")
         },
 
-        "Page.close" => .CloseTarget,
+        "Page.close" => {
+            if t.check_beforeunload() {
+                t.cdp_beforeunload_action = 1u8
+                t.cdp_beforeunload_nav = .None
+                t.vm.page.cdp_dialogs_open.push(("beforeunload", "", ""))
+                return .Done("{}")
+            }
+            .CloseTarget
+        },
 
         "Page.navigate" => {
             let url: str = text_param(p, "url")
@@ -306,10 +369,41 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
         "Page.addScriptToEvaluateOnNewDocument" => {
             let src: str = text_param(p, "source")
             let wname: str = text_param(p, "worldName")
+            let run_now: bool = cdp_bool(p, "runImmediately", false)
             let id: str = "${t.next_init_script}"
             t.next_init_script += 1
             if t.init_scripts.len() >= 128 { fail Failure { code: -32000, message: "too many init scripts" } }
-            t.init_scripts.push((id.clone(), src, wname))
+            t.init_scripts.push((id.clone(), src.clone(), wname.clone()))
+            if run_now && !src.trim().is_empty() && !t.halted {
+                t.wake()
+                if !t.init_scripts_ran.contains(id) { t.init_scripts_ran.push(id.clone()) }
+                if !wname.is_empty() {
+                    let target_cid: u64 = 0
+                    for w in t.isolated_worlds { if w.1 == wname { target_cid = w.0; break } }
+                    if target_cid == 0 {
+                        target_cid = t.next_ctx_id
+                        t.next_ctx_id += 1
+                        if t.isolated_worlds.len() < 128 {
+                            t.isolated_worlds.push((target_cid, wname.clone()))
+                            t.cdp_events.push((marrow.dom.CDP_RUNTIME, "Runtime.executionContextCreated", t.context_created_json(target_cid, wname.clone(), false)))
+                        }
+                    }
+                    let iso_g: u32 = t.ensure_isolated_world_global(0, target_cid, wname)
+                    if iso_g != marrow.js.NONE {
+                        t.arm_script_budget()
+                        let _ = t.vm.run_script_in_global(src, "marrow:init:$id", iso_g) catch { e => {
+                            if e.fatal { t.halted = true }
+                            marrow.js.UNDEF
+                        } }
+                    }
+                } else {
+                    t.arm_script_budget()
+                    let _ = t.vm.run_script(src, "marrow:init:$id") catch { e => {
+                        if e.fatal { t.halted = true }
+                        marrow.js.UNDEF
+                    } }
+                }
+            }
             .Done("{\"identifier\":${quoted(id)}}")
         },
 
@@ -364,14 +458,6 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
             }
             let wname: str = text_param(p, "worldName")
             if fid > 0 {
-                let .Some(fidx) = t.frame_index(fid) else {
-                    fail Failure { code: -32000, message: "No frame for given id found" }
-                }
-                if !wname.is_empty() {
-                    for w in t.frames[fidx].isolated_worlds {
-                        if w.1 == wname { return .Done("{\"executionContextId\":${w.0}}") }
-                    }
-                }
                 let _ = t.ensure_frame_js_ready(fid)
                 let .Some(fidx2) = t.frame_index(fid) else {
                     fail Failure { code: -32000, message: "No frame for given id found" }
@@ -380,20 +466,17 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
                 t.next_ctx_id += 1
                 if t.frames[fidx2].isolated_worlds.len() >= 128 { fail Failure { code: -32000, message: "too many isolated worlds" } }
                 t.frames[fidx2].isolated_worlds.push((cid, wname.clone()))
+                let _ = t.ensure_isolated_world_global(fid, cid, wname.clone())
                 let ev: str = t.context_created_for_frame_json(fid, cid, wname, false)
                 t.cdp_events.push((marrow.dom.CDP_RUNTIME, "Runtime.executionContextCreated", ev))
                 return .Done("{\"executionContextId\":$cid}")
             }
             t.wake()
-            if !wname.is_empty() {
-                for w in t.isolated_worlds {
-                    if w.1 == wname { return .Done("{\"executionContextId\":${w.0}}") }
-                }
-            }
             let cid: u64 = t.next_ctx_id
             t.next_ctx_id += 1
             if t.isolated_worlds.len() >= 128 { fail Failure { code: -32000, message: "too many isolated worlds" } }
             t.isolated_worlds.push((cid, wname.clone()))
+            let _ = t.ensure_isolated_world_global(0, cid, wname.clone())
             let ev: str = t.context_created_json(cid, wname, false)
             t.cdp_events.push((marrow.dom.CDP_RUNTIME, "Runtime.executionContextCreated", ev))
             .Done("{\"executionContextId\":$cid}")
@@ -417,6 +500,10 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
         "Page.captureScreenshot" => {
             t.wake()
             let full: bool = bool_param(p, "captureBeyondViewport", false)
+            let fmt_raw: str = marrow.vault.ascii_lower(text_param(p, "format").trim())
+            let fmt: str = if fmt_raw == "jpeg" || fmt_raw == "jpg" { "jpeg" } else if fmt_raw == "webp" { "webp" } else { "png" }
+            let qual_i: i64 = cdp_i64(p, "quality", 80)
+            let qual: u8 = std.num.clamp(qual_i, 0, 100).to_u8()
             let cx: f64 = 0.0
             let cy: f64 = 0.0
             let cw: f64 = 0.0
@@ -427,7 +514,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
                 if cl.get_view("width") is .Some(vw) { cw = vw.as_f64() ?? 0.0 }
                 if cl.get_view("height") is .Some(vh) { ch = vh.as_f64() ?? 0.0 }
             }
-            let pr: marrow.dom.PagePaintResult = marrow.dom.paint_page_png(mut t, cx, cy, cw, ch, full) catch { e => {
+            let pr: marrow.dom.PagePaintResult = marrow.dom.paint_page_encoded(mut t, cx, cy, cw, ch, full, fmt, qual) catch { e => {
                 fail Failure { code: -32000, message: "Tier-2 page paint failed: ${e.message}" }
             } }
             let b64_len: u64 = ((pr.png.len() + 2u64) / 3u64) * 4u64
@@ -455,12 +542,22 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
             for b in t.cdp_bindings { if b.0 == name && b.1 == wname { exists = true; break } }
             if !exists {
                 if t.cdp_bindings.len() >= 128 { fail Failure { code: -32000, message: "too many bindings" } }
-                t.cdp_bindings.push((name.clone(), wname))
+                t.cdp_bindings.push((name.clone(), wname.clone()))
             }
             t.wake()
             let nv: marrow.js.Val = t.vm.h.str(name)
-            let _ = t.cdp_hook("installBinding", [nv])
-            if !t.frames.is_empty() { t.install_cdp_binding_in_frames(name) }
+            if wname.is_empty() {
+                let _ = t.cdp_hook("installBinding", [nv])
+                if !t.frames.is_empty() { t.install_cdp_binding_in_frames(name.clone()) }
+            }
+            for w in t.isolated_worlds.clone() {
+                if wname.is_empty() || w.1 == wname {
+                    let ig: u32 = t.ensure_isolated_world_global(0, w.0, w.1)
+                    if ig != marrow.js.NONE {
+                        let _ = t.cdp_hook("installBinding", [t.vm.h.str(name), marrow.js.Val.obj_id(ig)])
+                    }
+                }
+            }
             .Done("{}")
         },
 
@@ -483,6 +580,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
             if parse_obj_id(oid, t.page_gen) is .Some(seq) {
                 let _ = t.vm.cdp_handles.remove(seq)
                 let _ = t.obj_frames.remove(seq)
+                let _ = t.obj_worlds.remove(seq)
             } else if parse_fobj_id(oid) is .Some((hfid, fgen, seq)) {
                 if t.frame_index(hfid) is .Some(hidx) {
                     if t.frames[hidx].frame_gen == fgen {
@@ -503,6 +601,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
                 for seq in ids {
                     let _ = t.vm.cdp_handles.remove(seq)
                     let _ = t.obj_frames.remove(seq)
+                    let _ = t.obj_worlds.remove(seq)
                 }
             }
             for i in 0..t.frames.len() {
@@ -709,6 +808,13 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
             let off: bool = cdp_bool(p, "offline", false)
             let changed: bool = t.vm.page.offline != off
             t.vm.page.offline = off
+            for i in 0..t.workers.len() {
+                if std.mem.replace(mut t.workers[i].vm, .None) is .Some(m) {
+                    let wvm: marrow.js.Vm = m
+                    wvm.page.offline = off
+                    t.workers[i].vm = .Some(wvm)
+                }
+            }
             if changed && t.awake {
                 let _ = t.cdp_hook("onlineChanged", [marrow.js.Val.of_bool(!off)])
             }
@@ -945,8 +1051,23 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, _se
             .Done("{}")
         },
 
+        "Emulation.setDefaultBackgroundColorOverride" => {
+            if p.get_view("color") is .Some(cv) {
+                let cobj: std.json.Value = cv.to_owned()
+                let r: u8 = std.num.clamp(cdp_i64(cobj, "r", 255), 0, 255).to_u8()
+                let g: u8 = std.num.clamp(cdp_i64(cobj, "g", 255), 0, 255).to_u8()
+                let b: u8 = std.num.clamp(cdp_i64(cobj, "b", 255), 0, 255).to_u8()
+                let af: f64 = cdp_f64(cobj, "a", 1.0)
+                let a: u8 = std.num.clamp((af * 255.0).round(), 0.0, 255.0).to_u8()
+                t.vm.page.bg_override = .Some((r, g, b, a))
+            } else {
+                t.vm.page.bg_override = .None
+            }
+            .Done("{}")
+        },
+
         "Emulation.setFocusEmulationEnabled" | "Emulation.setScriptExecutionDisabled"
-        | "Emulation.setDefaultBackgroundColorOverride" | "Emulation.setPageScaleFactor" => .Done("{}"),
+        | "Emulation.setPageScaleFactor" => .Done("{}"),
 
         // ---- Accessibility domain ----
         "Accessibility.enable" | "Accessibility.disable" => .Done("{}"),
@@ -1160,11 +1281,20 @@ priv fn alloc_obj_id_in(mut t: marrow.dom.Tab, val: marrow.js.Val, group: str, f
         t.vm.cdp_handles = Map.new()
         t.obj_groups = Map.new()
         t.obj_frames = Map.new()
+        t.obj_worlds = Map.new()
+        for w in t.isolated_worlds {
+            if t.isolated_world_globals.lookup(w.0) is .Some(gid) {
+                if gid != marrow.js.NONE {
+                    t.vm.cdp_handles.insert(0x8000_0000_0000_0000u64 | w.0, marrow.js.Val.obj_id(gid))
+                }
+            }
+        }
     }
     let seq: u64 = t.next_obj_id
     t.next_obj_id += 1
     t.vm.cdp_handles.insert(seq, val)
     if fid > 0 { t.obj_frames.insert(seq, fid) }
+    if t.cur_iso_ctx_id != 0 { t.obj_worlds.insert(seq, t.cur_iso_ctx_id) }
     if !group.is_empty() {
         let list: Vec<u64> = if t.obj_groups.remove(group) is .Some(v) { v } else { [] }
         list.push(seq)
@@ -1437,6 +1567,7 @@ priv fn cdp_finish_eval_value_in(
         return .Done(done_json)
     }
     let out_json: str = "{\"result\":${encode_remote_obj_in(mut t, v, by_val, group, fid)}}"
+    t.cur_iso_ctx_id = 0
     t.drop_eval_pins(keep)
     t.follow_pending_non_nav()
     .Done(out_json)
@@ -1456,6 +1587,7 @@ pub fn cdp_step_eval_sliced_in(
     if fid > 0 { t.cdp_set_active_frame(fid) }
     let v_opt: Option<marrow.js.Val> = t.vm.resume_sliced(5) catch { e => {
         if fid > 0 { t.cdp_set_active_frame(0) }
+        t.cur_iso_ctx_id = 0
         t.drop_eval_pins(keep)
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
         if e.fatal { t.halted = true }
@@ -1476,9 +1608,13 @@ priv fn cdp_eval_in_child_vm(
     if !t.ensure_frame_js_ready(target_fid) {
         fail Failure { code: -32000, message: "Cannot find context with specified id" }
     }
-    let fw_obj: u32 = if target_fid != host_fid {
-        if t.frame_index(target_fid) is .Some(ti) { t.frames[ti].frame_win_obj } else { marrow.js.NONE }
-    } else { marrow.js.NONE }
+    let fw_obj: u32 = {
+        let iso_g: u32 = t.isolated_world_global(ctx_id)
+        if iso_g != marrow.js.NONE { iso_g }
+        else if target_fid != host_fid {
+            if t.frame_index(target_fid) is .Some(ti) { t.frames[ti].frame_win_obj } else { marrow.js.NONE }
+        } else { marrow.js.NONE }
+    }
     let .Some(hidx) = t.frame_index(host_fid) else { fail Failure { code: -32000, message: "Cannot find context with specified id" } }
     if t.frames[hidx].child_halted { fail Failure { code: -32000, message: "this page's scripts were stopped; reload it first" } }
     let hooks: marrow.js.Val = t.frames[hidx].child_hooks
@@ -1572,11 +1708,15 @@ priv fn cdp_runtime_eval(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec ne
         if t.halted { fail Failure { code: -32000, message: "this page's scripts were stopped; reload it first" } }
         let fw_obj: u32 = t.cdp_frame_win_obj(fid)
         if fw_obj == marrow.js.NONE { fail Failure { code: -32000, message: "Cannot find context with specified id" } }
+        let iso_g: u32 = t.isolated_world_global(ctx_id)
+        let eval_g: u32 = if iso_g != marrow.js.NONE { iso_g } else { fw_obj }
+        t.cur_iso_ctx_id = if iso_g != marrow.js.NONE { ctx_id } else { 0 }
         t.arm_script_budget()
         let keep: u64 = t.vm.pinned.len()
         t.cdp_set_active_frame(fid)
-        let v_opt: Option<marrow.js.Val> = t.vm.start_script_in_global_sliced(expr, "marrow:cdp", fw_obj, 5) catch { e => {
+        let v_opt: Option<marrow.js.Val> = t.vm.start_script_in_global_sliced(expr, "marrow:cdp", eval_g, 5) catch { e => {
             t.cdp_set_active_frame(0)
+            t.cur_iso_ctx_id = 0
             let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
             if e.fatal { t.halted = true }
             return .Done(encode_exception_result_ctx(mut t, ctx_id, why, silent))
@@ -1590,13 +1730,32 @@ priv fn cdp_runtime_eval(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec ne
 
     if t.halted { fail Failure { code: -32000, message: "this page's scripts were stopped; reload it first" } }
     t.wake()
+    let iso_g0: u32 = if ctx_id != t.ctx_seq {
+        let g0: u32 = t.isolated_world_global(ctx_id)
+        if g0 != marrow.js.NONE { g0 } else {
+            let wn0: str = ""
+            for w in t.isolated_worlds { if w.0 == ctx_id { wn0 = w.1.clone(); break } }
+            t.ensure_isolated_world_global(0, ctx_id, wn0)
+        }
+    } else { marrow.js.NONE }
+    t.cur_iso_ctx_id = if iso_g0 != marrow.js.NONE { ctx_id } else { 0 }
     t.arm_script_budget()
     let keep: u64 = t.vm.pinned.len()
-    let v_opt: Option<marrow.js.Val> = t.vm.start_script_sliced(expr, "marrow:cdp", 5) catch { e => {
-        let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
-        if e.fatal { t.halted = true }
-        return .Done(encode_exception_result(mut t, why, silent))
-    } }
+    let v_opt: Option<marrow.js.Val> = if iso_g0 != marrow.js.NONE {
+        t.vm.start_script_in_global_sliced(expr, "marrow:cdp", iso_g0, 5) catch { e => {
+            t.cur_iso_ctx_id = 0
+            let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+            if e.fatal { t.halted = true }
+            return .Done(encode_exception_result_ctx(mut t, ctx_id, why, silent))
+        } }
+    } else {
+        t.vm.start_script_sliced(expr, "marrow:cdp", 5) catch { e => {
+            t.cur_iso_ctx_id = 0
+            let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
+            if e.fatal { t.halted = true }
+            return .Done(encode_exception_result(mut t, why, silent))
+        } }
+    }
     match v_opt {
         .None => .EvalSliced { keep, frame_id: 0, return_by_value: by_val, await_promise: await_p, object_group: group, silent },
         .Some(v) => cdp_finish_eval_value_in(mut t, 0, v, keep, by_val, await_p, group, silent)?,
@@ -1610,9 +1769,13 @@ priv fn cdp_call_fn_in_child_vm(
     if !t.ensure_frame_js_ready(target_fid) {
         fail Failure { code: -32000, message: "Cannot find context with specified id" }
     }
-    let fw_obj: u32 = if target_fid != host_fid {
-        if t.frame_index(target_fid) is .Some(ti) { t.frames[ti].frame_win_obj } else { marrow.js.NONE }
-    } else { marrow.js.NONE }
+    let fw_obj: u32 = {
+        let iso_g: u32 = t.isolated_world_global(ctx_id)
+        if iso_g != marrow.js.NONE { iso_g }
+        else if target_fid != host_fid {
+            if t.frame_index(target_fid) is .Some(ti) { t.frames[ti].frame_win_obj } else { marrow.js.NONE }
+        } else { marrow.js.NONE }
+    }
     let this_opt: Option<marrow.js.Val> = .None
     if !oid.is_empty() {
         let (oh, tv) = lookup_fobj(t, oid)?
@@ -1752,7 +1915,8 @@ priv fn cdp_call_fn_in_child_vm(
 }
 
 priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
-    let (has_ctx, fid0, ctx_id) = resolve_ctx_id(t, p, "executionContextId")?
+    let (has_ctx, fid0, ctx_id0) = resolve_ctx_id(t, p, "executionContextId")?
+    let ctx_id: u64 = ctx_id0
     if cdp_bool(p, "userGesture", false) {
         let hfid_ug: u32 = frame_vm_host(t, fid0)
         if hfid_ug == 0 {
@@ -1794,6 +1958,9 @@ priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec
                     target_host = frame_vm_host(t, target_fid)
                 }
             }
+            if t.obj_worlds.lookup(seq) is .Some(wcid) {
+                ctx_id = wcid
+            }
         }
     }
     if target_host > 0 {
@@ -1809,23 +1976,35 @@ priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec
     if target_fid > 0 && fw_obj == marrow.js.NONE {
         fail Failure { code: -32000, message: "Cannot find context with specified id" }
     }
+    let iso_g_call: u32 = if ctx_id != 0 && ctx_id != t.ctx_seq {
+        let g1: u32 = t.isolated_world_global(ctx_id)
+        if g1 != marrow.js.NONE { g1 } else if target_fid == 0 {
+            let wn1: str = ""
+            for w in t.isolated_worlds { if w.0 == ctx_id { wn1 = w.1.clone(); break } }
+            if !wn1.is_empty() { t.ensure_isolated_world_global(0, ctx_id, wn1) } else { marrow.js.NONE }
+        } else { marrow.js.NONE }
+    } else { marrow.js.NONE }
+    let call_g: u32 = if iso_g_call != marrow.js.NONE { iso_g_call } else { fw_obj }
     let this_val: marrow.js.Val = if !oid.is_empty() {
         lookup_obj(t, oid)?
-    } else if fw_obj != marrow.js.NONE {
-        marrow.js.Val.obj_id(fw_obj)
+    } else if call_g != marrow.js.NONE {
+        marrow.js.Val.obj_id(call_g)
     } else {
         marrow.js.Val.obj_id(t.vm.r.global)
     }
+    t.cur_iso_ctx_id = if iso_g_call != marrow.js.NONE { ctx_id } else { 0 }
     t.arm_script_budget()
     let keep: u64 = t.vm.pinned.len()
-    let fn_val: marrow.js.Val = if fw_obj != marrow.js.NONE {
-        t.vm.run_script_in_global("($decl)", "marrow:cdp", fw_obj) catch { e => {
+    let fn_val: marrow.js.Val = if call_g != marrow.js.NONE {
+        t.vm.run_script_in_global("($decl)", "marrow:cdp", call_g) catch { e => {
+            t.cur_iso_ctx_id = 0
             let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
             if e.fatal { t.halted = true }
             return .Done(encode_exception_result_ctx(mut t, ctx_id, why, silent))
         } }
     } else {
         t.vm.run_script("($decl)", "marrow:cdp") catch { e => {
+            t.cur_iso_ctx_id = 0
             let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
             if e.fatal { t.halted = true }
             return .Done(encode_exception_result(mut t, why, silent))
@@ -1872,6 +2051,7 @@ priv fn cdp_runtime_call_fn(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec
     if target_fid > 0 { t.cdp_set_active_frame(target_fid) }
     let v_opt: Option<marrow.js.Val> = t.vm.start_call_sliced(fn_val, this_val, call_args, 5) catch { e => {
         if target_fid > 0 { t.cdp_set_active_frame(0) }
+        t.cur_iso_ctx_id = 0
         t.drop_eval_pins(keep)
         let why: str = if e.fatal { t.vm.fatal.clone() } else { t.vm.error_text(t.vm.exc) }
         if e.fatal { t.halted = true }
@@ -1891,6 +2071,9 @@ pub fn cdp_finish_eval(mut t: marrow.dom.Tab, keep: u64, v0: marrow.js.Val, by_v
 
 /// Finishes an awaited `Runtime.evaluate` / `Runtime.callFunctionOn` once its Promise settles (in main VM or cross-origin `child_vm`).
 pub fn cdp_finish_eval_in(mut t: marrow.dom.Tab, eval_fid: u32, keep: u64, v0: marrow.js.Val, by_val: bool, group: str, silent: bool) -> str needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    if (eval_fid & WORKER_FID_BIT) != 0 {
+        return cdp_finish_worker_eval(mut t, eval_fid & 0x7FFF_FFFF, keep, v0, by_val, group, silent)?
+    }
     if eval_fid > 0 {
         let host_fid: u32 = frame_vm_host(t, eval_fid)
         if host_fid > 0 {
@@ -1928,6 +2111,7 @@ pub fn cdp_finish_eval_in(mut t: marrow.dom.Tab, eval_fid: u32, keep: u64, v0: m
     }
     let keep_stack: u64 = t.vm.pinned.len()
     defer {
+        t.cur_iso_ctx_id = 0
         t.drop_eval_pins(keep_stack)
         if keep != 0 { let _ = t.vm.cdp_handles.remove(keep) }
     }
@@ -2433,7 +2617,7 @@ priv fn frame_node_is_element(t: marrow.dom.Tab, fid: u32, id: u32) -> bool {
 
 priv fn cdp_dom_resolve_node(mut t: marrow.dom.Tab, p: std.json.Value) -> str needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
     let (node_fid, local) = resolve_dom_node_in_frame(mut t, p)?
-    let (has_ctx, ctx_fid, _ctx_id) = resolve_ctx_id(t, p, "executionContextId")?
+    let (has_ctx, ctx_fid, ctx_id_res) = resolve_ctx_id(t, p, "executionContextId")?
     let node_host: u32 = frame_vm_host(t, node_fid)
     let ctx_host: u32 = if has_ctx { frame_vm_host(t, ctx_fid) } else { node_host }
     if has_ctx && node_host != ctx_host {
@@ -2449,7 +2633,10 @@ priv fn cdp_dom_resolve_node(mut t: marrow.dom.Tab, p: std.json.Value) -> str ne
         t.wake()
         let wrapped: marrow.js.Val = t.cdp_hook("wrap", [marrow.js.Val.int(packed.to_i64())])
         if !wrapped.is_obj() { fail Failure { code: -32000, message: "Could not resolve node to JS object" } }
+        let prev_iso: u64 = t.cur_iso_ctx_id
+        t.cur_iso_ctx_id = if has_ctx && t.isolated_world_global(ctx_id_res) != marrow.js.NONE { ctx_id_res } else { 0 }
         let obj_json: str = encode_remote_obj_in(mut t, wrapped, false, grp, if has_ctx { ctx_fid } else { node_fid })
+        t.cur_iso_ctx_id = prev_iso
         return "{\"object\":$obj_json}"
     }
     let packed_c: u32 = if node_fid == node_host { local } else {
@@ -3062,4 +3249,470 @@ priv fn cdp_delete_cookies(mut t: marrow.dom.Tab, p: std.json.Value) {
     }
     t.vm.page.jar.cookies = kept
     if removed { t.vm.page.dirty = true }
+}
+
+// ---- Dedicated Web Worker CDP session handlers (`sessionId = "w-<pid>-<wid>"`) ----
+
+priv fn parse_wobj_id(oid: str) -> Option<(u32, u64, u64)> {
+    if !oid.starts_with("wobj:") { return .None }
+    let rest: str = oid[5..].clone()
+    let sep1: u64 = (try rest.find(":")).ok() ?? { return .None }
+    let wid: u32 = (try std.num.parse_u32(rest[0..sep1])).ok() ?? { return .None }
+    let rest2: str = rest[sep1 + 1..].clone()
+    let sep2: u64 = (try rest2.find(":")).ok() ?? { return .None }
+    let gen: u64 = (try std.num.parse_u64(rest2[0..sep2])).ok() ?? { return .None }
+    let seq: u64 = (try std.num.parse_u64(rest2[sep2 + 1..])).ok() ?? { return .None }
+    .Some((wid, gen, seq))
+}
+
+priv fn alloc_wobj_id(mut t: marrow.dom.Tab, wid: u32, mut wvm: marrow.js.Vm, val: marrow.js.Val, group: str) -> str {
+    if wvm.cdp_handles.len() >= 10_000 { wvm.cdp_handles = Map.new() }
+    let seq: u64 = t.next_obj_id
+    t.next_obj_id += 1
+    wvm.cdp_handles.insert(seq, val)
+    if !group.is_empty() {
+        let wk: str = "w$wid:$group"
+        let list: Vec<u64> = if t.obj_groups.remove(wk) is .Some(v) { v } else { [] }
+        list.push(seq)
+        t.obj_groups.insert(wk, list)
+    }
+    "wobj:$wid:${t.page_gen}:$seq"
+}
+
+priv fn encode_remote_obj_worker(
+    mut t: marrow.dom.Tab, wid: u32, mut wvm: marrow.js.Vm,
+    v: marrow.js.Val, by_value: bool, group: str,
+) -> str needs { marrow.js.Host } {
+    if v.is_undef() { return "{\"type\":\"undefined\"}" }
+    if v.same(marrow.js.NULL) { return "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}" }
+    if v.is_bool() {
+        return if v.same(marrow.js.TRUE) { "{\"type\":\"boolean\",\"value\":true}" } else { "{\"type\":\"boolean\",\"value\":false}" }
+    }
+    if v.is_num() {
+        let x: f64 = v.f()
+        if x != x { return "{\"type\":\"number\",\"unserializableValue\":\"NaN\",\"description\":\"NaN\"}" }
+        if !x.is_finite() {
+            let s: str = if x > 0.0 { "Infinity" } else { "-Infinity" }
+            return "{\"type\":\"number\",\"unserializableValue\":\"$s\",\"description\":\"$s\"}"
+        }
+        if x == 0.0 && x.to_bits() != 0 { return "{\"type\":\"number\",\"unserializableValue\":\"-0\",\"description\":\"-0\"}" }
+        return "{\"type\":\"number\",\"value\":${marrow.js.num_to_str(x)}}"
+    }
+    if v.is_str() { return "{\"type\":\"string\",\"value\":${quoted(wvm.h.text(v.id()))}}" }
+    if v.is_bigint() {
+        let s: str = wvm.h.bigint_to_str(v.id(), 10)
+        return "{\"type\":\"bigint\",\"unserializableValue\":\"${s}n\",\"description\":\"${s}n\"}"
+    }
+    if v.is_sym() {
+        let desc: str = wvm.show(v)
+        let oid: str = alloc_wobj_id(mut t, wid, mut wvm, v, group)
+        return "{\"type\":\"symbol\",\"description\":${quoted(desc)},\"objectId\":${quoted(oid)}}"
+    }
+    if wvm.callable(v) {
+        let desc: str = wvm.fn_source(v) catch { _ => "function () {}" }
+        let oid: str = alloc_wobj_id(mut t, wid, mut wvm, v, group)
+        return "{\"type\":\"function\",\"className\":\"Function\",\"description\":${quoted(desc)},\"objectId\":${quoted(oid)}}"
+    }
+    if by_value {
+        wvm.arm_budget(t.limits.fuel, t.limits.script_timeout_ms)
+        let j: Option<Vec<u8>> = wvm.json_text(v, marrow.js.UNDEF, marrow.js.UNDEF) catch { _ => .None }
+        if j is .Some(b) {
+            return "{\"type\":\"object\",\"value\":${std.text.from_utf8_lossy(b)}}"
+        }
+    }
+    let at: u64 = v.id().to_u64()
+    let cls: marrow.js.Cls = wvm.h.objs[at].cls
+    let subtype: str = ""
+    let cname: str = "Object"
+    let desc: str = "Object"
+    match cls {
+        .Array => { subtype = "array"; cname = "Array"; desc = "Array(${wvm.h.objs[at].elems.len()})" },
+        .Error => { subtype = "error"; cname = "Error"; desc = wvm.error_text(v) },
+        .RegExp => { subtype = "regexp"; cname = "RegExp"; desc = wvm.show(v) },
+        .Date => { subtype = "date"; cname = "Date"; desc = wvm.show(v) },
+        .Map => { subtype = "map"; cname = "Map"; desc = "Map" },
+        .Set => { subtype = "set"; cname = "Set"; desc = "Set" },
+        .Promise => { subtype = "promise"; cname = "Promise"; desc = "Promise" },
+        .ArrayBuffer => { subtype = "arraybuffer"; cname = "ArrayBuffer"; desc = "ArrayBuffer" },
+        .Typed => { subtype = "typedarray"; cname = "TypedArray"; desc = "TypedArray" },
+        _ => {},
+    }
+    let oid: str = alloc_wobj_id(mut t, wid, mut wvm, v, group)
+    let sub_f: str = if subtype.is_empty() { "" } else { ",\"subtype\":\"$subtype\"" }
+    "{\"type\":\"object\"$sub_f,\"className\":${quoted(cname)},\"description\":${quoted(desc)},\"objectId\":${quoted(oid)}}"
+}
+
+priv fn cdp_worker_exc_result(msg: str) -> str {
+    "{\"result\":{\"type\":\"object\",\"subtype\":\"error\",\"className\":\"Error\",\"description\":${quoted(msg)}},\"exceptionDetails\":{\"exceptionId\":1,\"text\":\"Uncaught\",\"lineNumber\":0,\"columnNumber\":0,\"executionContextId\":1,\"exception\":{\"type\":\"object\",\"subtype\":\"error\",\"className\":\"Error\",\"description\":${quoted(msg)}}}}"
+}
+
+priv fn cdp_finish_worker_eval(
+    mut t: marrow.dom.Tab, wid: u32, keep: u64, v0: marrow.js.Val, by_val: bool, group: str, _silent: bool,
+) -> str needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    let .Some(widx) = t.worker_index(wid) else {
+        fail Failure { code: -32000, message: "Execution context was destroyed." }
+    }
+    let .Some(m) = std.mem.replace(mut t.workers[widx].vm, .None) else {
+        fail Failure { code: -32000, message: "Execution context was destroyed." }
+    }
+    let wvm: marrow.js.Vm = m
+    let keep_stack: u64 = wvm.pinned.len()
+    let out: Result<str, Failure> = if wvm.is_promise(v0) {
+        let (st, inner) = wvm.promise_state(v0)
+        if st == 0 {
+            .Err(Failure { code: -32000, message: "Promise was not settled in time" })
+        } else if st == 2 {
+            .Ok(cdp_worker_exc_result(wvm.error_text(inner)))
+        } else {
+            wvm.pinned.push(inner)
+            .Ok("{\"result\":${encode_remote_obj_worker(mut t, wid, mut wvm, inner, by_val, group)}}")
+        }
+    } else {
+        .Ok("{\"result\":${encode_remote_obj_worker(mut t, wid, mut wvm, v0, by_val, group)}}")
+    }
+    if wvm.pinned.len() > keep_stack { wvm.pinned.truncate(keep_stack) }
+    if keep != 0 { let _ = wvm.cdp_handles.remove(keep) }
+    if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+    t.flush_worker_cdp_events(wid)
+    match out { .Ok(s) => s, .Err(e) => fail e }
+}
+
+priv fn parse_worker_obj_seq(oid: str, wid: u32, page_gen: u64) -> Option<u64> {
+    if parse_wobj_id(oid) is .Some((ow, ogen, seq)) {
+        if ow == wid && ogen == page_gen { return .Some(seq) }
+        return .None
+    }
+    if parse_obj_id(oid, page_gen) is .Some(seq) { return .Some(seq) }
+    .None
+}
+
+priv fn cdp_worker_decode_arg(mut wvm: marrow.js.Vm, item: std.json.Value, wid: u32, page_gen: u64) -> marrow.js.Val needs { marrow.js.Host } fails { Failure } {
+    let oid: str = text_param(item, "objectId")
+    if !oid.is_empty() {
+        if parse_worker_obj_seq(oid, wid, page_gen) is .Some(seq) {
+            if wvm.cdp_handles.lookup(seq) is .Some(v) { return v }
+        }
+        fail Failure { code: -32000, message: "Could not find object with given id" }
+    }
+    if item.get_view("unserializableValue") is .Some(uv) {
+        if uv.as_str() is .Some(s) {
+            return match s {
+                "NaN" => marrow.js.Val.num(0.0 / 0.0),
+                "Infinity" => marrow.js.Val.num(1.0 / 0.0),
+                "-Infinity" => marrow.js.Val.num(-1.0 / 0.0),
+                "-0" => marrow.js.Val.num(-0.0),
+                "undefined" => marrow.js.UNDEF,
+                _ => marrow.js.UNDEF,
+            }
+        }
+    }
+    if item.get_view("value") is .Some(vv) {
+        let js: str = vv.encode()
+        return wvm.json_parse(std.bytes.of_str(js)) catch { _ => marrow.js.UNDEF }
+    }
+    marrow.js.UNDEF
+}
+
+priv fn cdp_worker_start(mut t: marrow.dom.Tab, wid: u32, method: str, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    let .Some(widx0) = t.worker_index(wid) else {
+        fail Failure { code: -32000, message: "Target closed" }
+    }
+    if t.workers[widx0].terminated {
+        fail Failure { code: -32000, message: "Target closed" }
+    }
+    match method {
+        "Runtime.enable" => {
+            t.workers[widx0].cdp_runtime_enabled = true
+            t.flush_worker_cdp_events(wid)
+            .Done("{}")
+        },
+        "Network.emulateNetworkConditions" => {
+            let off: bool = cdp_bool(p, "offline", false)
+            if std.mem.replace(mut t.workers[widx0].vm, .None) is .Some(m) {
+                let wvm: marrow.js.Vm = m
+                wvm.page.offline = off
+                t.workers[widx0].vm = .Some(wvm)
+            }
+            .Done("{}")
+        },
+        "Runtime.runIfWaitingForDebugger" | "Runtime.disable" | "Runtime.discardConsoleEntries"
+        | "Runtime.setCustomObjectFormatterEnabled" | "Runtime.setMaxCallStackSizeToCapture"
+        | "Target.setAutoAttach" | "Network.enable" | "Network.disable" | "Network.setCacheDisabled"
+        | "Network.setExtraHTTPHeaders" | "Fetch.enable" | "Fetch.disable"
+        | "Emulation.setUserAgentOverride" | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride"
+        | "Log.enable" | "Log.disable" | "Page.enable" | "Page.disable" => {
+            t.flush_worker_cdp_events(wid)
+            .Done("{}")
+        },
+        "Network.getResponseBody" => {
+            let rid: str = text_param(p, "requestId")
+            for pair in t.cdp_resp_bodies {
+                if pair.0 == rid {
+                    let b64: str = marrow.net.base64(pair.1)
+                    return .Done("{\"body\":${quoted(b64)},\"base64Encoded\":true}")
+                }
+            }
+            fail Failure { code: -32000, message: "No resource with given identifier found" }
+        },
+        "Runtime.releaseObject" => {
+            let oid: str = text_param(p, "objectId")
+            if parse_worker_obj_seq(oid, wid, t.page_gen) is .Some(seq) {
+                if std.mem.replace(mut t.workers[widx0].vm, .None) is .Some(m) {
+                    let wvm: marrow.js.Vm = m
+                    let _ = wvm.cdp_handles.remove(seq)
+                    t.workers[widx0].vm = .Some(wvm)
+                }
+            }
+            .Done("{}")
+        },
+        "Runtime.releaseObjectGroup" => {
+            let grp: str = text_param(p, "objectGroup")
+            let wk: str = "w$wid:$grp"
+            if t.obj_groups.remove(wk) is .Some(ids) {
+                if std.mem.replace(mut t.workers[widx0].vm, .None) is .Some(m) {
+                    let wvm: marrow.js.Vm = m
+                    for seq in ids { let _ = wvm.cdp_handles.remove(seq) }
+                    t.workers[widx0].vm = .Some(wvm)
+                }
+            }
+            .Done("{}")
+        },
+        "Runtime.evaluate" => {
+            let expr: str = text_param(p, "expression")
+            let by_val: bool = cdp_bool(p, "returnByValue", false)
+            let await_p: bool = cdp_bool(p, "awaitPromise", false)
+            let silent: bool = cdp_bool(p, "silent", false)
+            let group: str = text_param(p, "objectGroup")
+            if t.workers[widx0].halted { fail Failure { code: -32000, message: "Worker scripts were stopped" } }
+            let .Some(m) = std.mem.replace(mut t.workers[widx0].vm, .None) else {
+                fail Failure { code: -32000, message: "Cannot find context with specified id" }
+            }
+            let wvm: marrow.js.Vm = m
+            let keep: u64 = wvm.pinned.len()
+            wvm.arm_budget(t.limits.fuel, t.limits.script_timeout_ms)
+            let eval_res: Result<marrow.js.Val, marrow.js.Throw> = try wvm.run_script(expr, "marrow:cdp")
+            let exec_out: CdpExec = match eval_res {
+                .Err(e) => {
+                    let why: str = if e.fatal { wvm.fatal.clone() } else { wvm.error_text(wvm.exc) }
+                    let fatal: bool = e.fatal
+                    if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                    if t.worker_index(wid) is .Some(i2) {
+                        t.workers[i2].vm = .Some(wvm)
+                        if fatal { t.workers[i2].halted = true }
+                    }
+                    t.flush_worker_cdp_events(wid)
+                    return .Done(cdp_worker_exc_result(why))
+                },
+                .Ok(v) => {
+                    wvm.pinned.push(v)
+                    let _ = try wvm.drain()
+                    if await_p && wvm.is_promise(v) {
+                        let (st, inner) = wvm.promise_state(v)
+                        if st == 0 {
+                            let pin_id: u64 = t.next_obj_id
+                            t.next_obj_id += 1
+                            wvm.cdp_handles.insert(pin_id, v)
+                            if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                            let _ = t.pump_workers()
+                            t.flush_worker_cdp_events(wid)
+                            return .Eval { run: marrow.dom.AsyncRun.settle(), keep: pin_id, val: v, frame_id: WORKER_FID_BIT | wid, return_by_value: by_val, object_group: group, silent }
+                        }
+                        if st == 2 {
+                            let why: str = wvm.error_text(inner)
+                            if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                            let _ = t.pump_workers()
+                            t.flush_worker_cdp_events(wid)
+                            return .Done(cdp_worker_exc_result(why))
+                        }
+                        wvm.pinned.push(inner)
+                        let res_s: str = "{\"result\":${encode_remote_obj_worker(mut t, wid, mut wvm, inner, by_val, group)}}"
+                        if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                        .Done(res_s)
+                    } else {
+                        let res_s: str = "{\"result\":${encode_remote_obj_worker(mut t, wid, mut wvm, v, by_val, group)}}"
+                        if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                        .Done(res_s)
+                    }
+                },
+            }
+            let _ = t.pump_workers()
+            t.flush_worker_cdp_events(wid)
+            exec_out
+        },
+        "Runtime.callFunctionOn" => {
+            let decl: str = text_param(p, "functionDeclaration")
+            if decl.is_empty() { fail Failure { code: -32602, message: "functionDeclaration is required" } }
+            let by_val: bool = cdp_bool(p, "returnByValue", false)
+            let await_p: bool = cdp_bool(p, "awaitPromise", false)
+            let silent: bool = cdp_bool(p, "silent", false)
+            let group: str = text_param(p, "objectGroup")
+            let oid: str = text_param(p, "objectId")
+            if t.workers[widx0].halted { fail Failure { code: -32000, message: "Worker scripts were stopped" } }
+            let .Some(m) = std.mem.replace(mut t.workers[widx0].vm, .None) else {
+                fail Failure { code: -32000, message: "Cannot find context with specified id" }
+            }
+            let wvm: marrow.js.Vm = m
+            let this_val: marrow.js.Val = if !oid.is_empty() {
+                let mut_ok: Option<marrow.js.Val> = .None
+                if parse_worker_obj_seq(oid, wid, t.page_gen) is .Some(seq) {
+                    mut_ok = wvm.cdp_handles.lookup(seq)
+                }
+                let .Some(tv) = mut_ok else {
+                    if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                    fail Failure { code: -32000, message: "Could not find object with given id" }
+                }
+                tv
+            } else {
+                marrow.js.Val.obj_id(wvm.r.global)
+            }
+            let keep: u64 = wvm.pinned.len()
+            let call_args: Vec<marrow.js.Val> = []
+            if p.get_view("arguments") is .Some(arr) {
+                let ai: u64 = 0
+                while arr.at_view(ai) is .Some(av) {
+                    let arg_v: marrow.js.Val = cdp_worker_decode_arg(mut wvm, av.to_owned(), wid, t.page_gen) catch { e => {
+                        if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                        fail e
+                    } }
+                    wvm.pinned.push(arg_v)
+                    call_args.push(arg_v)
+                    ai += 1
+                }
+            }
+            wvm.arm_budget(t.limits.fuel, t.limits.script_timeout_ms)
+            let fn_res: Result<marrow.js.Val, marrow.js.Throw> = try wvm.run_script("($decl)", "marrow:cdp")
+            let fn_val: marrow.js.Val = match fn_res {
+                .Ok(fv) => fv,
+                .Err(e) => {
+                    let why: str = if e.fatal { wvm.fatal.clone() } else { wvm.error_text(wvm.exc) }
+                    let fatal: bool = e.fatal
+                    if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                    if t.worker_index(wid) is .Some(i2) {
+                        t.workers[i2].vm = .Some(wvm)
+                        if fatal { t.workers[i2].halted = true }
+                    }
+                    t.flush_worker_cdp_events(wid)
+                    return .Done(cdp_worker_exc_result(why))
+                },
+            }
+            if !wvm.callable(fn_val) {
+                if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                fail Failure { code: -32000, message: "functionDeclaration did not evaluate to a function" }
+            }
+            wvm.pinned.push(fn_val)
+            wvm.pinned.push(this_val)
+            wvm.arm_budget(t.limits.fuel, t.limits.script_timeout_ms)
+            let call_res: Result<marrow.js.Val, marrow.js.Throw> = try wvm.call(fn_val, this_val, call_args)
+            let exec_out: CdpExec = match call_res {
+                .Err(e) => {
+                    let why: str = if e.fatal { wvm.fatal.clone() } else { wvm.error_text(wvm.exc) }
+                    let fatal: bool = e.fatal
+                    if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                    if t.worker_index(wid) is .Some(i2) {
+                        t.workers[i2].vm = .Some(wvm)
+                        if fatal { t.workers[i2].halted = true }
+                    }
+                    t.flush_worker_cdp_events(wid)
+                    return .Done(cdp_worker_exc_result(why))
+                },
+                .Ok(v) => {
+                    wvm.pinned.push(v)
+                    let _ = try wvm.drain()
+                    if await_p && wvm.is_promise(v) {
+                        let (st, inner) = wvm.promise_state(v)
+                        if st == 0 {
+                            let pin_id: u64 = t.next_obj_id
+                            t.next_obj_id += 1
+                            wvm.cdp_handles.insert(pin_id, v)
+                            if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                            let _ = t.pump_workers()
+                            t.flush_worker_cdp_events(wid)
+                            return .Eval { run: marrow.dom.AsyncRun.settle(), keep: pin_id, val: v, frame_id: WORKER_FID_BIT | wid, return_by_value: by_val, object_group: group, silent }
+                        }
+                        if st == 2 {
+                            let why: str = wvm.error_text(inner)
+                            if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                            let _ = t.pump_workers()
+                            t.flush_worker_cdp_events(wid)
+                            return .Done(cdp_worker_exc_result(why))
+                        }
+                        wvm.pinned.push(inner)
+                        let res_s: str = "{\"result\":${encode_remote_obj_worker(mut t, wid, mut wvm, inner, by_val, group)}}"
+                        if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                        .Done(res_s)
+                    } else {
+                        let res_s: str = "{\"result\":${encode_remote_obj_worker(mut t, wid, mut wvm, v, by_val, group)}}"
+                        if wvm.pinned.len() > keep { wvm.pinned.truncate(keep) }
+                        if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                        .Done(res_s)
+                    }
+                },
+            }
+            let _ = t.pump_workers()
+            t.flush_worker_cdp_events(wid)
+            exec_out
+        },
+        "Runtime.getProperties" => {
+            let oid: str = text_param(p, "objectId")
+            let own_only: bool = cdp_bool(p, "ownProperties", true)
+            let .Some(seq) = parse_worker_obj_seq(oid, wid, t.page_gen) else {
+                fail Failure { code: -32000, message: "Could not find object with given id" }
+            }
+            let .Some(m) = std.mem.replace(mut t.workers[widx0].vm, .None) else {
+                fail Failure { code: -32000, message: "Could not find object with given id" }
+            }
+            let wvm: marrow.js.Vm = m
+            let .Some(target) = wvm.cdp_handles.lookup(seq) else {
+                if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+                fail Failure { code: -32000, message: "Could not find object with given id" }
+            }
+            let rows: Vec<str> = []
+            if target.is_obj() {
+                let tid: u32 = target.id()
+                let seen: Vec<str> = []
+                let cur: u32 = tid
+                let depth: u32 = 0
+                while cur != marrow.js.NONE && depth < 16 {
+                    let is_own: bool = cur == tid
+                    if wvm.h.objs[cur.to_u64()].cls == marrow.js.Cls.Array {
+                        let alen: u64 = wvm.h.objs[cur.to_u64()].elems.len()
+                        for ai in 0..std.num.min(alen, 200) {
+                            let kn: str = "$ai"
+                            if seen.contains(kn) { continue }
+                            seen.push(kn.clone())
+                            let av: marrow.js.Val = wvm.h.objs[cur.to_u64()].elems[ai]
+                            let rv: str = encode_remote_obj_worker(mut t, wid, mut wvm, av, false, "")
+                            rows.push("{\"name\":${quoted(kn)},\"value\":$rv,\"writable\":true,\"configurable\":true,\"enumerable\":true,\"isOwn\":${if is_own { "true" } else { "false" }}}")
+                        }
+                    }
+                    for nk in wvm.h.named_keys(cur) {
+                        let ks: str = wvm.h.text(nk.0)
+                        if ks.starts_with("@@") || seen.contains(ks) { continue }
+                        seen.push(ks.clone())
+                        let kv: marrow.js.Val = (try wvm.get_str(target, ks)).ok() ?? marrow.js.UNDEF
+                        let rv: str = encode_remote_obj_worker(mut t, wid, mut wvm, kv, false, "")
+                        let wr: bool = (nk.1 & marrow.js.F_WRITE) != 0
+                        let cf: bool = (nk.1 & marrow.js.F_CONFIG) != 0
+                        let en: bool = (nk.1 & marrow.js.F_ENUM) != 0
+                        rows.push("{\"name\":${quoted(ks)},\"value\":$rv,\"writable\":$wr,\"configurable\":$cf,\"enumerable\":$en,\"isOwn\":${if is_own { "true" } else { "false" }}}")
+                    }
+                    if own_only { break }
+                    cur = wvm.h.objs[cur.to_u64()].proto
+                    depth += 1
+                }
+            }
+            if t.worker_index(wid) is .Some(i2) { t.workers[i2].vm = .Some(wvm) }
+            .Done("{\"result\":[${std.text.join(rows, ",")}]}")
+        },
+        _ => fail Failure { code: -32601, message: "'$method' wasn't found" },
+    }
 }
