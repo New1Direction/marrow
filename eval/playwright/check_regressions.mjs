@@ -132,11 +132,13 @@ function main() {
           suitePassed++;
           totalPassed++;
         } else {
+          const cleanErr = String(res?.error || '').replace(/\x1b\[[0-9;]*m/g, '');
+          const errLines = cleanErr.split('\n').map(l => l.trimEnd()).filter(Boolean).slice(0, 10);
           regressions.push({
             suite: suiteName,
             id,
             status: res?.status || 'missing',
-            error: String(res?.error || '').split('\n')[0].slice(0, 160),
+            error: errLines.join(' | ').slice(0, 600),
           });
         }
       }
