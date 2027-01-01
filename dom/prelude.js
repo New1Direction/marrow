@@ -1448,7 +1448,7 @@ def(URL, {
 const calls = new Map(); let nextCall = 1;
 const FORBIDDEN = /^(accept-charset|accept-encoding|access-control-request-.*|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*)$/;
 const SIMPLE = /^(accept|accept-language|content-language)$/;
-const start = (r, done) => {
+const start = (r, done, isXhr) => {
   const u = new _URL(r.url), same = u.origin === location.origin, h = [], custom = [];
   if (!/^https?:$/.test(u.protocol)) {
     if (u.protocol === 'data:') { const m = /^data:([^,]*?)(;base64)?,(.*)$/s.exec(r.url); setTimeout(() => done(m ? { status: 200, url: r.url, headers: ['content-type', m[1] || 'text/plain'], body: m[2] ? atob(m[3]) : decodeURIComponent(m[3]) } : { error: 'bad data URL' }), 0); }
@@ -1458,7 +1458,8 @@ const start = (r, done) => {
   }
   for (const [k, v] of r.headers) { if (FORBIDDEN.test(k)) continue; h.push(k, v); if (!SIMPLE.test(k) && !(k === 'content-type' && /^(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)/i.test(v))) custom.push(k); }
   const cred = r.credentials === 'include' || (same && r.credentials !== 'omit'), preflight = !same && r.mode !== 'no-cors' && (!/^(GET|HEAD|POST)$/.test(r.method) || custom.length > 0), id = nextCall++;
-  calls.set(id, done); $.fetch(id, r.method, u.href.split('#')[0], h, r._b, cred, same ? 0 : r.mode === 'no-cors' ? 2 : r.mode === 'same-origin' ? 3 : 1, preflight ? custom.sort().join(',') || '*' : ''); return id;
+  const modeBits = (same ? 0 : r.mode === 'no-cors' ? 2 : r.mode === 'same-origin' ? 3 : 1) | (isXhr ? 128 : 0);
+  calls.set(id, done); $.fetch(id, r.method, u.href.split('#')[0], h, r._b, cred, modeBits, preflight ? custom.sort().join(',') || '*' : ''); return id;
 };
 const onFetch = (id, status, text, url, headers, body, error, opaque, raw) => {
   const f = calls.get(id); if (!f) return; calls.delete(id);
