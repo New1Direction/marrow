@@ -1327,6 +1327,7 @@ pub fn WorkflowStep.to_json(st: WorkflowStep) -> str {
     if !st.selector.is_empty() { parts.push("\"selector\":${wf_json_q(st.selector)}") }
     if !st.check_occlusion { parts.push("\"check_occlusion\":false") }
     if st.settled { parts.push("\"settled\":true") }
+    else if st.op == "click" || st.op == "submit_guarded" { parts.push("\"settled\":false") }
     "{${std.text.join(parts, ",")}}"
 }
 
@@ -1447,7 +1448,7 @@ pub fn parse_workflow_recipe_json(v: std.json.Value, now_ms: u64) -> Result<Work
         if wait_text.is_empty() && op == "wait" { wait_text = wf_json_str_field(sv, "text").trim().clone() }
         let wait_url: str = wf_json_str_field(sv, "wait_url").trim().clone()
         if wait_url.is_empty() && op == "wait" { wait_url = wf_json_str_field(sv, "url").trim().clone() }
-        let wait_settled: bool = wf_json_bool_field(sv, "wait_settled", wf_json_bool_field(sv, "settled", false))
+        let wait_settled: bool = wf_json_bool_field(sv, "wait_settled", if op == "wait" { wf_json_bool_field(sv, "settled", false) } else { false })
         let timeout_ms: u64 = wf_json_u64_field(sv, "timeout_ms", 5000)
 
         let extract_mode: str = ascii_lower(wf_json_str_field(sv, "extract_mode").trim())
@@ -1503,4 +1504,150 @@ pub fn parse_workflow_recipe_json(v: std.json.Value, now_ms: u64) -> Result<Work
     recipe.recipe_sha256 = compute_workflow_sha256(recipe)
     validate_workflow_recipe(recipe, false)?
     .Ok(recipe)
+}
+
+pub const FLOWPACK_SCHEMA: str = "marrow.flowpack.v1"
+pub const MAX_FLOWPACK_ENTRIES: u64 = 128
+
+/// Computes a canonical, whitespace-invariant SHA-256 over a portable workflow pack.
+pub fn compute_flowpack_sha256(flows: Vec<WorkflowRecipe>) -> str needs { Sys } {
+    let lines: Vec<str> = [FLOWPACK_SCHEMA]
+    for f in flows {
+        lines.push(compute_workflow_sha256(f))
+    }
+    toolsmith_sha256_hex(std.bytes.of_str(std.text.join(lines, "\n")))
+}
+
+/// Serializes verified, secret-free `WorkflowRecipe` entries into a portable `marrow.flowpack.v1`
+/// JSON document with per-recipe `recipe_sha256` and pack-level `pack_sha256`.
+pub fn format_flowpack_json(flows: Vec<WorkflowRecipe>, exported_ms: u64) -> (str, str) needs { Sys } {
+    let clean_flows: Vec<WorkflowRecipe> = []
+    let rows: Vec<str> = []
+    for f0 in flows {
+        let f: WorkflowRecipe = f0.clone_full()
+        f.pass_count = 0
+        f.fail_count = 0
+        f.degraded = false
+        f.verified = true
+        f.recipe_sha256 = compute_workflow_sha256(f)
+        rows.push(f.to_json())
+        clean_flows.push(f)
+    }
+    let pack_hash: str = compute_flowpack_sha256(clean_flows)
+    let json_s: str = "{\"schema\":${wf_json_q(FLOWPACK_SCHEMA)},\"exported_ms\":$exported_ms,\"count\":${rows.len()},\"pack_sha256\":${wf_json_q(pack_hash)},\"flows\":[${std.text.join(rows, ",")}]}"
+    (json_s, pack_hash)
+}
+
+/// Parses and strictly validates a `flows` array from a portable flow pack.
+/// Enforces per-entry `recipe_sha256`, `verified == true`, zero duplicate IDs, and
+/// full `validate_workflow_recipe(recipe, true)` security checks (zero credentials/PANs/eval/SSRF,
+/// mandatory `submit_guarded` on checkout, mandatory `verify` assertions).
+pub fn parse_flowpack_entries(arr: std.json.Value, now_ms: u64) -> Result<Vec<WorkflowRecipe>, str> needs { Sys } {
+    if !arr.encode().starts_with("[") { return .Err("pack 'flows' must be a JSON array") }
+    let out: Vec<WorkflowRecipe> = []
+    let seen_ids: Vec<str> = []
+    let idx: u64 = 0
+    while arr.at_view(idx) is .Some(item_v) {
+        if idx >= MAX_FLOWPACK_ENTRIES {
+            return .Err("flow pack exceeds maximum entry limit ($MAX_FLOWPACK_ENTRIES)")
+        }
+        let item: std.json.Value = item_v.to_owned()
+        if !(item is .Object { .. }) {
+            return .Err("flows[$idx] must be a JSON object")
+        }
+        let raw_verified: bool = if item.get_view("verified") is .Some(vv) { vv.as_bool() ?? false } else { false }
+        if !raw_verified {
+            return .Err("flows[$idx] must have verified:true to be imported into the shared registry")
+        }
+        let expected_sha: str = wf_json_str_field(item, "recipe_sha256").trim().clone()
+        if expected_sha.len() != 64 {
+            return .Err("flows[$idx] is missing a valid 64-hex recipe_sha256")
+        }
+        let recipe: WorkflowRecipe = match parse_workflow_recipe_json(item, now_ms) {
+            .Ok(r) => r,
+            .Err(e) => return .Err("flows[$idx]: $e"),
+        }
+        recipe.verified = true
+        recipe.pass_count = 0
+        recipe.fail_count = 0
+        recipe.degraded = false
+        recipe.last_verified_ms = now_ms
+        if recipe.recipe_sha256 != expected_sha {
+            return .Err("flows[$idx] (${recipe.id}) recipe_sha256 mismatch: pack entry is tampered or corrupted")
+        }
+        if validate_workflow_recipe(recipe, true) is .Err(e) {
+            return .Err("flows[$idx] (${recipe.id}) failed validation: $e")
+        }
+        if seen_ids.contains(recipe.id) {
+            return .Err("duplicate flow id '${recipe.id}' in flow pack")
+        }
+        seen_ids.push(recipe.id.clone())
+        out.push(recipe)
+        idx += 1
+    }
+    .Ok(out)
+}
+
+/// Parses and strictly verifies a `marrow.flowpack.v1` JSON document (including pack-level `pack_sha256`).
+pub fn parse_flowpack_json(v: std.json.Value, now_ms: u64) -> Result<(Vec<WorkflowRecipe>, str), str> needs { Sys } {
+    if !(v is .Object { .. }) { return .Err("flow pack must be a JSON object") }
+    let schema: str = wf_json_str_field(v, "schema").trim().clone()
+    if schema != FLOWPACK_SCHEMA {
+        return .Err("unsupported flow pack schema '$schema' (expected '$FLOWPACK_SCHEMA')")
+    }
+    let expected_pack_sha: str = wf_json_str_field(v, "pack_sha256").trim().clone()
+    if expected_pack_sha.len() != 64 {
+        return .Err("flow pack is missing a valid 64-hex pack_sha256")
+    }
+    let .Some(flows_v) = v.get_view("flows") else {
+        return .Err("flow pack requires a 'flows' array")
+    }
+    let flows: Vec<WorkflowRecipe> = parse_flowpack_entries(flows_v.to_owned(), now_ms)?
+    let computed_sha: str = compute_flowpack_sha256(flows)
+    if computed_sha != expected_pack_sha {
+        return .Err("flow pack pack_sha256 mismatch: pack is tampered or corrupted")
+    }
+    .Ok((flows, computed_sha))
+}
+
+/// Computes canonical SHA-256 over a combined `marrow.pack.v1` containing `tools` and/or `flows`.
+pub fn compute_combined_pack_sha256(tools: Vec<DomainTool>, flows: Vec<WorkflowRecipe>) -> str needs { Sys } {
+    let lines: Vec<str> = [COMBINED_PACK_SCHEMA, "tools:"]
+    for t in tools { lines.push(compute_recipe_sha256(t)) }
+    lines.push("flows:")
+    for f in flows { lines.push(compute_workflow_sha256(f)) }
+    toolsmith_sha256_hex(std.bytes.of_str(std.text.join(lines, "\n")))
+}
+
+/// Parses a `marrow.toolpack.v1`, `marrow.flowpack.v1`, or combined `marrow.pack.v1` seed file
+/// with strict SHA-256 verification and full security validation on every entry.
+pub fn parse_any_seed_pack_json(v: std.json.Value, now_ms: u64) -> Result<(Vec<DomainTool>, Vec<WorkflowRecipe>, str), str> needs { Sys } {
+    if !(v is .Object { .. }) { return .Err("seed pack must be a JSON object") }
+    let schema: str = wf_json_str_field(v, "schema").trim().clone()
+    if schema == TOOLPACK_SCHEMA {
+        let (tools, sha) = parse_toolpack_json(v, now_ms)?
+        return .Ok((tools, [], sha))
+    }
+    if schema == FLOWPACK_SCHEMA {
+        let (flows, sha) = parse_flowpack_json(v, now_ms)?
+        return .Ok(([], flows, sha))
+    }
+    if schema == COMBINED_PACK_SCHEMA {
+        let expected_sha: str = wf_json_str_field(v, "pack_sha256").trim().clone()
+        if expected_sha.len() != 64 {
+            return .Err("combined seed pack is missing a valid 64-hex pack_sha256")
+        }
+        let tools: Vec<DomainTool> = if v.get_view("tools") is .Some(tv) {
+            if tv is .Null { [] } else { parse_toolpack_entries(tv.to_owned(), now_ms)? }
+        } else { [] }
+        let flows: Vec<WorkflowRecipe> = if v.get_view("flows") is .Some(fv) {
+            if fv is .Null { [] } else { parse_flowpack_entries(fv.to_owned(), now_ms)? }
+        } else { [] }
+        let computed: str = compute_combined_pack_sha256(tools, flows)
+        if computed != expected_sha {
+            return .Err("combined seed pack pack_sha256 mismatch: pack is tampered or corrupted")
+        }
+        return .Ok((tools, flows, computed))
+    }
+    .Err("unsupported seed pack schema '$schema' (expected 'marrow.toolpack.v1', 'marrow.flowpack.v1', or 'marrow.pack.v1')")
 }

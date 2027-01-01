@@ -872,6 +872,101 @@ const parseCookies = hdr => {
       flAfter.code, flAfter.json && flAfter.json.count,
       showDelAfter.code !== 0,
     ], [0, 3, true, 0, true, true, 0, 2, true]);
+
+    // 4h. Portable Flow Packs: flow export -> --seed-tools -> flow import -> SIGKILL restart -> tamper/secret rejection!
+    const fpackPath = path.join(dir, 'exported-flows.json');
+    const fexp = await cli(['flow', 'export', '--out', fpackPath]);
+    const fpackStat = fs.existsSync(fpackPath) ? (fs.statSync(fpackPath).mode & 0o777) : -1;
+    const fpackRaw = fs.existsSync(fpackPath) ? fs.readFileSync(fpackPath, 'utf8') : '';
+    const fpackObj = (() => { try { return JSON.parse(fpackRaw); } catch { return null; } })();
+    check('4h-1. flow export writes mode-0600 marrow.flowpack.v1 with SHA-256 and zero leaked passwords', [
+      fexp.code,
+      fexp.json && fexp.json.schema,
+      fexp.json && fexp.json.count,
+      Boolean(fexp.json && typeof fexp.json.pack_sha256 === 'string' && fexp.json.pack_sha256.length === 64),
+      fpackStat,
+      Boolean(fpackObj && fpackObj.schema === 'marrow.flowpack.v1' && fpackObj.pack_sha256 === fexp.json.pack_sha256),
+      fpackRaw.includes(USERS.alice.pass),
+      fpackRaw.includes(USERS.bob.pass),
+    ], [0, 'marrow.flowpack.v1', 2, true, 0o600, true, false, false]);
+
+    const sockF2 = path.join(dir, 'mf2.sock');
+    const vaultF2 = path.join(dir, 'vf2.db');
+    const cliF = (s, args, extraEnv = {}) => new Promise(resolve => {
+      const proc = spawn(path.join(root, 'build/marrow'), ['--socket', s, ...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ...extraEnv },
+      });
+      let out = ''; let err = '';
+      proc.stdout.setEncoding('utf8'); proc.stdout.on('data', c => { out += c; });
+      proc.stderr.setEncoding('utf8'); proc.stderr.on('data', c => { err += c; });
+      const t = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 15000);
+      proc.on('exit', code => {
+        clearTimeout(t);
+        out = out.trim(); err = err.trim();
+        const parse = x => { try { return JSON.parse(x); } catch { return null; } };
+        resolve({ code, out, err, json: parse(out), errJson: parse(err) });
+      });
+    });
+    const startCleanF = async (s, v, extraArgs = []) => {
+      try { fs.unlinkSync(s); } catch {}
+      const d2 = spawn(path.join(root, 'build/marrowd'), ['--socket', s, '--vault', v, '--threads', '2', ...extraArgs], {
+        env: { ...process.env, MARROW_MASTER_KEY: KEY },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      for (let i = 0; i < 150; i++) {
+        if (fs.existsSync(s) || d2.exitCode !== null) break;
+        await sleep(20);
+      }
+      return d2;
+    };
+
+    let dSeedF = await startCleanF(sockF2, vaultF2, ['--seed-tools', fpackPath]);
+    try {
+      await cliF(sockF2, ['profile', 'create', '--count', '1']);
+      const flSeed = await cliF(sockF2, ['flow', 'list']);
+      // Seeded login flow runs with runtime secret_env; seeded checkout STILL enforces --approve (0 orders)!
+      const ordersBefore = orders.length;
+      const runSeedLogin = await cliF(sockF2, ['flow', 'run', 'p1', 'portal-login', '--param', 'username=bob', '--secret-env', 'DEMO_PASS=BOB_PASS_ENV'], { BOB_PASS_ENV: USERS.bob.pass });
+      const runSeedCoNoApprove = await cliF(sockF2, ['flow', 'run', 'p1', 'store-checkout', '--param', 'item=Mechanical Keyboard', '--param', 'address=123 Seed Ln']);
+      // Survives SIGKILL restart without --seed-tools!
+      dSeedF.kill('SIGKILL');
+      await new Promise(r => dSeedF.on('exit', r));
+      dSeedF = await startCleanF(sockF2, vaultF2, []);
+      const flSeedAfter = await cliF(sockF2, ['flow', 'list']);
+      check('4h-2. --seed-tools loads flows encrypted into vault, runs seeded login, enforces checkout approval (0 orders), and persists across SIGKILL', [
+        flSeed.code, flSeed.json && flSeed.json.count,
+        runSeedLogin.code, Boolean(runSeedLogin.json && runSeedLogin.json.ok && runSeedLogin.json.verified),
+        runSeedCoNoApprove.code, Boolean(runSeedCoNoApprove.json && runSeedCoNoApprove.json.requires_approval),
+        orders.length - ordersBefore,
+        flSeedAfter.code, flSeedAfter.json && flSeedAfter.json.count,
+      ], [0, 2, 0, true, 0, true, 0, 0, 2]);
+    } finally {
+      try { dSeedF.kill('SIGTERM'); } catch {}
+    }
+
+    const sockF3 = path.join(dir, 'mf3.sock');
+    const vaultF3 = path.join(dir, 'vf3.db');
+    let dImpF = await startCleanF(sockF3, vaultF3, []);
+    try {
+      const fimp1 = await cliF(sockF3, ['flow', 'import', fpackPath]);
+      const fimpSkip = await cliF(sockF3, ['flow', 'import', fpackPath]);
+      const fimpOv = await cliF(sockF3, ['flow', 'import', fpackPath, '--overwrite']);
+      const fTamperPath = path.join(dir, 'tampered-flows.json');
+      fs.writeFileSync(fTamperPath, fpackRaw.replace(fexp.json.pack_sha256, 'f'.repeat(64)));
+      const fimpBad = await cliF(sockF3, ['flow', 'import', fTamperPath]);
+      const dBadF = await startCleanF(path.join(dir, 'mfbad.sock'), path.join(dir, 'vfbad.db'), ['--seed-tools', fTamperPath]);
+      if (dBadF.exitCode === null) await new Promise(r => dBadF.on('exit', r));
+      check('4h-3. flow import handles skip/overwrite and rejects tampered flow packs (incl. --seed-tools fail-closed)', [
+        fimp1.code, fimp1.json && fimp1.json.imported === 2 && fimp1.json.durable === true,
+        fimpSkip.code, fimpSkip.json && fimpSkip.json.imported === 0 && fimpSkip.json.skipped === 2,
+        fimpOv.code, fimpOv.json && fimpOv.json.overwritten === 2 && fimpOv.json.durable === true,
+        fimpBad.code !== 0, errCode(fimpBad),
+        dBadF.exitCode !== 0,
+      ], [0, true, 0, true, 0, true, true, -32602, true]);
+    } finally {
+      try { dImpF.kill('SIGTERM'); } catch {}
+    }
   } finally {
     try { daemon.kill('SIGTERM'); } catch {}
     app.srv.close();

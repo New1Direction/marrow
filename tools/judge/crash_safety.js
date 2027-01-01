@@ -219,12 +219,12 @@ function mcpSingleCall(sock, toolName, args) {
   // =========================================================================
   const dDef = await startDaemon('default', ['--max-workers', '64']);
   try {
-    check('default starts with 1 idle worker process (max 8, isolate=false)', [
+    check('default starts with 0 idle worker processes (lazy worker 0, max 8, isolate=false)', [
       dDef.initialStats.worker_procs_live,
       dDef.initialStats.worker_procs_max,
       dDef.initialStats.isolate_tabs,
       dDef.initialStats.worker_pids.length,
-    ], [1, 8, false, 1]);
+    ], [0, 8, false, 0]);
 
     // Create 50 profiles.
     const cr = await rpc(dDef.sock, 'profile.create', { count: 50 });
@@ -506,10 +506,10 @@ function mcpSingleCall(sock, toolName, args) {
   // =========================================================================
   const dIso = await startDaemon('iso', ['--isolate-tabs', '--max-workers', '64']);
   try {
-    check('--isolate-tabs starts with 1 idle worker process', [
+    check('--isolate-tabs starts with 0 idle worker processes (lazy worker 0)', [
       dIso.initialStats.worker_procs_live,
       dIso.initialStats.isolate_tabs,
-    ], [1, true]);
+    ], [0, true]);
 
     await rpc(dIso.sock, 'profile.create', { count: 50 }, 3001);
     for (let batch = 1; batch <= 50; batch += 10) {
