@@ -309,6 +309,57 @@ const adoptDocId = (pId, n) => {
   def(n, { [OD]: null });
   return newId;
 };
+const _cspAllows = (dir, url, isInline) => {
+  const metas = document.querySelectorAll('meta[http-equiv]');
+  if (!metas || !metas.length) return true;
+  for (let i = 0; i < metas.length; i++) {
+    const he = (metas[i].getAttribute('http-equiv') || '').trim().toLowerCase();
+    if (he !== 'content-security-policy') continue;
+    const content = metas[i].getAttribute('content') || '';
+    const parts = content.split(';');
+    let rule = null, defRule = null;
+    for (const p of parts) {
+      const toks = p.trim().split(/\s+/).filter(Boolean);
+      if (!toks.length) continue;
+      const d = toks[0].toLowerCase();
+      if (d === dir) rule = toks.slice(1);
+      else if (d === 'default-src') defRule = toks.slice(1);
+    }
+    const srcs = rule || defRule;
+    if (!srcs) continue;
+    if (isInline) {
+      if (!srcs.some(s => s.toLowerCase() === "'unsafe-inline'")) return false;
+    } else if (url) {
+      let resolved;
+      try { resolved = new URL(url, location.href); } catch { return false; }
+      let ok = false;
+      for (const s0 of srcs) {
+        const s = s0.toLowerCase();
+        if (s === "'none'") { ok = false; break; }
+        if (s === '*') { ok = true; break; }
+        if (s === "'self'" && resolved.origin === location.origin) { ok = true; break; }
+        if (s === resolved.origin.toLowerCase() || s === resolved.protocol.toLowerCase() || s === resolved.host.toLowerCase()) { ok = true; break; }
+      }
+      if (!ok) return false;
+    }
+  }
+  return true;
+};
+const _notifyStyleLink = n => {
+  if (!n || !n.isConnected) return;
+  if (n.localName === 'style') {
+    const ok = _cspAllows('style-src', '', true);
+    if (!ok) n._cspBlocked = true;
+    setTimeout(() => fire(n, new Event(ok ? 'load' : 'error')), 0);
+  } else if (n.localName === 'link') {
+    const rel = (n.getAttribute('rel') || '').toLowerCase();
+    const href = n.getAttribute('href') || '';
+    if (rel.split(/\s+/).includes('stylesheet') && href && !_cspAllows('style-src', href, false)) {
+      n._cspBlocked = true;
+      setTimeout(() => fire(n, new Event('error')), 0);
+    }
+  }
+};
 const insert = (parent, n, before) => {
   const p = idOf(parent);
   let c = idOf(n);
@@ -328,7 +379,7 @@ const insert = (parent, n, before) => {
     if (rc === -1) throw new DOMException('The new child element contains the parent.', 'HierarchyRequestError');
     if (rc === -2) throw new DOMException('The node before which the new node is to be inserted is not a child of this node.', 'NotFoundError');
     if (rc === 1) placed(n);
-    if (n && n.localName === 'style' && n.isConnected) setTimeout(() => fire(n, new Event('load')), 0);
+    _notifyStyleLink(n);
     return n;
   }
   if ($.within(p, c)) throw new DOMException('The new child element contains the parent.', 'HierarchyRequestError');
@@ -349,7 +400,7 @@ const insert = (parent, n, before) => {
       _ex.mutated(parent, { type: 'childList', addedNodes: listOf([n]), removedNodes: listOf([]), previousSibling: n.previousSibling, nextSibling: ref });
     }
     placed(n);
-    if (n && n.localName === 'style' && n.isConnected) setTimeout(() => fire(n, new Event('load')), 0);
+    _notifyStyleLink(n);
     if (shadowCount > 0) { if (oldP && oldP !== parent) _ex.notifySlotTree(oldP); _ex.notifySlotTree(parent); }
     return n;
   }
@@ -1785,7 +1836,7 @@ return {
     return getExtras().ext(op, a, b, c, d, e, f);
   },
   ready(s) { ready = s; fire(document, new Event('readystatechange')); if (s === 'interactive') fire(document, new Event('DOMContentLoaded', { bubbles: true })); if (s === 'complete') { fire(W, new Event('load')); fire(W, new Event('pageshow')); } },
-  current(id) { current = id < 0 ? null : wrap(id); }, scriptEvent(id, ok) { fire(wrap(id), new Event(ok ? 'load' : 'error')); },
+  current(id) { current = id < 0 ? null : wrap(id); }, scriptEvent(id, ok) { const el = wrap(id); if (el && !el._cspBlocked) fire(el, new Event(ok ? 'load' : 'error')); },
   rejected(p, r) { const ev = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(W, ev)) { if (!$.actOp(18, r)) console.error('Uncaught (in promise)', r); } },
   click(id) { return clickEl(wrap(id)); },
   type(id, v) { return type(wrap(id), v, false); },
