@@ -40,10 +40,10 @@ See [`recodeing/README.md`](recodeing/README.md) and [`recodeing/manifest.json`]
 
 ## Playwright & Puppeteer Drop-In Adapters
 
-Install `@marrow/connectors` directly from GitHub Releases (no npm registry required; verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.8.0/SHA256SUMS)):
+Install `@marrow/connectors` directly from GitHub Releases (no npm registry required; verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.8.1/SHA256SUMS)):
 
 ```sh
-npm install https://github.com/New1Direction/marrow/releases/download/v0.8.0/marrow-connectors-0.8.0.tgz
+npm install https://github.com/New1Direction/marrow/releases/download/v0.8.1/marrow-connectors-0.8.1.tgz
 ```
 
 Then install whichever upstream JS protocol client you use (no Chromium binary download required):

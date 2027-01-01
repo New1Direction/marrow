@@ -490,7 +490,7 @@ def test_sync_client(sock: str, site: str, state: _State) -> None:
         check(
             "sync doctor() returns structured diagnostics with live daemon",
             (isinstance(sdoc.get("ok"), bool), sdoc.get("version"), sdoc.get("socket", {}).get("daemon_reachable")),
-            (True, "0.8.0", True),
+            (True, "0.8.1", True),
         )
         with m.acquire_lease(pool="py-sync-pool", profile="p9", owner="py-sync-1", ttl_ms=15000) as sleased:
             sfence: MarrowError | None = None
@@ -606,7 +606,7 @@ async def test_async_client(sock: str, site: str, state: _State) -> None:
         check(
             "async doctor() returns structured diagnostics with live daemon",
             (isinstance(doc.get("ok"), bool), doc.get("version"), doc.get("socket", {}).get("daemon_reachable")),
-            (True, "0.8.0", True),
+            (True, "0.8.1", True),
         )
 
         async with await m.acquire_lease(pool="py-pool", profile="p8", owner="py-agent-1", ttl_ms=15000) as leased:
