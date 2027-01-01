@@ -2,6 +2,28 @@
 
 All notable changes to Marrow are documented in this file. Versions follow semantic versioning and correspond to annotated git tags on `main`.
 
+## `v0.9.0` — 2027-01-01
+
+### Multi-Frame CDP Iframes, Fetch Interception & Popups (PR #40, PR #41)
+- **Full 4-Phase CDP Multi-Frame Iframe Support (`dom/iframe.blood`, `daemon/cdp.blood`, `dom/tab.blood`):** Implemented nested same-origin and cross-origin iframe lifecycles, isolated per-frame JS realms (`Runtime.executionContextCreated` / `contextId` routing), `DOM.getFrameOwner`, `DOM.describeNode` `contentDocument`, child `Page.navigate`, sub-document layout & hit-testing, and `X-Frame-Options` enforcement (`+115` Playwright tests -> `60.33%`).
+- **CDP `Fetch` Interception & Popup Lifecycle (`daemon/cdp.blood`, `daemon/worker.blood`, `daemon/reactor.blood`):** Implemented `Fetch.enable` / `Fetch.disable` / `Fetch.requestPaused` / `Fetch.continueRequest` / `Fetch.fulfillRequest` / `Fetch.failRequest` (including re-entrant CDP handling while requests are paused) and CDP popups (`Page.windowOpen`, `window.open` with `openerId`/`openerFrameId`/`canAccessOpener`/`noopener`, and `window.close()` -> `Target.targetDestroyed`).
+- **Official Playwright 1.66.1 Tier-2 CDP Conformance:** Raised Tier-2-only Playwright conformance to **`67.44%`** (`3,482 / 5,162` vs Chrome control; `79.21%` on the `page` suite, `+482` tests since `v0.8.1`) and expanded the CI regression gate to **`3,315`** stable tests (`2,071` page + `1,244` library, `0` regressions).
+
+### Portable Swarm Toolsmith/Flow Packs, Lazy Worker 0 & Reliability Fixes (PR #42, PR #43, PR #45)
+- **Portable Toolsmith & Saved-Flow Packs (`vault/toolsmith.blood`, `vault/workflow.blood`, `daemon/toolsmith.blood`, `daemon/workflow.blood`, `main.blood`):** Added `marrow tool export/import`, `marrow flow export/import`, and `marrowd --seed-tools` for sharing verified site recipes and multi-step workflows across daemons, with atomic WAL batch commits, `0600` private file writes, and fail-closed URL/SSRF validation on import.
+- **Lazy Worker 0 Boot & `document.close()` Subresource Settling (`daemon/pool.blood`, `dom/tab.blood`):** Started `marrowd` with `0` worker child processes at idle boot (spawning worker 0 lazily on first tab open) and deferred `load` after `document.close()` / `page.setContent()` until in-flight `<img>` and `<link>` subresources finish.
+- **Ordered `Target.closeTarget` Behind Queued Worker Commands (`daemon/reactor.blood`, `daemon/pool.blood`, `daemon/state.blood`, `daemon/worker.blood`, PR #43):** Routed `Target.closeTarget` through the owning worker's FIFO queue (with ordered `cdp_close_target_into` event emission) so in-flight CDP evaluations (such as Playwright HAR `HA-062` `document.title` capture) deliver strictly before `Target.detachedFromTarget`, while still immediately aborting hung promises and navigations via `evict_profile`.
+- **Same-Origin Iframe Slice Continuation & Deadline Preservation (`js/vm.blood`, `dom/tab.blood`, `daemon/cdp.blood`, PR #45):** Added `Vm.call_prop_preserving_slice` and `Tab.cdp_set_active_frame` (plus `if vm.time_sliced { return }` in `O_NEW` / `O_NEW_ARR`) so switching `activeFrameWin` across 5 ms cooperative slices in same-origin iframes never wipes yielded `vm.native_cont` (e.g. `Array.prototype.sort()` inside Playwright `EH-023`) or resets `vm.deadline_ms`.
+
+### Verified `v0.9.0` Benchmarks & Gates (Paired vs `v0.8.1`, `rounds=5`)
+- **Apple M4 (`darwin/arm64`, `<= 10%` drop gate & `< 300 MiB` cap PASS):**
+  - `N=1`: `read 2,300.91/s (-3.07%, 10.47 MiB)`, `cart 1,083.06/s (-3.07%, 10.78 MiB)`, `state 963.28/s (+0.31%, 10.89 MiB)`, `react 270.75/s (+1.83%, 15.97 MiB)`.
+  - `N=50`: `read 10,280.22/s (+0.94%, 189.00 MiB)`, `cart 5,897.89/s (-5.60%, 207.02 MiB)`, `state 5,028.51/s (+3.67%, 213.07 MiB)`, `react 1,411.74/s (+0.44%, 280.88 MiB)`.
+- **Linux (`x86_64` CI run `53163440214` vs `v0.8.1`, `rounds=5`):**
+  - `N=1`: `read 1,030.80/s (-8.40%, 9.33 MiB)`, `cart 519.52/s (-3.44%, 9.69 MiB)`, `state 493.26/s (+0.29%, 9.71 MiB)`, `react 118.12/s (-1.06%, 14.27 MiB)`.
+  - `N=50`: `read 3,166.51/s (+4.18%, 110.69 MiB)`, `cart 1,437.88/s (-0.82%, 112.77 MiB)`, `state 1,368.66/s (+1.14%, 112.96 MiB)`, `react 268.87/s (-0.34%, 212.50 MiB PSS)`.
+- **Gates:** `blood test` (`412/412`), `playwright_regression_gate --ci` (`3,315/3,315`), `crash_safety_gate` (`32/32`), `firewall_gate` (`69/69`, `0` exfil/prompt leaks), `guardian_gate` (`38/38` + `11/11` positive controls), `script_limit_gate` (`29/29`), `cdp_gate` (`99/99`), `control_gate` (`76/76`), `effects_gate` (`49/49`), `checkpoint_gate` (`71/71`), `wasm_gate` (`56/56`), `toolsmith_gate` (`37/37`), `flows_gate` (`33/33`), `connectors_gate` (`74/74`), and all four standalone pure-Blood library suites passed.
+
 ## `v0.8.1` — 2027-01-01
 
 ### Performance & Memory (`N=50` Mac Apple M4 Parity & +20–26% Linux Speedup, PR #38)

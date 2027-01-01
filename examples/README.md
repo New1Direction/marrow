@@ -22,6 +22,6 @@ bash tools/ecosystem_gate.sh
 
 ## Notes for Production Adoption
 
-- **JavaScript / TypeScript**: Install `@marrow/sdk` from GitHub Releases (`npm install https://github.com/New1Direction/marrow/releases/download/v0.8.1/marrow-sdk-0.8.1.tgz`) and replace relative `../../sdk/js/index.mjs` imports with `import { createMarrow } from '@marrow/sdk';`.
-- **Python**: Install `marrow-browser` from GitHub Releases (`python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.8.1/marrow-browser-0.8.1.tar.gz`) and import `Marrow` / `AsyncMarrow` from `marrow_browser`.
+- **JavaScript / TypeScript**: Install `@marrow/sdk` from GitHub Releases (`npm install https://github.com/New1Direction/marrow/releases/download/v0.9.0/marrow-sdk-0.9.0.tgz`) and replace relative `../../sdk/js/index.mjs` imports with `import { createMarrow } from '@marrow/sdk';`.
+- **Python**: Install `marrow-browser` from GitHub Releases (`python3 -m pip install https://github.com/New1Direction/marrow/releases/download/v0.9.0/marrow-browser-0.9.0.tar.gz`) and import `Marrow` / `AsyncMarrow` from `marrow_browser`.
 - **Daemon**: Run `marrowd` with `MARROW_MASTER_KEY` (>= 16 chars) and point clients to `MARROW_SOCKET` (default `/tmp/marrowd.sock`), or let the SDK lazily spawn an isolated managed daemon per job.

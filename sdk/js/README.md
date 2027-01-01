@@ -9,10 +9,10 @@ Zero-dependency native TypeScript / JavaScript SDK (Node.js 20+ ESM) for [Marrow
 
 ## Install
 
-Install directly from GitHub Releases (no npm registry required; verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.8.1/SHA256SUMS)):
+Install directly from GitHub Releases (no npm registry required; verify checksums against [`SHA256SUMS`](https://github.com/New1Direction/marrow/releases/download/v0.9.0/SHA256SUMS)):
 
 ```sh
-npm install https://github.com/New1Direction/marrow/releases/download/v0.8.1/marrow-sdk-0.8.1.tgz
+npm install https://github.com/New1Direction/marrow/releases/download/v0.9.0/marrow-sdk-0.9.0.tgz
 ```
 
 Requires `marrow` and `marrowd` installed on `PATH` (see [root Install](../../README.md#install)).
