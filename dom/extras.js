@@ -785,7 +785,8 @@ const _setInputVal = (e, nextVal, caret) => {
 };
 const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
   const e = document.activeElement || document.body || document.documentElement; if (!e) return;
-  const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const loc = code && code.endsWith('Left') ? 1 : code && code.endsWith('Right') ? 2 : code && code.startsWith('Numpad') ? 3 : 0;
+  const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, location: loc, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const isField = e.localName === 'input' || e.localName === 'textarea';
   const edit = (fn, data, it) => {
     if (e.disabled || e.readOnly) return;
@@ -803,7 +804,7 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
   };
   if (kind === 'keyDown' || kind === 'rawKeyDown') {
     $.actOp(13, 1);
-    if (!fire(e, trust(new W.KeyboardEvent('keydown', o)))) return;
+    if (!fire(e, trust(new W.KeyboardEvent('keydown', o)))) return false;
     if (key === 'Escape') {
       const openPops = $.topLayer(4, 0);
       for (let i = openPops.length - 1; i >= 0; i--) {
@@ -855,20 +856,53 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
       else if (e.localName === 'button' || e.localName === 'a') e.click();
     } else if (text && kind === 'keyDown') {
       if (fire(e, trust(new W.KeyboardEvent('keypress', o)))) {
-        edit((v, ss, se) => [v.slice(0, ss) + text + v.slice(se), ss + text.length], text, 'insertText');
+        const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
+        ti.data = text;
+        if (fire(e, ti)) {
+          edit((v, ss, se) => [v.slice(0, ss) + text + v.slice(se), ss + text.length], text, 'insertText');
+        }
       }
     }
   } else if (kind === 'char') {
     if (fire(e, trust(new W.KeyboardEvent('keypress', o))) && text) {
-      edit((v, ss, se) => [v.slice(0, ss) + text + v.slice(se), ss + text.length], text, 'insertText');
+      const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
+      ti.data = text;
+      if (fire(e, ti)) {
+        edit((v, ss, se) => [v.slice(0, ss) + text + v.slice(se), ss + text.length], text, 'insertText');
+      }
     }
   } else if (kind === 'keyUp') {
-    fire(e, trust(new W.KeyboardEvent('keyup', o)));
+    if (fire(e, trust(new W.KeyboardEvent('keyup', o)))) {
+      if (key === ' ' && !e.disabled && (e.localName === 'button' || (e.localName === 'input' && (e.type === 'button' || e.type === 'submit' || e.type === 'reset' || e.type === 'checkbox' || e.type === 'radio')))) {
+        e.click();
+      }
+    }
   }
+  return true;
 };
 const cdpInsertText = text => {
   const e = document.activeElement || document.body; if (!e || !text || e.disabled || e.readOnly) return;
-  if (e.isContentEditable && !('value' in e)) e.textContent += text;
+  const bi = trust(new W.InputEvent('beforeinput', { bubbles: true, cancelable: true, data: text, inputType: 'insertText', composed: true }));
+  if (!fire(e, bi)) return;
+  const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
+  ti.data = text;
+  if (!fire(e, ti)) return;
+  if (e.isContentEditable && !('value' in e)) {
+    const sel = getSelection();
+    const replace = sel && sel.rangeCount > 0 && (sel.containsNode(e, true) || e.contains(sel.anchorNode));
+    if (text.indexOf('\n') >= 0) {
+      if (replace) e.textContent = '';
+      const parts = text.split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        if (i > 0) e.appendChild(document.createElement('br'));
+        if (parts[i]) e.appendChild(document.createTextNode(parts[i]));
+      }
+    } else if (replace) {
+      e.textContent = text;
+    } else {
+      e.textContent += text;
+    }
+  }
   else if (e.localName === 'input' || e.localName === 'textarea') {
     const v = e.value;
     const ss = Math.max(0, Math.min(v.length, e.selectionStart));
@@ -1645,9 +1679,12 @@ class Worker extends EventTarget {
     const isBlob = u.protocol === 'blob:';
     if (!isBlob && u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${$.frame(4)}'.`, 'SecurityError');
     const orig = $.frame(4);
-    if (u.origin !== orig || orig === 'null') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
+    if (!isBlob && (u.origin !== orig || orig === 'null')) throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
     const inlineSrc = isBlob ? readBlobUrl(u.href) : null;
-    if (isBlob && inlineSrc === null) throw new DOMException(`Failed to construct 'Worker': Unknown blob URL '${u.href}'.`, 'NetworkError');
+    if (isBlob && inlineSrc === null) {
+      if (u.origin !== orig || orig === 'null') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
+      throw new DOMException(`Failed to construct 'Worker': Unknown blob URL '${u.href}'.`, 'NetworkError');
+    }
     const id = nextWorkerId++;
     def(this, { _id: id, _term: false });
     workerMap.set(id, this);
@@ -2313,8 +2350,16 @@ class MediaQueryList extends EventTarget {
   get [Symbol.toStringTag]() { return 'MediaQueryList'; }
 }
 handlers(MediaQueryList.prototype, ['change']);
+const _mqls = [];
 const evalMedia = raw => {
   const vw = getView()[0], vh = getView()[1];
+  const me = $.actOp(15, 0) || ['', '', '', '', '', 1];
+  const effMedia = me[0] || 'screen';
+  const effCS = me[1] || 'light';
+  const effRM = me[2] || 'no-preference';
+  const effFC = me[3] || 'none';
+  const effPC = me[4] || 'no-preference';
+  const effDpr = me[5] > 0 ? me[5] : 1;
   const px = s => { const m = /^(-?\d+(?:\.\d+)?)(px|em|rem|vw|vh)?$/i.exec(s.trim()); if (!m) return NaN; const v = +m[1], u = (m[2] || 'px').toLowerCase(); return u === 'px' ? v : u === 'em' || u === 'rem' ? v * 16 : u === 'vw' ? v * vw / 100 : v * vh / 100; };
   const cmp = (a, op, b) => op === '<' ? a < b : op === '<=' ? a <= b : op === '>' ? a > b : op === '>=' ? a >= b : a === b;
   const feat = body => {
@@ -2334,15 +2379,17 @@ const evalMedia = raw => {
       return m[1] === 'min-' ? cur >= lim : m[1] === 'max-' ? cur <= lim : Math.abs(cur - lim) < 1e-6;
     }
     if ((m = /^orientation\s*:\s*(landscape|portrait)$/.exec(body))) return m[1] === (vw >= vh ? 'landscape' : 'portrait');
-    if ((m = /^prefers-color-scheme\s*:\s*(\S+)$/.exec(body))) return m[1] === 'light';
-    if ((m = /^prefers-reduced-motion\s*:\s*(\S+)$/.exec(body))) return m[1] === 'no-preference';
-    if ((m = /^prefers-contrast\s*:\s*(\S+)$/.exec(body))) return m[1] === 'no-preference';
+    if ((m = /^prefers-color-scheme\s*:\s*(\S+)$/.exec(body))) return m[1] === effCS;
+    if ((m = /^prefers-reduced-motion\s*:\s*(\S+)$/.exec(body))) return m[1] === effRM;
+    if ((m = /^forced-colors\s*:\s*(\S+)$/.exec(body))) return m[1] === effFC;
+    if (body === 'forced-colors') return effFC === 'active';
+    if ((m = /^prefers-contrast\s*:\s*(\S+)$/.exec(body))) return m[1] === effPC;
     if ((m = /^(?:any-)?hover\s*:\s*(\S+)$/.exec(body))) return m[1] === 'hover';
     if ((m = /^(?:any-)?pointer\s*:\s*(\S+)$/.exec(body))) return m[1] === 'fine';
     if ((m = /^display-mode\s*:\s*(\S+)$/.exec(body))) return m[1] === 'browser';
     if (/^(?:min-)?color(?:\s*:\s*[0-8])?$/.test(body) || /^color-gamut\s*:\s*srgb$/.test(body)) return true;
     if ((m = /^(min-|max-)?resolution\s*:\s*(\d+(?:\.\d+)?)(dppx|dpi|x)$/.exec(body))) {
-      const lim = m[3] === 'dpi' ? +m[2] / 96 : +m[2]; return m[1] === 'min-' ? 1 >= lim : m[1] === 'max-' ? 1 <= lim : 1 === lim;
+      const lim = m[3] === 'dpi' ? +m[2] / 96 : +m[2]; return m[1] === 'min-' ? effDpr >= lim : m[1] === 'max-' ? effDpr <= lim : Math.abs(effDpr - lim) < 0.01;
     }
     return false;
   };
@@ -2355,13 +2402,22 @@ const evalMedia = raw => {
     for (const p of parts) {
       const s = p.trim();
       if (s.startsWith('(') && s.endsWith(')')) { if (!feat(s.slice(1, -1))) { ok = false; break; } }
-      else { const t = s.toLowerCase(); if (t !== 'all' && t !== 'screen') { ok = false; break; } }
+      else { const t = s.toLowerCase(); if (t !== 'all' && t !== effMedia) { ok = false; break; } }
     }
     if (neg ? !ok : ok) return true;
   }
   return false;
 };
-const matchMedia = q => { const s = String(q); return new MediaQueryList(s, evalMedia(s)); };
+const matchMedia = q => { const s = String(q); const mql = new MediaQueryList(s, evalMedia(s)); if (_mqls.length < 256) _mqls.push(mql); return mql; };
+const cdpMediaChanged = () => {
+  for (const mql of _mqls) {
+    const next = evalMedia(mql.media);
+    if (next !== mql.matches) {
+      mql.matches = next;
+      fire(mql, new MediaQueryListEvent('change', { media: mql.media, matches: next }));
+    }
+  }
+};
 
 // ---- Lazy <dialog>, HTML Popover API, Attr/NamedNodeMap, DOMTokenList.supports & Iterator helpers ----
 const ToggleEvent = sub('ToggleEvent', Event, { oldState: '', newState: '' });
@@ -2898,12 +2954,71 @@ const getPerfTiming = origFn => {
 };
 const SecurityPolicyViolationEvent = sub('SecurityPolicyViolationEvent', Event, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
 let _navInst = null, _vvInst = null;
+const _geoWatchers = new Map();
+let _nextGeoWatch = 1;
+const _geoDeliver = (ok, err) => {
+  const perm = $.actOp(17, 0, 'geolocation');
+  if (perm !== 'granted') {
+    if (typeof err === 'function') err({ code: 1, message: 'User denied Geolocation', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+    return;
+  }
+  const g = $.actOp(17, 1);
+  if (!g) {
+    if (typeof err === 'function') err({ code: 2, message: 'Position unavailable', PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 });
+    return;
+  }
+  if (typeof ok === 'function') {
+    ok({
+      coords: { latitude: g[0], longitude: g[1], accuracy: g[2] || 0, altitude: null, altitudeAccuracy: null, heading: null, speed: null },
+      timestamp: Date.now(),
+    });
+  }
+};
+const cdpGeoUpdate = () => {
+  for (const [id, pair] of Array.from(_geoWatchers.entries())) {
+    if (!_geoWatchers.has(id)) continue;
+    _geoDeliver(pair[0], pair[1]);
+  }
+};
+const _permStatuses = [];
+const cdpPermChanged = () => {
+  for (const ps of _permStatuses) {
+    const next = $.actOp(17, 0, ps.name) || 'prompt';
+    if (ps.state !== next) {
+      ps.state = next;
+      const ev = new Event('change');
+      fire(ps, ev);
+      if (typeof ps.onchange === 'function') { try { ps.onchange.call(ps, ev); } catch (e) { report(e); } }
+    }
+  }
+};
 const navProp = (nav, k) => {
   const ck = '_np_' + k;
   if (nav[ck]) return nav[ck];
   let v;
-  if (k === 'clipboard') v = { writeText: () => Promise.resolve(), readText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) };
-  else if (k === 'permissions') v = { query: d => Promise.resolve(Object.assign(new EventTarget(), { name: String((d && d.name) || ''), state: 'prompt', onchange: null })) };
+  if (k === 'clipboard') v = {
+    writeText: s => $.actOp(17, 2, String(s)) ? Promise.resolve() : Promise.reject(new DOMException('denied', 'NotAllowedError')),
+    readText: () => { const r = $.actOp(17, 3); return r === null ? Promise.reject(new DOMException('denied', 'NotAllowedError')) : Promise.resolve(r); },
+  };
+  else if (k === 'permissions') v = {
+    query: d => {
+      const name = String((d && d.name) || '');
+      const state = $.actOp(17, 0, name) || 'prompt';
+      const ps = Object.assign(new EventTarget(), { name, state, onchange: null });
+      if (_permStatuses.length < 64) _permStatuses.push(ps);
+      return Promise.resolve(ps);
+    },
+  };
+  else if (k === 'geolocation') v = {
+    getCurrentPosition: (ok, err) => { setTimeout(() => _geoDeliver(ok, err), 0); },
+    watchPosition: (ok, err) => {
+      const id = _nextGeoWatch++;
+      _geoWatchers.set(id, [ok, err]);
+      setTimeout(() => { if (_geoWatchers.has(id)) _geoDeliver(ok, err); }, 0);
+      return id;
+    },
+    clearWatch: id => { _geoWatchers.delete(id); },
+  };
   else if (k === 'mediaDevices') v = Object.assign(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getSupportedConstraints: () => ({}), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) });
   else if (k === 'storage') v = { estimate: () => Promise.resolve({ quota: 1073741824, usage: 0 }), persisted: () => Promise.resolve(false), persist: () => Promise.resolve(false) };
   else v = Object.assign(new EventTarget(), { effectiveType: '4g', type: 'unknown', rtt: 50, downlink: 10, saveData: false, onchange: null });
@@ -2978,7 +3093,7 @@ return {
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
-  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText,
+  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };
