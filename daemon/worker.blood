@@ -761,6 +761,10 @@ priv fn wal_process_batch(
                     hub.meta.with_mutex { mut m => m.vaulted += 1 }
                     let init_url: str = if req.url.is_empty() { "about:blank" } else { req.url.clone() }
                     let defer_popup_nav: bool = false
+                    let ctx_dl_behav: str = ""
+                    let ctx_dl_path: str = ""
+                    let ctx_dl_evs: bool = false
+                    let ctx_ign_cert: bool = false
                     hub.cdp.with_mutex { mut st => {
                         st.target_urls.insert(pid, init_url.clone())
                         st.target_titles.insert(pid, "")
@@ -772,9 +776,18 @@ priv fn wal_process_batch(
                             st.target_ctx.insert(pid, req.browser_context_id.clone())
                             if st.contexts.remove(req.browser_context_id) is .Some(ci) {
                                 let info: CdpContextInfo = ci
+                                ctx_dl_behav = info.download_behavior.clone()
+                                ctx_dl_path = info.download_path.clone()
+                                ctx_dl_evs = info.download_events
+                                ctx_ign_cert = info.ignore_cert_errors || st.default_ignore_cert_errors
                                 info.profiles.push(pid)
                                 st.contexts.insert(req.browser_context_id.clone(), info)
                             }
+                        } else {
+                            ctx_dl_behav = st.default_download_behavior.clone()
+                            ctx_dl_path = st.default_download_path.clone()
+                            ctx_dl_evs = st.default_download_events
+                            ctx_ign_cert = st.default_ignore_cert_errors
                         }
                         if req.conn != 0 {
                             if st.conns.remove(req.conn) is .Some(ci) {
@@ -844,6 +857,16 @@ priv fn wal_process_batch(
                         }
                     } }
                     marrow.net.Sys.event_set(cfg.wake)
+                    if !ctx_dl_behav.is_empty() || ctx_dl_evs {
+                        let dl_s: str = "{\"method\":\"Browser.setDownloadBehavior\",\"params\":{\"behavior\":${quoted(ctx_dl_behav)},\"downloadPath\":${quoted(ctx_dl_path)},\"eventsEnabled\":${if ctx_dl_evs { "true" } else { "false" }}}}"
+                        let dl_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(dl_s), 16) catch { _ => std.json.Value.Null }
+                        hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: pid, params: dl_v, cdp: true, cdp_session: "" })
+                    }
+                    if ctx_ign_cert {
+                        let ic_s: str = "{\"method\":\"Security.setIgnoreCertificateErrors\",\"params\":{\"ignore\":true}}"
+                        let ic_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ic_s), 16) catch { _ => std.json.Value.Null }
+                        hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: pid, params: ic_v, cdp: true, cdp_session: "" })
+                    }
                     if !defer_popup_nav && ((!init_url.is_empty() && init_url != "about:blank") || req.is_popup) {
                         let nav_str: str = "{\"url\":${quoted(init_url)},\"referrer\":${quoted(req.referrer)},\"has_opener\":${if req.is_popup && req.can_access_opener { "true" } else { "false" }},\"close_after_init\":${if req.is_popup && req.close_after_init { "true" } else { "false" }},\"is_popup\":${if req.is_popup { "true" } else { "false" }}}"
                         let nav_json: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(nav_str), 16) catch { _ => std.json.Value.Null }
@@ -2048,7 +2071,7 @@ priv fn Lane.has_bg_frame_work(lane: Lane, cfg: Config) -> bool {
 }
 
 @inline(never)
-priv fn Lane.step_bg_frames(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.net.Sys } {
+priv fn Lane.step_bg_frames(mut lane: Lane, hub: Hub, cfg: Config) needs { marrow.js.Host, marrow.js.WasmSys, marrow.net.Sys, marrow.vault.Sys, HeavySys, HeavyBrowserAdapter } {
     if !cfg.cdp_enabled() || lane.slots.is_empty() { return }
     let bg_pids: Vec<u64> = []
     for k in lane.slots.keys_view() {
@@ -2061,7 +2084,9 @@ priv fn Lane.step_bg_frames(mut lane: Lane, hub: Hub, cfg: Config) needs { marro
             let s: LaneSlot = found
             let _ = s.tab.pump_frame_bg()
             drain_cdp_events(pid, mut s.tab, hub, cfg)
+            let want_nav: bool = !s.busy && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
             lane.slots.insert(pid, s)
+            if want_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
         }
     }
 }
@@ -2149,15 +2174,30 @@ priv fn Lane.poll_active_sockets_ex(mut lane: Lane, wake_fd: i32, rpc_fd: i32, w
                 let bfrom: u64 = fds.len()
                 let bwho: Vec<u64> = []
                 wait = sl.tab.client.collect_poll(mut fds, mut events, mut bwho, poll_now, wait)
-                if bwho.len() > 0 || sl.tab.client.has_pending_queue() {
+                let bs_from: u64 = fds.len()
+                let bs_who: Vec<u64> = []
+                wait = sl.tab.collect_stream_poll(mut fds, mut events, mut bs_who, poll_now, wait)
+                let bwho_empty: bool = bwho.is_empty()
+                let bs_empty: bool = bs_who.is_empty()
+                if !bwho_empty || sl.tab.client.has_pending_queue() {
                     slices.push((sk, bfrom, bwho, false))
-                } else if !sl.tab.client.ready().is_empty()
-                    || !sl.tab.vm.page.calls.is_empty()
-                    || !sl.tab.vm.page.aborted.is_empty()
-                    || !sl.tab.blocked_fetches.is_empty()
-                    || !sl.tab.vm.page.frame_cmds.is_empty()
-                    || sl.tab.paused_fetches.is_empty() {
-                    wait = 0
+                }
+                if !bs_empty || sl.tab.has_open_streams() {
+                    stream_slices.push((sk, bs_from, bs_who))
+                }
+                if bwho_empty && !sl.tab.client.has_pending_queue() && bs_empty {
+                    if !sl.tab.client.ready().is_empty()
+                        || !sl.tab.vm.page.calls.is_empty()
+                        || !sl.tab.vm.page.aborted.is_empty()
+                        || !sl.tab.blocked_fetches.is_empty()
+                        || !sl.tab.vm.page.frame_cmds.is_empty()
+                        || !sl.tab.vm.page.ws_cmds.is_empty()
+                        || !sl.tab.vm.page.sse_cmds.is_empty()
+                        || !sl.tab.vm.page.download_reqs.is_empty()
+                        || !sl.tab.vm.page.same_doc_navs.is_empty()
+                        || (sl.tab.paused_fetches.is_empty() && !sl.tab.has_open_streams() && sl.tab.cdp_pending_downloads.is_empty()) {
+                        wait = 0
+                    }
                 }
             }
         }
@@ -2992,6 +3032,13 @@ priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config)
             }
         }
     }
+    if !t.vm.page.same_doc_navs.is_empty() {
+        for sdn in std.mem.take(mut t.vm.page.same_doc_navs) {
+            if sdn.0 == 0 { t.record_nav(sdn.1.clone()) }
+            let fid_sd: str = t.cdp_frame_id_of(sdn.0)
+            t.cdp_events.push((marrow.dom.CDP_PAGE, "Page.navigatedWithinDocument", "{\"frameId\":${quoted(fid_sd)},\"url\":${quoted(sdn.1)}}"))
+        }
+    }
     if !t.cdp_events.is_empty() {
         let evs: Vec<(u32, str, str)> = std.mem.take(mut t.cdp_events)
         if cfg.worker_child && evs.len() > 1 {
@@ -3038,7 +3085,8 @@ priv fn cdp_skips_resume(method: str) -> bool {
         | "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride"
         | "Emulation.setUserAgentOverride" | "Emulation.setTimezoneOverride"
         | "Accessibility.enable" | "Accessibility.disable"
-        | "Security.enable" | "Security.disable" | "Log.enable" | "Log.disable"
+        | "Security.enable" | "Security.disable" | "Security.setIgnoreCertificateErrors"
+        | "Browser.setDownloadBehavior" | "Browser.cancelDownload" | "Log.enable" | "Log.disable"
         | "Fetch.enable" | "Fetch.disable" | "Fetch.fulfillRequest" | "Fetch.continueRequest"
         | "Fetch.failRequest" | "Fetch.continueResponse" | "Fetch.continueWithAuth"
         | "Network.setCacheDisabled" => true,
@@ -3205,6 +3253,8 @@ priv fn Lane.evict_profile(mut lane: Lane, id: u64, hub: Hub, cfg: Config, force
     }
     let t0: u64 = std.perf.now_ns()
     let _ = lane.flush_if_dirty(id, mut s.tab, hub, cfg, 0, move "", s.last_wal_seq, false)
+    s.tab.cancel_all_cdp_downloads()
+    drain_cdp_events(id, mut s.tab, hub, cfg)
     lane.close_heavy(id)
     s.close_all_tabs()
     unregister_spec_ex(hub, cfg, id)
@@ -5275,6 +5325,8 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     if has_bg_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
                 },
                 .Ok(.CloseTarget) => {
+                    s.tab.cancel_all_cdp_downloads()
+                    drain_cdp_events(pid, mut s.tab, hub, cfg)
                     lane.close_heavy(pid)
                     s.close_all_tabs()
                     let _ = hub.cdp_close_target(cfg, pid)
@@ -7070,8 +7122,14 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             if aj.job.method == "cdp_init_nav" && bool_param(aj.job.params, "close_after_init", false) {
                 let _ = hub.cdp_close_target(cfg, pid)
             }
+            let was_dl: bool = s.tab.cdp_nav_download
+            if was_dl {
+                s.tab.cdp_nav_download = false
+                if f_err.is_empty() { f_err = "net::ERR_ABORTED" }
+            }
             if !f_err.is_empty() {
                 if aj.cdp_empty { .Err(Failure { code: -32000, message: f_err }) }
+                else if was_dl { .Ok("{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)},\"errorText\":${quoted(f_err)},\"isDownload\":true}") }
                 else { .Ok("{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)},\"errorText\":${quoted(f_err)}}") }
             } else {
                 .Ok(if aj.cdp_empty { "{}" } else { "{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)}}" })
@@ -7103,7 +7161,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         _ => .Err(Failure { code: -32603, message: "invalid async state" }),
     }
     let has_changed: bool = aj.want_snap && aj.want_diff && aj.snap_format == marrow.dom.FMT_A11Y && (aj.kind == 0 || aj.kind == 1)
-    let has_bg_nav: bool = aj.kind == 6 && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
+    let has_bg_nav: bool = (aj.kind == 6 || aj.kind == 7) && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
     lane.slots.insert(pid, s)
     lane.complete_job_ex(aj.job, res, .Some(aj.eff_base), aj.want_effects, has_changed, pre_flushed, hub, cfg)
     if has_bg_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }

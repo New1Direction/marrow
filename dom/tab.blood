@@ -58,6 +58,8 @@ pub const CDP_AX: u32 = 32
 pub const CDP_LOG: u32 = 64
 pub const CDP_SECURITY: u32 = 128
 pub const CDP_FETCH: u32 = 256
+/// Browser-root CDP event channel (delivered without `sessionId` to browser connections, e.g. `Browser.download*`).
+pub const CDP_BROWSER: u32 = 0x8000_0000u32
 
 /// Maps common IANA timezone names and `UTC±H[:MM]` / `Etc/GMT±N` strings to minutes east of UTC.
 pub fn tz_offset_of(tz: str) -> f64 {
@@ -286,6 +288,14 @@ pub struct Tab {
     pub intercept_drags: bool = false
     /// Cross-origin child frame currently receiving drag events over CDP (`0` = main VM / none).
     pub drag_frame_id: u32 = 0
+    /// CDP `Browser.setDownloadBehavior` state for this tab/context (`default`/`deny`/`allow`/`allowAndName`).
+    pub cdp_download_behavior: str = ""
+    pub cdp_download_path: str = ""
+    pub cdp_download_events: bool = false
+    /// Set to true when a top-level CDP navigation terminated in an attachment download (returns `net::ERR_ABORTED`).
+    pub cdp_nav_download: bool = false
+    /// In-flight streaming CDP downloads awaiting body EOF or cancellation.
+    pub cdp_pending_downloads: Vec<PendingCdpDownload> = []
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -1359,6 +1369,7 @@ pub fn Tab.save_into(t: Tab, mut p: marrow.vault.Profile) {
 }
 
 pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    t.cancel_all_cdp_downloads()
     t.close_streams()
     t.close_frames()
     t.close_workers()
@@ -1980,7 +1991,7 @@ pub fn Tab.emit_net_fail_ex(mut t: Tab, req_id: str, kind: str, why: str, cancel
     t.push_cdp(CDP_NETWORK, "Network.loadingFailed", out)
 }
 
-priv fn Tab.record_nav(mut t: Tab, url: str) {
+pub fn Tab.record_nav(mut t: Tab, url: str) {
     let title: str = t.page_title()
     if t.nav_index >= 0 && t.nav_index.to_u64() < t.nav_history.len() {
         let cur: u64 = t.nav_index.to_u64()
@@ -3651,6 +3662,21 @@ const WS_POLL_TAG: u64 = 1 << 62
 const SSE_POLL_TAG: u64 = 1 << 61
 
 pub fn Tab.close_streams(mut t: Tab) needs { marrow.net.Sys } {
+    let closed_ids: Vec<str> = []
+    if t.cdp_active {
+        for ws in mut t.ws_list {
+            if !ws.cdp_req_id.is_empty() && !ws.cdp_closed {
+                ws.cdp_closed = true
+                closed_ids.push(ws.cdp_req_id.clone())
+            }
+        }
+    }
+    if !closed_ids.is_empty() {
+        let ts: str = cdp_ts()
+        for cid in closed_ids {
+            t.push_cdp(CDP_NETWORK, "Network.webSocketClosed", "{\"requestId\":\"$cid\",\"timestamp\":$ts}")
+        }
+    }
     for ws in mut t.ws_list { ws.close_now() }
     for sse in mut t.sse_list { sse.close_now() }
     t.ws_list.clear()
@@ -3705,6 +3731,15 @@ pub fn Tab.drain_stream_cmds(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys 
                     }
                 }
                 let ws: marrow.net.WsClient = marrow.net.WsClient.connect_with_firewall(id, url.clone(), t.vm.page.origin(), protocols, t.who, t.vm.page.jar, now_s, t.limits.load_ms, block_priv, allow_priv, fw_opt)
+                if t.cdp_active {
+                    let ws_cdp_id: str = "ws-${t.next_req_id}"
+                    t.next_req_id += 1
+                    ws.cdp_req_id = ws_cdp_id.clone()
+                    let ev_c: str = "{\"requestId\":\"$ws_cdp_id\",\"url\":"
+                    json_str(mut ev_c, url)
+                    ev_c.push(",\"initiator\":{\"type\":\"script\"}}")
+                    t.push_cdp(CDP_NETWORK, "Network.webSocketCreated", ev_c)
+                }
                 if !ws.policy_blocked_rule.is_empty() {
                     if !t.guard.is_empty() && t.guard[0].firewall.is_some() {
                         t.record_fw_block("WS", url, ws.policy_blocked_rule.clone(), "websocket")
@@ -3718,12 +3753,31 @@ pub fn Tab.drain_stream_cmds(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys 
             },
             .SendText { id, text } => {
                 if t.ws_list.find_index({ w => w.id == id }) is .Some(idx) {
-                    t.ws_list[idx].send_text(text)
+                    let cid: str = t.ws_list[idx].cdp_req_id.clone()
+                    let was_open: bool = t.ws_list[idx].is_open()
+                    t.ws_list[idx].send_text(text.clone())
+                    if t.cdp_active && was_open && !cid.is_empty() {
+                        let ts: str = cdp_ts()
+                        let ev_s: str = "{\"requestId\":\"$cid\",\"timestamp\":$ts,\"response\":{\"opcode\":1,\"mask\":true,\"payloadData\":"
+                        json_str(mut ev_s, text)
+                        ev_s.push("}}")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketFrameSent", ev_s)
+                    }
                 }
             },
             .SendBin { id, data } => {
                 if t.ws_list.find_index({ w => w.id == id }) is .Some(idx) {
+                    let cid: str = t.ws_list[idx].cdp_req_id.clone()
+                    let was_open: bool = t.ws_list[idx].is_open()
+                    let b64: str = if t.cdp_active && was_open && !cid.is_empty() { marrow.net.base64(data) } else { "" }
                     t.ws_list[idx].send_binary(data)
+                    if t.cdp_active && was_open && !cid.is_empty() {
+                        let ts: str = cdp_ts()
+                        let ev_s: str = "{\"requestId\":\"$cid\",\"timestamp\":$ts,\"response\":{\"opcode\":2,\"mask\":true,\"payloadData\":"
+                        json_str(mut ev_s, b64)
+                        ev_s.push("}}")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketFrameSent", ev_s)
+                    }
                 }
             },
             .Close { id, code, reason } => {
@@ -3805,28 +3859,76 @@ pub fn Tab.deliver_stream_events(mut t: Tab) needs { marrow.js.Host, marrow.net.
         let wid: u64 = t.ws_list[wi].id
         let wurl: str = t.ws_list[wi].url.clone()
         let worigin: str = t.ws_list[wi].origin.clone()
+        let wcdp: str = t.ws_list[wi].cdp_req_id.clone()
         let buf_amt: u64 = t.ws_list[wi].buffered_amount()
         let evs: Vec<marrow.net.WsEvent> = t.ws_list[wi].take_events()
         for ev in move evs {
             match ev {
+                .HandshakeReq { headers } => {
+                    if t.cdp_active && !wcdp.is_empty() {
+                        let ts: str = cdp_ts()
+                        let wt: str = cdp_wall_ts()
+                        let hdrs_j: str = cdp_headers_json_sep(headers, "\n")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketWillSendHandshakeRequest", "{\"requestId\":\"$wcdp\",\"timestamp\":$ts,\"wallTime\":$wt,\"request\":{\"headers\":$hdrs_j}}")
+                    }
+                },
+                .HandshakeResp { status, status_text, headers } => {
+                    if t.cdp_active && !wcdp.is_empty() {
+                        let ts: str = cdp_ts()
+                        let hdrs_j: str = cdp_headers_json_sep(headers, "\n")
+                        let ev_r: str = "{\"requestId\":\"$wcdp\",\"timestamp\":$ts,\"response\":{\"status\":$status,\"statusText\":"
+                        json_str(mut ev_r, status_text)
+                        ev_r.push(",\"headers\":$hdrs_j}}")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketHandshakeResponseReceived", ev_r)
+                    }
+                },
                 .Open { protocol, extensions, set_cookies } => {
                     t.absorb_set_cookies(wurl, set_cookies, now_s)
                     t.vm.page.effects.record_net("WS", wurl, 101, false)
                     let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("open"), t.vm.h.str(protocol), t.vm.h.str(extensions), marrow.js.Val.size(buf_amt)])
                 },
                 .Text(s) => {
+                    if t.cdp_active && !wcdp.is_empty() {
+                        let ts: str = cdp_ts()
+                        let ev_t: str = "{\"requestId\":\"$wcdp\",\"timestamp\":$ts,\"response\":{\"opcode\":1,\"mask\":false,\"payloadData\":"
+                        json_str(mut ev_t, s)
+                        ev_t.push("}}")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketFrameReceived", ev_t)
+                    }
                     let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("text"), t.vm.h.str(s), t.vm.h.str(worigin), marrow.js.Val.size(buf_amt)])
                 },
                 .Binary(bytes) => {
+                    if t.cdp_active && !wcdp.is_empty() {
+                        let ts: str = cdp_ts()
+                        let b64: str = marrow.net.base64(bytes)
+                        let ev_b: str = "{\"requestId\":\"$wcdp\",\"timestamp\":$ts,\"response\":{\"opcode\":2,\"mask\":false,\"payloadData\":"
+                        json_str(mut ev_b, b64)
+                        ev_b.push("}}")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketFrameReceived", ev_b)
+                    }
                     let ab: marrow.js.Val = make_ab(mut t.vm, move bytes, t.vm.r.object) catch { _ => marrow.js.UNDEF }
                     let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("bin"), ab, t.vm.h.str(worigin), marrow.js.Val.size(buf_amt)])
                 },
                 .Error(msg) => {
                     t.vm.log.push("WebSocket error (${scrub_origin_path(wurl)}): $msg")
                     t.vm.page.effects.record_net("WS", wurl, 0, true)
+                    if t.cdp_active && !wcdp.is_empty() {
+                        let ts: str = cdp_ts()
+                        let ev_e: str = "{\"requestId\":\"$wcdp\",\"timestamp\":$ts,\"errorMessage\":"
+                        json_str(mut ev_e, msg)
+                        ev_e.push("}")
+                        t.push_cdp(CDP_NETWORK, "Network.webSocketFrameError", ev_e)
+                    }
                     let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("error"), t.vm.h.str(msg), marrow.js.UNDEF, marrow.js.UNDEF])
                 },
                 .Close { code, reason, was_clean } => {
+                    if t.cdp_active && !wcdp.is_empty() {
+                        if wi < t.ws_list.len() && t.ws_list[wi].id == wid && !t.ws_list[wi].cdp_closed {
+                            t.ws_list[wi].cdp_closed = true
+                            let ts: str = cdp_ts()
+                            t.push_cdp(CDP_NETWORK, "Network.webSocketClosed", "{\"requestId\":\"$wcdp\",\"timestamp\":$ts}")
+                        }
+                    }
                     let _ = t.hook("ext", [marrow.js.Val.int(0), marrow.js.Val.size(wid), t.vm.h.str("close"), marrow.js.Val.int(code.to_i64()), t.vm.h.str(reason), marrow.js.Val.of_bool(was_clean)])
                 },
             }
@@ -4567,8 +4669,45 @@ priv fn decode_data_html(url: str) -> Option<str> {
 }
 
 /// Starts a non-blocking CDP navigation (handles `about:blank`, `data:`, and `http(s)://`).
+pub fn Tab.set_ignore_cert_errors(mut t: Tab, ignore: bool) needs { marrow.net.Sys } {
+    t.who.ignore_cert_errors = ignore
+    t.client.set_ignore_cert_errors(ignore)
+}
+
+/// Handles a CDP same-document fragment navigation (`#hash`) without reloading the page.
+/// Returns true if `url` shares the current document URL before `#` (emitting `Page.navigatedWithinDocument`).
+pub fn Tab.try_same_doc_hash_nav(mut t: Tab, url: str) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    let cur: str = t.vm.page.url.clone()
+    if cur.is_empty() || cur == "about:blank" || !url.contains("#") { return false }
+    let c_cut: u64 = cur.find("#") ?? cur.len()
+    let u_cut: u64 = url.find("#") ?? url.len()
+    if cur[0..c_cut] != url[0..u_cut] { return false }
+    t.cdp_activate()
+    if url != cur {
+        t.vm.page.url = url.clone()
+        t.vm.page.dirty = true
+        t.record_nav(url.clone())
+        if t.awake {
+            let old_j: str = ""
+            json_str(mut old_j, cur)
+            let new_j: str = ""
+            json_str(mut new_j, url)
+            let _ = try t.vm.eval("try { window.dispatchEvent(new HashChangeEvent('hashchange', { oldURL: $old_j, newURL: $new_j })); } catch {}", "marrow:hashchange")
+            t.microtasks()
+        }
+    }
+    let ev: str = "{\"frameId\":"
+    json_str(mut ev, t.cdp_frame_id_of(0))
+    ev.push(",\"url\":")
+    json_str(mut ev, url)
+    ev.push("}")
+    t.push_cdp(CDP_PAGE, "Page.navigatedWithinDocument", ev)
+    true
+}
+
 pub fn Tab.start_open_cdp(mut t: Tab, url: str, referrer: str) -> AsyncRun needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     t.cdp_activate()
+    t.cdp_nav_download = false
     t.loader_seq += 1
     t.push_cdp(CDP_PAGE, "Page.frameStartedLoading", "{\"frameId\":\"${t.cdp_frame_id_of(0)}\"}")
     if url == "about:blank" || url.is_empty() {
@@ -4907,6 +5046,21 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
 priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     if r.stage == 1 {
         if !t.client.ready().contains(r.doc_id) {
+            if t.cdp_active && (t.cdp_download_events || !t.cdp_download_behavior.is_empty()) {
+                if t.client.peek_response_headers(r.doc_id) is .Some((pst, purl, phdrs)) {
+                    if pst >= 200 && pst < 300 && is_cdp_download_response(phdrs) {
+                        if !r.doc_cdp_req_id.is_empty() {
+                            t.emit_net_fail_ex(r.doc_cdp_req_id, "Document", "net::ERR_ABORTED", true)
+                        }
+                        t.start_cdp_streaming_download(r.doc_id, purl, phdrs, "", 0)
+                        t.cdp_nav_download = true
+                        r.emit_idle = false
+                        t.push_cdp(CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"${t.cdp_frame_id_of(0)}\"}")
+                        r.stage = 0
+                        return .None
+                    }
+                }
+            }
             let left: i64 = r.doc_until - marrow.net.Sys.now_ms()
             return .Some(std.num.clamp(left, 1, 250))
         }
@@ -4942,7 +5096,8 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         }
         t.vm.page.effects.record_nav_status(resp.status)
         marrow.net.decompress(mut resp) catch { e => fail .Net(e) }
-        if resp.status != 204 && !is_attachment_disposition(resp.headers) && !t.cdp_resp_bodies.is_empty() {
+        let is_dl: bool = is_attachment_disposition(resp.headers) || (t.cdp_active && is_cdp_download_response(resp.headers))
+        if resp.status != 204 && !is_dl && !t.cdp_resp_bodies.is_empty() {
             t.cdp_resp_bodies.clear()
         }
         if resp.status == 204 {
@@ -4953,12 +5108,19 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             r.stage = 0
             return .None
         }
-        if !r.doc_cdp_req_id.is_empty() { t.emit_net_resp(r.doc_cdp_req_id, resp, "Document") }
-        if is_attachment_disposition(resp.headers) {
+        if is_dl {
+            if !r.doc_cdp_req_id.is_empty() {
+                let _ = t.emit_net_resp_only_for_frame(r.doc_cdp_req_id, resp, "Document", 0, "loader-${t.loader_seq}")
+                t.emit_net_fail_ex(r.doc_cdp_req_id, "Document", "net::ERR_ABORTED", true)
+            }
             let _ = t.capture_download(resp.url, resp.headers, resp.body, "", t.download_dir)
+            t.cdp_nav_download = true
+            r.emit_idle = false
+            if t.cdp_active { t.push_cdp(CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"${t.cdp_frame_id_of(0)}\"}") }
             r.stage = 0
             return .None
         }
+        if !r.doc_cdp_req_id.is_empty() { t.emit_net_resp(r.doc_cdp_req_id, resp, "Document") }
         let raw_ct: str = marrow.net.header(resp.headers, "content-type") ?? "text/html"
         let kind: str = marrow.vault.ascii_lower(raw_ct)
         let mime: str = mime_of(kind, resp.body)
@@ -5249,6 +5411,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             }
         }
         if !t.flights.is_empty() { t.land(mut r.bodies) }
+        if !t.cdp_pending_downloads.is_empty() { t.pump_cdp_downloads() }
         if !t.frame_flights.is_empty() { t.land_frame_flights() }
         if !t.worker_flights.is_empty() { t.land_worker_flights() }
         if !t.css_flights.is_empty() && t.land_css_flights() { t.scan_and_fetch_web_fonts() }
@@ -5348,8 +5511,9 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         }
         let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
-        let stream_busy: bool = t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
-        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (next > 500 || now - r.quiet_since > t.limits.settle_ms || (r.idle_timer_fires >= 4u32 && now - r.last_meaningful_ms >= 250)) {
+        let cdp_nav_done: bool = t.cdp_active && r.emit_idle && (now - r.began >= 100)
+        let stream_busy: bool = !cdp_nav_done && t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
+        if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (cdp_nav_done || next > 500 || now - r.quiet_since > t.limits.settle_ms || (r.idle_timer_fires >= 4u32 && now - r.last_meaningful_ms >= 250)) {
             r.stage = 0
             continue
         }

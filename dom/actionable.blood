@@ -396,6 +396,41 @@ pub fn is_attachment_disposition(headers: Vec<(str, str)>) -> bool {
     low == "attachment" || low.starts_with("attachment;") || low.starts_with("attachment ") || low.starts_with("attachment\t")
 }
 
+/// True when a CDP navigation response should turn into a browser download (Chromium headless parity):
+/// `Content-Disposition: attachment`, bare `Content-Disposition: filename=...` (without `inline`),
+/// or unsupported/inline-download MIME types (`application/octet-stream`, `application/pdf`).
+pub fn is_cdp_download_response(headers: Vec<(str, str)>) -> bool {
+    if is_attachment_disposition(headers) { return true }
+    let raw_cd: str = (marrow.net.header(headers, "content-disposition") ?? "").trim().clone()
+    if !raw_cd.is_empty() {
+        let low_cd: str = marrow.vault.ascii_lower(raw_cd)
+        let is_inline: bool = low_cd == "inline" || low_cd.starts_with("inline;") || low_cd.starts_with("inline ") || low_cd.starts_with("inline\t")
+        if !is_inline && (low_cd.contains("filename=") || low_cd.contains("filename*=")) {
+            return true
+        }
+    }
+    let raw_ct: str = (marrow.net.header(headers, "content-type") ?? "").trim().clone()
+    if !raw_ct.is_empty() {
+        let semi: u64 = (try raw_ct.find(";")).ok() ?? raw_ct.len()
+        let base_ct: str = marrow.vault.ascii_lower(raw_ct[0..semi].trim())
+        if base_ct == "application/octet-stream" || base_ct == "application/pdf" || base_ct == "application/x-pdf" {
+            return true
+        }
+    }
+    false
+}
+
+/// In-flight streaming CDP download whose response headers arrived before body EOF.
+pub struct PendingCdpDownload {
+    pub guid: str
+    pub net_id: u64
+    pub url: str
+    pub filename: str
+    pub target_dir: str
+    pub behavior: str
+    pub frame_id: u32
+}
+
 /// Extracts `filename*` (RFC 5987) or `filename` parameter from a `Content-Disposition` header value.
 pub fn extract_disposition_filename(header_val: str) -> str {
     if header_val.is_empty() { return "" }
@@ -508,6 +543,7 @@ pub fn save_download_private_0600(dir: str, safe_filename: str, body: [u8]) -> R
     if fname.contains("/") || fname.contains("\\") || fname.contains("..") {
         return .Err("unsafe download filename")
     }
+    let _ = marrow.net.Sys.mkdir_p_private(std.bytes.of_str(clean_dir))
     let full: str = "$clean_dir/$fname"
     let fd: i32 = marrow.net.Sys.open_write_private(std.bytes.of_str(full), 0)
     if fd < 0 { return .Err("cannot open download output path (errno ${-fd})") }
@@ -543,7 +579,39 @@ pub fn Tab.capture_download(
     let (clean_url, _) = redact_sensitive_text(clean_url0)
 
     let saved_path: str = ""
-    if !save_dir.is_empty() && !t.speculative && !t.is_dry_run() {
+    let cdp_dl_active: bool = t.cdp_active && (t.cdp_download_events || t.cdp_download_behavior == "allow" || t.cdp_download_behavior == "allowAndName" || t.cdp_download_behavior == "deny")
+    if cdp_dl_active {
+        let guid: str = "dl-${t.profile_id}-${t.download_seq + 1}"
+        let wb: str = "{\"frameId\":"
+        json_str(mut wb, t.cdp_frame_id_of(0))
+        wb.push(",\"guid\":")
+        json_str(mut wb, guid)
+        wb.push(",\"url\":")
+        json_str(mut wb, clean_url)
+        wb.push(",\"suggestedFilename\":")
+        json_str(mut wb, filename)
+        wb.push("}")
+        t.push_cdp(CDP_BROWSER, "Browser.downloadWillBegin", wb)
+        let denied: bool = t.cdp_download_behavior == "deny"
+        let save_ok: bool = !denied
+        if !denied && !t.speculative && !t.is_dry_run() {
+            let target_dir: str = if !t.cdp_download_path.is_empty() { t.cdp_download_path.clone() } else { save_dir.clone() }
+            if !target_dir.is_empty() {
+                let target_name: str = if t.cdp_download_behavior == "allowAndName" { guid.clone() } else { filename.clone() }
+                if save_download_private_0600(target_dir, target_name, slice) is .Ok(sp) {
+                    saved_path = sp
+                } else {
+                    save_ok = false
+                }
+            }
+        }
+        let prog_state: str = if save_ok { "completed" } else { "canceled" }
+        let recv_bytes: u64 = if save_ok { cap_len } else { 0u64 }
+        let dp: str = "{\"guid\":"
+        json_str(mut dp, guid)
+        dp.push(",\"totalBytes\":$cap_len,\"receivedBytes\":$recv_bytes,\"state\":\"$prog_state\"}")
+        t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+    } else if !save_dir.is_empty() && !t.speculative && !t.is_dry_run() {
         if save_download_private_0600(save_dir, filename, slice) is .Ok(sp) {
             saved_path = sp
         }
@@ -685,12 +753,162 @@ pub fn Tab.process_download_reqs(mut t: Tab, save_dir: str) -> Vec<DownloadRecor
         if !dreq.referrer.is_empty() {
             req.headers.push(("Referer", if origin_of(dreq.referrer) == origin_of(dreq.url) { dreq.referrer.clone() } else { "${origin_of(dreq.referrer)}/" }))
         }
-        let r: marrow.net.Response = t.document_for_channel(move req, dreq.referrer, "download")?
-        if r.status == 204 { continue }
-        let rec: DownloadRecord = t.capture_download(r.url, r.headers, r.body, dreq.filename, save_dir)
-        out.push(rec)
+        let r_res: Result<marrow.net.Response, TabError> = try t.document_for_channel(move req, dreq.referrer, "download")
+        match r_res {
+            .Ok(r) => {
+                if r.status == 204 { continue }
+                let rec: DownloadRecord = t.capture_download(r.url, r.headers, r.body, dreq.filename, save_dir)
+                out.push(rec)
+            },
+            .Err(e) => {
+                let cdp_dl_active: bool = t.cdp_active && (t.cdp_download_events || t.cdp_download_behavior == "allow" || t.cdp_download_behavior == "allowAndName" || t.cdp_download_behavior == "deny")
+                if cdp_dl_active {
+                    let fname_hint: str = if !dreq.filename.is_empty() { sanitize_download_filename(dreq.filename) } else { sanitize_download_filename(extract_url_filename(dreq.url)) }
+                    let (cu0, _) = sanitize_api_url(dreq.url)
+                    let (cu, _) = redact_sensitive_text(cu0)
+                    t.download_seq += 1
+                    let guid: str = "dl-${t.profile_id}-${t.download_seq}"
+                    let wb: str = "{\"frameId\":"
+                    json_str(mut wb, t.cdp_frame_id_of(0))
+                    wb.push(",\"guid\":")
+                    json_str(mut wb, guid)
+                    wb.push(",\"url\":")
+                    json_str(mut wb, cu)
+                    wb.push(",\"suggestedFilename\":")
+                    json_str(mut wb, fname_hint)
+                    wb.push("}")
+                    t.push_cdp(CDP_BROWSER, "Browser.downloadWillBegin", wb)
+                    let dp: str = "{\"guid\":"
+                    json_str(mut dp, guid)
+                    dp.push(",\"totalBytes\":0,\"receivedBytes\":0,\"state\":\"canceled\"}")
+                    t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+                    continue
+                }
+                fail e
+            },
+        }
     }
     out
+}
+
+/// Converts an in-flight streaming HTTP response whose headers indicate a download into a
+/// background CDP download, emitting `Browser.downloadWillBegin` immediately before EOF.
+pub fn Tab.start_cdp_streaming_download(
+    mut t: Tab, net_id: u64, url: str, headers: Vec<(str, str)>, hint_filename: str, frame_id: u32,
+) needs { marrow.net.Sys } {
+    let disp_hdr: str = marrow.net.header(headers, "content-disposition") ?? ""
+    let raw_name: str = extract_disposition_filename(disp_hdr)
+    if raw_name.is_empty() && !hint_filename.is_empty() { raw_name = hint_filename.clone() }
+    if raw_name.is_empty() { raw_name = extract_url_filename(url) }
+    let filename: str = sanitize_download_filename(raw_name)
+    let (clean_url0, _) = sanitize_api_url(url)
+    let (clean_url, _) = redact_sensitive_text(clean_url0)
+
+    t.download_seq += 1
+    let guid: str = "dl-${t.profile_id}-${t.download_seq}"
+    let wb: str = "{\"frameId\":"
+    json_str(mut wb, t.cdp_frame_id_of(frame_id))
+    wb.push(",\"guid\":")
+    json_str(mut wb, guid)
+    wb.push(",\"url\":")
+    json_str(mut wb, clean_url)
+    wb.push(",\"suggestedFilename\":")
+    json_str(mut wb, filename)
+    wb.push("}")
+    t.push_cdp(CDP_BROWSER, "Browser.downloadWillBegin", wb)
+
+    if t.cdp_download_behavior == "deny" {
+        t.client.cancel(net_id)
+        let dp: str = "{\"guid\":"
+        json_str(mut dp, guid)
+        dp.push(",\"totalBytes\":0,\"receivedBytes\":0,\"state\":\"canceled\"}")
+        t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+        return
+    }
+    let target_dir: str = if !t.cdp_download_path.is_empty() { t.cdp_download_path.clone() } else { t.download_dir.clone() }
+    t.cdp_pending_downloads.push(PendingCdpDownload {
+        guid,
+        net_id,
+        url: clean_url,
+        filename,
+        target_dir,
+        behavior: t.cdp_download_behavior.clone(),
+        frame_id,
+    })
+}
+
+/// Finishes any background streaming CDP downloads whose HTTP responses reached EOF or failed.
+pub fn Tab.pump_cdp_downloads(mut t: Tab) needs { marrow.net.Sys } {
+    if t.cdp_pending_downloads.is_empty() { return }
+    let ready_ids: Vec<u64> = t.client.ready()
+    if ready_ids.is_empty() { return }
+    let i: u64 = 0
+    while i < t.cdp_pending_downloads.len() {
+        let nid: u64 = t.cdp_pending_downloads[i].net_id
+        if !ready_ids.contains(nid) {
+            i += 1
+            continue
+        }
+        let pd: PendingCdpDownload = t.cdp_pending_downloads.remove(i) catch { _ => break }
+        let res: Result<marrow.net.Response, marrow.net.NetError> = try t.client.take(nid)
+        match res {
+            .Ok(r_raw) => {
+                let r: marrow.net.Response = r_raw
+                marrow.net.decompress(mut r) catch { _ => {} }
+                let cap_len: u64 = std.num.min(r.body.len(), MAX_DOWNLOAD_BYTES)
+                let slice: [u8] = r.body.view_of()[0..cap_len]
+                let save_ok: bool = true
+                if !pd.target_dir.is_empty() && !t.speculative && !t.is_dry_run() {
+                    let target_name: str = if pd.behavior == "allowAndName" { pd.guid.clone() } else { pd.filename.clone() }
+                    if save_download_private_0600(pd.target_dir, target_name, slice) is .Err(_) {
+                        save_ok = false
+                    }
+                }
+                let st_s: str = if save_ok { "completed" } else { "canceled" }
+                let rb: u64 = if save_ok { cap_len } else { 0u64 }
+                let dp: str = "{\"guid\":"
+                json_str(mut dp, pd.guid)
+                dp.push(",\"totalBytes\":$cap_len,\"receivedBytes\":$rb,\"state\":\"$st_s\"}")
+                t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+            },
+            .Err(_) => {
+                let dp: str = "{\"guid\":"
+                json_str(mut dp, pd.guid)
+                dp.push(",\"totalBytes\":0,\"receivedBytes\":0,\"state\":\"canceled\"}")
+                t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+            },
+        }
+    }
+}
+
+/// Cancels an active streaming CDP download by `guid` (`Browser.cancelDownload`).
+pub fn Tab.cancel_cdp_download(mut t: Tab, guid: str) -> bool needs { marrow.net.Sys } {
+    if guid.is_empty() || t.cdp_pending_downloads.is_empty() { return false }
+    for i in 0..t.cdp_pending_downloads.len() {
+        if t.cdp_pending_downloads[i].guid == guid {
+            let pd: PendingCdpDownload = t.cdp_pending_downloads.remove(i) catch { _ => return false }
+            t.client.cancel(pd.net_id)
+            let dp: str = "{\"guid\":"
+            json_str(mut dp, pd.guid)
+            dp.push(",\"totalBytes\":0,\"receivedBytes\":0,\"state\":\"canceled\"}")
+            t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+            return true
+        }
+    }
+    false
+}
+
+/// Cancels every active streaming CDP download on this tab (on tab/context close).
+pub fn Tab.cancel_all_cdp_downloads(mut t: Tab) needs { marrow.net.Sys } {
+    if t.cdp_pending_downloads.is_empty() { return }
+    let list: Vec<PendingCdpDownload> = std.mem.take(mut t.cdp_pending_downloads)
+    for pd in list {
+        t.client.cancel(pd.net_id)
+        let dp: str = "{\"guid\":"
+        json_str(mut dp, pd.guid)
+        dp.push(",\"totalBytes\":0,\"receivedBytes\":0,\"state\":\"canceled\"}")
+        t.push_cdp(CDP_BROWSER, "Browser.downloadProgress", dp)
+    }
 }
 
 // ---- Anti-stuck diagnostics builders ----
