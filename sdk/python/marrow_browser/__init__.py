@@ -27,7 +27,7 @@ from .tools import (
     prepare_tool_call,
 )
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__",
