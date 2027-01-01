@@ -76,6 +76,14 @@ const server = http.createServer((req, res) => {
     res.end('<!doctype html><html><head><title>Page Two</title></head><body><h2>Second</h2></body></html>');
     return;
   }
+  if (req.url === '/dl-test') {
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="wave4.txt"',
+    });
+    res.end('wave4-download-bytes');
+    return;
+  }
   if (req.url === '/iframe-host') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html><html><head><title>Iframe Host</title></head><body>
@@ -942,6 +950,40 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
       // Persistent context created initial about:blank target p1 and wrote DevToolsActivePort.
       const tgs = await pipeSend('Target.getTargets');
       check('compat launch without --no-startup-window has initial about:blank target', tgs.result.targetInfos.some(t => t.url === 'about:blank'), true);
+
+      // Wave 4 CDP gate: Page.navigatedWithinDocument, Browser.setDownloadBehavior + downloadWillBegin/Progress + isDownload, Security.setIgnoreCertificateErrors.
+      const firstTid = tgs.result.targetInfos.find(t => t.type === 'page').targetId;
+      const att = await pipeSend('Target.attachToTarget', { targetId: firstTid, flatten: true });
+      const w4Sid = att.result.sessionId;
+      await pipeSend('Page.enable', {}, w4Sid);
+      await pipeSend('Network.enable', {}, w4Sid);
+      const dlDir = dir + '/w4-dl/nested';
+      await pipeSend('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dlDir, eventsEnabled: true });
+      await pipeSend('Page.navigate', { url: site + '/page2' }, w4Sid);
+      await pipeWait(m => m.sessionId === w4Sid && m.method === 'Page.loadEventFired');
+      const hNav = await pipeSend('Page.navigate', { url: site + '/page2#sec1' }, w4Sid);
+      const nwdEv = await pipeWait(m => m.sessionId === w4Sid && m.method === 'Page.navigatedWithinDocument');
+      check('Wave 4 Page.navigatedWithinDocument on hash nav', [
+        Boolean(hNav.result && hNav.result.frameId && !hNav.result.loaderId),
+        nwdEv.params && nwdEv.params.url === site + '/page2#sec1',
+      ], [true, true]);
+
+      const dlNav = await pipeSend('Page.navigate', { url: site + '/dl-test' }, w4Sid);
+      const dlBegin = await pipeWait(m => m.method === 'Browser.downloadWillBegin');
+      const dlProg = await pipeWait(m => m.method === 'Browser.downloadProgress' && m.params && m.params.guid === dlBegin.params.guid && m.params.state === 'completed');
+      const dlSaved = dlDir + '/' + dlBegin.params.guid;
+      check('Wave 4 downloadWillBegin + downloadProgress + isDownload + 0600 file in nested dir', [
+        Boolean(dlNav.result && dlNav.result.isDownload === true && dlNav.result.errorText === 'net::ERR_ABORTED'),
+        dlBegin.params.suggestedFilename === 'wave4.txt',
+        dlProg.params.receivedBytes === 20 && dlProg.params.state === 'completed',
+        fs.existsSync(dlSaved) && fs.readFileSync(dlSaved, 'utf8') === 'wave4-download-bytes',
+        (fs.statSync(dlSaved).mode & 0o777) === 0o600,
+      ], [true, true, true, true, true]);
+
+      // Security.setIgnoreCertificateErrors accepts toggle cleanly without weakening default global TLS.
+      const secOn = await pipeSend('Security.setIgnoreCertificateErrors', { ignore: true }, w4Sid);
+      const secOff = await pipeSend('Security.setIgnoreCertificateErrors', { ignore: false }, w4Sid);
+      check('Wave 4 Security.setIgnoreCertificateErrors toggles cleanly', [!secOn.error, !secOff.error], [true, true]);
       for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
       const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');
       const dPort = Number(ap[0]);

@@ -725,6 +725,10 @@ uint64_t mw_tls_new_over_tls(uint64_t outer_tls, const uint8_t *host, size_t n, 
     return (uint64_t)(uintptr_t)ssl;
 }
 
+void mw_tls_set_ignore_cert_errors(uint64_t t) {
+    if (t != 0) SSL_set_verify(ssl_of(t), SSL_VERIFY_NONE, NULL);
+}
+
 int32_t mw_tls_step(uint64_t t) {
     ERR_clear_error();
     int r = SSL_do_handshake(ssl_of(t));
@@ -1085,6 +1089,29 @@ int32_t mw_open_write_private(const uint8_t *path, size_t n, int32_t append) {
         }
     }
     return fd;
+}
+
+int32_t mw_mkdir_p_private(const uint8_t *path, size_t n) {
+    char pbuf[4096];
+    if (!cstr(path, n, pbuf, sizeof pbuf)) return -EINVAL;
+    size_t len = strlen(pbuf);
+    if (len == 0) return -EINVAL;
+    while (len > 1 && pbuf[len - 1] == '/') pbuf[--len] = '\0';
+    for (size_t i = 1; i <= len; i++) {
+        if (pbuf[i] == '/' || pbuf[i] == '\0') {
+            char saved = pbuf[i];
+            pbuf[i] = '\0';
+            if (pbuf[0] != '\0') {
+                if (mkdir(pbuf, 0700) != 0 && errno != EEXIST) {
+                    return -mw_portable_errno(errno);
+                }
+            }
+            pbuf[i] = saved;
+        }
+    }
+    struct stat st;
+    if (stat(pbuf, &st) != 0 || !S_ISDIR(st.st_mode)) return -ENOTDIR;
+    return 0;
 }
 
 int32_t mw_fd_getfl(int32_t fd) {

@@ -1032,7 +1032,7 @@ const activate = (e, ev) => {
     if (t === 'a' && n.hasAttribute('href')) {
       const h = n.href, di = n[ID] >>> 22;
       if (/^javascript:/i.test(h)) { try { (0, eval)(decodeURIComponent(h.slice(11))); } catch (x) { report(x); } }
-      else if (n.hasAttribute('download')) {
+      else if (n.hasAttribute('download') || (ev && ev.altKey)) {
         let dlUrl = h;
         if (/^blob:/i.test(dlUrl)) {
           const b = blobUrls && blobUrls.get(dlUrl);

@@ -89,6 +89,7 @@ int64_t  mw_unix_ms(void);
 int32_t  mw_tls_trust(const uint8_t *path, size_t n);  /* extra CA file; 0 = ok */
 uint64_t mw_tls_new(int32_t fd, const uint8_t *host, size_t n, int32_t offer_h2);
 uint64_t mw_tls_new_over_tls(uint64_t outer_tls, const uint8_t *host, size_t n, int32_t offer_h2);
+void     mw_tls_set_ignore_cert_errors(uint64_t t); /* per-SSL opt-in for CDP Security.setIgnoreCertificateErrors */
 int32_t  mw_tls_step(uint64_t t);                       /* 0 done, 1 read, 2 write, <0 error */
 int64_t  mw_tls_read(uint64_t t, uint8_t *p, size_t n); /* >0, 0 closed, -1 read, -2 write, -3 error */
 int64_t  mw_tls_write(uint64_t t, const uint8_t *p, size_t n);
@@ -122,6 +123,7 @@ void     mw_stop_on_signal(int32_t fd);
 int32_t  mw_open_read(const uint8_t *path, size_t path_len);
 int32_t  mw_open_read_nofollow(const uint8_t *path, size_t path_len);
 int32_t  mw_open_write_private(const uint8_t *path, size_t path_len, int32_t append);
+int32_t  mw_mkdir_p_private(const uint8_t *path, size_t path_len);
 int32_t  mw_fd_getfl(int32_t fd);
 int32_t  mw_fd_setfl(int32_t fd, int32_t flags);
 int32_t  mw_fd_is_stream(int32_t fd);

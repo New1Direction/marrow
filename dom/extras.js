@@ -1404,7 +1404,7 @@ class FrameWindow extends EventTarget {
   cancelAnimationFrame(id) { W.cancelAnimationFrame(id); }
   requestIdleCallback(f, o) { return W.requestIdleCallback(f, o); }
   cancelIdleCallback(id) { W.cancelIdleCallback(id); }
-  scrollTo() {} scrollBy() {} scroll() {} focus() {} blur() {} close() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
+  scrollTo() {} scrollBy() {} scroll() {} focus() {} blur() {} close() {} stop() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
   open(u, t, f) { return W._openFrom(u, t, f, this._fid, this._doc.baseURI); }
   reportError(e) { report(e); }
   setTimeout(f, ms, ...a) { const fw = this; return setTimeout(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
