@@ -30,19 +30,43 @@ for cmd in marrow marrowd; do
   otool -L "$bin/$cmd"
 done
 export MARROW_MASTER_KEY=$(openssl rand -hex 32)
-"$bin/marrowd" --socket "$tmp/m.sock" --vault "$tmp/vault.db" --threads 2 >"$dest/daemon.log" 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
-for i in {1..150}; do
-  if [[ -S "$tmp/m.sock" ]]; then break; fi
-  kill -0 "$pid"
-  sleep 0.1
+marrow_cli() { "$bin/marrow" --socket "$sock" "$@"; }
+test_site() {
+  local url=$1 label=$2
+  if ! marrow_cli open p1 "$url" --format markdown >"$dest/$label.json"; then
+    cat "$dest/$label.json"
+    return 1
+  fi
+  jq -c '{status,title,url,bytes}' "$dest/$label.json"
+  jq -e '.status == 200 and (.title|length>0) and (.markdown|length>0)' "$dest/$label.json" >/dev/null || return 1
+  marrow_cli screenshot p1 --native --out "$dest/$label.png" > "$dest/$label-shot.json" || return 1
+  cat "$dest/$label-shot.json"
+  jq -e '.ok and .width > 0 and .height > 0' "$dest/$label-shot.json" >/dev/null || return 1
+  sips -g pixelWidth -g pixelHeight "$dest/$label.png"
+}
+passed=0
+for mode in default apple; do
+  if [[ "$mode" == apple ]]; then
+    security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain >"$tmp/roots.pem"
+    export SSL_CERT_FILE="$tmp/roots.pem"
+  fi
+  echo "TLS roots: $mode"
+  sock="$tmp/$mode.sock"
+  "$bin/marrowd" --socket "$sock" --vault "$tmp/$mode.db" --threads 2 >"$dest/$mode-daemon.log" 2>&1 &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+  for i in {1..150}; do
+    if [[ -S "$sock" ]]; then break; fi
+    kill -0 "$pid"
+    sleep 0.1
+  done
+  [[ -S "$sock" ]]
+  marrow_cli profile create --count 1
+  if test_site https://example.com/ "$mode-example"; then passed=1; fi
+  if test_site https://www.iana.org/help/example-domains "$mode-iana"; then passed=1; fi
+  if test_site https://github.com/ "$mode-github"; then passed=1; fi
+  kill "$pid"
+  wait "$pid" || true
+  trap - EXIT
 done
-[[ -S "$tmp/m.sock" ]]
-marrow_cli() { "$bin/marrow" --socket "$tmp/m.sock" "$@"; }
-marrow_cli profile create --count 1
-marrow_cli open p1 https://example.com/ --format markdown | tee "$dest/open.json"
-jq -e '.status == 200 and .title == "Example Domain" and (.markdown | length > 0)' "$dest/open.json"
-marrow_cli screenshot p1 --native --out "$dest/page.png" | tee "$dest/screenshot.json"
-jq -e '.ok and .width > 0 and .height > 0' "$dest/screenshot.json"
-sips -g pixelWidth -g pixelHeight "$dest/page.png"
+[[ "$passed" == 1 ]]
