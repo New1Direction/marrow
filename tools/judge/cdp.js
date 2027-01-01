@@ -101,6 +101,17 @@ const server = http.createServer((req, res) => {
     res.end(`<!doctype html><html><body><script>window.deniedRan = true;</script>Denied</body></html>`);
     return;
   }
+  if (req.url === '/wave3-net') {
+    res.writeHead(200, 'cool!', [
+      ['Content-Type', 'text/plain; charset=utf-8'],
+      ['Content-Length', '6'],
+      ['X-Dup', 'v1'],
+      ['X-Dup', 'v2'],
+      ['Set-Cookie', 'w3sec=super_secret_cookie_val; HttpOnly'],
+    ]);
+    res.end('abc134');
+    return;
+  }
   res.writeHead(404); res.end('not found');
 });
 
@@ -823,6 +834,26 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
       awaitPromise: true, returnByValue: true,
     }, sid1)).result.result.value;
     check('Wave 2 DOM.setFileInputFiles attaches readable File', upInfo, ['wave2-upload.txt', 'hello-wave2']);
+
+    // Wave 3: Wire statusText, duplicate headers, ExtraInfo + redacted headersText, exact body size, and XHR resourceType.
+    ws.events.length = 0;
+    await ws.send('Runtime.evaluate', {
+      expression: `new Promise(resolve => { const x = new XMLHttpRequest(); x.open('GET', '${site}/wave3-net'); x.onload = () => resolve([x.status, x.statusText, x.responseText]); x.send(); })`,
+      awaitPromise: true, returnByValue: true,
+    }, sid1);
+    const w3Req = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Network.requestWillBeSent' && e.params.request.url.endsWith('/wave3-net'), 3000);
+    const w3Resp = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Network.responseReceived' && e.params.requestId === w3Req.params.requestId, 3000);
+    const w3Ei = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Network.responseReceivedExtraInfo' && e.params.requestId === w3Req.params.requestId, 3000);
+    const w3Fin = await ws.waitEvent(e => e.sessionId === sid1 && e.method === 'Network.loadingFinished' && e.params.requestId === w3Req.params.requestId, 3000);
+    const w3BodySize = w3Fin.params.encodedDataLength - (w3Ei.params.headersText || '').length;
+    check('Wave 3 XHR type, wire statusText, duplicate headers, exact size & zero Set-Cookie leak', [
+      w3Req.params.type,
+      w3Resp.params.response.statusText,
+      w3Resp.params.response.headers['X-Dup'],
+      w3Ei.params.headers['X-Dup'],
+      w3BodySize,
+      JSON.stringify([w3Resp, w3Ei]).includes('super_secret_cookie_val'),
+    ], ['XHR', 'cool!', 'v1, v2', 'v1\nv2', 6, false]);
   }
 
   // Target.closeTarget & Browser.close keep daemon healthy.
