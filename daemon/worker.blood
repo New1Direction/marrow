@@ -800,8 +800,20 @@ priv fn wal_process_batch(
                     let ctx_geo: Option<(f64, f64, f64)> = .None
                     let ctx_sw_host: u64 = 0
                     let ctx_sw_regs: Vec<(u64, str, str)> = []
+                    let ctx_disposed: bool = false
+                    let opener_alive: bool = false
                     let target_out: Vec<OutMsg> = []
                     hub.cdp.with_mutex { mut st => {
+                        if !req.browser_context_id.is_empty() && st.contexts.get_view(req.browser_context_id).is_none() {
+                            ctx_disposed = true
+                            if !req.is_popup && !req.is_http {
+                                target_out.push(OutMsg { conn: req.conn, kind: 0, text: cdp_reply_err(req.req_id, req.session_id, Failure { code: -32000, message: "Failed to find browser context with id ${req.browser_context_id}" }) })
+                            }
+                            return
+                        }
+                        if req.is_popup && req.opener_pid > 0 {
+                            opener_alive = st.target_urls.contains(req.opener_pid)
+                        }
                         let eff_ctx_sw: str = if req.browser_context_id.is_empty() { "default" } else { req.browser_context_id.clone() }
                         for sw_e in st.sw_targets {
                             if sw_e.2 == eff_ctx_sw && sw_e.0 != pid {
@@ -910,6 +922,13 @@ priv fn wal_process_batch(
                             }
                         }
                     } }
+                    if ctx_disposed {
+                        if !target_out.is_empty() {
+                            hub.cdp.with_mutex { mut st => for x in move target_out { st.outbox.push(move x) } }
+                            marrow.net.Sys.event_set(cfg.wake)
+                        }
+                        continue
+                    }
                     // Pin worker process and queue context setup BEFORE publishing Target.attachedToTarget
                     // so Pool.drain_inbox routes the target's first CDP command to the pinned worker atomically.
                     if ctx_sw_host > 0 {
@@ -947,7 +966,7 @@ priv fn wal_process_batch(
                         let pv_nav: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ps_nav), 16) catch { _ => std.json.Value.Null }
                         hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: pid, params: pv_nav, cdp: true, cdp_session: "" })
                     }
-                    if req.is_popup && req.opener_pid > 0 && req.popup_seq > 0 {
+                    if req.is_popup && opener_alive && req.opener_pid > 0 && req.popup_seq > 0 {
                         let rp_s: str = "{\"method\":\"Marrow.registerPopupPid\",\"params\":{\"seq\":${req.popup_seq},\"pid\":$pid}}"
                         let rp_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(rp_s), 16) catch { _ => std.json.Value.Null }
                         hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: req.opener_pid, params: rp_v, cdp: true, cdp_session: "" })
@@ -2847,7 +2866,7 @@ pub fn serve_worker_child_lane(
                 pending_frames.push((ftag, move fpl))
             }
             if inp_at > 0 {
-                if inp_at >= inp.len() { inp.clear(); inp_at = 0 }
+                if inp_at >= inp.len() { if inp.len() > 262_144 { inp = [] } else { inp.clear() }; inp_at = 0 }
                 else if inp_at > 65536 { inp.drop_front(inp_at); inp_at = 0 }
             }
         }
@@ -3318,14 +3337,26 @@ priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config)
     let detach_evs: Vec<(u32, str, str)> = []
     if !t.cdp_events.is_empty() {
         let evs: Vec<(u32, str, str)> = std.mem.take(mut t.cdp_events)
-        let normal_evs: Vec<(u32, str, str)> = []
-        for ev in move evs {
-            if ev.1 == "Target.detachedFromTarget" { detach_evs.push(move ev) } else { normal_evs.push(move ev) }
+        let has_detach: bool = false
+        for ev in evs {
+            if ev.1 == "Target.detachedFromTarget" { has_detach = true; break }
         }
-        if cfg.worker_child && normal_evs.len() > 1 {
-            hub.worker_queue_cdp_emit_batch(cfg, pid, normal_evs)
+        if has_detach {
+            let normal_evs: Vec<(u32, str, str)> = []
+            for ev in move evs {
+                if ev.1 == "Target.detachedFromTarget" { detach_evs.push(move ev) } else { normal_evs.push(move ev) }
+            }
+            if cfg.worker_child && normal_evs.len() > 1 {
+                hub.worker_queue_cdp_emit_batch(cfg, pid, normal_evs)
+            } else {
+                for ev in normal_evs {
+                    hub.emit_cdp(cfg, pid, ev.0, ev.1, ev.2)
+                }
+            }
+        } else if cfg.worker_child && evs.len() > 1 {
+            hub.worker_queue_cdp_emit_batch(cfg, pid, evs)
         } else {
-            for ev in normal_evs {
+            for ev in evs {
                 hub.emit_cdp(cfg, pid, ev.0, ev.1, ev.2)
             }
         }
@@ -4012,6 +4043,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
                         let ak: u8 = lane.active[ai].kind
                         if ak == 5 || (ak == 7 && lane.active[ai].run.stage != 0) {
                             let aj: ActiveJob = lane.active.remove(ai) catch { _ => break }
+                            let was_committed: bool = aj.run.stage != 1
                             canceled_nav = true
                             s.tab.cancel_active_nav(mut aj.run)
                             drain_cdp_events(pid, mut s.tab, hub, cfg)
@@ -4020,8 +4052,14 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
                                 if ak == 5 {
                                     hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":${quoted(aj.cdp_frame_id)}}")
                                     let wire: str = if !aj.cdp_empty {
-                                        let body: str = "{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)},\"errorText\":\"net::ERR_ABORTED\"}"
+                                        let body: str = if was_committed {
+                                            "{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)}}"
+                                        } else {
+                                            "{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)},\"errorText\":\"net::ERR_ABORTED\"}"
+                                        }
                                         cdp_reply_ok(aj.job.id, aj.job.cdp_session, body)
+                                    } else if was_committed {
+                                        cdp_reply_ok(aj.job.id, aj.job.cdp_session, "{}")
                                     } else {
                                         reply_error(aj.job, Failure { code: -32000, message: "net::ERR_ABORTED" })
                                     }
@@ -5665,6 +5703,9 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 lane.complete_job(job, .Ok("{}"), hub, cfg)
                 return
             }
+            if cfg.cdp_enabled() && s.tab.cdp_active {
+                s.tab.cdp_mask = hub.pool.cdp_active_mask.with { a => a.load(.Acquire) }.to_u32()
+            }
             let start_res: Result<marrow.dom.AsyncRun, marrow.dom.TabError> = try s.tab.start_open_cdp(url, referrer)
             drain_cdp_events(pid, mut s.tab, hub, cfg)
             let lid: str = "loader-${s.tab.main_loader_seq}"
@@ -5686,6 +5727,9 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
             }
         },
         "cdp" => {
+            if cfg.cdp_enabled() && s.tab.cdp_active {
+                s.tab.cdp_mask = hub.pool.cdp_active_mask.with { a => a.load(.Acquire) }.to_u32()
+            }
             let cdp_method: str = text_param(p, "method")
             arm_tab_policy(hub, cfg, pid, mut s.tab, job.params, false)
             let did_hf: bool = if !s.tab.vm.page.fonts.is_empty() && (cdp_method == "Page.captureScreenshot" || cdp_method == "Page.getLayoutMetrics" || cdp_method == "DOM.getBoxModel") {
@@ -5726,6 +5770,9 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                 let vp: (u32, u32) = s.tab.vm.page.viewport
                 if cfg.worker_child { hub.worker_meta_cdp_viewport(cfg, pid, vp.0, vp.1) }
                 else { hub.cdp.with_mutex { mut st => st.target_viewports.insert(pid, vp) } }
+            }
+            if !s.tab.vm.page.frame_stop_fids.is_empty() || s.tab.has_child_nav_stop() {
+                s.tab.drain_frame_stops()
             }
             drain_cdp_events(pid, mut s.tab, hub, cfg)
             if check_policy_violation(hub, cfg, pid, s.tab) is .Some(pf) {
@@ -5773,6 +5820,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                     if lane.step_active(aj, hub, cfg) is .Some(still) { lane.active.push(still) }
                 },
                 .Ok(.Eval { run, keep, val, frame_id, return_by_value, object_group, silent }) => {
+                    let has_bg_nav: bool = s.tab.cdp_active && s.tab.vm.page.nav.is_some()
                     let bgen: u64 = cdp_eval_gen(s.tab, frame_id)
                     let eval_t0: i64 = marrow.net.Sys.now_ms()
                     lane.slots.insert(pid, s)
@@ -5786,6 +5834,7 @@ priv fn Lane.start_post_resume(mut lane: Lane, move job: Job, hub: Hub, cfg: Con
                         lane.active.push(still)
                         lane.active_cdp_evals += 1
                     }
+                    if has_bg_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
                 },
                 .Ok(.EvalSliced { keep, frame_id, return_by_value, await_promise, object_group, silent }) => {
                     let bgen: u64 = cdp_eval_gen(s.tab, frame_id)
@@ -6354,6 +6403,9 @@ priv fn Lane.run_one_act_batch_step(mut lane: Lane, move aj0: ActiveJob, hub: Hu
         }
     }
     // 4. Step cooperatively until done or waiting on I/O/timer.
+    if cfg.cdp_enabled() && s.tab.cdp_active {
+        s.tab.cdp_mask = hub.pool.cdp_active_mask.with { a => a.load(.Acquire) }.to_u32()
+    }
     let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
     if aj.run.has_eval_res {
         aj.eval_val = aj.run.eval_res
@@ -6412,6 +6464,9 @@ priv fn Lane.resume_act_batch(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg
     let idx: u64 = aj.batch[0].idx
     let total: u64 = aj.batch[0].steps.len()
     let step: ActStep = aj.batch[0].steps[idx].clone()
+    if cfg.cdp_enabled() && s.tab.cdp_active {
+        s.tab.cdp_mask = hub.pool.cdp_active_mask.with { a => a.load(.Acquire) }.to_u32()
+    }
     let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
     if aj.run.has_eval_res {
         aj.eval_val = aj.run.eval_res
@@ -7291,6 +7346,9 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 mut s.tab, aj.cdp_eval_frame_id, aj.eval_keep, aj.cdp_by_val, aj.cdp_await_p, aj.cdp_group, aj.cdp_silent,
             )
         }
+        if !s.tab.vm.page.frame_stop_fids.is_empty() || s.tab.has_child_nav_stop() {
+            s.tab.drain_frame_stops()
+        }
         drain_cdp_events(pid, mut s.tab, hub, cfg)
         if check_policy_violation(hub, cfg, pid, s.tab) is .Some(pf) {
             s.tab.vm.abort_sliced()
@@ -7312,6 +7370,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 return .None
             },
             .Ok(.Some(.Eval { run, keep, val, frame_id, return_by_value, object_group, silent })) => {
+                let has_bg_nav: bool = s.tab.cdp_active && s.tab.vm.page.nav.is_some()
                 lane.slots.insert(pid, s)
                 aj.kind = 6
                 aj.run = run
@@ -7323,8 +7382,10 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 aj.cdp_silent = silent
                 if lane.step_active(aj, hub, cfg) is .Some(still) {
                     lane.active_cdp_evals += 1
+                    if has_bg_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
                     return .Some(still)
                 }
+                if has_bg_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
                 return .None
             },
             .Ok(.Some(.Input { run })) => {
@@ -7360,6 +7421,9 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         lane.slots.insert(pid, s)
         lane.complete_job(aj.job, ev, hub, cfg)
         return .None
+    }
+    if cfg.cdp_enabled() && s.tab.cdp_active {
+        s.tab.cdp_mask = hub.pool.cdp_active_mask.with { a => a.load(.Acquire) }.to_u32()
     }
     let step_res: Result<Option<i64>, marrow.dom.TabError> = try s.tab.step_run(mut aj.run)
     if aj.run.has_eval_res {

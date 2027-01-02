@@ -644,68 +644,18 @@ class Element extends Node {
   isObscured() { return $.isObscured(this[ID]); }
 }
 const _elGetAttr = Element.prototype.getAttribute, _elSetAttr = Element.prototype.setAttribute, _elRemAttr = Element.prototype.removeAttribute, _elHasAttr = Element.prototype.hasAttribute, _elToggleAttr = Element.prototype.toggleAttribute, _elAttrNames = Element.prototype.getAttributeNames;
-for (const [prop, attr] of [
-  ['ariaLabelledByElements', 'aria-labelledby'],
-  ['ariaDescribedByElements', 'aria-describedby'],
-  ['ariaControlsElements', 'aria-controls'],
-  ['ariaOwnsElements', 'aria-owns'],
-  ['ariaDetailsElements', 'aria-details'],
-  ['ariaErrorMessageElements', 'aria-errormessage'],
-  ['ariaFlowToElements', 'aria-flowto'],
-]) Object.defineProperty(Element.prototype, prop, {
-  get() {
-    if (this._ariaRefs && (attr in this._ariaRefs)) {
-      const list = this._ariaRefs[attr];
-      return list ? list.filter(x => x && x.isConnected) : null;
-    }
-    const raw = _elGetAttr.call(this, attr);
-    if (raw === null) return null;
-    const root = this.getRootNode ? this.getRootNode() : document;
-    const out = [];
-    for (const id of raw.split(/[ \t\n\f\r]+/)) {
-      if (!id) continue;
-      const hit = root && root.getElementById ? root.getElementById(id) : document.getElementById(id);
-      if (hit) out.push(hit);
-    }
-    return out;
-  },
-  set(v) {
-    if (!this._ariaRefs) def(this, { _ariaRefs: Object.create(null) });
-    if (v === null || v === undefined) {
-      delete this._ariaRefs[attr];
-      _elRemAttr.call(this, attr);
-      return;
-    }
-    const arr = Array.from(v).filter(x => x instanceof Element);
-    this._ariaRefs[attr] = arr;
-    _elSetAttr.call(this, attr, '');
-  },
-  configurable: true,
-  enumerable: true,
-});
-Object.defineProperty(Element.prototype, 'ariaActiveDescendantElement', {
-  get() {
-    if (this._ariaRefs && ('aria-activedescendant' in this._ariaRefs)) {
-      const el = this._ariaRefs['aria-activedescendant'];
-      return el && el.isConnected ? el : null;
-    }
-    const id = _elGetAttr.call(this, 'aria-activedescendant');
-    if (!id) return null;
-    const root = this.getRootNode ? this.getRootNode() : document;
-    return (root && root.getElementById ? root.getElementById(id) : document.getElementById(id)) || null;
-  },
-  set(v) {
-    if (!this._ariaRefs) def(this, { _ariaRefs: Object.create(null) });
-    if (v === null || v === undefined) {
-      delete this._ariaRefs['aria-activedescendant'];
-      _elRemAttr.call(this, 'aria-activedescendant');
-      return;
-    }
-    if (v instanceof Element) {
-      this._ariaRefs['aria-activedescendant'] = v;
-      _elSetAttr.call(this, 'aria-activedescendant', '');
-    }
-  },
+for (const [prop, attr, multi] of [
+  ['ariaLabelledByElements', 'aria-labelledby', 1],
+  ['ariaDescribedByElements', 'aria-describedby', 1],
+  ['ariaControlsElements', 'aria-controls', 1],
+  ['ariaOwnsElements', 'aria-owns', 1],
+  ['ariaDetailsElements', 'aria-details', 1],
+  ['ariaErrorMessageElements', 'aria-errormessage', 1],
+  ['ariaFlowToElements', 'aria-flowto', 1],
+  ['ariaActiveDescendantElement', 'aria-activedescendant', 0],
+]) _ODP(Element.prototype, prop, {
+  get() { if (!this._ariaRefs && _elGetAttr.call(this, attr) === null) return null; return getExtras().ariaGet(this, attr, multi); },
+  set(v) { getExtras().ariaSet(this, attr, v, multi); },
   configurable: true,
   enumerable: true,
 });
@@ -1976,94 +1926,11 @@ Object.defineProperty(W, 'location', { get: () => location, set: v => { location
 const screen = new Screen();
 let _vwD = { get: _vw, enumerable: true, configurable: true }, _vhD = { get: _vh, enumerable: true, configurable: true };
 Object.defineProperties(screen, { width: _vwD, height: _vhD, availWidth: _vwD, availHeight: _vhD, colorDepth: { value: 24, writable: true, enumerable: true, configurable: true }, pixelDepth: { value: 24, writable: true, enumerable: true, configurable: true }, orientation: { get() { return cache(this, '_ori', () => new (getExtras().ScreenOrientation)()); }, enumerable: true, configurable: true } });
-let _openerProxy = null;
-let _popupHandles = null;
-const _ensureOpenerProxy = () => _openerProxy || (_openerProxy = {
-  closed: false, focus: _noop, blur: _noop, close: _noop,
-  postMessage(d, o, tr) { getExtras().postMessageCrossTab(0, d, o, tr); },
-});
-const _openFrom = (u, t, f, fid, base) => {
-  let resolved = 'about:blank';
-  if (u !== undefined && u !== null && String(u) !== '') {
-    try { resolved = new _URL(String(u), base).href; } catch { resolved = String(u); }
-  }
-  const feat = f === undefined || f === null ? '' : String(f);
-  let noOp = false, fw = 0, fh = 0;
-  if (feat) {
-    for (const part of feat.split(',')) {
-      const eq = part.indexOf('=');
-      const k = (eq >= 0 ? part.slice(0, eq) : part).trim().toLowerCase();
-      const v = eq >= 0 ? parseInt(part.slice(eq + 1).trim(), 10) : 0;
-      if (k === 'noopener' || k === 'noreferrer') noOp = true;
-      else if ((k === 'width' || k === 'innerwidth') && Number.isFinite(v) && v > 0) fw = v;
-      else if ((k === 'height' || k === 'innerheight') && Number.isFinite(v) && v > 0) fh = v;
-    }
-  }
-  const idx = $.actOp(2, resolved, t === undefined || t === null ? '_blank' : String(t), feat, ((fid | 0) << 1) | (noOp ? 1 : 0));
-  if (!idx || noOp) return null;
-  const _pBodyEl = document.createElement('body');
-  let _pHtmlEl = null;
-  const _ensurePHtml = () => {
-    if (!_pHtmlEl) {
-      _pHtmlEl = document.createElement('html');
-      def(_pHtmlEl, { [OD]: _pDoc });
-      $.actOp(23, _pHtmlEl[ID], idx);
-    }
-    return _pHtmlEl;
-  };
-  const _pBody = {
-    get innerHTML() { return _pBodyEl.innerHTML; },
-    set innerHTML(v) {
-      _pBodyEl.innerHTML = v;
-      for (const fr of _pBodyEl.querySelectorAll('iframe,frame')) {
-        _ODP(fr, 'contentDocument', { value: { readyState: 'complete', body: {} }, configurable: true });
-      }
-    },
-    get textContent() { return _pBodyEl.textContent; },
-    set textContent(v) { _pBodyEl.textContent = v; },
-    appendChild(n) {
-      const r = _pBodyEl.appendChild(n);
-      if (n && n[ID] !== undefined) {
-        def(n, { [OD]: _pDoc });
-        _ensurePHtml();
-      }
-      return r;
-    },
-  };
-  const _pDoc = {
-    get readyState() { return resolved === 'about:blank' ? 'complete' : 'loading'; },
-    get URL() { return resolved; },
-    get location() { return h.location; },
-    title: '',
-    body: _pBody,
-    get documentElement() { return _ensurePHtml(); },
-    querySelector: s => _pBodyEl.querySelector(s), querySelectorAll: s => _pBodyEl.querySelectorAll(s),
-    createElement: tag => document.createElement(tag),
-    open() { return _pDoc; }, write: _noop, writeln: _noop, close: _noop,
-  };
-  def(_pBodyEl, { [OD]: _pDoc });
-  const h = {
-    closed: false, location: { href: resolved }, console: W.console, navigator: W.navigator,
-    document: _pDoc,
-    Promise: W.Promise, Object: W.Object, Array: _Arr, Error: W.Error, TypeError: W.TypeError,
-    Map: W.Map, Set: W.Set, Date: W.Date, RegExp: W.RegExp, URL: _URL,
-    get innerWidth() { return fw > 0 ? fw : _vw(); }, get innerHeight() { return fh > 0 ? fh : _vh(); },
-    get outerWidth() { return fw > 0 ? fw : _vw(); }, get outerHeight() { return fh > 0 ? fh : _vh(); },
-    close() { if (!h.closed) { h.closed = true; $.actOp(6, idx); } }, focus: _noop, blur: _noop,
-    alert(m) { $.actOp(0, 0, m === undefined ? '' : String(m), '', idx); },
-    confirm(m) { return $.actOp(0, 1, m === undefined ? '' : String(m), '', idx); },
-    prompt(m, d) { return $.actOp(0, 2, m === undefined ? '' : String(m), d === undefined ? '' : String(d), idx); },
-    postMessage(d, o, tr) { getExtras().postMessageCrossTab(idx, d, o, tr); },
-    addEventListener: _noop, removeEventListener: _noop, dispatchEvent: () => false,
-  };
-  if ('ontouchstart' in W) h.ontouchstart = null;
-  (_popupHandles || (_popupHandles = new Map())).set(idx, h);
-  return h;
-};
+const _openFrom = (u, t, f, fid, base) => getExtras().openFrom(u, t, f, fid, base);
 expose({ window: W, self: W,
   get frames() { return getExtras().getFramesProxy(); },
   parent: W, top: W, frameElement: null,
-  get opener() { return $.actOp(7) ? _ensureOpenerProxy() : null; },
+  get opener() { return $.actOp(7) ? getExtras().ensureOpenerProxy() : null; },
   set opener(v) { Object.defineProperty(W, 'opener', { value: v, writable: true, enumerable: true, configurable: true }); },
   get length() { return $.frame(10); },
   get name() { return $.frame(2); }, set name(v) { $.frame(3, String(v)); },
@@ -2164,6 +2031,7 @@ return {
     return getExtras().ext(op, a, b, c, d, e, f);
   },
   ready(s) {
+    if (s === 'fast') { ready = 'complete'; return; }
     ready = s;
     fire(document, new Event('readystatechange'));
     if (s === 'interactive') {
@@ -2237,12 +2105,7 @@ return {
     return getExtras().makeIsolatedWorld(targetWin, _ISO_W_KEYS, _ISO_CORE, LAZY_MAP, _vw, _vh);
   },
   crossTabMsg(fromPopupSeq, senderOrigin, targetOrigin, payloadJson) {
-    if (targetOrigin && targetOrigin !== '*' && targetOrigin !== location.origin) return;
-    const data = getExtras().pmDecode(payloadJson);
-    const source = fromPopupSeq > 0
-      ? ((_popupHandles && _popupHandles.get(fromPopupSeq)) || null)
-      : (_openerProxy || ($.actOp(7) ? _ensureOpenerProxy() : null));
-    fire(W, new MessageEvent('message', { data, origin: senderOrigin, source }));
+    getExtras().crossTabMsg(fromPopupSeq, senderOrigin, targetOrigin, payloadJson);
   },
   installBinding(name, targetObj) {
     const fn = function (payload) {

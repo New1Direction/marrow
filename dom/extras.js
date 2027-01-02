@@ -2418,7 +2418,7 @@ class FrameWindow extends EventTarget {
   scrollTo(x, y) { const o = typeof x === 'object' && x !== null ? x : { left: x, top: y }; const nx = o.left !== undefined ? Number(o.left) : this.scrollX, ny = o.top !== undefined ? Number(o.top) : this.scrollY; if ($.actOp(5, 0, nx, ny, this._sd)) { fire(this._doc, new Event('scroll')); fire(this, new Event('scroll')); } }
   scroll(x, y) { this.scrollTo(x, y); }
   scrollBy(x, y) { const o = typeof x === 'object' && x !== null ? x : { left: x, top: y }; const dx = Number(o.left || 0), dy = Number(o.top || 0); if ($.actOp(5, 1, dx, dy, this._sd)) { fire(this._doc, new Event('scroll')); fire(this, new Event('scroll')); } }
-  focus() {} blur() {} close() {} stop() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
+  focus() {} blur() {} close() {} stop() { $.actOp(21, this._fid); } print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
   open(u, t, f) { return W._openFrom(u, t, f, this._fid, this._doc.baseURI); }
   reportError(e) { report(e); }
   setTimeout(f, ms, ...a) { const fw = this; const id = setTimeout(() => { if (fw._ts) fw._ts.delete(id); const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); (fw._ts || (fw._ts = new Set())).add(id); return id; }
@@ -4878,6 +4878,133 @@ const makeIsolatedWorld = (targetWin, wKeysStr, core, lazyMap, _vw, _vh) => {
   return g;
 };
 
+const _exNoop = () => {};
+let _openerProxy = null;
+let _popupHandles = null;
+const ensureOpenerProxy = () => _openerProxy || (_openerProxy = {
+  closed: false, focus: _exNoop, blur: _exNoop, close: _exNoop,
+  postMessage(d, o, tr) { postMessageCrossTab(0, d, o, tr); },
+});
+const openFrom = (u, t, f, fid, base) => {
+  let resolved = 'about:blank';
+  if (u !== undefined && u !== null && String(u) !== '') {
+    try { resolved = new _URL(String(u), base).href; } catch { resolved = String(u); }
+  }
+  const feat = f === undefined || f === null ? '' : String(f);
+  let noOp = false, fw = 0, fh = 0;
+  if (feat) {
+    for (const part of feat.split(',')) {
+      const eq = part.indexOf('=');
+      const k = (eq >= 0 ? part.slice(0, eq) : part).trim().toLowerCase();
+      const v = eq >= 0 ? parseInt(part.slice(eq + 1).trim(), 10) : 0;
+      if (k === 'noopener' || k === 'noreferrer') noOp = true;
+      else if ((k === 'width' || k === 'innerwidth') && Number.isFinite(v) && v > 0) fw = v;
+      else if ((k === 'height' || k === 'innerheight') && Number.isFinite(v) && v > 0) fh = v;
+    }
+  }
+  const idx = $.actOp(2, resolved, t === undefined || t === null ? '_blank' : String(t), feat, ((fid | 0) << 1) | (noOp ? 1 : 0));
+  if (!idx || noOp) return null;
+  const _pBodyEl = document.createElement('body');
+  let _pHtmlEl = null;
+  const _ensurePHtml = () => {
+    if (!_pHtmlEl) {
+      _pHtmlEl = document.createElement('html');
+      def(_pHtmlEl, { [OD]: _pDoc });
+      $.actOp(23, _pHtmlEl[ID], idx);
+    }
+    return _pHtmlEl;
+  };
+  const _pBody = {
+    get innerHTML() { return _pBodyEl.innerHTML; },
+    set innerHTML(v) {
+      _pBodyEl.innerHTML = v;
+      for (const fr of _pBodyEl.querySelectorAll('iframe,frame')) {
+        _oDP(fr, 'contentDocument', { value: { readyState: 'complete', body: {} }, configurable: true });
+      }
+    },
+    get textContent() { return _pBodyEl.textContent; },
+    set textContent(v) { _pBodyEl.textContent = v; },
+    appendChild(n) {
+      const r = _pBodyEl.appendChild(n);
+      if (n && n[ID] !== undefined) {
+        def(n, { [OD]: _pDoc });
+        _ensurePHtml();
+      }
+      return r;
+    },
+  };
+  const _pDoc = {
+    get readyState() { return resolved === 'about:blank' ? 'complete' : 'loading'; },
+    get URL() { return resolved; },
+    get location() { return h.location; },
+    title: '',
+    body: _pBody,
+    get documentElement() { return _ensurePHtml(); },
+    querySelector: s => _pBodyEl.querySelector(s), querySelectorAll: s => _pBodyEl.querySelectorAll(s),
+    createElement: tag => document.createElement(tag),
+    open() { return _pDoc; }, write: _exNoop, writeln: _exNoop, close: _exNoop,
+  };
+  def(_pBodyEl, { [OD]: _pDoc });
+  const h = {
+    closed: false, location: { href: resolved }, console: W.console, navigator: W.navigator,
+    document: _pDoc,
+    Promise: W.Promise, Object: W.Object, Array, Error: W.Error, TypeError: W.TypeError,
+    Map: W.Map, Set: W.Set, Date: W.Date, RegExp: W.RegExp, URL: _URL,
+    get innerWidth() { return fw > 0 ? fw : getView()[0]; }, get innerHeight() { return fh > 0 ? fh : getView()[1]; },
+    get outerWidth() { return fw > 0 ? fw : getView()[0]; }, get outerHeight() { return fh > 0 ? fh : getView()[1]; },
+    close() { if (!h.closed) { h.closed = true; $.actOp(6, idx); } }, focus: _exNoop, blur: _exNoop,
+    alert(m) { $.actOp(0, 0, m === undefined ? '' : String(m), '', idx); },
+    confirm(m) { return $.actOp(0, 1, m === undefined ? '' : String(m), '', idx); },
+    prompt(m, d) { return $.actOp(0, 2, m === undefined ? '' : String(m), d === undefined ? '' : String(d), idx); },
+    postMessage(d, o, tr) { postMessageCrossTab(idx, d, o, tr); },
+    addEventListener: _exNoop, removeEventListener: _exNoop, dispatchEvent: () => false,
+  };
+  if ('ontouchstart' in W) h.ontouchstart = null;
+  (_popupHandles || (_popupHandles = new Map())).set(idx, h);
+  return h;
+};
+const crossTabMsg = (fromPopupSeq, senderOrigin, targetOrigin, payloadJson) => {
+  if (targetOrigin && targetOrigin !== '*' && targetOrigin !== W.location.origin) return;
+  const data = pmDecode(payloadJson);
+  const source = fromPopupSeq > 0
+    ? ((_popupHandles && _popupHandles.get(fromPopupSeq)) || null)
+    : (_openerProxy || ($.actOp(7) ? ensureOpenerProxy() : null));
+  fire(W, new MessageEvent('message', { data, origin: senderOrigin, source }));
+};
+const ariaGet = (el, attr, multi) => {
+  if (el._ariaRefs && (attr in el._ariaRefs)) {
+    const val = el._ariaRefs[attr];
+    if (multi) return val ? val.filter(x => x && x.isConnected) : null;
+    return val && val.isConnected ? val : null;
+  }
+  const raw = Element.prototype.getAttribute.call(el, attr);
+  if (raw === null || (!multi && !raw)) return null;
+  const root = el.getRootNode ? el.getRootNode() : document;
+  if (!multi) return (root && root.getElementById ? root.getElementById(raw) : document.getElementById(raw)) || null;
+  const out = [];
+  for (const id of raw.split(/[ \t\n\f\r]+/)) {
+    if (!id) continue;
+    const hit = root && root.getElementById ? root.getElementById(id) : document.getElementById(id);
+    if (hit) out.push(hit);
+  }
+  return out;
+};
+const ariaSet = (el, attr, v, multi) => {
+  if (!el._ariaRefs) def(el, { _ariaRefs: _oC(null) });
+  if (v === null || v === undefined) {
+    delete el._ariaRefs[attr];
+    Element.prototype.removeAttribute.call(el, attr);
+    return;
+  }
+  if (multi) {
+    el._ariaRefs[attr] = Array.from(v).filter(x => x instanceof Element);
+    Element.prototype.setAttribute.call(el, attr, '');
+  } else if (v instanceof Element) {
+    el._ariaRefs[attr] = v;
+    Element.prototype.setAttribute.call(el, attr, '');
+  }
+};
+
 const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !_oHOP.call(p, Symbol.toStringTag)) _oDP(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of _oGOPN(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = _oGOPD(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; _oDP(p, k, d); } } } };
 wEnum(Touch, TouchList, TouchEvent, DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalScope, ServiceWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, FetchEvent, CacheStorage, Cache, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
 
@@ -4918,6 +5045,7 @@ return {
       }
     }
   },
-  makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
+  makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp,
+  openFrom, ensureOpenerProxy, crossTabMsg, ariaGet, ariaSet
 };
 })

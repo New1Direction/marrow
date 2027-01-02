@@ -2399,7 +2399,7 @@ const _TRANS_SHORTHAND = {
   'border-color': ['border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color'],
   background: ['background-color'],
 };
-const _ALL_TRANS_PROPS = ['transform', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom', 'left', 'top', 'right', 'bottom', 'width', 'height', 'opacity', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'background-color', 'color', 'font-size'];
+const _ALL_TRANS_PROPS = ['transform', 'filter', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom', 'left', 'top', 'right', 'bottom', 'width', 'height', 'opacity', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'background-color', 'color', 'font-size'];
 const _matchTransSpec = (trans, prop) => {
   let hit = null;
   for (const t of trans) {
@@ -2648,7 +2648,33 @@ class KeyframeEffect {
 }
 
 const _elAnims = new Map(); // packedNodeId -> { el, list: Animation[] }
-const _updateAnimFlag = () => { $.plat(460, 1, _elAnims.size > 0); };
+let _animTimer = 0, _animTimerAt = Infinity;
+const _scheduleAnimTick = () => {
+  let nextAt = Infinity;
+  const nowMs = _animNow();
+  for (const entry of _elAnims.values()) {
+    for (const anim of entry.list) {
+      if (anim._playState !== 'running' || anim._startTime === null || anim._playbackRate === 0) continue;
+      const end = anim._endTime();
+      if (anim._playbackRate > 0 && Number.isFinite(end)) {
+        const at = anim._startTime + end / anim._playbackRate;
+        if (at < nextAt) nextAt = at;
+      } else if (anim._playbackRate < 0) {
+        if (anim._startTime < nextAt) nextAt = anim._startTime;
+      }
+    }
+  }
+  if (!Number.isFinite(nextAt)) {
+    if (_animTimer) { clearTimeout(_animTimer); _animTimer = 0; _animTimerAt = Infinity; }
+    return;
+  }
+  if (_animTimer && _animTimerAt <= nextAt + 1) return;
+  if (_animTimer) clearTimeout(_animTimer);
+  _animTimerAt = nextAt;
+  const delay = Math.max(0, Math.ceil(nextAt - nowMs));
+  _animTimer = setTimeout(() => { _animTimer = 0; _animTimerAt = Infinity; tickAnims(); _scheduleAnimTick(); }, delay);
+};
+const _updateAnimFlag = () => { $.plat(460, 1, _elAnims.size > 0); _scheduleAnimTick(); };
 const _registerAnim = anim => {
   const el = anim.effect && anim.effect.target;
   if (!el || el[ID] === undefined) return;
