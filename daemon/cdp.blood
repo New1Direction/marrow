@@ -11,6 +11,8 @@ pub enum CdpExec {
     Eval { run: marrow.dom.AsyncRun, keep: u64, val: marrow.js.Val, frame_id: u32, return_by_value: bool, object_group: str, silent: bool }
     /// Cooperatively time-sliced synchronous JS evaluation (`Runtime.evaluate`, `Runtime.callFunctionOn`).
     EvalSliced { keep: u64, frame_id: u32, return_by_value: bool, await_promise: bool, object_group: str, silent: bool }
+    /// Cooperatively time-sliced DOM input handler (`Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` triggering `alert()`/`confirm()`/`prompt()`).
+    InputSliced
     /// Non-blocking settle after a DOM input event (`Input.*`).
     Input { run: marrow.dom.AsyncRun }
     /// Requests closing/evicting this target (`Page.close`).
@@ -216,6 +218,27 @@ pub fn cdp_call(mut t: marrow.dom.Tab, message: std.json.Value) -> str needs { m
                 }
             }
         },
+        .InputSliced => {
+            loop {
+                if cdp_step_input_sliced(mut t)? is .Some(done_exec) {
+                    return match done_exec {
+                        .Done(s) => s,
+                        .Input { run } => {
+                            let r: marrow.dom.AsyncRun = run
+                            loop {
+                                match try t.step_run(mut r) {
+                                    .Ok(.Some(ms)) => t.client.pump(ms, -1),
+                                    .Ok(.None) => break,
+                                    .Err(_) => break,
+                                }
+                            }
+                            "{}"
+                        },
+                        _ => "{}",
+                    }
+                }
+            }
+        },
         .CloseTarget => "{}",
     }
 }
@@ -235,10 +258,26 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
     }
     match method {
         // ---- Page domain ----
-        "Page.enable" | "Page.disable" | "Page.setBypassCSP"
+        "Page.enable" | "Page.disable"
         | "Page.setFontFamilies" | "Page.setAdBlockingEnabled"
         | "Page.stopLoading" | "Page.addBinding" | "Page.removeBinding" | "Page.setDownloadBehavior"
         | "Page.bringToFront" => .Done("{}"),
+
+        "Page.setBypassCSP" => {
+            let enabled: bool = cdp_bool(p, "enabled", false)
+            t.cdp_bypass_csp = enabled
+            t.vm.page.bypass_csp = enabled
+            t.vm.page.refresh_csp_eval()
+            for i in 0u64..t.frames.len() {
+                if std.mem.replace(mut t.frames[i].child_vm, .None) is .Some(m) {
+                    let cvm: marrow.js.Vm = m
+                    cvm.page.bypass_csp = enabled
+                    cvm.page.refresh_csp_eval()
+                    t.frames[i].child_vm = .Some(cvm)
+                }
+            }
+            .Done("{}")
+        },
 
         "Page.handleJavaScriptDialog" => {
             let accept: bool = cdp_bool(p, "accept", false)
@@ -514,8 +553,8 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
             let full: bool = bool_param(p, "captureBeyondViewport", false)
             let fmt_raw: str = marrow.vault.ascii_lower(text_param(p, "format").trim())
             let fmt: str = if fmt_raw == "jpeg" || fmt_raw == "jpg" { "jpeg" } else if fmt_raw == "webp" { "webp" } else { "png" }
-            let qual_i: i64 = cdp_i64(p, "quality", 80)
-            let qual: u8 = std.num.clamp(qual_i, 0, 100).to_u8()
+            let has_qual: bool = p.get_view("quality").is_some()
+            let qual_i: i32 = if has_qual { std.num.clamp(cdp_i64(p, "quality", 80), 0, 100).to_i32() } else { -1 }
             let cx: f64 = 0.0
             let cy: f64 = 0.0
             let cw: f64 = 0.0
@@ -526,7 +565,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
                 if cl.get_view("width") is .Some(vw) { cw = vw.as_f64() ?? 0.0 }
                 if cl.get_view("height") is .Some(vh) { ch = vh.as_f64() ?? 0.0 }
             }
-            let pr: marrow.dom.PagePaintResult = marrow.dom.paint_page_encoded(mut t, cx, cy, cw, ch, full, fmt, qual) catch { e => {
+            let pr: marrow.dom.PagePaintResult = marrow.dom.paint_page_encoded_ex(mut t, cx, cy, cw, ch, full, fmt, qual_i) catch { e => {
                 fail Failure { code: -32000, message: "Tier-2 page paint failed: ${e.message}" }
             } }
             let b64_len: u64 = ((pr.png.len() + 2u64) / 3u64) * 4u64
@@ -887,6 +926,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
 
         "Network.clearBrowserCache" => {
             t.cdp_resp_bodies.clear()
+            t.last_doc_cache = .None
             .Done("{}")
         },
 
@@ -909,6 +949,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
 
         "Network.setCacheDisabled" => {
             t.cache_disabled = cdp_bool(p, "cacheDisabled", false)
+            if t.cache_disabled { t.last_doc_cache = .None }
             .Done("{}")
         },
 
@@ -1956,6 +1997,21 @@ pub fn cdp_step_eval_sliced(
     mut t: marrow.dom.Tab, keep: u64, by_val: bool, await_p: bool, group: str, silent: bool,
 ) -> Option<CdpExec> needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
     cdp_step_eval_sliced_in(mut t, 0, keep, by_val, await_p, group, silent)?
+}
+
+/// Resumes a cooperatively time-sliced CDP input handler (e.g. `click` blocked on `window.alert`).
+pub fn cdp_step_input_sliced(mut t: marrow.dom.Tab) -> Option<CdpExec> needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
+    let v_opt: Option<marrow.js.Val> = t.vm.resume_sliced(50) catch { e => {
+        t.failed(e)
+        return .Some(input_exec(t))
+    } }
+    if v_opt is .Some(r) {
+        t.vm.roots.push(r)
+        t.microtasks()
+        let _ = try t.vm.roots.pop()
+        return .Some(input_exec(t))
+    }
+    .None
 }
 
 /// Resumes a cooperatively time-sliced CDP `Runtime.evaluate` / `Runtime.callFunctionOn` by one slice.
@@ -3198,6 +3254,24 @@ priv fn cdp_dom_box_model(mut t: marrow.dom.Tab, p: std.json.Value, quads_only: 
             .Some(am) => (am.a, am.b, am.c, am.d, am.e, am.f),
             .None => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
         }
+        if quads_only && id.to_u64() < cache.styles.len() && cache.styles[id.to_u64()].display == marrow.dom.D_INLINE && !cache.text_runs.is_empty() {
+            let qrows: Vec<str> = []
+            let sx: f64 = t.vm.page.scroll_x
+            let sy: f64 = t.vm.page.scroll_y
+            for tr in cache.text_runs {
+                if tr.width > 0.0 && tr.height > 0.0 && t.vm.page.dom.within(id, tr.node_id) {
+                    let (tvx, tvy) = if tr.parent_id.to_u64() < cache.boxes.len() {
+                        let ob: marrow.dom.BoxGeo = cache.boxes[tr.parent_id.to_u64()]
+                        let (ovx, ovy) = marrow.dom.viewport_box_xy(t.vm.page.dom, cache, tr.parent_id, sx, sy)
+                        (tr.x + (ovx - ob.x), tr.y + (ovy - ob.y))
+                    } else { (tr.x - sx, tr.y - sy) }
+                    qrows.push(quad_json_xform(m0, tvx, tvy, tr.width, tr.height))
+                }
+            }
+            if qrows.len() > 1 {
+                return "{\"quads\":[${std.text.join(qrows, ",")}]}"
+            }
+        }
         (b0, m0)
     } else {
         let .Some((fb, fm)) = t.frame_node_box_xform(fid, id) else { fail Failure { code: -32000, message: "Could not compute box model." } }
@@ -3617,11 +3691,12 @@ priv fn cdp_input_mouse(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec nee
     } else { hit.to_i64() }
     t.wake()
     let k_val: marrow.js.Val = t.vm.h.str(kind)
-    let _ = t.cdp_hook("mouse", [
+    let mres: Option<marrow.js.Val> = t.cdp_hook_sliced("mouse", [
         marrow.js.Val.int(hit_id), k_val, marrow.js.Val.num(lx), marrow.js.Val.num(ly),
         marrow.js.Val.int(btn), marrow.js.Val.int(buttons), marrow.js.Val.int(clicks), marrow.js.Val.int(mods),
         marrow.js.Val.num(dx), marrow.js.Val.num(dy),
-    ])
+    ], 50)
+    if mres.is_none() { return .InputSliced }
     input_exec(t)
 }
 

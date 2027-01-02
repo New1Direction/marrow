@@ -2656,11 +2656,13 @@ class Worker extends EventTarget {
     const type = opts && opts.type !== undefined ? String(opts.type) : 'classic';
     if (type !== 'classic' && type !== 'module') throw new TypeError(`Failed to construct 'Worker': The provided value '${type}' is not a valid enum value of type WorkerType.`);
     const name = opts && opts.name !== undefined ? String(opts.name) : '';
+    const baseUri = activeFrameWin && activeFrameWin._doc ? activeFrameWin._doc.baseURI : document.baseURI;
+    const ownerFid = activeFrameWin && activeFrameWin._fid ? activeFrameWin._fid : 0;
     let u;
-    try { u = new URL(String(scriptURL), document.baseURI); } catch { throw new DOMException(`Failed to construct 'Worker': Invalid URL '${scriptURL}'.`, 'SyntaxError'); }
+    try { u = new URL(String(scriptURL), baseUri); } catch { throw new DOMException(`Failed to construct 'Worker': Invalid URL '${scriptURL}'.`, 'SyntaxError'); }
     const isBlob = u.protocol === 'blob:';
-    if (!isBlob && u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${$.frame(4)}'.`, 'SecurityError');
-    const orig = $.frame(4);
+    const orig = activeFrameWin && activeFrameWin.origin ? activeFrameWin.origin : $.frame(4);
+    if (!isBlob && u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
     if (!isBlob && (u.origin !== orig || orig === 'null')) throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
     const inlineSrc = isBlob ? readBlobUrl(u.href) : null;
     if (isBlob && inlineSrc === null) {
@@ -2670,7 +2672,7 @@ class Worker extends EventTarget {
     const id = nextWorkerId++;
     def(this, { _id: id, _term: false });
     workerMap.set(id, this);
-    const ok = $.worker(0, id, u.href, type === 'module', name, inlineSrc, snapshotBlobs());
+    const ok = $.worker(0, id, u.href, type === 'module', name, inlineSrc, snapshotBlobs(), ownerFid);
     if (ok === false) {
       workerMap.delete(id);
       this._term = true;
@@ -4668,42 +4670,7 @@ const FR_STATES = { EMPTY: 0, LOADING: 1, DONE: 2 };
 Object.assign(FileReader, FR_STATES); def(FileReader.prototype, FR_STATES);
 handlers(FileReader.prototype, ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend']);
 
-const _cspAllows = (dir, url, isInline) => {
-  const metas = document.querySelectorAll('meta[http-equiv]');
-  if (!metas || !metas.length) return true;
-  for (let i = 0; i < metas.length; i++) {
-    const he = (metas[i].getAttribute('http-equiv') || '').trim().toLowerCase();
-    if (he !== 'content-security-policy') continue;
-    const content = metas[i].getAttribute('content') || '';
-    const parts = content.split(';');
-    let rule = null, defRule = null;
-    for (const p of parts) {
-      const toks = p.trim().split(/\s+/).filter(Boolean);
-      if (!toks.length) continue;
-      const d = toks[0].toLowerCase();
-      if (d === dir) rule = toks.slice(1);
-      else if (d === 'default-src') defRule = toks.slice(1);
-    }
-    const srcs = rule || defRule;
-    if (!srcs) continue;
-    if (isInline) {
-      if (!srcs.some(s => s.toLowerCase() === "'unsafe-inline'")) return false;
-    } else if (url) {
-      let resolved;
-      try { resolved = new _URL(url, W.location.href); } catch { return false; }
-      let ok = false;
-      for (const s0 of srcs) {
-        const s = s0.toLowerCase();
-        if (s === "'none'") { ok = false; break; }
-        if (s === '*') { ok = true; break; }
-        if (s === "'self'" && resolved.origin === W.location.origin) { ok = true; break; }
-        if (s === resolved.origin.toLowerCase() || s === resolved.protocol.toLowerCase() || s === resolved.host.toLowerCase()) { ok = true; break; }
-      }
-      if (!ok) return false;
-    }
-  }
-  return true;
-};
+const _cspAllows = (dir, url, isInline) => !!$.plat(458, dir, url || '', isInline ? 1 : 0, '', 0);
 const notifyStyleLink = n => {
   if (!n || !n.isConnected) return;
   if (n.localName === 'style') {
@@ -4860,6 +4827,26 @@ return {
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   Touch, TouchList, TouchEvent, DeviceOrientationEvent, DeviceMotionEvent, PublicKeyCredential, notifyStyleLink, ariaSelect, makeIsolatedWorld,
   getHTML, frameElOfSubDoc, tryNavIntercept, onScroll: _ioCheck,
+  sweepDetached() {
+    if (_hoverEl && !_hoverEl.isConnected) _hoverEl = null;
+    if (_downEl && !_downEl.isConnected) _downEl = null;
+    if (_dragSrc && !_dragSrc.isConnected) _dragSrc = null;
+    if (_dragOverEl && !_dragOverEl.isConnected) _dragOverEl = null;
+    if (_sel0 && _sel0._ranges && _sel0._ranges.length) {
+      const r0 = _sel0._ranges[0];
+      if ((r0.startContainer && !r0.startContainer.isConnected) || (r0.endContainer && !r0.endContainer.isConnected)) _sel0._ranges = [];
+    }
+    if (frameWins) {
+      for (const [fid, fw] of [...frameWins.entries()]) {
+        if (fw && fw._el && !fw._el.isConnected) {
+          frameWins.delete(fid);
+          if (subWins && fw._sd) subWins.delete(fw._sd);
+          if (subDocs && fw._sd) subDocs.delete(fw._sd);
+          def(fw, { _el: null });
+        }
+      }
+    }
+  },
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };
 })

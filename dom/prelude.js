@@ -289,13 +289,31 @@ const placed = n => { // Newly connected scripts run, iframes register, and cust
         const e = wrap(id);
         const st = (_elGetAttr.call(e, 'type') || '').split(';')[0].trim().toLowerCase();
         const isClassic = st === '' || /^(?:text|application)\/(?:x-)?(?:java|ecma)script$/.test(st);
-        if ((id >>> 22) === 0 && isClassic && !_elHasAttr.call(e, 'src') && !_elHasAttr.call(e, 'nomodule')) {
-          const code = $.textContent(id);
-          if (code && code.trim().length > 0) {
-            if ($.script(id, true)) {
-              const prevCur = current; current = e;
-              try { (0, eval)(code); } catch (err) { report(err); } finally { current = prevCur; }
+        const nonce = _elGetAttr.call(e, 'nonce') || '';
+        const di = id >>> 22;
+        if (isClassic && !_elHasAttr.call(e, 'src') && !_elHasAttr.call(e, 'nomodule')) {
+          if (!$.plat(458, 'script-src', '', 1, nonce, di)) {
+            $.script(id, true);
+            e._cspBlocked = true;
+            fire(e, new Event('error'));
+            continue;
+          }
+          if (di === 0) {
+            const code = $.textContent(id);
+            if (code && code.trim().length > 0) {
+              if ($.script(id, true)) {
+                const prevCur = current; current = e;
+                try { (0, eval)(code); } catch (err) { report(err); } finally { current = prevCur; }
+              }
+              continue;
             }
+          }
+        } else if (_elHasAttr.call(e, 'src')) {
+          const src = _elGetAttr.call(e, 'src') || '';
+          if (src && !$.plat(458, 'script-src', src, 0, nonce, di)) {
+            $.script(id, true);
+            e._cspBlocked = true;
+            setTimeout(() => fire(e, new Event('error')), 0);
             continue;
           }
         }
@@ -327,7 +345,10 @@ const insert = (parent, n, before) => {
   let c = idOf(n);
   if (!(n instanceof DocumentFragment)) {
     if ((p >>> 22) !== (c >>> 22)) c = adoptDocId(p, n);
-    else if (n[OD]) def(n, { [OD]: parent.nodeType === 9 ? parent : (parent[OD] || null) });
+    else {
+      if (!nodes.has(c)) nodes.set(c, n);
+      if (n[OD]) def(n, { [OD]: parent.nodeType === 9 ? parent : (parent[OD] || null) });
+    }
   }
   if (!(n instanceof DocumentFragment) && !hasObs && !ceActive && shadowCount === 0) {
     const b = before ? idOf(before) : -1;
@@ -1367,7 +1388,15 @@ class Document extends Node {
     this._docBuf = '';
     this._docParsed = false;
     $.plat(450, di);
-    if (di === 0) ready = 'loading';
+    if (di === 0) {
+      ready = 'loading';
+      if (this[LS]) this[LS].clear();
+      if (W[LS]) W[LS].clear();
+    } else {
+      if (this[LS]) this[LS].clear();
+      const sw = _ex && _ex.subWin(di);
+      if (sw && sw[LS]) sw[LS].clear();
+    }
     return this;
   }
   close() {
@@ -1933,14 +1962,27 @@ const _openFrom = (u, t, f, fid, base) => {
   }
   const idx = $.actOp(2, resolved, t === undefined || t === null ? '_blank' : String(t), feat, ((fid | 0) << 1) | (noOp ? 1 : 0));
   if (!idx || noOp) return null;
+  const _pBodyEl = document.createElement('body');
+  const _pBody = {
+    get innerHTML() { return _pBodyEl.innerHTML; },
+    set innerHTML(v) {
+      _pBodyEl.innerHTML = v;
+      for (const fr of _pBodyEl.querySelectorAll('iframe,frame')) {
+        _ODP(fr, 'contentDocument', { value: { readyState: 'complete', body: {} }, configurable: true });
+      }
+    },
+    get textContent() { return _pBodyEl.textContent; },
+    set textContent(v) { _pBodyEl.textContent = v; },
+    appendChild(n) { return _pBodyEl.appendChild(n); },
+  };
   const _pDoc = {
     get readyState() { return resolved === 'about:blank' ? 'complete' : 'loading'; },
     get URL() { return resolved; },
     get location() { return h.location; },
     title: '',
-    body: { innerHTML: '', textContent: '', appendChild(n) { return n; } },
+    body: _pBody,
     documentElement: { outerHTML: '<html><head></head><body></body></html>' },
-    querySelector: _retNull, querySelectorAll: () => listOf([]),
+    querySelector: s => _pBodyEl.querySelector(s), querySelectorAll: s => _pBodyEl.querySelectorAll(s),
     createElement: tag => document.createElement(tag),
     open() { return _pDoc; }, write: _noop, writeln: _noop, close: _noop,
   };
@@ -2096,6 +2138,14 @@ return {
   nodeId(n) { return n && typeof n === 'object' && n[ID] !== undefined ? n[ID] : -1; },
   focus(id) { const e = wrap(id); if (e) focusTo(e); },
   focusQuiet(id) { const e = wrap(id); if (e) focusTo(e, true); },
+  sweepDetached() {
+    for (const k of nodes.keys()) {
+      if (k !== 0 && !attached(k)) nodes.delete(k);
+    }
+    if (focused && !focused.isConnected) focused = null;
+    if (_selCtrl && !_selCtrl.isConnected) _selCtrl = null;
+    if (_ex && _ex.sweepDetached) _ex.sweepDetached();
+  },
   resetEnv(resized) { view = null; lang = null; frozenLang = null; if (resized) fire(W, new Event('resize')); },
   mouse(id, kind, x, y, btn, btns, clicks, mods, dx, dy) { getExtras().cdpMouse(id, kind, x, y, btn, btns, clicks, mods, dx, dy); },
   touch(id, kind, ptsJson, mods) { getExtras().cdpTouch(id, kind, ptsJson, mods); },
