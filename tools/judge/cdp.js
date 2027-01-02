@@ -1215,6 +1215,65 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
         w8IsoW.result && w8IsoW.result.result && w8IsoW.result.result.value === true,
         Boolean(w8Deep.error && String(w8Deep.error.message || '').includes('Object reference chain is too long')),
       ], [true, true, true]);
+
+      // Wave 9 regression checks: touch, tracing, CSS/JS coverage, :nth-child(of), :dir(rtl),
+      // pseudo-element computed style + margin shorthand, typedarray/sparse-array preview, byValue without toJSON.
+      const w9T = await pipeSend('Target.createTarget', { url: 'about:blank' });
+      const w9Tid = w9T.result.targetId;
+      const w9Att = await pipeSend('Target.attachToTarget', { targetId: w9Tid, flatten: true });
+      const w9Sid = w9Att.result.sessionId;
+      await pipeSend('Page.enable', {}, w9Sid);
+      await pipeSend('Runtime.enable', {}, w9Sid);
+      await pipeSend('CSS.enable', {}, w9Sid);
+      await pipeSend('Debugger.enable', {}, w9Sid);
+      await pipeSend('Profiler.enable', {}, w9Sid);
+      await pipeSend('Profiler.startPreciseCoverage', { callCount: true, detailed: true }, w9Sid);
+      await pipeSend('CSS.startRuleUsageTracking', {}, w9Sid);
+      const w9Core = await pipeSend('Runtime.evaluate', {
+        expression: `(() => {
+          document.open();
+          document.write('<style>body{margin:10px} .a::before{content:"hi"} div:dir(rtl){color:red}</style><div dir="rtl" id="Box"><span class="a">1</span><span class="b">2</span><span class="a">3</span></div><script>function w9fn(){return 42;} w9fn();</script>');
+          document.close();
+          const m = getComputedStyle(document.body).margin === '10px';
+          const bef = getComputedStyle(document.querySelector('.a'), '::before').content === '"hi"';
+          const nth = document.querySelectorAll('span:nth-child(2 of .a)').length === 1;
+          const dirOk = document.querySelectorAll('div:dir(rtl)').length === 1 && document.querySelectorAll('div:dir(ltr)').length === 0;
+          const qId = document.querySelector('#box') !== null;
+          window.__w9t = 0;
+          document.body.addEventListener('touchstart', e => { if (e.touches.length === 1) window.__w9t++; });
+          return JSON.stringify([m, bef, nth, dirOk, qId]);
+        })()`,
+        returnByValue: true,
+      }, w9Sid);
+      await pipeSend('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 10, y: 10, id: 1 }] }, w9Sid);
+      await pipeSend('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, w9Sid);
+      const w9Touch = await pipeSend('Runtime.evaluate', {
+        expression: `(() => { const orig = Array.prototype.toJSON; Array.prototype.toJSON = () => 'bad'; try { return [window.__w9t, 2]; } finally { if (orig === undefined) delete Array.prototype.toJSON; else Array.prototype.toJSON = orig; } })()`,
+        returnByValue: true,
+      }, w9Sid);
+      const w9Ta = await pipeSend('Runtime.evaluate', { expression: 'new Int32Array(2)', returnByValue: false }, w9Sid);
+      const w9Sparse = await pipeSend('Runtime.evaluate', { expression: '(() => { const a = []; a[2] = 7; return a; })()', returnByValue: false }, w9Sid);
+      const w9SparseProps = await pipeSend('Runtime.getProperties', { objectId: w9Sparse.result.result.objectId, ownProperties: true }, w9Sid);
+      const w9PropNames = (w9SparseProps.result && w9SparseProps.result.result || []).map(p => p.name);
+      const w9JsCov = await pipeSend('Profiler.takePreciseCoverage', {}, w9Sid);
+      const w9CssCov = await pipeSend('CSS.stopRuleUsageTracking', {}, w9Sid);
+      await pipeSend('Profiler.stopPreciseCoverage', {}, w9Sid);
+      await pipeSend('Debugger.disable', {}, w9Sid);
+      await pipeSend('CSS.disable', {}, w9Sid);
+      await pipeSend('Tracing.start', { transferMode: 'ReturnAsStream', categories: '-*,devtools.timeline' });
+      const w9TraceEnd = await pipeSend('Tracing.end', {});
+      await pipeSend('Target.closeTarget', { targetId: w9Tid });
+      const w9HasFn = Boolean(w9JsCov.result && Array.isArray(w9JsCov.result.result) && w9JsCov.result.result.some(s => (s.functions || []).some(f => f.functionName === 'w9fn' && f.ranges[0].count >= 1)));
+      const w9HasCss = Boolean(w9CssCov.result && Array.isArray(w9CssCov.result.ruleUsage) && w9CssCov.result.ruleUsage.some(r => r.used));
+      check('Wave 9 touch, tracing, CSS/JS coverage, :nth-child(of), :dir(rtl), quirks id, preview, toJSON', [
+        w9Core.result && w9Core.result.result && w9Core.result.result.value === '[true,true,true,true,true]',
+        JSON.stringify(w9Touch.result && w9Touch.result.result && w9Touch.result.result.value) === '[1,2]',
+        w9Ta.result && w9Ta.result.result && w9Ta.result.result.description === 'Int32Array(2)',
+        w9PropNames.includes('2') && !w9PropNames.includes('0') && !w9PropNames.includes('1'),
+        w9HasFn,
+        w9HasCss,
+        Boolean(w9TraceEnd.result),
+      ], [true, true, true, true, true, true, true]);
       for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
       const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');
       const dPort = Number(ap[0]);

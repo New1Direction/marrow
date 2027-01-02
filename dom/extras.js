@@ -1023,6 +1023,9 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     if (mdOk) {
       const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
       if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e); else focusTo(null);
+      if (btn === 0 && clicks >= 3 && (e.localName === 'textarea' || e.localName === 'input') && typeof e.select === 'function') {
+        e.select();
+      }
     }
     if (btn === 2) fire(e, trust(new W.MouseEvent('contextmenu', o)));
   } else if (kind === 'mouseReleased') {
@@ -1099,6 +1102,76 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     _updateHover(e, o);
     const we = trust(new W.WheelEvent('wheel', { ...o, deltaX: dx || 0, deltaY: dy || 0, deltaZ: 0, deltaMode: 0 }));
     if (fire(e, we)) _scrollWheelAt(e, dx || 0, dy || 0);
+  }
+};
+let _activeTouches = [], _touchStartCanceled = false, _touchPtrDownCanceled = false, _touchDownEl = null;
+const _mkTouchList = arr => Object.setPrototypeOf(arr.slice(), W.TouchList.prototype);
+const cdpTouch = (id, kind, ptsJson, mods) => {
+  let rawPts = [];
+  try { rawPts = JSON.parse(ptsJson || '[]'); } catch {}
+  let e = id >= 0 ? wrap(id) : (document.body || document.documentElement);
+  if (e && e.nodeType === 9) e = e.body || e.documentElement || e;
+  if (!e) return;
+  const di = e[ID] !== undefined ? (e[ID] >>> 22) : 0;
+  const viewW = di > 0 ? subWin(di) : W;
+  const sx = di === 0 ? $.actOp(1, 0) : 0, sy = di === 0 ? $.actOp(1, 1) : 0;
+  const modFlags = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const mkTouch = (pt, tgt) => new W.Touch({
+    identifier: pt.id ?? 0, target: tgt,
+    clientX: pt.x ?? 0, clientY: pt.y ?? 0,
+    pageX: (pt.x ?? 0) + sx, pageY: (pt.y ?? 0) + sy,
+    screenX: pt.x ?? 0, screenY: pt.y ?? 0,
+    radiusX: pt.radiusX ?? 1, radiusY: pt.radiusY ?? 1,
+    rotationAngle: pt.rotationAngle ?? 0, force: pt.force ?? 1,
+  });
+  const p0 = rawPts[0] || (_activeTouches[0] ? { x: _activeTouches[0].clientX, y: _activeTouches[0].clientY, id: _activeTouches[0].identifier } : { x: 0, y: 0, id: 0 });
+  const x = Math.floor(p0.x || 0), y = Math.floor(p0.y || 0);
+  const po = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x + sx, pageY: y + sy, screenX: x, screenY: y, pointerId: (p0.id ?? 0) + 2, pointerType: 'touch', isPrimary: true, width: (p0.radiusX ?? 1) * 2, height: (p0.radiusY ?? 1) * 2, button: 0, buttons: kind === 'touchEnd' || kind === 'touchCancel' ? 0 : 1, pressure: kind === 'touchEnd' || kind === 'touchCancel' ? 0 : (p0.force ?? 1), ...modFlags };
+  const mo = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x + sx, pageY: y + sy, screenX: x, screenY: y, button: 0, buttons: 0, detail: 1, ...modFlags };
+  if (kind === 'touchStart') {
+    $.actOp(13, 1);
+    const touches = rawPts.map(pt => mkTouch(pt, e));
+    _activeTouches = touches;
+    _touchDownEl = e;
+    fire(e, trust(new W.PointerEvent('pointerover', po)));
+    fire(e, trust(new W.PointerEvent('pointerenter', { ...po, bubbles: false, cancelable: false })));
+    _touchPtrDownCanceled = !fire(e, trust(new W.PointerEvent('pointerdown', po)));
+    const te = trust(new W.TouchEvent('touchstart', { bubbles: true, cancelable: true, composed: true, view: viewW, touches: _mkTouchList(touches), targetTouches: _mkTouchList(touches), changedTouches: _mkTouchList(touches), ...modFlags }));
+    _touchStartCanceled = !fire(e, te);
+  } else if (kind === 'touchMove') {
+    const tgt = _aliveEl(_touchDownEl) || e;
+    const touches = rawPts.map(pt => mkTouch(pt, tgt));
+    _activeTouches = touches;
+    fire(tgt, trust(new W.PointerEvent('pointermove', po)));
+    const te = trust(new W.TouchEvent('touchmove', { bubbles: true, cancelable: true, composed: true, view: viewW, touches: _mkTouchList(touches), targetTouches: _mkTouchList(touches), changedTouches: _mkTouchList(touches), ...modFlags }));
+    fire(tgt, te);
+  } else if (kind === 'touchEnd' || kind === 'touchCancel') {
+    $.actOp(13, 1);
+    const tgt = _aliveEl(_touchDownEl) || e;
+    const rem = rawPts.map(pt => mkTouch(pt, tgt));
+    const changed = _activeTouches.length ? _activeTouches : [mkTouch(p0, tgt)];
+    _activeTouches = rem;
+    const evKind = kind === 'touchCancel' ? 'touchcancel' : 'touchend';
+    fire(tgt, trust(new W.PointerEvent(kind === 'touchCancel' ? 'pointercancel' : 'pointerup', po)));
+    fire(tgt, trust(new W.PointerEvent('pointerout', po)));
+    fire(tgt, trust(new W.PointerEvent('pointerleave', { ...po, bubbles: false, cancelable: false })));
+    const te = trust(new W.TouchEvent(evKind, { bubbles: true, cancelable: kind !== 'touchCancel', composed: true, view: viewW, touches: _mkTouchList(rem), targetTouches: _mkTouchList(rem), changedTouches: _mkTouchList(changed), ...modFlags }));
+    const endCanceled = !fire(tgt, te);
+    if (kind === 'touchEnd' && !_touchStartCanceled && !endCanceled) {
+      fire(tgt, trust(new W.MouseEvent('mouseover', mo)));
+      fire(tgt, trust(new W.MouseEvent('mouseenter', { ...mo, bubbles: false, cancelable: false })));
+      fire(tgt, trust(new W.MouseEvent('mousemove', mo)));
+      if (!_touchPtrDownCanceled) {
+        const mdOk = fire(tgt, trust(new W.MouseEvent('mousedown', { ...mo, buttons: 1 })));
+        if (mdOk) {
+          const f = tgt.closest ? tgt.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
+          if (f && !f.disabled) focusTo(f); else if (tgt.isContentEditable) focusTo(tgt); else focusTo(null);
+        }
+        fire(tgt, trust(new W.MouseEvent('mouseup', mo)));
+      }
+      activate(tgt, trust(new W.PointerEvent('click', { ...mo, pointerType: 'touch', pointerId: (p0.id ?? 0) + 2, pressure: 0 })));
+    }
+    if (rem.length === 0) { _touchDownEl = null; _touchStartCanceled = false; _touchPtrDownCanceled = false; }
   }
 };
 const cdpDrag = (id, kind, rx, ry, mods, dataJson) => {
@@ -1498,9 +1571,14 @@ const execCommand = (cmd, _ui, val) => {
 };
 const queryCommandSupported = cmd => ['selectall', 'copy', 'cut', 'paste', 'inserttext', 'delete', 'forwarddelete', 'undo', 'redo'].includes(String(cmd || '').toLowerCase());
 const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
-  const e = document.activeElement || document.body || document.documentElement; if (!e) return;
+  let e = document.activeElement || document.body || document.documentElement;
+  while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
+    e = e.contentDocument.activeElement;
+  }
+  if (!e) return;
+  const evWin = (e.ownerDocument && e.ownerDocument.defaultView) || W;
   const loc = code && code.endsWith('Left') ? 1 : code && code.endsWith('Right') ? 2 : code && code.startsWith('Numpad') ? 3 : 0;
-  const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, location: loc, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const o = { bubbles: true, cancelable: true, composed: true, view: evWin, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, location: loc, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const isField = e.localName === 'input' || e.localName === 'textarea';
   const isCE = !isField && e.isContentEditable;
   const edit = (fn, data, it) => {
@@ -1584,9 +1662,12 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
     } else if (key === 'Delete') {
       edit((v, ss, se) => ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : [v.slice(0, ss) + v.slice(ss + 1), ss], null, 'deleteContentForward');
     } else if (key === 'Enter') {
-      if (e.localName === 'textarea' || isCE) edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
-      else if (e.localName === 'input' && e.form) e.form.requestSubmit();
-      else if (e.localName === 'button' || e.localName === 'a') e.click();
+      const kpo = { ...o, keyCode: 13, which: 13, charCode: 13 };
+      if (fire(e, trust(new W.KeyboardEvent('keypress', kpo)))) {
+        if (e.localName === 'textarea' || isCE) edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
+        else if (e.localName === 'input' && e.form) e.form.requestSubmit();
+        else if (e.localName === 'button' || e.localName === 'a') e.click();
+      }
     } else if (text && kind === 'keyDown') {
       if (fire(e, trust(new W.KeyboardEvent('keypress', o)))) {
         const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
@@ -1614,7 +1695,11 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
   return true;
 };
 const cdpInsertText = text => {
-  const e = document.activeElement || document.body; if (!e || !text || e.disabled || e.readOnly) return;
+  let e = document.activeElement || document.body;
+  while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
+    e = e.contentDocument.activeElement;
+  }
+  if (!e || !text || e.disabled || e.readOnly) return;
   const bi = trust(new W.InputEvent('beforeinput', { bubbles: true, cancelable: true, data: text, inputType: 'insertText', composed: true }));
   if (!fire(e, bi)) return;
   const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
@@ -3828,7 +3913,7 @@ return {
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
-  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
+  cdpMouse, cdpTouch, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };
