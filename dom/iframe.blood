@@ -3871,6 +3871,123 @@ pub fn Tab.start_frame_nav_cdp(mut t: Tab, fid: u32, url: str) -> (AsyncRun, str
     (AsyncRun.done(), lid)
 }
 
+/// Completes a same-origin child iframe `document.open()/write()/close()` replacement (including Playwright `frame.setContent`):
+/// flushes console tags first, runs inline/external `<script>` elements, fires `DOMContentLoaded`/`load`, and emits CDP lifecycle events.
+pub fn Tab.finish_sub_doc_close(mut t: Tab, sd: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let fid: u32 = t.frame_id_for_sub_doc(0, sd)
+    if fid == 0 { return }
+    let .Some(idx) = t.frame_index(fid) else { return }
+    if sd == 0 || (sd - 1).to_u64() >= t.vm.page.sub_doms.len() { return }
+    let si: u64 = (sd - 1).to_u64()
+    let allow_scripts: bool = t.frames[idx].allow_scripts
+    let final_url: str = t.frames[idx].url.clone()
+    let orig: str = t.frames[idx].origin.clone()
+    let owner_node: u32 = t.frames[idx].owner_node
+    let fdepth: u32 = t.frames[idx].depth
+    let has_nested: bool = child_dom_has_nested_iframe(t.vm.page.sub_doms[si])
+    t.frames[idx].has_nested_iframe = fdepth >= MAX_FRAME_DEPTH && has_nested
+    t.frames[idx].ready_fired = false
+    t.frames[idx].load_fired = false
+    t.frames[idx].pending_scripts.clear()
+    t.frames[idx].pending_mod_scripts.clear()
+    t.frames[idx].script_bodies = Map.new()
+    t.frames[idx].css_scanned_ver = 0xFFFF_FFFF_FFFF_FFFFu64
+    t.frames[idx].img_scanned_ver = 0xFFFF_FFFF_FFFF_FFFFu64
+    if !allow_scripts {
+        t.frames[idx].ready_fired = true
+        t.frames[idx].load_fired = true
+        t.emit_frame_stopped_loading(fid)
+        if fdepth < MAX_FRAME_DEPTH && has_nested { t.scan_iframes_in(sd, fid, fdepth + 1, false) }
+        return
+    }
+    let fw_obj: u32 = if t.awake { t.ensure_frame_win_chain(fid) } else { marrow.js.NONE }
+    let scripts: Vec<u32> = []
+    let n: u32 = t.vm.page.sub_doms[si].following(0, 0)
+    while n != NIL {
+        if t.vm.page.sub_doms[si].is(n, "script") {
+            let packed: u32 = pack_node(sd, n)
+            if t.vm.page.ran.insert(packed) { scripts.push(n) }
+        }
+        n = t.vm.page.sub_doms[si].following(n, 0)
+    }
+    let base: str = frame_base_url(t.vm.page.sub_doms[si], final_url, t.owner_base_url(node_doc(owner_node)))
+    let pending: Vec<u32> = []
+    let pending_mods: Vec<(u32, u32)> = []
+    let ext_count: u64 = 0
+    for sid in scripts {
+        let kind: str = marrow.vault.ascii_lower(t.vm.page.sub_doms[si].attr(sid, "type") ?? "").trim().clone()
+        if kind == "module" {
+            let mod_id: u32 = t.start_frame_module_element(fid, sd, sid, base, fw_obj)
+            pending_mods.push((sid, mod_id))
+            if t.vm.module_graph_ready(mod_id) == 0 { ext_count += 1 }
+            continue
+        }
+        if !is_script_type(kind) || t.vm.page.sub_doms[si].has_attr(sid, "nomodule") { continue }
+        let ssrc: str = t.vm.page.sub_doms[si].attr(sid, "src") ?? ""
+        pending.push(sid)
+        if !ssrc.is_empty() {
+            if t.request_frame_script(fid, sid, base, ssrc, FF_SAME_SCRIPT, orig) { ext_count += 1 }
+        }
+    }
+    if t.frame_index(fid) is .Some(i2) {
+        t.frames[i2].pending_scripts = pending
+        t.frames[i2].pending_mod_scripts = pending_mods
+    }
+    if ext_count == 0 {
+        t.finish_same_origin_scripts(fid)
+    }
+}
+
+/// Completes `document.open()/write()/close()` inside a cross-origin `child_vm` (including Playwright `frame.setContent`).
+pub fn Tab.finish_child_vm_doc_close(mut t: Tab, host_fid: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(hidx) = t.frame_index(host_fid) else { return }
+    let need_close: bool = if t.frames[hidx].child_vm is .Some(cvm) { cvm.page.doc_closed } else { false }
+    if !need_close { return }
+    t.flush_vm_console()
+    let hooks: marrow.js.Val = t.frames[hidx].child_hooks
+    let halted: bool = t.frames[hidx].child_halted
+    let fuel: u64 = t.limits.fuel
+    let .Some(m) = std.mem.replace(mut t.frames[hidx].child_vm, .None) else { return }
+    let cvm: marrow.js.Vm = m
+    cvm.page.doc_closed = false
+    let scripts: Vec<(u32, str)> = []
+    let n: u32 = cvm.page.dom.following(0, 0)
+    while n != NIL {
+        if cvm.page.dom.is(n, "script") && cvm.page.ran.insert(n) {
+            let kind: str = marrow.vault.ascii_lower(cvm.page.dom.attr(n, "type") ?? "").trim().clone()
+            let ssrc: str = cvm.page.dom.attr(n, "src") ?? ""
+            if is_script_type(kind) && !cvm.page.dom.has_attr(n, "nomodule") && ssrc.is_empty() {
+                scripts.push((n, cvm.page.dom.text_of(n)))
+            }
+        }
+        n = cvm.page.dom.following(n, 0)
+    }
+    let furl: str = cvm.page.url.clone()
+    for sc in scripts {
+        if halted { break }
+        let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "current", [marrow.js.Val.int(sc.0.to_i64())])
+        cvm.arm_budget(fuel, t.limits.script_timeout_ms)
+        let _ = cvm.run_script(sc.1, furl) catch { e => {
+            if e.fatal { halted = true }
+            marrow.js.UNDEF
+        } }
+        let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "current", [marrow.js.Val.int(-1)])
+        if !halted { let _ = try cvm.drain() }
+    }
+    if !halted {
+        let inter: marrow.js.Val = cvm.h.str("interactive")
+        let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "ready", [inter])
+        let done: marrow.js.Val = cvm.h.str("complete")
+        let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "ready", [done])
+    }
+    if t.frame_index(host_fid) is .Some(hi2) {
+        t.frames[hi2].child_vm = .Some(cvm)
+        t.frames[hi2].child_halted = halted
+    }
+    t.flush_vm_console()
+    t.emit_frame_stopped_loading(host_fid)
+}
+
 /// Replaces document markup in place for `Page.setDocumentContent` targeting child frame `fid > 0`.
 pub fn Tab.set_frame_content_cdp(mut t: Tab, fid: u32, html: str) -> (AsyncRun, str) needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     t.cdp_activate()

@@ -223,40 +223,492 @@ const getSelection = () => _sel || (_sel = new Selection());
 
 // ---- CSS.supports moved to Pure Blood (`$.cssom`); CSSStyleSheet/ElementInternals/URLPattern/Streams/Perf moved to lazy `platform.js` ----
 
-// ---- XPath ----
+// ---- XPath 1.0 (full recursive-descent parser & evaluator) ----
 const XPathResult = { ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3, UNORDERED_NODE_ITERATOR_TYPE: 4, ORDERED_NODE_ITERATOR_TYPE: 5, UNORDERED_NODE_SNAPSHOT_TYPE: 6, ORDERED_NODE_SNAPSHOT_TYPE: 7, ANY_UNORDERED_NODE_TYPE: 8, FIRST_ORDERED_NODE_TYPE: 9 };
+const _xpAttr = (el, name) => ({ nodeType: 2, nodeName: name, name, localName: name, value: el.getAttribute(name) ?? '', nodeValue: el.getAttribute(name) ?? '', textContent: el.getAttribute(name) ?? '', ownerElement: el, parentNode: el });
+const _xpStr = v => {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number') return Object.is(v, -0) ? '0' : String(v);
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  if (Array.isArray(v)) return v.length ? _xpNodeStr(v[0]) : '';
+  return v ? _xpNodeStr(v) : '';
+};
+const _xpNodeStr = n => {
+  if (!n) return '';
+  if (n.nodeType === 2) return n.value;
+  if (n.nodeType === 3 || n.nodeType === 8) return n.data ?? n.nodeValue ?? '';
+  return n.textContent ?? '';
+};
+const _xpNum = v => {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  const s = _xpStr(v).trim();
+  return s === '' ? NaN : Number(s);
+};
+const _xpBool = v => {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v !== 0 && !Number.isNaN(v);
+  if (typeof v === 'string') return v.length > 0;
+  if (Array.isArray(v)) return v.length > 0;
+  return !!v;
+};
+const _xpDocRoot = n => {
+  let c = n;
+  while (c && c.parentNode) c = c.parentNode;
+  return c || document;
+};
+const _xpDocOrder = (root, set) => {
+  if (set.length <= 1) return set;
+  const want = new Set(set);
+  const out = [];
+  const walk = n => {
+    if (!n) return;
+    if (want.has(n)) { out.push(n); want.delete(n); if (want.size === 0) return; }
+    if (n.nodeType === 1 && n.getAttributeNames) {
+      for (const a of set) if (a && a.nodeType === 2 && a.ownerElement === n && want.has(a)) { out.push(a); want.delete(a); }
+    }
+    const ch = n.childNodes;
+    if (ch) for (let i = 0; i < ch.length; i++) { walk(ch[i]); if (want.size === 0) return; }
+  };
+  walk(_xpDocRoot(root));
+  for (const rem of want) out.push(rem);
+  return out;
+};
+const _xpCollectDesc = (n, out) => {
+  const ch = n && n.childNodes;
+  if (!ch) return;
+  for (let i = 0; i < ch.length; i++) { out.push(ch[i]); _xpCollectDesc(ch[i], out); }
+};
+const _XP_AXES = new Set(['ancestor', 'ancestor-or-self', 'attribute', 'child', 'descendant', 'descendant-or-self', 'following', 'following-sibling', 'namespace', 'parent', 'preceding', 'preceding-sibling', 'self']);
+const _XP_OPS = new Set(['and', 'or', 'mod', 'div']);
+const _XP_NT = new Set(['node', 'text', 'comment', 'processing-instruction']);
+const _xpTokenize = src => {
+  const toks = [];
+  let i = 0;
+  const n = src.length;
+  const prevIsOp = () => {
+    if (!toks.length) return true;
+    const t = toks[toks.length - 1];
+    return t.t === 'op' && !')].'.includes(t.v) && t.v !== '..' && t.v !== '*';
+  };
+  while (i < n) {
+    const ch = src[i];
+    if (ch <= ' ') { i++; continue; }
+    if (ch === '"' || ch === "'") {
+      const q = ch; let j = i + 1;
+      while (j < n && src[j] !== q) j++;
+      if (j >= n) throw new DOMException(`Failed to execute 'evaluate' on 'Document': The string '${src}' is not a valid XPath expression.`, 'SyntaxError');
+      toks.push({ t: 'str', v: src.slice(i + 1, j) }); i = j + 1; continue;
+    }
+    if ((ch >= '0' && ch <= '9') || (ch === '.' && i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9')) {
+      let j = i;
+      while (j < n && src[j] >= '0' && src[j] <= '9') j++;
+      if (j < n && src[j] === '.') { j++; while (j < n && src[j] >= '0' && src[j] <= '9') j++; }
+      toks.push({ t: 'num', v: Number(src.slice(i, j)) }); i = j; continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (two === '//' || two === '..' || two === '::' || two === '<=' || two === '>=' || two === '!=') {
+      toks.push({ t: 'op', v: two }); i += 2; continue;
+    }
+    if ('/|.@*()[],+-=<>'.includes(ch)) {
+      toks.push({ t: 'op', v: ch }); i++; continue;
+    }
+    if (ch === '$') {
+      let j = i + 1;
+      while (j < n && /[a-zA-Z0-9_.:-]/.test(src[j])) j++;
+      toks.push({ t: 'var', v: src.slice(i + 1, j) }); i = j; continue;
+    }
+    if (/[a-zA-Z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[a-zA-Z0-9_.-]/.test(src[j])) j++;
+      if (j < n && src[j] === ':' && src[j + 1] !== ':') {
+        if (src[j + 1] === '*') { j += 2; toks.push({ t: 'name', v: src.slice(i, j) }); i = j; continue; }
+        j++;
+        while (j < n && /[a-zA-Z0-9_.-]/.test(src[j])) j++;
+      }
+      const w = src.slice(i, j);
+      if (!prevIsOp() && _XP_OPS.has(w)) toks.push({ t: 'op', v: w });
+      else toks.push({ t: 'name', v: w });
+      i = j; continue;
+    }
+    throw new DOMException(`Failed to execute 'evaluate' on 'Document': The string '${src}' is not a valid XPath expression.`, 'SyntaxError');
+  }
+  return toks;
+};
+const _xpParse = src => {
+  const toks = _xpTokenize(src);
+  let p = 0;
+  const fail = () => { throw new DOMException(`Failed to execute 'evaluate' on 'Document': The string '${src}' is not a valid XPath expression.`, 'SyntaxError'); };
+  const peek = (k = 0) => toks[p + k] || null;
+  const eatOp = v => { const t = peek(); if (t && t.t === 'op' && t.v === v) { p++; return true; } return false; };
+  const expectOp = v => { if (!eatOp(v)) fail(); };
+  const parseExpr = () => parseOr();
+  const parseOr = () => { let l = parseAnd(); while (eatOp('or')) l = { k: 'or', l, r: parseAnd() }; return l; };
+  const parseAnd = () => { let l = parseEq(); while (eatOp('and')) l = { k: 'and', l, r: parseEq() }; return l; };
+  const parseEq = () => {
+    let l = parseRel();
+    for (;;) {
+      if (eatOp('=')) l = { k: 'bin', op: '=', l, r: parseRel() };
+      else if (eatOp('!=')) l = { k: 'bin', op: '!=', l, r: parseRel() };
+      else break;
+    }
+    return l;
+  };
+  const parseRel = () => {
+    let l = parseAdd();
+    for (;;) {
+      const t = peek();
+      if (t && t.t === 'op' && (t.v === '<' || t.v === '<=' || t.v === '>' || t.v === '>=')) { p++; l = { k: 'bin', op: t.v, l, r: parseAdd() }; }
+      else break;
+    }
+    return l;
+  };
+  const parseAdd = () => {
+    let l = parseMul();
+    for (;;) {
+      if (eatOp('+')) l = { k: 'bin', op: '+', l, r: parseMul() };
+      else if (eatOp('-')) l = { k: 'bin', op: '-', l, r: parseMul() };
+      else break;
+    }
+    return l;
+  };
+  const parseMul = () => {
+    let l = parseUnary();
+    for (;;) {
+      const t = peek();
+      if (t && t.t === 'op' && (t.v === '*' || t.v === 'div' || t.v === 'mod')) { p++; l = { k: 'bin', op: t.v, l, r: parseUnary() }; }
+      else break;
+    }
+    return l;
+  };
+  const parseUnary = () => eatOp('-') ? { k: 'neg', x: parseUnary() } : parseUnion();
+  const parseUnion = () => {
+    const parts = [parsePath()];
+    while (eatOp('|')) parts.push(parsePath());
+    return parts.length === 1 ? parts[0] : { k: 'union', parts };
+  };
+  const canStartStep = () => {
+    const t = peek();
+    if (!t) return false;
+    if (t.t === 'name') return true;
+    if (t.t === 'op' && (t.v === '.' || t.v === '..' || t.v === '@' || t.v === '*')) return true;
+    return false;
+  };
+  const parsePreds = () => {
+    const ps = [];
+    while (eatOp('[')) { ps.push(parseExpr()); expectOp(']'); }
+    return ps;
+  };
+  const parseStep = () => {
+    if (eatOp('.')) return { axis: 'self', nt: { k: 'node' }, preds: parsePreds() };
+    if (eatOp('..')) return { axis: 'parent', nt: { k: 'node' }, preds: parsePreds() };
+    let axis = 'child';
+    if (eatOp('@')) {
+      axis = 'attribute';
+    } else if (peek() && peek().t === 'name' && peek(1) && peek(1).t === 'op' && peek(1).v === '::') {
+      axis = toks[p].v;
+      if (!_XP_AXES.has(axis)) fail();
+      p += 2;
+    }
+    let nt;
+    if (eatOp('*')) {
+      nt = { k: 'name', v: '*' };
+    } else if (peek() && peek().t === 'name') {
+      const w = toks[p++].v;
+      if (_XP_NT.has(w) && eatOp('(')) {
+        let arg = null;
+        if (w === 'processing-instruction' && peek() && peek().t === 'str') arg = toks[p++].v;
+        expectOp(')');
+        nt = { k: w, arg };
+      } else {
+        nt = { k: 'name', v: w };
+      }
+    } else {
+      fail();
+    }
+    return { axis, nt, preds: parsePreds() };
+  };
+  const parseSteps = steps => {
+    steps.push(parseStep());
+    for (;;) {
+      if (eatOp('/')) steps.push(parseStep());
+      else if (eatOp('//')) { steps.push({ axis: 'descendant-or-self', nt: { k: 'node' }, preds: [] }); steps.push(parseStep()); }
+      else break;
+    }
+    return steps;
+  };
+  const parsePath = () => {
+    const t = peek();
+    if (!t) fail();
+    if (t.t === 'op' && t.v === '/') {
+      p++;
+      if (!canStartStep()) return { k: 'path', abs: true, steps: [] };
+      return { k: 'path', abs: true, steps: parseSteps([]) };
+    }
+    if (t.t === 'op' && t.v === '//') {
+      p++;
+      return { k: 'path', abs: true, steps: parseSteps([{ axis: 'descendant-or-self', nt: { k: 'node' }, preds: [] }]) };
+    }
+    const isPrim = t.t === 'str' || t.t === 'num' || (t.t === 'op' && t.v === '(') ||
+      (t.t === 'name' && !_XP_NT.has(t.v) && peek(1) && peek(1).t === 'op' && peek(1).v === '(');
+    if (isPrim) {
+      let expr;
+      if (t.t === 'str') { p++; expr = { k: 'lit', v: t.v }; }
+      else if (t.t === 'num') { p++; expr = { k: 'lit', v: t.v }; }
+      else if (t.t === 'op' && t.v === '(') { p++; expr = parseExpr(); expectOp(')'); }
+      else {
+        const fn = toks[p++].v;
+        expectOp('(');
+        const args = [];
+        if (!eatOp(')')) {
+          args.push(parseExpr());
+          while (eatOp(',')) args.push(parseExpr());
+          expectOp(')');
+        }
+        expr = { k: 'call', fn, args };
+      }
+      const preds = parsePreds();
+      if (preds.length) expr = { k: 'filter', expr, preds };
+      if (eatOp('/')) return { k: 'path', base: expr, steps: parseSteps([]) };
+      if (eatOp('//')) return { k: 'path', base: expr, steps: parseSteps([{ axis: 'descendant-or-self', nt: { k: 'node' }, preds: [] }]) };
+      return expr;
+    }
+    return { k: 'path', abs: false, steps: parseSteps([]) };
+  };
+  const ast = parseExpr();
+  if (p !== toks.length) fail();
+  return ast;
+};
+const _xpMatchTest = (n, axis, nt) => {
+  if (!n) return false;
+  if (nt.k === 'node') return true;
+  if (nt.k === 'text') return n.nodeType === 3;
+  if (nt.k === 'comment') return n.nodeType === 8;
+  if (nt.k === 'processing-instruction') return n.nodeType === 7;
+  if (axis === 'attribute') {
+    if (n.nodeType !== 2) return false;
+    return nt.v === '*' || n.name === nt.v || n.localName === nt.v;
+  }
+  if (n.nodeType !== 1) return false;
+  if (nt.v === '*' || nt.v.endsWith(':*')) return true;
+  const want = nt.v.toLowerCase();
+  const ln = (n.localName || n.tagName || '').toLowerCase();
+  if (ln === want) return true;
+  const idx = want.indexOf(':');
+  return idx >= 0 && ln === want.slice(idx + 1);
+};
+const _xpAxisNodes = (node, axis) => {
+  const out = [];
+  if (!node) return out;
+  switch (axis) {
+    case 'self': out.push(node); break;
+    case 'parent': if (node.nodeType === 2 ? node.ownerElement : node.parentNode) out.push(node.nodeType === 2 ? node.ownerElement : node.parentNode); break;
+    case 'child': if (node.childNodes) for (let i = 0; i < node.childNodes.length; i++) out.push(node.childNodes[i]); break;
+    case 'descendant': _xpCollectDesc(node, out); break;
+    case 'descendant-or-self': out.push(node); _xpCollectDesc(node, out); break;
+    case 'ancestor': { let c = node.nodeType === 2 ? node.ownerElement : node.parentNode; while (c) { out.push(c); c = c.parentNode; } break; }
+    case 'ancestor-or-self': { let c = node; while (c) { out.push(c); c = c.nodeType === 2 ? c.ownerElement : c.parentNode; } break; }
+    case 'following-sibling': { let c = node.nextSibling; while (c) { out.push(c); c = c.nextSibling; } break; }
+    case 'preceding-sibling': { let c = node.previousSibling; while (c) { out.push(c); c = c.previousSibling; } break; }
+    case 'following': {
+      let c = node;
+      while (c) {
+        for (let s = c.nextSibling; s; s = s.nextSibling) { out.push(s); _xpCollectDesc(s, out); }
+        c = c.parentNode;
+      }
+      break;
+    }
+    case 'preceding': {
+      let c = node;
+      while (c) {
+        for (let s = c.previousSibling; s; s = s.previousSibling) {
+          const sub = [s]; _xpCollectDesc(s, sub);
+          for (let j = sub.length - 1; j >= 0; j--) out.push(sub[j]);
+        }
+        c = c.parentNode;
+      }
+      break;
+    }
+    case 'attribute':
+      if (node.nodeType === 1 && node.getAttributeNames) {
+        for (const a of node.getAttributeNames()) out.push(_xpAttr(node, a));
+      }
+      break;
+  }
+  return out;
+};
+const _xpCmpVal = (a, b, op) => {
+  const isEq = op === '=' || op === '!=';
+  const cmpPrim = (x, y) => {
+    if (isEq) {
+      if (typeof x === 'boolean' || typeof y === 'boolean') return op === '=' ? _xpBool(x) === _xpBool(y) : _xpBool(x) !== _xpBool(y);
+      if (typeof x === 'number' || typeof y === 'number') return op === '=' ? _xpNum(x) === _xpNum(y) : _xpNum(x) !== _xpNum(y);
+      return op === '=' ? _xpStr(x) === _xpStr(y) : _xpStr(x) !== _xpStr(y);
+    }
+    const nx = _xpNum(x), ny = _xpNum(y);
+    if (op === '<') return nx < ny;
+    if (op === '<=') return nx <= ny;
+    if (op === '>') return nx > ny;
+    return nx >= ny;
+  };
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (const x of a) for (const y of b) if (cmpPrim(_xpNodeStr(x), _xpNodeStr(y))) return true;
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (typeof b === 'boolean') return cmpPrim(_xpBool(a), b);
+    for (const x of a) if (cmpPrim(_xpNodeStr(x), b)) return true;
+    return false;
+  }
+  if (Array.isArray(b)) {
+    if (typeof a === 'boolean') return cmpPrim(a, _xpBool(b));
+    for (const y of b) if (cmpPrim(a, _xpNodeStr(y))) return true;
+    return false;
+  }
+  return cmpPrim(a, b);
+};
+const _xpEval = (ast, node, pos, size) => {
+  switch (ast.k) {
+    case 'lit': return ast.v;
+    case 'neg': return -_xpNum(_xpEval(ast.x, node, pos, size));
+    case 'or': return _xpBool(_xpEval(ast.l, node, pos, size)) || _xpBool(_xpEval(ast.r, node, pos, size));
+    case 'and': return _xpBool(_xpEval(ast.l, node, pos, size)) && _xpBool(_xpEval(ast.r, node, pos, size));
+    case 'bin': {
+      const l = _xpEval(ast.l, node, pos, size), r = _xpEval(ast.r, node, pos, size);
+      if (ast.op === '+') return _xpNum(l) + _xpNum(r);
+      if (ast.op === '-') return _xpNum(l) - _xpNum(r);
+      if (ast.op === '*') return _xpNum(l) * _xpNum(r);
+      if (ast.op === 'div') return _xpNum(l) / _xpNum(r);
+      if (ast.op === 'mod') return _xpNum(l) % _xpNum(r);
+      return _xpCmpVal(l, r, ast.op);
+    }
+    case 'union': {
+      const seen = new Set(); const out = [];
+      for (const part of ast.parts) {
+        const res = _xpEval(part, node, pos, size);
+        if (!Array.isArray(res)) throw new DOMException('Union operand must be a node-set', 'TypeError');
+        for (const x of res) if (!seen.has(x)) { seen.add(x); out.push(x); }
+      }
+      return _xpDocOrder(node, out);
+    }
+    case 'filter': {
+      let cur = _xpEval(ast.expr, node, pos, size);
+      if (!Array.isArray(cur)) return cur;
+      for (const pr of ast.preds) {
+        const next = [];
+        for (let i = 0; i < cur.length; i++) {
+          const pv = _xpEval(pr, cur[i], i + 1, cur.length);
+          if (typeof pv === 'number' ? pv === i + 1 : _xpBool(pv)) next.push(cur[i]);
+        }
+        cur = next;
+      }
+      return cur;
+    }
+    case 'path': {
+      let cur = ast.base ? _xpEval(ast.base, node, pos, size) : (ast.abs ? [_xpDocRoot(node)] : [node]);
+      if (!Array.isArray(cur)) return [];
+      for (const st of ast.steps) {
+        const seen = new Set(); const nextAll = [];
+        for (const cn of cur) {
+          let cand = _xpAxisNodes(cn, st.axis).filter(x => _xpMatchTest(x, st.axis, st.nt));
+          for (const pr of st.preds) {
+            const kept = [];
+            for (let i = 0; i < cand.length; i++) {
+              const pv = _xpEval(pr, cand[i], i + 1, cand.length);
+              if (typeof pv === 'number' ? pv === i + 1 : _xpBool(pv)) kept.push(cand[i]);
+            }
+            cand = kept;
+          }
+          for (const x of cand) if (!seen.has(x)) { seen.add(x); nextAll.push(x); }
+        }
+        cur = nextAll.length > 1 ? _xpDocOrder(node, nextAll) : nextAll;
+      }
+      return cur;
+    }
+    case 'call': {
+      const a = ast.args.map(x => _xpEval(x, node, pos, size));
+      const str0 = () => a.length ? _xpStr(a[0]) : _xpNodeStr(node);
+      const node0 = () => a.length ? (Array.isArray(a[0]) ? a[0][0] : a[0]) : node;
+      switch (ast.fn) {
+        case 'last': return size;
+        case 'position': return pos;
+        case 'count': return Array.isArray(a[0]) ? a[0].length : 0;
+        case 'id': {
+          const ids = _xpStr(a[0]).trim().split(/\s+/).filter(Boolean);
+          const d = _xpDocRoot(node);
+          return ids.map(id => d.getElementById ? d.getElementById(id) : null).filter(Boolean);
+        }
+        case 'local-name': { const x = node0(); return x ? (x.nodeType === 2 ? x.localName : (x.localName || '')) : ''; }
+        case 'name': { const x = node0(); return x ? (x.nodeType === 2 ? x.name : (x.localName || x.nodeName || '')) : ''; }
+        case 'namespace-uri': { const x = node0(); return x && x.namespaceURI ? x.namespaceURI : ''; }
+        case 'string': return str0();
+        case 'concat': return a.map(_xpStr).join('');
+        case 'starts-with': return _xpStr(a[0]).startsWith(_xpStr(a[1]));
+        case 'contains': return _xpStr(a[0]).includes(_xpStr(a[1]));
+        case 'substring-before': { const s = _xpStr(a[0]), sub = _xpStr(a[1]), i = s.indexOf(sub); return i < 0 ? '' : s.slice(0, i); }
+        case 'substring-after': { const s = _xpStr(a[0]), sub = _xpStr(a[1]), i = s.indexOf(sub); return i < 0 ? '' : s.slice(i + sub.length); }
+        case 'substring': {
+          const s = _xpStr(a[0]), st = Math.round(_xpNum(a[1]));
+          if (Number.isNaN(st)) return '';
+          if (a.length < 3) return s.slice(Math.max(0, st - 1));
+          const len = Math.round(_xpNum(a[2]));
+          if (Number.isNaN(len)) return '';
+          return s.slice(Math.max(0, st - 1), Math.max(0, st - 1 + len));
+        }
+        case 'string-length': return str0().length;
+        case 'normalize-space': return str0().trim().replace(/\s+/g, ' ');
+        case 'translate': {
+          const s = _xpStr(a[0]), from = _xpStr(a[1]), to = _xpStr(a[2]);
+          let r = '';
+          for (const ch of s) { const idx = from.indexOf(ch); r += idx < 0 ? ch : (idx < to.length ? to[idx] : ''); }
+          return r;
+        }
+        case 'boolean': return _xpBool(a[0]);
+        case 'not': return !_xpBool(a[0]);
+        case 'true': return true;
+        case 'false': return false;
+        case 'lang': {
+          const want = _xpStr(a[0]).toLowerCase();
+          for (let c = node; c; c = c.parentNode) {
+            if (c.nodeType === 1 && c.hasAttribute && c.hasAttribute('lang')) {
+              const v = (c.getAttribute('lang') || '').toLowerCase();
+              return v === want || v.startsWith(want + '-');
+            }
+          }
+          return false;
+        }
+        case 'number': return a.length ? _xpNum(a[0]) : _xpNum(_xpNodeStr(node));
+        case 'sum': return Array.isArray(a[0]) ? a[0].reduce((acc, x) => acc + _xpNum(_xpNodeStr(x)), 0) : NaN;
+        case 'floor': return Math.floor(_xpNum(a[0]));
+        case 'ceiling': return Math.ceil(_xpNum(a[0]));
+        case 'round': return Math.round(_xpNum(a[0]));
+        default: throw new DOMException(`Unknown XPath function: ${ast.fn}`, 'SyntaxError');
+      }
+    }
+  }
+  return [];
+};
 const evalXPath = (expr, ctx, type) => {
   const root = ctx || document, e = String(expr).trim();
-  const list = [];
-  const walkEls = (node, includeSelf, pred) => {
-    if (includeSelf && node instanceof Element && pred(node)) list.push(node);
-    if (node && node.querySelectorAll) { for (const el of node.querySelectorAll('*')) if (pred(el)) list.push(el); }
-  };
-  let m;
-  if (e.includes('starts-with(name()')) {
-    const prefixes = []; const re = /starts-with\(\s*name\(\s*\)\s*,\s*["']([^"']+)["']\s*\)/g;
-    while ((m = re.exec(e))) prefixes.push(m[1]);
-    walkEls(root, false, el => el.getAttributeNames().some(a => prefixes.some(p => a.startsWith(p))));
-  } else if ((m = /^\.?\/\/([a-zA-Z0-9_*-]+)(?:\[@([a-zA-Z0-9_:-]+)(?:=["']([^"']*)["'])?\])?$/.exec(e))) {
-    const tag = m[1].toLowerCase(), attr = m[2], val = m[3];
-    walkEls(root, false, el => (tag === '*' || el.localName === tag) && (!attr || (val === undefined ? el.hasAttribute(attr) : el.getAttribute(attr) === val)));
-  } else if (e === './/text()' || e === '//text()') {
-    const tw = document.createTreeWalker(root, 4);
-    for (let n = tw.nextNode(); n; n = tw.nextNode()) list.push(n);
-  } else if (e === './/comment()' || e === '//comment()') {
-    const tw = document.createTreeWalker(root, 128);
-    for (let n = tw.nextNode(); n; n = tw.nextNode()) list.push(n);
-  } else if (e === '.') {
-    list.push(root);
+  const ast = _xpParse(e);
+  const raw = _xpEval(ast, root, 1, 1);
+  const isSet = Array.isArray(raw);
+  const list = isSet ? raw : [];
+  let rType = type || 0;
+  if (rType === 0) {
+    if (isSet) rType = XPathResult.UNORDERED_NODE_ITERATOR_TYPE;
+    else if (typeof raw === 'number') rType = XPathResult.NUMBER_TYPE;
+    else if (typeof raw === 'boolean') rType = XPathResult.BOOLEAN_TYPE;
+    else rType = XPathResult.STRING_TYPE;
   }
   let idx = 0;
   return {
-    resultType: type || XPathResult.ORDERED_NODE_ITERATOR_TYPE,
+    resultType: rType,
     snapshotLength: list.length,
     singleNodeValue: list[0] || null,
-    booleanValue: list.length > 0,
-    numberValue: list.length,
-    stringValue: list[0] ? list[0].textContent : '',
+    booleanValue: _xpBool(raw),
+    numberValue: _xpNum(raw),
+    stringValue: _xpStr(raw),
     invalidIteratorState: false,
     iterateNext() { return idx < list.length ? list[idx++] : null; },
     snapshotItem(i) { return list[i] || null; }

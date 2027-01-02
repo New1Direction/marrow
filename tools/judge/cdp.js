@@ -1122,6 +1122,54 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
         isoCheck1.result && isoCheck1.result.result && isoCheck1.result.result.value === '[true,true,true,true,777]',
         isoCheck2.result && isoCheck2.result.result && isoCheck2.result.result.value === 'undefined',
       ], [true, true, true]);
+
+      // Wave 7A/C/D: Browser.setDockTile, child-frame document.open/write/close lifecycle, and XPath 1.0.
+      const dockRes = await pipeSend('Browser.setDockTile', { image: '' });
+      const w7Ct = await pipeSend('Target.createTarget', { url: 'about:blank' });
+      const w7Tid = w7Ct.result.targetId;
+      const w7At = await pipeSend('Target.attachToTarget', { targetId: w7Tid, flatten: true });
+      const w7Sid = w7At.result.sessionId;
+      await pipeSend('Page.enable', {}, w7Sid);
+      await pipeSend('Runtime.enable', {}, w7Sid);
+      await pipeSend('Page.setLifecycleEventsEnabled', { enabled: true }, w7Sid);
+      await pipeSend('Page.setDocumentContent', {
+        frameId: w7Tid,
+        html: `<div class="a"><label>L<input id="in1" value="ok"/></label><span class="find-me">S</span></div><iframe id="f1" src="about:blank"></iframe>`,
+      }, w7Sid);
+      const xpRes = await pipeSend('Runtime.evaluate', {
+        expression: `(() => {
+          const r1 = document.evaluate('//label/..//input', document, null, 9, null).singleNodeValue;
+          const r2 = document.evaluate('(//span | //input)', document, null, 7, null);
+          const lbl = document.querySelector('label');
+          const r3 = document.evaluate('./*[@id="in1"]', lbl, null, 9, null).singleNodeValue;
+          let threw = false;
+          try { document.evaluate('///[[[bad', document, null, 0, null); } catch (e) { threw = e.name === 'SyntaxError'; }
+          return JSON.stringify([r1 && r1.id, r2.snapshotLength, r3 && r3.id, threw]);
+        })()`,
+        returnByValue: true,
+      }, w7Sid);
+      const fTree = await pipeSend('Page.getFrameTree', {}, w7Sid);
+      const cfId = fTree.result && fTree.result.frameTree && fTree.result.frameTree.childFrames && fTree.result.frameTree.childFrames[0] && fTree.result.frameTree.childFrames[0].frame.id;
+      const cfIso = await pipeSend('Page.createIsolatedWorld', { frameId: cfId, worldName: 'w7_cf' }, w7Sid);
+      const cfCid = cfIso.result.executionContextId;
+      const cfSet = pipeSend('Runtime.evaluate', {
+        contextId: cfCid,
+        expression: `document.open(); document.write('<b id="inner">loaded</b>'); document.close();`,
+      }, w7Sid);
+      const cfLoad = await pipeWait(m => m.method === 'Page.lifecycleEvent' && m.params && m.params.frameId === cfId && m.params.name === 'load');
+      await cfSet;
+      const cfRead = await pipeSend('Runtime.evaluate', {
+        contextId: cfCid,
+        expression: `document.getElementById('inner') && document.getElementById('inner').textContent`,
+        returnByValue: true,
+      }, w7Sid);
+      await pipeSend('Target.closeTarget', { targetId: w7Tid });
+      check('Wave 7 Browser.setDockTile, XPath 1.0, and child-frame document.close lifecycle', [
+        !dockRes.error,
+        xpRes.result && xpRes.result.result && xpRes.result.result.value === '["in1",2,"in1",true]',
+        Boolean(cfLoad && cfLoad.params.name === 'load'),
+        cfRead.result && cfRead.result.result && cfRead.result.result.value === 'loaded',
+      ], [true, true, true, true]);
       for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
       const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');
       const dPort = Number(ap[0]);
