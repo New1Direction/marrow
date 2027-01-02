@@ -301,4 +301,5 @@ int32_t  mw_worker_kill(int64_t pid, int32_t sig);
 int32_t  mw_worker_cancel_signal(int64_t pid);
 size_t   mw_exe_path(uint8_t *out, size_t cap);
 int64_t  mw_pid(void);
+int64_t  mw_list_dir_rec(const uint8_t *dir, size_t dir_len, uint8_t *out, size_t cap);
 #endif

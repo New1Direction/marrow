@@ -130,6 +130,14 @@ const packVal = v => {
   if (typeof v === 'bigint') return { __$idb: 'bi', v: String(v) };
   if (v instanceof Date) return { __$idb: 'd', v: v.getTime() };
   if (v instanceof RegExp) return { __$idb: 'r', s: v.source, f: v.flags };
+  if (W.File && v instanceof W.File) {
+    const ab = v._ab ? new W.Uint8Array(v._ab) : new W.TextEncoder().encode(String(v._t || ''));
+    return { __$idb: 'file', n: v.name || '', t: v.type || '', lm: v.lastModified || 0, v: b64Of(ab) };
+  }
+  if (W.Blob && v instanceof W.Blob) {
+    const ab = v._ab ? new W.Uint8Array(v._ab) : new W.TextEncoder().encode(String(v._t || ''));
+    return { __$idb: 'blob', t: v.type || '', v: b64Of(ab) };
+  }
   if ($.abIs(v)) return { __$idb: 'ab', v: b64Of(new W.Uint8Array(v)) };
   if ($.taKind(v) >= 0) {
     const tag = Object.prototype.toString.call(v).slice(8, -1);
@@ -157,6 +165,14 @@ const unpackVal = v => {
       case 'bi': return BigInt(v.v);
       case 'd': return new Date(v.v);
       case 'r': return new RegExp(v.s, v.f);
+      case 'file': {
+        const u8 = u8OfB64(v.v);
+        return new W.File([u8.buffer], v.n || '', { type: v.t || '', lastModified: v.lm || 0 });
+      }
+      case 'blob': {
+        const u8 = u8OfB64(v.v);
+        return new W.Blob([u8.buffer], { type: v.t || '' });
+      }
       case 'ab': return u8OfB64(v.v).buffer;
       case 'ta': {
         const u8 = u8OfB64(v.v);
@@ -330,7 +346,7 @@ class IDBCursor {
     const e = this._entries[this._idx];
     this.key = e ? cloneKey(e[0]) : undefined;
     this.primaryKey = e ? cloneKey(e[1]) : undefined;
-    if (!this._keysOnly) this.value = e ? structuredClone(e[2]) : undefined;
+    if (!this._keysOnly) this.value = e ? unpackVal(packVal(e[2])) : undefined;
   }
   continue(key) {
     if (!this._got) throw new DOMException('The cursor is already iterating.', 'InvalidStateError');
@@ -384,7 +400,7 @@ class IDBCursor {
     const st = store._st();
     const req = store._putImpl(value, st.keyPath === null ? this.primaryKey : undefined, false);
     const cur = this, idx = this._idx;
-    if (cur._entries[idx]) cur._entries[idx][2] = structuredClone(value);
+    if (cur._entries[idx]) cur._entries[idx][2] = unpackVal(packVal(value));
     return req;
   }
   delete() {
@@ -437,7 +453,7 @@ class IDBIndex {
     const req = new IDBRequest(this, tx);
     tx._enqueue(req, () => {
       const hit = this._entries().find(e => range.includes(e[0]));
-      return hit ? structuredClone(hit[2]) : undefined;
+      return hit ? unpackVal(packVal(hit[2])) : undefined;
     });
     return req;
   }
@@ -458,7 +474,7 @@ class IDBIndex {
     const req = new IDBRequest(this, tx);
     tx._enqueue(req, () => {
       const hits = range ? this._entries().filter(e => range.includes(e[0])) : this._entries();
-      return hits.slice(0, lim).map(e => structuredClone(e[2]));
+      return hits.slice(0, lim).map(e => unpackVal(packVal(e[2])));
     });
     return req;
   }
@@ -518,7 +534,7 @@ class IDBObjectStore {
     const tx = this.transaction;
     tx._checkWritable();
     const st = this._st();
-    const cloned = structuredClone(value);
+    const cloned = unpackVal(packVal(value));
     if (st.keyPath !== null && keyArg !== undefined) {
       throw new DOMException('The object store uses in-line keys and the key parameter was provided.', 'DataError');
     }
@@ -587,7 +603,7 @@ class IDBObjectStore {
     const req = new IDBRequest(this, tx);
     tx._enqueue(req, () => {
       const hit = this._st().records.find(r => range.includes(r[0]));
-      return hit ? structuredClone(hit[1]) : undefined;
+      return hit ? unpackVal(packVal(hit[1])) : undefined;
     });
     return req;
   }
@@ -609,7 +625,7 @@ class IDBObjectStore {
     tx._enqueue(req, () => {
       const recs = this._st().records;
       const hits = range ? recs.filter(r => range.includes(r[0])) : recs;
-      return hits.slice(0, lim).map(r => structuredClone(r[1]));
+      return hits.slice(0, lim).map(r => unpackVal(packVal(r[1])));
     });
     return req;
   }

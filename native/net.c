@@ -6,6 +6,7 @@
 #include "shim.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -1813,4 +1814,50 @@ int64_t mw_file_mtime_ms(const uint8_t *path, size_t path_len) {
 #else
     return (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000LL);
 #endif
+}
+
+static void mw_list_dir_walk(const char *root, const char *rel, int depth, uint8_t *out, size_t cap, size_t *pos) {
+    if (depth > 32) return;
+    char full[4096];
+    int n = rel[0] ? snprintf(full, sizeof full, "%s/%s", root, rel) : snprintf(full, sizeof full, "%s", root);
+    if (n <= 0 || (size_t)n >= sizeof full) return;
+    DIR *dp = opendir(full);
+    if (!dp) return;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+        char child_rel[4096];
+        int rn = rel[0] ? snprintf(child_rel, sizeof child_rel, "%s/%s", rel, nm) : snprintf(child_rel, sizeof child_rel, "%s", nm);
+        if (rn <= 0 || (size_t)rn >= sizeof child_rel) continue;
+        char child_full[4096];
+        int fn = snprintf(child_full, sizeof child_full, "%s/%s", root, child_rel);
+        if (fn <= 0 || (size_t)fn >= sizeof child_full) continue;
+        struct stat st;
+        if (stat(child_full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            mw_list_dir_walk(root, child_rel, depth + 1, out, cap, pos);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t rlen = (size_t)rn;
+            if (*pos + rlen + 1 <= cap) {
+                memcpy(out + *pos, child_rel, rlen);
+                out[*pos + rlen] = '\n';
+                *pos += rlen + 1;
+            }
+        }
+    }
+    closedir(dp);
+}
+
+/* Recursively lists regular files under `dir` as newline-separated relative paths.
+ * Returns -1 if `dir` is not a directory, else the byte length written to `out`. */
+int64_t mw_list_dir_rec(const uint8_t *dir, size_t dir_len, uint8_t *out, size_t cap) {
+    char p[4096];
+    if (!cstr(dir, dir_len, p, sizeof p)) return -1;
+    struct stat st;
+    if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (!out || cap == 0) return 0;
+    size_t pos = 0;
+    mw_list_dir_walk(p, "", 0, out, cap, &pos);
+    return (int64_t)pos;
 }
