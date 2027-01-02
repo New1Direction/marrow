@@ -1062,10 +1062,10 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     _dragDownX = x; _dragDownY = y; _dragging = false; _dragAccepted = false; _dragOverFired = false;
     _dragSrc = btn === 0 ? _findDraggable(e) : null;
     const _doc = e.ownerDocument || document;
-    const prevAe = _doc.activeElement;
+    const prevAe = (_getFocused && _getFocused()) || _doc.activeElement;
     fire(e, trust(new W.PointerEvent('pointerdown', { ...o, detail: 0 })));
     const mdOk = fire(e, trust(new W.MouseEvent('mousedown', o)));
-    if (mdOk && _doc.activeElement === prevAe) {
+    if (mdOk && ((_getFocused && _getFocused()) || _doc.activeElement) === prevAe) {
       const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
       if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e); else focusTo(null);
       if (btn === 0 && clicks >= 3 && (e.localName === 'textarea' || e.localName === 'input') && typeof e.select === 'function') {
@@ -1634,9 +1634,18 @@ const _applyEditCmd = (e, cmd) => {
   }
   return false;
 };
+const _deepActive = () => {
+  const f = _getFocused && _getFocused();
+  if (f && f.isConnected) return f;
+  let e = document.activeElement;
+  while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
+    e = e.contentDocument.activeElement;
+  }
+  return e;
+};
 const execCommand = (cmd, _ui, val) => {
   const lc = String(cmd || '').toLowerCase();
-  const e = document.activeElement || document.body || document.documentElement;
+  const e = _deepActive() || document.body || document.documentElement;
   if (lc === 'copy' || lc === 'cut') {
     if (!$.actOp(13, 0)) return false;
     return _applyEditCmd(e, lc);
@@ -1664,7 +1673,7 @@ const execCommand = (cmd, _ui, val) => {
 };
 const queryCommandSupported = cmd => ['selectall', 'copy', 'cut', 'paste', 'inserttext', 'delete', 'forwarddelete', 'undo', 'redo'].includes(String(cmd || '').toLowerCase());
 const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
-  let e = document.activeElement || document.body || document.documentElement;
+  let e = _deepActive() || document.body || document.documentElement;
   while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
     e = e.contentDocument.activeElement;
   }
@@ -1788,7 +1797,7 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
   return true;
 };
 const cdpInsertText = text => {
-  let e = document.activeElement || document.body;
+  let e = _deepActive() || document.body;
   while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
     e = e.contentDocument.activeElement;
   }
