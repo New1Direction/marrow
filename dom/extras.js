@@ -2424,7 +2424,7 @@ class FrameWindow extends EventTarget {
   setTimeout(f, ms, ...a) { const fw = this; const id = setTimeout(() => { if (fw._ts) fw._ts.delete(id); const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); (fw._ts || (fw._ts = new Set())).add(id); return id; }
   setInterval(f, ms, ...a) { const fw = this; const id = setInterval(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); (fw._is || (fw._is = new Set())).add(id); return id; }
   clearTimeout(id) { if (this._ts) this._ts.delete(id); clearTimeout(id); } clearInterval(id) { if (this._is) this._is.delete(id); clearInterval(id); }
-  fetch(i, o) { const u = typeof i === 'string' ? new _URL(i, this._doc.baseURI).href : i; return W.fetch(u, o); }
+  fetch(i, o) { const fid = (this && this._fid) || (activeFrameWin && activeFrameWin._fid) || 0; const u = typeof i === 'string' ? new _URL(i, this._doc.baseURI).href : i; return W.fetch(u, o, fid); }
   postMessage(d, o, transfer) {
     const to = checkTargetOrigin(o), data = structuredClone(d), ports = extractPorts(o, transfer);
     const sender = activeFrameWin || W, sOrig = sender.origin, rOrig = this.origin;
@@ -2656,12 +2656,12 @@ class Worker extends EventTarget {
     const type = opts && opts.type !== undefined ? String(opts.type) : 'classic';
     if (type !== 'classic' && type !== 'module') throw new TypeError(`Failed to construct 'Worker': The provided value '${type}' is not a valid enum value of type WorkerType.`);
     const name = opts && opts.name !== undefined ? String(opts.name) : '';
-    const baseUri = activeFrameWin && activeFrameWin._doc ? activeFrameWin._doc.baseURI : document.baseURI;
-    const ownerFid = activeFrameWin && activeFrameWin._fid ? activeFrameWin._fid : 0;
+    const baseUri = _inWorker ? $.url() : (activeFrameWin && activeFrameWin._doc ? activeFrameWin._doc.baseURI : document.baseURI);
+    const ownerFid = _inWorker ? 0 : (activeFrameWin && activeFrameWin._fid ? activeFrameWin._fid : 0);
     let u;
     try { u = new URL(String(scriptURL), baseUri); } catch { throw new DOMException(`Failed to construct 'Worker': Invalid URL '${scriptURL}'.`, 'SyntaxError'); }
     const isBlob = u.protocol === 'blob:';
-    const orig = activeFrameWin && activeFrameWin.origin ? activeFrameWin.origin : $.frame(4);
+    const orig = _inWorker ? (_workerOrigin || (new URL($.url()).origin)) : (activeFrameWin && activeFrameWin.origin ? activeFrameWin.origin : $.frame(4));
     if (!isBlob && u.protocol !== 'http:' && u.protocol !== 'https:') throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
     if (!isBlob && (u.origin !== orig || orig === 'null')) throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${orig}'.`, 'SecurityError');
     const inlineSrc = isBlob ? readBlobUrl(u.href) : null;
@@ -2709,10 +2709,24 @@ class WorkerNavigator extends W.Navigator {
 class SharedWorker extends EventTarget {
   constructor(url, opts) {
     super();
+    const o = typeof opts === 'string' ? { name: opts } : (opts || {});
+    const type = o.type === undefined ? 'classic' : String(o.type);
+    const name = o.name === undefined ? '' : String(o.name);
+    const baseUri = _inWorker ? $.url() : (activeFrameWin && activeFrameWin._doc ? activeFrameWin._doc.baseURI : document.baseURI);
+    const ownerFid = _inWorker ? 0 : (activeFrameWin && activeFrameWin._fid ? activeFrameWin._fid : 0);
+    let u;
+    try { u = new URL(String(url), baseUri); } catch { throw new DOMException(`Failed to construct 'SharedWorker': Invalid URL '${url}'.`, 'SyntaxError'); }
+    const isBlob = u.protocol === 'blob:';
+    const orig = _inWorker ? (_workerOrigin || (new URL($.url()).origin)) : (activeFrameWin && activeFrameWin.origin ? activeFrameWin.origin : $.frame(4));
+    const inlineSrc = isBlob ? readBlobUrl(u.href) : null;
     const mc = new MessageChannel();
-    def(this, { _url: String(url || ''), _opts: opts, port: mc.port1 });
+    const id = nextWorkerId++;
+    def(this, { _id: id, _term: false, _shared: true, _peerPort: mc.port2, _url: u.href, _opts: opts, port: mc.port1 });
     mc.port1.start();
     mc.port2.start();
+    mc.port2.addEventListener('message', ev => { if (!this._term) $.worker(1, id, pmEncode(ev.data)); });
+    workerMap.set(id, this);
+    $.worker(0, id, u.href, type === 'module', name, inlineSrc, snapshotBlobs(), ((ownerFid | 0) | 0x80000000) >>> 0);
   }
   get [Symbol.toStringTag]() { return 'SharedWorker'; }
 }
@@ -3041,7 +3055,11 @@ const WORKER_WINDOW_EXPORTS = [
   'DOMPointReadOnly', 'DOMPoint', 'DOMQuad', 'DOMMatrixReadOnly', 'DOMMatrix', 'SubtleCrypto'
 ];
 let _workerOrigin = '';
-const initWorkerScope = (wid, name, isMod, orig) => {
+let _inWorker = false;
+let _sharedHostPort = null;
+const initWorkerScope = (wid, name, isMod, orig, isShared) => {
+  _inWorker = true;
+  if (wid > 0) nextWorkerId = (wid * 256) + 1;
   _workerOrigin = String(orig || '');
   const locUrl = () => $.url();
   const wloc = {};
@@ -3087,12 +3105,31 @@ const initWorkerScope = (wid, name, isMod, orig) => {
     }
   });
   handlers(W, ['message', 'messageerror', 'error', 'rejectionhandled', 'unhandledrejection']);
+  if (isShared) {
+    handlers(W, ['connect']);
+    const sp = new EventTarget();
+    def(sp, {
+      postMessage(data, transfer) { void transfer; $.worker(3, pmEncode(data)); },
+      start() {},
+      close() { $.worker(4); },
+    });
+    handlers(sp, ['message', 'messageerror']);
+    _sharedHostPort = sp;
+  }
   void wid;
+};
+const fireSharedWorkerConnect = () => {
+  if (!_sharedHostPort) return;
+  fire(W, new MessageEvent('connect', { ports: [_sharedHostPort], source: _sharedHostPort, origin: _workerOrigin }));
 };
 const onWorkerMsg = (wid, payloadJson) => {
   const w = workerMap.get(wid);
   if (!w || w._term) return;
   const data = pmDecode(payloadJson);
+  if (w._shared && w._peerPort) {
+    w._peerPort.postMessage(data);
+    return;
+  }
   fire(w, new MessageEvent('message', { data, origin: '' }));
 };
 const onWorkerErr = (wid, message) => {
@@ -3102,6 +3139,10 @@ const onWorkerErr = (wid, message) => {
 };
 const deliverToWorker = payloadJson => {
   const data = pmDecode(payloadJson);
+  if (_sharedHostPort) {
+    fire(_sharedHostPort, new MessageEvent('message', { data, origin: '' }));
+    return;
+  }
   fire(W, new MessageEvent('message', { data, origin: '' }));
 };
 
@@ -3213,11 +3254,12 @@ const ext = (op, a, b, c, d, e, f) => {
   else if (op === 4) frameReady(a, b);
   else if (op === 6) onPostMessage(a, b, c, d);
   else if (op === 7) initChildFrame(a, b);
-  else if (op === 8) initWorkerScope(a, b, c, d);
+  else if (op === 8) initWorkerScope(a, b, c, d, e);
   else if (op === 9) onWorkerMsg(a, b);
   else if (op === 10) onWorkerErr(a, b);
   else if (op === 11) deliverToWorker(a);
   else if (op === 12) onBroadcastMsg(a, b, c);
+  else if (op === 16) fireSharedWorkerConnect();
   else if (op === 13) {
     const fw = frameWins && frameWins.get(a);
     if (fw && typeof b === 'string' && b) {
@@ -3284,12 +3326,19 @@ const sendForm = (f, b) => {
   const url = new URL((b && b.getAttribute('formaction')) ? new URL(b.getAttribute('formaction'), doc.baseURI).href : f.action), method = ((b && b.getAttribute('formmethod')) || f.method).toLowerCase();
   if (method === 'dialog') { const d = f.closest('dialog'); if (d) d.close(b ? b.value : undefined); return; }
   const pairs = [], flatPairs = []; for (const [k, v] of fd) { const sv = v instanceof Blob ? (v.name || 'blob') : v; pairs.push([k, sv]); flatPairs.push(k, sv); }
-  const targetAttr = ((b && b.getAttribute('formtarget')) || f.target || '').toLowerCase();
+  const rawTarget = (b && b.getAttribute('formtarget')) || f.target || '';
+  const targetAttr = rawTarget.toLowerCase();
   const goTo = (u, m, body, ct) => {
     if (targetAttr === '_blank') {
       const fid = di > 0 ? fidOfSubDoc(di) : 0;
       $.actOp(2, u, '_blank', '', (fid << 1) | 0);
       return;
+    }
+    if (rawTarget && targetAttr !== '_self' && targetAttr !== '_parent' && targetAttr !== '_top') {
+      const fl = $.frame(9);
+      for (let i = 0; i < fl.length; i += 7) {
+        if (fl[i + 4] === rawTarget) { $.frame(7, fl[i], u, m, body, ct); return; }
+      }
     }
     if (di > 0) navSubDoc(di, u, m, body, ct);
     else $.navigate(u, false, m, body, ct, true);
@@ -3317,7 +3366,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   get timeout() { return this._to; } set timeout(v) { this._to = Number(v) || 0; }
   get withCredentials() { return this._wc; } set withCredentials(v) { this._wc = !!v; }
   get upload() { return this._up; }
-  open(m, u) { def(this, { _q: { m: String(m).toUpperCase(), u: new _URL(u, document.baseURI).href } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); }
+  open(m, u, async = true) { def(this, { _q: { m: String(m).toUpperCase(), u: new _URL(u, document.baseURI).href, async: async !== false } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); }
   overrideMimeType(m) { if (this._rs === 3 || this._rs === 4) throw new DOMException("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MIME type cannot be overridden when the state is LOADING or DONE.", 'InvalidStateError'); this._om = String(m); }
   _s(n) { this._rs = n; fire(this, new Event('readystatechange')); }
   send(b) {
@@ -3340,9 +3389,31 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       fire(this, new ProgressEvent(t));
       fire(this, new ProgressEvent('loadend'));
     };
+    const xfid = activeFrameWin && activeFrameWin._fid ? activeFrameWin._fid : 0;
     fire(this, new ProgressEvent('loadstart'));
     if (hasBody) fire(this._up, new ProgressEvent('loadstart', { lengthComputable: true, loaded: 0, total: totalBytes }));
-    def(this, { _id: start(new Request(this._q.u, o), x => { if (this._to) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this._st = x.status; this._stt = x.text || ''; this._rurl = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); const rct = this.getResponseHeader('content-type') || ''; this._rt = (x.raw || this._om) ? $.encOp(4, x.raw || x.body, this._om, rct) : x.body; this._s(3); this._s(4); end('load'); }, true) }); if (this._to) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this._to) }); }
+    if (this._q.async === false) {
+      const id = start(new Request(this._q.u, o), () => {}, true, xfid);
+      def(this, { _id: id });
+      if (id) {
+        const res = $.actOp(22, id);
+        calls.delete(id);
+        if (Array.isArray(res)) {
+          const [st, stt, rurl, hdrs, body, err, raw] = res;
+          if (err) { this._s(4); end('error'); throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + this._q.u + "'.", 'NetworkError'); }
+          if (raw && $.abIs(raw)) Object.setPrototypeOf(raw, ArrayBuffer.prototype);
+          this._st = st; this._stt = stt || ''; this._rurl = rurl || '';
+          def(this, { _r: hdrs || [], _raw: raw || null });
+          this._s(2);
+          const rct = this.getResponseHeader('content-type') || '';
+          this._rt = (raw || this._om) ? $.encOp(4, raw || body, this._om, rct) : (body || '');
+          this._s(3); this._s(4); end('load');
+          return;
+        }
+      }
+      this._s(4); end('error'); return;
+    }
+    def(this, { _id: start(new Request(this._q.u, o), x => { if (this._to) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this._st = x.status; this._stt = x.text || ''; this._rurl = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); const rct = this.getResponseHeader('content-type') || ''; this._rt = (x.raw || this._om) ? $.encOp(4, x.raw || x.body, this._om, rct) : x.body; this._s(3); this._s(4); end('load'); }, true, xfid) }); if (this._to) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this._to) }); }
   abort() { if (this._id && calls.delete(this._id)) { $.abort(this._id); this._s(4); fire(this, new ProgressEvent('abort')); fire(this, new ProgressEvent('loadend')); } this._rs = 0; }
   get response() { return this._rtype === 'json' ? (() => { try { return JSON.parse(this._rt); } catch { return null; } })() : this._rtype === 'arraybuffer' ? (this._raw ? this._raw.slice(0) : $.utf8Buf(this._rt, ArrayBuffer.prototype)) : this._rtype === 'blob' ? new Blob([this._raw || this._rt]) : this._rt; } get responseXML() { return null; }
   getResponseHeader(k) { k = String(k).toLowerCase(); const l = this._r || [], v = []; for (let i = 0; i < l.length; i += 2) if (l[i] === k) v.push(l[i + 1]); return v.length ? v.join(', ') : null; } getAllResponseHeaders() { const l = this._r || []; let s = ''; for (let i = 0; i < l.length; i += 2) s += `${l[i]}: ${l[i + 1]}\r\n`; return s; }

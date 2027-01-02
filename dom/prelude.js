@@ -96,8 +96,8 @@ const invoke = (t, ev, phase, raw) => {
   }
 };
 let shadowCount = 0;
-let _transLs = 0;
-const _fireTrans = el => { if (_transLs > 0 && el[LS] && el[LS].get('transitionend') && el[LS].get('transitionend').length) setTimeout(() => fire(el, new Event('transitionend', { bubbles: true })), 0); };
+let _animActive = false;
+const _hasAnimKw = s => s && (s.includes('@keyframes') || s.includes('animation') || s.includes('transition'));
 const parentOf = t => t instanceof Node ? (t.parentNode || (t === document ? W : (_ex && t.nodeType === 9 ? (t.defaultView || W) : null))) : null;
 const fire = (t, ev) => {
   if (shadowCount > 0) return _ex.fireShadow(t, ev);
@@ -129,7 +129,6 @@ class EventTarget {
     let map = self[LS];
     if (!map) _ODP(self, LS, { value: map = new Map(), writable: true, configurable: true });
     let key = String(type);
-    if (key === 'transitionend') _transLs++;
     let all = map.get(key);
     if (!all) {
       map.set(key, [{ fn, capture: cap, once: isObj && !!o.once, passive: isObj && !!o.passive, gone: false }]);
@@ -320,6 +319,7 @@ const placed = n => { // Newly connected scripts run, iframes register, and cust
         $.script(id);
       }
       else if (name === 'iframe' || name === 'frame') { $.frame(5, id); }
+      else if (name === 'style') { const tc = $.textContent(id); if (_hasAnimKw(tc)) { _animActive = true; getPlat().syncAnims(wrap(id).getRootNode()); } }
     }
   }
   if (ceActive) _plat.ceConnect(root);
@@ -422,7 +422,7 @@ class Node extends EventTarget {
   get previousSibling() { return wrap($.prev(this[ID])); } get nextSibling() { return wrap($.next(this[ID])); }
   get isConnected() { return attached(this[ID]); }
   get textContent() { return $.textContent(this[ID]); }
-  set textContent(v) { if (ceActive && $.within(this[ID], -1)) { for (let c = $.first(this[ID]); c >= 0; c = $.next(c)) _plat.ceDisconnect(c); } if (!hasObs) { $.setTextContent(this[ID], str(v)); if (shadowCount > 0) _ex.notifySlotTree(this); return; } const old = this.childNodes; $.setTextContent(this[ID], str(v)); _ex.mutated(this, { type: 'childList', addedNodes: this.childNodes, removedNodes: old }); if (shadowCount > 0) _ex.notifySlotTree(this); }
+  set textContent(v) { const vs = str(v); if (ceActive && $.within(this[ID], -1)) { for (let c = $.first(this[ID]); c >= 0; c = $.next(c)) _plat.ceDisconnect(c); } if (!hasObs) { $.setTextContent(this[ID], vs); if (shadowCount > 0) _ex.notifySlotTree(this); if (this.nodeType === 1 && this.localName === 'style' && this.isConnected && _hasAnimKw(vs)) { _animActive = true; getPlat().syncAnims(this.getRootNode()); } return; } const old = this.childNodes; $.setTextContent(this[ID], vs); _ex.mutated(this, { type: 'childList', addedNodes: this.childNodes, removedNodes: old }); if (shadowCount > 0) _ex.notifySlotTree(this); if (this.nodeType === 1 && this.localName === 'style' && this.isConnected && _hasAnimKw(vs)) { _animActive = true; getPlat().syncAnims(this.getRootNode()); } }
   hasChildNodes() { return $.first(this[ID]) >= 0; }
   getRootNode(o) { let n = this; while (n.parentNode) n = n.parentNode; if (o && o.composed && n instanceof ShadowRoot && n.host) return n.host.getRootNode(o); return n; }
   contains(o) { return !!o && $.within(idOf(o), this[ID]); }
@@ -513,7 +513,7 @@ class ShadowRoot extends DocumentFragment {
     }
     return null;
   }
-  getAnimations() { return []; }
+  getAnimations() { if (!_animActive && !$.plat(460, 2)) return []; _animActive = true; return getPlat().getRootAnims(this); }
   getSelection() { return W.getSelection(); }
 }
 
@@ -575,8 +575,8 @@ class Element extends Node {
   get namespaceURI() { const c = $.ns(this[ID]) & 0x7F; return c === 0 ? 'http://www.w3.org/1999/xhtml' : c === 1 ? 'http://www.w3.org/2000/svg' : c === 2 ? 'http://www.w3.org/1998/Math/MathML' : c === 3 ? null : $.hyd(3, this[ID]); }
   _k(n) { n = String(n); return ($.ns(this[ID]) & 0x7F) === 0 ? n.toLowerCase() : n; }
   getAttribute(n) { return $.attr(this[ID], this._k(n)); } hasAttribute(n) { return $.attr(this[ID], this._k(n)) !== null; } hasAttributes() { return $.attrs(this[ID]).length > 0; }
-  setAttribute(n, v) { const raw = String(n), vs = String(v); if (!hasObs && !ceActive && shadowCount === 0 && _transLs === 0) { const rc = $.setAttr(this[ID], raw, vs, 1); if (rc === 0) return; if (rc === -1) throw new DOMException(`'${this._k(raw)}' is not a valid attribute name.`, 'InvalidCharacterError'); const k = this._k(raw); if (rc === 2 && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (rc === 1) this._changed(k, null, vs); return; } n = this._k(raw); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); const watch = hasObs || (ceActive && _plat.ceWatch(this[ID], n)); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (_transLs > 0 && (n === 'class' || n === 'style')) _fireTrans(this); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
-  removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; $.removeAttr(this[ID], n); if (_transLs > 0 && (n === 'class' || n === 'style')) _fireTrans(this); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); if (hasObs || isF || (ceActive && _plat.ceWatch(this[ID], n)) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
+  setAttribute(n, v) { const raw = String(n), vs = String(v); if (!_animActive && (raw === 'style' || raw === 'STYLE') && (vs.includes('transition') || vs.includes('animation'))) { _animActive = true; getPlat(); } if (!hasObs && !ceActive && shadowCount === 0 && !_animActive) { const rc = $.setAttr(this[ID], raw, vs, 1); if (rc === 0) return; if (rc === -1) throw new DOMException(`'${this._k(raw)}' is not a valid attribute name.`, 'InvalidCharacterError'); const k = this._k(raw); if (rc === 2 && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (rc === 1) this._changed(k, null, vs); return; } n = this._k(raw); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); const watch = hasObs || (ceActive && _plat.ceWatch(this[ID], n)); const old = watch ? $.attr(this[ID], n) : null; const aSnap = _animActive && (n === 'class' || n === 'style') ? _plat.beforeStyleMut(this) : null; $.setAttr(this[ID], n, vs); if (_animActive && (n === 'class' || n === 'style')) _plat.afterStyleMut(this, aSnap); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
+  removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; const aSnap = _animActive && (n === 'class' || n === 'style') ? _plat.beforeStyleMut(this) : null; $.removeAttr(this[ID], n); if (_animActive && (n === 'class' || n === 'style')) _plat.afterStyleMut(this, aSnap); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); if (hasObs || isF || (ceActive && _plat.ceWatch(this[ID], n)) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
   _changed(n, old, v) { if (hasObs) _ex.mutated(this, { type: 'attributes', attributeName: n, oldValue: old }); if (ceActive) _plat.ceAttr(this, n, old, v); if (n.length > 2 && n[0] === 'o' && n[1] === 'n' && EVENTS_SET.has(n.slice(2))) inline(this, n.slice(2), v); if ((n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame') && this.isConnected) $.frame(5, this[ID]); if (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot'))) _ex.slotAttrChanged(this, n); }
   toggleAttribute(n, f) { const has = _elHasAttr.call(this, n); if (f === undefined ? !has : f) { if (!has) _elSetAttr.call(this, n, ''); return true; } _elRemAttr.call(this, n); return false; }
   getAttributeNS(x, n) { return $.hyd(4, this[ID], x == null ? '' : String(x), String(n)); }
@@ -605,7 +605,7 @@ class Element extends Node {
   matches(s) { const r = $.matches(this[ID], String(s)); if (r === null) throw new DOMException(`'${s}' is not a valid selector.`, 'SyntaxError'); return r; }
   closest(s) { for (let e = this; e; e = e.parentElement) if (e.matches(s)) return e; return null; }
   webkitMatchesSelector(s) { return this.matches(s); }
-  getBoundingClientRect() { const b = $.layoutRect(this[ID]); return b ? mkRect(b[0], b[1], b[2], b[3]) : rect(); } getClientRects() { const b = $.layoutRect(this[ID]); return b ? [mkRect(b[0], b[1], b[2], b[3])] : []; }
+  getBoundingClientRect() { if (_animActive) _plat.tickAnims(); const b = $.layoutRect(this[ID]); return b ? mkRect(b[0], b[1], b[2], b[3]) : rect(); } getClientRects() { if (_animActive) _plat.tickAnims(); const b = $.layoutRect(this[ID]); return b ? [mkRect(b[0], b[1], b[2], b[3])] : []; }
   scrollIntoView(arg) {
     let bm = 0, im = 0;
     if (arg === true) { bm = 1; im = 0; }
@@ -638,7 +638,7 @@ class Element extends Node {
   }
   attachShadow(o) { return getExtras().attachShadow(this, o); }
   attachInternals() { return getPlat().attachInternals(this); }
-  animate() { return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {}, finish() {}, addEventListener() {} }; } getAnimations() { return []; }
+  animate(kf, opts) { _animActive = true; return getPlat().elAnimate(this, kf, opts); } getAnimations(opts) { if (!_animActive && !$.plat(460, 2)) return []; _animActive = true; return getPlat().getAnims(this, opts); }
   setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; }
   checkVisibility(o) { const vis = o && o.checkVisibilityCSS !== undefined ? !!o.checkVisibilityCSS : (o && o.visibilityProperty !== undefined ? !!o.visibilityProperty : true); return $.checkVisibility(this[ID], !!(o && (o.checkOpacity || o.opacityProperty)), vis); }
   isObscured() { return $.isObscured(this[ID]); }
@@ -1153,7 +1153,9 @@ const HTMLCanvasElement = tag('HTMLCanvasElement', class extends HTMLElement {
   getContext(t, opts) {
     const kind = String(t || '');
     $.canvasSignal(this[ID], 1, kind);
-    if (kind.toLowerCase() === '2d') return this._c2d || (def(this, { _c2d: getPlat().makeCtx2d(this, opts) }), this._c2d);
+    const kl = kind.toLowerCase();
+    if (kl === '2d') { if (this._cgl) return null; return this._c2d || (def(this, { _c2d: getPlat().makeCtx2d(this, opts) }), this._c2d); }
+    if (kl === 'webgl' || kl === 'experimental-webgl' || kl === 'webgl2') { if (this._c2d) return null; return this._cgl || (def(this, { _cgl: getPlat().makeCtxWebgl(this, opts) }), this._cgl); }
     return null;
   }
   toDataURL() {
@@ -1178,7 +1180,7 @@ for (const [prop, defv] of [['width', 300], ['height', 150]]) {
   Object.defineProperty(HTMLCanvasElement.prototype, prop, {
     configurable: true, enumerable: true,
     get() { const a = $.attr(this[ID], prop); if (a === null) return defv; const n = parseInt(a, 10); return Number.isFinite(n) && n >= 0 ? n : defv; },
-    set(v) { const n = Math.max(0, Math.trunc(Number(v) || 0)); $.setAttr(this[ID], prop, String(n)); if (this._c2d) this._c2d.reset(); }
+    set(v) { const n = Math.max(0, Math.trunc(Number(v) || 0)); $.setAttr(this[ID], prop, String(n)); if (this._c2d) this._c2d.reset(); if (this._cgl) this._cgl._2d.reset(); }
   });
 }
 const HTMLDialogElement = tag('HTMLDialogElement', class extends HTMLElement {
@@ -1239,9 +1241,21 @@ const activate = (e, ev) => {
         const fid = di > 0 && _ex ? _ex.fidOfSubDoc(di) : 0;
         $.actOp(2, h, modOpen ? '\x00detached' : '_blank', '', (fid << 1) | (hasOp ? 0 : 1));
       }
-      else if (di > 0 && _ex) { _ex.navSubDoc(di, new _URL(n.getAttribute('href'), n.ownerDocument.baseURI).href, 'GET', '', ''); }
-      else if (_ex && _ex.tryNavIntercept(h)) {}
-      else go(h, false);
+      else {
+        const aTgt = n.getAttribute('target') || '', aLow = aTgt.toLowerCase();
+        let framed = false;
+        if (aTgt && aLow !== '_self' && aLow !== '_parent' && aLow !== '_top') {
+          const fl = $.frame(9);
+          for (let fi = 0; fi < fl.length; fi += 7) {
+            if (fl[fi + 4] === aTgt) { $.frame(7, fl[fi], h, 'GET', '', ''); framed = true; break; }
+          }
+        }
+        if (!framed) {
+          if (di > 0 && _ex) { _ex.navSubDoc(di, new _URL(n.getAttribute('href'), n.ownerDocument.baseURI).href, 'GET', '', ''); }
+          else if (_ex && _ex.tryNavIntercept(h)) {}
+          else go(h, false);
+        }
+      }
       break;
     }
     if ((t === 'button' || t === 'input') && !n.disabled) {
@@ -1302,7 +1316,7 @@ class Document extends Node {
   get URL() { const d = this[ID] >>> 22; return d === 0 ? $.url() : $.frame(0, d); } get documentURI() { return this.URL; }
   get defaultView() { const d = this[ID] >>> 22; return d === 0 ? W : (_ex ? _ex.subWin(d) : W); } get location() { const d = this[ID] >>> 22; return d === 0 ? location : (_ex ? _ex.subLoc(d) : location); } set location(v) { this.location.href = v; } get domain() { return location.hostname; } get referrer() { return $.referrer(); }
   get documentElement() { return this.children[0] || null; } get head() { return this.querySelector('html > head'); } get body() { return this.querySelector('html > body') || this.querySelector('html > frameset'); } get scrollingElement() { return this.documentElement; }
-  get doctype() { return this.childNodes.find(n => n.nodeType === 10) || null; } get compatMode() { return $.quirks() ? 'BackCompat' : 'CSS1Compat'; } get characterSet() { return $.encOp(2, this[ID] >>> 22); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return (this[ID] >>> 22) === 0 ? ($.plat(455) || 'text/html') : 'text/html'; } get xmlVersion() { return null; } get timeline() { return cache(this, '_tl', () => new (getExtras().DocumentTimeline)()); } getAnimations() { return []; }
+  get doctype() { return this.childNodes.find(n => n.nodeType === 10) || null; } get compatMode() { return $.quirks() ? 'BackCompat' : 'CSS1Compat'; } get characterSet() { return $.encOp(2, this[ID] >>> 22); } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return (this[ID] >>> 22) === 0 ? ($.plat(455) || 'text/html') : 'text/html'; } get xmlVersion() { return null; } get timeline() { return cache(this, '_tl', () => new (getExtras().DocumentTimeline)()); } getAnimations() { if (!_animActive && !$.plat(460, 2)) return []; _animActive = true; return getPlat().getRootAnims(this); }
   get readyState() { return (this[ID] >>> 22) === 0 ? ready : (this._rs || 'complete'); } get currentScript() { return (this[ID] >>> 22) === 0 ? current : (this._cs || null); }
   get activeElement() {
     const d = this[ID] >>> 22;
@@ -1437,10 +1451,20 @@ const storage = kind => { const s = def(new Storage(), { _k: kind }); return new
 
 // ---- Timers ----
 const timers = new Map(); let nextTimer = 1;
+const _TM = Symbol('tm');
 const schedule = (f, ms, args, every, kind = 0) => { const id = nextTimer++; ms = Math.max(0, Number(ms) || 0); timers.set(id, { f, args, every, ms, kind }); $.timer(id, ms); return id; };
 const setTimeout = (f, ms, ...a) => schedule(f, ms, a, false, 0);
 const clear = (id, kind) => { const n = Number(id), t = timers.get(n); if (!t || (kind !== undefined && t.kind !== kind)) return; timers.delete(n); $.untimer(n); };
-const onTimer = id => { const t = timers.get(id); if (!t) return; if (t.every) $.timer(id, Math.max(t.ms, 4)); else timers.delete(id); try { typeof t.f === 'function' ? t.f.apply(W, t.args) : (0, eval)(String(t.f)); } catch (e) { report(e); } };
+const onTimer = id => {
+  const t = timers.get(id); if (!t) return;
+  if (t.every) $.timer(id, Math.max(t.ms, 4)); else timers.delete(id);
+  try {
+    if (typeof t.f === 'function') {
+      const prev = W[_TM]; W[_TM] = t.f;
+      try { t.args.length ? W[_TM](...t.args) : W[_TM](); } finally { W[_TM] = prev; }
+    } else (0, eval)(String(t.f));
+  } catch (e) { report(e); }
+};
 const requestAnimationFrame = f => { if (typeof f !== 'function') throw new TypeError("Failed to execute 'requestAnimationFrame': parameter 1 is not of type 'Function'."); return schedule(() => f($.now() - $.started()), 16, [], false, 1); };
 const cancelAnimationFrame = id => clear(id, 1);
 const requestIdleCallback = (f, o) => getPlat().ric(f, o);
@@ -1588,6 +1612,7 @@ const Body = {
   _take() {
     if (this._bu) return Promise.reject(new TypeError('body stream already read'));
     this._bu = true;
+    if (this._sp) { const p = this._sp; this._sp = null; return p; }
     const b = this._b;
     this._b = null;
     if (this._bs && b === null) return getPlat().readStream(this._bs);
@@ -1702,10 +1727,10 @@ def(URL, {
   createObjectURL(b) { if (!(b instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'."); const u = 'blob:' + location.origin + '/' + $.uuid(); (blobUrls || (blobUrls = new Map())).set(u, b); return u; },
   revokeObjectURL(u) { if (blobUrls) blobUrls.delete(String(u)); }
 });
-const calls = new Map(); let nextCall = 1;
+const calls = new Map(); let nextCall = 1, streamRes = null;
 const FORBIDDEN = /^(accept-charset|accept-encoding|access-control-request-.*|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*)$/;
 const SIMPLE = /^(accept|accept-language|content-language)$/;
-const start = (r, done, isXhr) => {
+const start = (r, done, isXhr, fid) => {
   const u = new _URL(r.url), same = u.origin === location.origin, h = [], custom = [];
   if (!/^https?:$/.test(u.protocol)) {
     if (u.protocol === 'data:') {
@@ -1731,19 +1756,32 @@ const start = (r, done, isXhr) => {
   }
   for (const [k, v] of r.headers) { if (FORBIDDEN.test(k)) continue; h.push(k, v); if (!SIMPLE.test(k) && !(k === 'content-type' && /^(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)/i.test(v))) custom.push(k); }
   const cred = r.credentials === 'include' || (same && r.credentials !== 'omit'), preflight = !same && r.mode !== 'no-cors' && (!/^(GET|HEAD|POST)$/.test(r.method) || custom.length > 0), id = nextCall++;
-  const modeBits = (same ? 0 : r.mode === 'no-cors' ? 2 : r.mode === 'same-origin' ? 3 : 1) | (isXhr ? 128 : 0);
+  const modeBits = (same ? 0 : r.mode === 'no-cors' ? 2 : r.mode === 'same-origin' ? 3 : 1) | (isXhr ? 128 : 0) | ((fid || 0) << 8);
   calls.set(id, done); $.fetch(id, r.method, u.href.split('#')[0], h, r._b, cred, modeBits, preflight ? custom.sort().join(',') || '*' : ''); return id;
 };
-const onFetch = (id, status, text, url, headers, body, error, opaque, raw) => {
+const onFetchHeaders = (id, status, text, url, headers, opaque) => {
   const f = calls.get(id); if (!f) return; calls.delete(id);
+  let okB, noB;
+  const sp = new Promise((ok, no) => { okB = ok; noB = no; });
+  (streamRes || (streamRes = new Map())).set(id, [okB, noB]);
+  f({ status, text, url, headers, body: '', opaque, streamP: sp });
+};
+const onFetch = (id, status, text, url, headers, body, error, opaque, raw) => {
   if (raw && $.abIs(raw)) Object.setPrototypeOf(raw, ArrayBuffer.prototype);
   if (!error && _plat) _plat.perfNotifyResource(url);
+  if (streamRes && streamRes.has(id)) {
+    const pair = streamRes.get(id); streamRes.delete(id);
+    if (error) pair[1](new TypeError('Failed to fetch'));
+    else pair[0](opaque ? '' : (raw || body));
+    return;
+  }
+  const f = calls.get(id); if (!f) return; calls.delete(id);
   f(error ? { error } : { status, text, url, headers, body, opaque, raw });
 };
-const fetch = (i, o) => new Promise((ok, no) => {
+const fetch = (i, o, fid) => new Promise((ok, no) => {
   const r = new Request(i, o || {}); if (r.signal.aborted) return no(r.signal.reason);
   let settled = false, id = 0;
-  const onAbort = () => { if (settled) return; settled = true; if (id) { calls.delete(id); $.abort(id); } no(r.signal.reason); };
+  const onAbort = () => { if (settled) return; settled = true; if (id) { calls.delete(id); if (streamRes && streamRes.has(id)) { const p = streamRes.get(id); streamRes.delete(id); p[1](r.signal.reason); } $.abort(id); } no(r.signal.reason); };
   r.signal.addEventListener('abort', onAbort, { once: true });
   id = start(r, x => {
     if (settled) return; settled = true; r.signal.removeEventListener('abort', onAbort);
@@ -1751,9 +1789,10 @@ const fetch = (i, o) => new Promise((ok, no) => {
     const hs = []; for (let k = 0; k < x.headers.length; k += 2) hs.push([x.headers[k], x.headers[k + 1]]);
     const s = new Response(null, { status: x.opaque ? 200 : x.status, statusText: x.text, headers: x.opaque ? [] : hs });
     def(s, { _b: x.opaque ? '' : (x.raw || x.body) });
+    if (x.streamP) def(s, { _sp: x.streamP });
     if (x.opaque) { def(s, { _st: 0, _ok: false, _tp: 'opaque' }); } else { def(s, { _url: x.url, _red: x.url !== r.url.split('#')[0], _tp: 'basic' }); }
     ok(s);
-  });
+  }, false, fid || 0);
 });
 // ---- Geometry & Utilities ----
 class DOMRectReadOnly {
@@ -1794,7 +1833,7 @@ const getIdb = () => _idb || (_idb = _withPristineObj(() => (0, eval)($.idb(0))(
 const LAZY_MAP = Object.create(null);
 const regLazy = (names, load) => { for (const n of names) LAZY_MAP[n] = load; };
 regLazy(['Touch', 'TouchList', 'TouchEvent', 'DeviceOrientationEvent', 'DeviceMotionEvent', 'PublicKeyCredential', 'DOMImplementation', 'DOMParser', 'XMLSerializer', 'Range', 'Selection', 'TreeWalker', 'NodeIterator', 'MathMLElement', 'SVGGraphicsElement', 'SVGGeometryElement', 'SVGSVGElement', 'SVGAElement', 'SVGGElement', 'SVGDefsElement', 'SVGUseElement', 'SVGImageElement', 'SVGTextElement', 'SVGTSpanElement', 'SVGForeignObjectElement', 'SVGPathElement', 'SVGCircleElement', 'SVGRectElement', 'SVGLineElement', 'SVGPolygonElement', 'SVGPolylineElement', 'SVGSymbolElement', 'SVGClipPathElement', 'SVGLinearGradientElement', 'SVGRadialGradientElement', 'SVGStopElement', 'SVGFilterElement', 'SVGScriptElement', 'SVGTitleElement', 'SVGDescElement', 'SVGStyleElement', 'SVGMaskElement', 'SVGPatternElement', 'SVGMarkerElement', 'ScreenOrientation', 'VisualViewport', 'Navigation', 'ServiceWorkerContainer', 'ServiceWorkerRegistration', 'ServiceWorker', 'ServiceWorkerGlobalScope', 'ExtendableEvent', 'FetchEvent', 'CacheStorage', 'Cache', 'caches', 'SharedWorker', 'DocumentTimeline', 'TextTrackList', 'PerformanceNavigation', 'SecurityPolicyViolationEvent', 'navigation', 'visualViewport', 'XPathEvaluator', 'XPathResult', 'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload', 'MutationObserver', 'MutationRecord', 'IntersectionObserver', 'IntersectionObserverEntry', 'ResizeObserver', 'ResizeObserverEntry', 'MediaQueryList', 'MediaQueryListEvent', 'CloseEvent', 'ToggleEvent', 'Attr', 'NamedNodeMap', 'FileReader', 'FileList', 'DataTransfer', 'DataTransferItem', 'DataTransferItemList', 'DragEvent', 'ClipboardEvent', 'Lock', 'LockManager', 'WebSocket', 'EventSource', 'Worker', 'WorkerGlobalScope', 'DedicatedWorkerGlobalScope', 'WorkerNavigator', 'BroadcastChannel', 'MessageChannel', 'MessagePort'], getExtras);
-regLazy(['StyleSheet', 'StyleSheetList', 'MediaList', 'CSSStyleSheet', 'CSSRule', 'CSSStyleRule', 'CSSRuleList', 'CSSGroupingRule', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule', 'CSSLayerBlockRule', 'CSSLayerStatementRule', 'CSSKeyframesRule', 'CSSKeyframeRule', 'CSSFontFaceRule', 'CSSImportRule', 'ElementInternals', 'CustomStateSet', 'URLPattern', 'CompressionStream', 'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream', 'ImageData', 'CanvasRenderingContext2D', 'OffscreenCanvas', 'Path2D', 'CanvasGradient', 'CanvasPattern', 'TextMetrics', 'FontFace', 'FontFaceSet', 'scheduler', 'TaskController', 'TaskSignal', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceNavigationTiming', 'PerformanceResourceTiming', 'PerformanceEventTiming', 'PerformanceObserver', 'PerformanceObserverEntryList', 'DOMPointReadOnly', 'DOMPoint', 'DOMQuad', 'DOMMatrixReadOnly', 'DOMMatrix', 'WebKitCSSMatrix', 'Highlight', 'HighlightRegistry', 'SubtleCrypto'], getPlat);
+regLazy(['StyleSheet', 'StyleSheetList', 'MediaList', 'CSSStyleSheet', 'CSSRule', 'CSSStyleRule', 'CSSRuleList', 'CSSGroupingRule', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule', 'CSSLayerBlockRule', 'CSSLayerStatementRule', 'CSSKeyframesRule', 'CSSKeyframeRule', 'CSSFontFaceRule', 'CSSImportRule', 'ElementInternals', 'CustomStateSet', 'URLPattern', 'CompressionStream', 'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream', 'ImageData', 'CanvasRenderingContext2D', 'WebGLRenderingContext', 'OffscreenCanvas', 'Path2D', 'CanvasGradient', 'CanvasPattern', 'TextMetrics', 'FontFace', 'FontFaceSet', 'scheduler', 'TaskController', 'TaskSignal', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceNavigationTiming', 'PerformanceResourceTiming', 'PerformanceEventTiming', 'PerformanceObserver', 'PerformanceObserverEntryList', 'DOMPointReadOnly', 'DOMPoint', 'DOMQuad', 'DOMMatrixReadOnly', 'DOMMatrix', 'WebKitCSSMatrix', 'Highlight', 'HighlightRegistry', 'SubtleCrypto', 'Animation', 'KeyframeEffect', 'CSSAnimation', 'CSSTransition', 'AnimationEvent', 'TransitionEvent'], getPlat);
 regLazy(['indexedDB', 'IDBFactory', 'IDBDatabase', 'IDBObjectStore', 'IDBIndex', 'IDBTransaction', 'IDBRequest', 'IDBOpenDBRequest', 'IDBCursor', 'IDBCursorWithValue', 'IDBKeyRange', 'IDBVersionChangeEvent'], getIdb);
 // Define core WebIDL globals as own lazy properties on `window` so top-level `var Foo = typeof Foo === 'function' ? Foo : ...`
 // never shadows Window.prototype with `undefined` (WebIDL [Global=Window]).
@@ -1963,6 +2002,15 @@ const _openFrom = (u, t, f, fid, base) => {
   const idx = $.actOp(2, resolved, t === undefined || t === null ? '_blank' : String(t), feat, ((fid | 0) << 1) | (noOp ? 1 : 0));
   if (!idx || noOp) return null;
   const _pBodyEl = document.createElement('body');
+  let _pHtmlEl = null;
+  const _ensurePHtml = () => {
+    if (!_pHtmlEl) {
+      _pHtmlEl = document.createElement('html');
+      def(_pHtmlEl, { [OD]: _pDoc });
+      $.actOp(23, _pHtmlEl[ID], idx);
+    }
+    return _pHtmlEl;
+  };
   const _pBody = {
     get innerHTML() { return _pBodyEl.innerHTML; },
     set innerHTML(v) {
@@ -1973,7 +2021,14 @@ const _openFrom = (u, t, f, fid, base) => {
     },
     get textContent() { return _pBodyEl.textContent; },
     set textContent(v) { _pBodyEl.textContent = v; },
-    appendChild(n) { return _pBodyEl.appendChild(n); },
+    appendChild(n) {
+      const r = _pBodyEl.appendChild(n);
+      if (n && n[ID] !== undefined) {
+        def(n, { [OD]: _pDoc });
+        _ensurePHtml();
+      }
+      return r;
+    },
   };
   const _pDoc = {
     get readyState() { return resolved === 'about:blank' ? 'complete' : 'loading'; },
@@ -1981,11 +2036,12 @@ const _openFrom = (u, t, f, fid, base) => {
     get location() { return h.location; },
     title: '',
     body: _pBody,
-    documentElement: { outerHTML: '<html><head></head><body></body></html>' },
+    get documentElement() { return _ensurePHtml(); },
     querySelector: s => _pBodyEl.querySelector(s), querySelectorAll: s => _pBodyEl.querySelectorAll(s),
     createElement: tag => document.createElement(tag),
     open() { return _pDoc; }, write: _noop, writeln: _noop, close: _noop,
   };
+  def(_pBodyEl, { [OD]: _pDoc });
   const h = {
     closed: false, location: { href: resolved }, console: W.console, navigator: W.navigator,
     document: _pDoc,
@@ -1994,6 +2050,9 @@ const _openFrom = (u, t, f, fid, base) => {
     get innerWidth() { return fw > 0 ? fw : _vw(); }, get innerHeight() { return fh > 0 ? fh : _vh(); },
     get outerWidth() { return fw > 0 ? fw : _vw(); }, get outerHeight() { return fh > 0 ? fh : _vh(); },
     close() { if (!h.closed) { h.closed = true; $.actOp(6, idx); } }, focus: _noop, blur: _noop,
+    alert(m) { $.actOp(0, 0, m === undefined ? '' : String(m), '', idx); },
+    confirm(m) { return $.actOp(0, 1, m === undefined ? '' : String(m), '', idx); },
+    prompt(m, d) { return $.actOp(0, 2, m === undefined ? '' : String(m), d === undefined ? '' : String(d), idx); },
     postMessage(d, o, tr) { getExtras().postMessageCrossTab(idx, d, o, tr); },
     addEventListener: _noop, removeEventListener: _noop, dispatchEvent: () => false,
   };
@@ -2017,7 +2076,7 @@ expose({ window: W, self: W,
   performance, Performance, crypto: new Crypto(), Crypto,
   fetch, Headers, Request, Response, AbortController, AbortSignal, DOMRect, DOMRectReadOnly, atob, btoa, CSS, CSSStyleDeclaration, DOMException, Storage, History, Navigator, Location, Screen, CustomElementRegistry,
   Event, UIEvent, MouseEvent, PointerEvent, WheelEvent, KeyboardEvent, FocusEvent, InputEvent, CustomEvent, MessageEvent, PopStateEvent, HashChangeEvent, ErrorEvent, PromiseRejectionEvent, SubmitEvent, ProgressEvent, StorageEvent, EventTarget, Node, NodeList, RadioNodeList, HTMLCollection, CharacterData, Text, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument: Document, Element, HTMLElement, HTMLUnknownElement, SVGElement, SVGAnimatedString, HTMLMediaElement, DOMTokenList, ValidityState, NodeFilter: { SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 }, Window, event: undefined,
-  getComputedStyle: (e, pseudo) => { const id = idOf(e); const pRaw = pseudo ? String(pseudo).trim().toLowerCase() : ''; const pNorm = (pRaw === '::before' || pRaw === ':before') ? '::before' : (pRaw === '::after' || pRaw === ':after') ? '::after' : ''; const api = Object.create(CSSStyleDeclaration.prototype); Object.assign(api, { getPropertyValue(k) { const s = String(k); return $.computedStyle(id, s.startsWith('--') ? s : s.toLowerCase(), pNorm); }, getPropertyPriority() { return ''; }, setProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, removeProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, item() { return ''; }, [Symbol.iterator]: function* () {} }); const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-'); return new Proxy(api, { get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? '' : k === 'length' ? 0 : k === 'parentRule' ? null : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : t.getPropertyValue(key(k)) }); },
+  getComputedStyle: (e, pseudo) => { const id = idOf(e); const pRaw = pseudo ? String(pseudo).trim().toLowerCase() : ''; const pNorm = (pRaw === '::before' || pRaw === ':before') ? '::before' : (pRaw === '::after' || pRaw === ':after') ? '::after' : ''; const api = Object.create(CSSStyleDeclaration.prototype); Object.assign(api, { getPropertyValue(k) { if (_animActive) _plat.tickAnims(); const s = String(k); return $.computedStyle(id, s.startsWith('--') ? s : s.toLowerCase(), pNorm); }, getPropertyPriority() { return ''; }, setProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, removeProperty() { throw new DOMException('These styles are computed, and therefore read-only.', 'NoModificationAllowedError'); }, item() { return ''; }, [Symbol.iterator]: function* () {} }); const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-'); return new Proxy(api, { get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? '' : k === 'length' ? 0 : k === 'parentRule' ? null : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : t.getPropertyValue(key(k)) }); },
   matchMedia: q => getExtras().matchMedia(q), getSelection: () => getSel(),
   alert(m) { $.actOp(0, 0, m === undefined ? '' : String(m), ''); },
   confirm(m) { return !!$.actOp(0, 1, m === undefined ? '' : String(m), ''); },
@@ -2025,7 +2084,7 @@ expose({ window: W, self: W,
   print: _noop,
   open(u, t, f) { return _openFrom(u, t, f, 0, document.baseURI); },
   _openFrom,
-  close() { $.actOp(8); }, stop: _noop, focus: _noop, blur: _noop,
+  close() { $.actOp(8); }, stop() { $.actOp(21); }, focus: _noop, blur: _noop,
   scrollTo(a, b) { const x = typeof a === 'object' && a ? Number(a.left ?? $.actOp(1, 0)) : Number(a ?? 0), y = typeof a === 'object' && a ? Number(a.top ?? $.actOp(1, 1)) : Number(b ?? 0); if ($.actOp(5, 0, x, y)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); if (_ex) _ex.onScroll(); } },
   scrollBy(a, b) { const dx = typeof a === 'object' && a ? Number(a.left ?? 0) : Number(a ?? 0), dy = typeof a === 'object' && a ? Number(a.top ?? 0) : Number(b ?? 0); if ($.actOp(5, 1, dx, dy)) { fire(document, new Event('scroll')); fire(W, new Event('scroll')); if (_ex) _ex.onScroll(); } },
   scroll(a, b) { W.scrollTo(a, b); }, moveTo: _noop, resizeTo: _noop, reportError: report,
@@ -2098,7 +2157,7 @@ const _ISO_CORE = {
   setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, queueMicrotask, fetch,
 };
 return {
-  onTimer, onFetch, readBlob: readBlobUrl,
+  onTimer, onFetch, onFetchHeaders, readBlob: readBlobUrl,
   ext(op, a, b, c, d, e, f) {
     if (op === 5) { const el = wrap(a); if (el) fire(el, new Event('load')); return; }
     if (op <= 1) { if (_ex) _ex.ext(op, a, b, c, d, e, f); return; }
@@ -2108,11 +2167,17 @@ return {
     ready = s;
     fire(document, new Event('readystatechange'));
     if (s === 'interactive') {
+      if (!_animActive && $.plat(460, 2)) { _animActive = true; getPlat().syncAnims(document); }
       if (!focused && $.actOp(9, 6)) { const af = document.querySelector('[autofocus]'); if (af && !af.disabled) focusTo(af); }
       fire(document, new Event('DOMContentLoaded', { bubbles: true }));
     }
-    if (s === 'complete') { fire(W, new Event('load')); fire(W, new Event('pageshow')); }
+    if (s === 'complete') {
+      if (!_animActive && $.plat(460, 2)) { _animActive = true; getPlat().syncAnims(document); }
+      fire(W, new Event('load')); fire(W, new Event('pageshow'));
+    }
   },
+  tickAnims() { if (_animActive) _plat.tickAnims(); },
+  fontsReady() { if (_plat && _plat.onFontsReady) _plat.onFontsReady(); },
   current(id) { current = id < 0 ? null : wrap(id); }, scriptEvent(id, ok) { const el = wrap(id); if (el && !el._cspBlocked) fire(el, new Event(ok ? 'load' : 'error')); },
   rejected(p, r) { const ev = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(W, ev)) { if (!$.actOp(18, r)) console.error('Uncaught (in promise)', r); } },
   click(id) { return clickEl(wrap(id)); },

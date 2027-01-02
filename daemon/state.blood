@@ -624,6 +624,10 @@ pub struct CdpState {
     pub popup_seq_of: Map<u64, u32> = Map.new()
     /// Popup initial nav deferred until `Runtime.runIfWaitingForDebugger` arrives.
     pub pending_popup_nav: Map<u64, CdpPopupNav> = Map.new()
+    /// Deferred popup `Page.javascriptDialogOpening` payloads keyed by `(opener_pid << 32) | popup_seq` (`PO-005`).
+    pub pending_popup_dialogs: Map<u64, Vec<(u64, str)>> = Map.new()
+    /// Active cross-tab popup dialog routing: `popup_pid -> opener_pid` for `Page.handleJavaScriptDialog`.
+    pub popup_dialog_opener: Map<u64, u64> = Map.new()
     pub active_target: u64
     pub next_session: u64
     pub next_context: u64
@@ -1587,6 +1591,7 @@ pub fn Hub.cdp_close_target_into(h: Hub, cfg: Config, pid: u64, mut out: Vec<Out
         let _ = st.target_openers.remove(pid)
         let _ = st.popup_seq_of.remove(pid)
         let _ = st.pending_popup_nav.remove(pid)
+        let _ = st.popup_dialog_opener.remove(pid)
         if st.target_ctx.remove(pid) is .Some(ctx_id) {
             if st.contexts.remove(ctx_id) is .Some(c) {
                 let ci: CdpContextInfo = c
@@ -2224,6 +2229,10 @@ pub fn Hub.cdp_spawn_popup(
         h.cdp_sw_unregister(cfg, opener_pid, referrer)
         return
     }
+    if url == "\x00dlg" {
+        h.cdp_emit_popup_dialog(cfg, opener_pid, popup_seq, referrer)
+        return
+    }
     let (ctx_id, proxy, init_cookies, owner_conn, vp_w, vp_h) = h.cdp.with_mutex { mut st => {
         let cid: str = st.target_ctx.lookup(opener_pid) ?? ""
         let px: str = ""
@@ -2322,6 +2331,79 @@ pub fn Hub.cdp_sw_unregister(h: Hub, cfg: Config, host_pid: u64, scope: str) nee
 /// Pops any deferred popup initial navigation for `pid` when `Runtime.runIfWaitingForDebugger` arrives.
 pub fn Hub.cdp_take_pending_popup_nav(h: Hub, pid: u64) -> Option<CdpPopupNav> {
     h.cdp.with_mutex { mut st => st.pending_popup_nav.remove(pid) }
+}
+
+/// Routes a `popup.alert/confirm/prompt` dialog event from `opener_pid` onto its popup target (`PO-005`).
+/// If the popup target has not attached or resumed from debugger yet, queues it until `runIfWaitingForDebugger`.
+pub fn Hub.cdp_emit_popup_dialog(h: Hub, cfg: Config, opener_pid: u64, popup_seq: u32, ev_json: str) needs { marrow.net.Sys } {
+    if popup_seq == 0 { return }
+    if cfg.worker_child {
+        h.cdp_spawn_popup(cfg, opener_pid, "\x00dlg", ev_json, "", false, false, 0u32, 0u32, popup_seq)
+        return
+    }
+    let key: u64 = (opener_pid << 32u64) | popup_seq.to_u64()
+    let direct_ppid: u64 = h.cdp.with_mutex { mut st => {
+        if st.popup_pids.lookup(key) is .Some(ppid) {
+            let wfd: bool = false
+            if st.profile_sessions.get_view(ppid) is .Some(skeys) {
+                for sk in skeys {
+                    if st.sessions.get_view(sk) is .Some(sess) {
+                        if sess.waiting_for_debugger { wfd = true; break }
+                    }
+                }
+            }
+            if !wfd {
+                st.popup_dialog_opener.insert(ppid, opener_pid)
+                ppid
+            } else {
+                let q: Vec<(u64, str)> = if st.pending_popup_dialogs.remove(key) is .Some(v) { v } else { [] }
+                q.push((opener_pid, ev_json.clone()))
+                st.pending_popup_dialogs.insert(key, q)
+                0u64
+            }
+        } else {
+            let q: Vec<(u64, str)> = if st.pending_popup_dialogs.remove(key) is .Some(v) { v } else { [] }
+            q.push((opener_pid, ev_json.clone()))
+            st.pending_popup_dialogs.insert(key, q)
+            0u64
+        }
+    } }
+    if direct_ppid > 0 {
+        let msg_s: str = "{\"method\":\"Marrow.emitPopupDialog\",\"params\":{\"payload\":${quoted(ev_json)}}}"
+        let msg_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(msg_s), 16) catch { _ => return }
+        h.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: direct_ppid, params: msg_v, cdp: true, cdp_session: "" })
+    }
+}
+
+/// Flushes any queued popup dialog events for `popup_pid` once it finishes `Runtime.runIfWaitingForDebugger`.
+pub fn Hub.cdp_flush_popup_dialogs(h: Hub, cfg: Config, popup_pid: u64) needs { marrow.net.Sys } {
+    let evs: Vec<str> = h.cdp.with_mutex { mut st => {
+        let out: Vec<str> = []
+        let pseq: u32 = st.popup_seq_of.lookup(popup_pid) ?? 0u32
+        if pseq > 0 {
+            let (op_pid, _ofid, _can) = st.target_openers.lookup(popup_pid) ?? (0u64, "", false)
+            if op_pid > 0 {
+                let key: u64 = (op_pid << 32u64) | pseq.to_u64()
+                if st.pending_popup_dialogs.remove(key) is .Some(items) {
+                    for it in items {
+                        st.popup_dialog_opener.insert(popup_pid, it.0)
+                        out.push(it.1.clone())
+                    }
+                }
+            }
+        }
+        out
+    } }
+    for ev_json in evs {
+        let msg_s: str = "{\"method\":\"Marrow.emitPopupDialog\",\"params\":{\"payload\":${quoted(ev_json)}}}"
+        let msg_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(msg_s), 16) catch { _ => continue }
+        h.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: popup_pid, params: msg_v, cdp: true, cdp_session: "" })
+    }
+}
+
+/// Pops the opener profile id waiting on a popup JS dialog on `popup_pid`, if any.
+pub fn Hub.cdp_take_popup_dialog_opener(h: Hub, popup_pid: u64) -> Option<u64> {
+    h.cdp.with_mutex { mut st => st.popup_dialog_opener.remove(popup_pid) }
 }
 
 /// CDP `Target.getTargets` `targetInfos` JSON array.

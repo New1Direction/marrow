@@ -942,10 +942,23 @@ priv fn wal_process_batch(
                         let gv: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(gs), 16) catch { _ => std.json.Value.Null }
                         hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: pid, params: gv, cdp: true, cdp_session: "" })
                     }
+                    if defer_popup_nav && !init_url.is_empty() && init_url != "about:blank" {
+                        let ps_nav: str = "{\"method\":\"Marrow.markPendingPopupNav\",\"params\":{}}"
+                        let pv_nav: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(ps_nav), 16) catch { _ => std.json.Value.Null }
+                        hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: pid, params: pv_nav, cdp: true, cdp_session: "" })
+                    }
+                    if req.is_popup && req.opener_pid > 0 && req.popup_seq > 0 {
+                        let rp_s: str = "{\"method\":\"Marrow.registerPopupPid\",\"params\":{\"seq\":${req.popup_seq},\"pid\":$pid}}"
+                        let rp_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(rp_s), 16) catch { _ => std.json.Value.Null }
+                        hub.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: req.opener_pid, params: rp_v, cdp: true, cdp_session: "" })
+                    }
                     if !target_out.is_empty() {
                         hub.cdp.with_mutex { mut st => for x in move target_out { st.outbox.push(move x) } }
                     }
                     marrow.net.Sys.event_set(cfg.wake)
+                    if !defer_popup_nav && req.is_popup && req.popup_seq > 0 {
+                        hub.cdp_flush_popup_dialogs(cfg, pid)
+                    }
                     if !defer_popup_nav && ((!init_url.is_empty() && init_url != "about:blank") || req.is_popup) {
                         let nav_str: str = "{\"url\":${quoted(init_url)},\"referrer\":${quoted(req.referrer)},\"has_opener\":${if req.is_popup && req.can_access_opener { "true" } else { "false" }},\"close_after_init\":${if req.is_popup && req.close_after_init { "true" } else { "false" }},\"is_popup\":${if req.is_popup { "true" } else { "false" }}}"
                         let nav_json: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(nav_str), 16) catch { _ => std.json.Value.Null }
@@ -2275,7 +2288,8 @@ priv fn Lane.has_bg_frame_work(lane: Lane, cfg: Config) -> bool {
     if !cfg.cdp_enabled() || lane.slots.is_empty() { return false }
     for k in lane.slots.keys_view() {
         if lane.slots.get_view(k) is .Some(sl) {
-            if sl.tab.vm.time_sliced { continue }
+            if sl.tab.vm.time_sliced && !sl.tab.bg_timer_sliced { continue }
+            if sl.tab.bg_timer_sliced || !sl.tab.cdp_deferred_popup_dialogs.is_empty() { return true }
             if sl.tab.has_pending_frame_bg() { return true }
             if sl.tab.cdp_active && !sl.tab.halted {
                 if !sl.tab.vm.page.timers.is_empty() || !sl.tab.workers.is_empty() || !sl.tab.vm.page.worker_cmds.is_empty() || sl.tab.has_frame_worker_cmds() || !sl.tab.worker_flights.is_empty() || !sl.tab.vm.page.cross_tab_msgs.is_empty() {
@@ -2295,17 +2309,28 @@ priv fn Lane.step_bg_frames(mut lane: Lane, hub: Hub, cfg: Config) needs { marro
     let bg_pids: Vec<u64> = []
     for k in lane.slots.keys_view() {
         if lane.slots.get_view(k) is .Some(sl) {
-            if !sl.tab.vm.time_sliced && sl.tab.has_due_bg_work(now) { bg_pids.push(k) }
+            if (!sl.tab.vm.time_sliced || sl.tab.bg_timer_sliced) && sl.tab.has_due_bg_work(now) { bg_pids.push(k) }
         }
     }
     for pid in bg_pids {
         if lane.slots.remove(pid) is .Some(found) {
             let s: LaneSlot = found
+            let was_bg_sliced: bool = s.tab.bg_timer_sliced
             let _ = s.tab.pump_frame_bg()
             drain_cdp_events(pid, mut s.tab, hub, cfg)
             let want_nav: bool = (!s.busy || (lane.active_cdp_evals != 0 && lane.has_only_cdp_eval(pid))) && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
+            let wake_waiting: Option<Job> = if was_bg_sliced && !s.tab.bg_timer_sliced && !s.busy { s.waiting.pop_front() } else { .None }
+            if wake_waiting.is_some() {
+                lane.local_tick += 1
+                s.used = lane.local_tick
+                s.busy = true
+            }
             lane.slots.insert(pid, s)
             if want_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
+            if wake_waiting is .Some(wj) {
+                hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                lane.start_job(move wj, "", hub, cfg)
+            }
         }
     }
 }
@@ -2373,8 +2398,10 @@ priv fn Lane.poll_active_sockets_ex(mut lane: Lane, wake_fd: i32, rpc_fd: i32, w
             wait = std.num.min(wait, std.num.max(qrem, 0))
         }
         if lane.active[k].kind == 14 {
-            let waiting_dlg: bool = if lane.slots.get_view(pid) is .Some(sl_d) { sl_d.tab.vm.is_waiting_js_dialog() } else { false }
-            if !waiting_dlg { wait = 0 }
+            let waiting_ext: bool = if lane.slots.get_view(pid) is .Some(sl_d) {
+                sl_d.tab.vm.is_waiting_js_dialog() || sl_d.tab.vm.is_waiting_sync_xhr()
+            } else { false }
+            if !waiting_ext { wait = 0 }
         } else if lane.active[k].run.is_sliced() {
             wait = 0
         }
@@ -2402,6 +2429,10 @@ priv fn Lane.poll_active_sockets_ex(mut lane: Lane, wake_fd: i32, rpc_fd: i32, w
                 let (fbusy, fnext) = sl.tab.frame_work_status(poll_now)
                 if fbusy { wait = 0 }
                 else if fnext < wait { wait = std.num.max(fnext, 0) }
+                if sl.tab.bg_timer_sliced && !sl.tab.vm.is_waiting_sync_xhr() && !sl.tab.vm.is_waiting_js_dialog() { wait = 0 }
+                for dd in sl.tab.cdp_deferred_popup_dialogs {
+                    wait = std.num.min(wait, std.num.max(dd.0 - poll_now, 0))
+                }
             }
             if sl.tab.has_pending_frame_bg() || !sl.tab.worker_flights.is_empty() {
                 let bfrom: u64 = fds.len()
@@ -3303,7 +3334,11 @@ priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config)
         let doc_u: str = quoted(t.vm.page.url)
         for dlg in std.mem.take(mut t.vm.page.cdp_dialogs_open) {
             let ev: str = "{\"url\":$doc_u,\"message\":${quoted(dlg.1)},\"type\":${quoted(dlg.0)},\"hasBrowserHandler\":true,\"defaultPrompt\":${quoted(dlg.2)}}"
-            hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.javascriptDialogOpening", ev)
+            if dlg.3 > 0 {
+                hub.cdp_emit_popup_dialog(cfg, pid, dlg.3, ev)
+            } else {
+                hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.javascriptDialogOpening", ev)
+            }
         }
     }
     if !t.cdp_worker_events.is_empty() {
@@ -3385,6 +3420,7 @@ priv fn cdp_skips_resume(method: str) -> bool {
         | "Fetch.enable" | "Fetch.disable" | "Fetch.fulfillRequest" | "Fetch.continueRequest"
         | "Fetch.failRequest" | "Fetch.continueResponse" | "Fetch.continueWithAuth"
         | "Marrow.deliverCrossTabMsg" | "Marrow.setSwHost" | "Marrow.swUnregister"
+        | "Marrow.registerPopupPid" | "Marrow.emitPopupDialog" | "Marrow.resolvePopupDialog"
         | "Network.setCacheDisabled" | "Network.clearBrowserCache" | "Network.emulateNetworkConditions" => true,
         _ => false,
     }
@@ -3396,6 +3432,7 @@ priv fn is_fetch_reentrant_cdp(method: str) -> bool {
         | "Fetch.continueResponse" | "Fetch.continueWithAuth"
         | "Fetch.enable" | "Fetch.disable"
         | "Page.handleJavaScriptDialog"
+        | "Marrow.registerPopupPid" | "Marrow.resolvePopupDialog"
         | "Network.setCacheDisabled" | "Network.setExtraHTTPHeaders" => true,
         _ => false,
     }
@@ -3913,6 +3950,17 @@ priv fn Lane.has_only_cdp_eval(lane: Lane, pid: u64) -> bool {
     found
 }
 
+priv fn Lane.has_only_bg_nav(lane: Lane, pid: u64) -> bool {
+    let found: bool = false
+    for aj in lane.active {
+        if aj.job.profile == pid {
+            if aj.kind != 5 || aj.job.conn != 0 { return false }
+            found = true
+        }
+    }
+    found
+}
+
 /// True when `open` should check the shared Adaptive Toolsmith registry for a matching verified
 /// saved tool (both explicit `auto_adapt: true` and automatic zero-hint reuse on plain `open`,
 /// unless opted out via `no_shared_tools: true` or incompatible explicit view/tier flags).
@@ -3953,8 +4001,57 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
         let s: LaneSlot = found
         if s.busy {
             let cdp_m: str = if job.cdp { text_param(job.params, "method") } else { "" }
+            // A new browser-initiated CDP navigation supersedes and cancels any in-flight navigation
+            // on the same tab (matching Chromium: `net::ERR_ABORTED` + `Network.loadingFailed`).
+            if job.cdp && (cdp_m == "Page.navigate" || cdp_m == "Page.reload" || cdp_m == "Page.navigateToHistoryEntry" || cdp_m == "Page.setDocumentContent") {
+                let canceled_nav: bool = false
+                let other_active: bool = false
+                let ai: u64 = 0
+                while ai < lane.active.len() {
+                    if lane.active[ai].job.profile == pid {
+                        let ak: u8 = lane.active[ai].kind
+                        if ak == 5 || (ak == 7 && lane.active[ai].run.stage != 0) {
+                            let aj: ActiveJob = lane.active.remove(ai) catch { _ => break }
+                            canceled_nav = true
+                            s.tab.cancel_active_nav(mut aj.run)
+                            drain_cdp_events(pid, mut s.tab, hub, cfg)
+                            hub.active.with { a => { let _ = a.fetch_sub(1, .Relaxed) } }
+                            if aj.job.conn != 0 && !aj.job.id.is_empty() {
+                                if ak == 5 {
+                                    hub.emit_cdp(cfg, pid, marrow.dom.CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":${quoted(aj.cdp_frame_id)}}")
+                                    let wire: str = if !aj.cdp_empty {
+                                        let body: str = "{\"frameId\":${quoted(aj.cdp_frame_id)},\"loaderId\":${quoted(aj.cdp_loader_id)},\"errorText\":\"net::ERR_ABORTED\"}"
+                                        cdp_reply_ok(aj.job.id, aj.job.cdp_session, body)
+                                    } else {
+                                        reply_error(aj.job, Failure { code: -32000, message: "net::ERR_ABORTED" })
+                                    }
+                                    hub.cdp_send(cfg, aj.job.conn, 0, move wire)
+                                } else {
+                                    hub.cdp_send(cfg, aj.job.conn, 0, cdp_reply_ok(aj.job.id, aj.job.cdp_session, "{}"))
+                                }
+                            }
+                        } else {
+                            other_active = true
+                            ai += 1
+                        }
+                    } else {
+                        ai += 1
+                    }
+                }
+                if canceled_nav {
+                    s.tab.vm.page.nav = .None
+                    if !other_active {
+                        s.used = ltick
+                        lane.slots.insert(pid, s)
+                        hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
+                        lane.start_job(move job, "", hub, cfg)
+                        return
+                    }
+                }
+            }
             let allow_reenter: bool = job.cdp && cdp_m != "Page.close" && (
                 (lane.active_cdp_evals != 0 && lane.has_only_cdp_eval(pid))
+                || (lane.has_only_bg_nav(pid) && cdp_m != "Page.navigate" && cdp_m != "Page.reload" && cdp_m != "Page.navigateToHistoryEntry" && cdp_m != "Page.setDocumentContent")
                 || is_fetch_reentrant_cdp(cdp_m)
                 || cdp_m == "Marrow.deliverCrossTabMsg"
                 || cdp_m == "Marrow.swUnregister"
@@ -3970,6 +4067,14 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
             s.waiting.push_back(move job)
             lane.slots.insert(pid, s)
             return
+        }
+        if s.tab.bg_timer_sliced {
+            let cdp_m2: str = if job.cdp { text_param(job.params, "method") } else { "" }
+            if !(job.cdp && is_fetch_reentrant_cdp(cdp_m2)) && cdp_m2 != "Page.close" {
+                s.waiting.push_back(move job)
+                lane.slots.insert(pid, s)
+                return
+            }
         }
         s.busy = true
         s.used = ltick
@@ -7165,6 +7270,20 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
             lane.slots.insert(pid, s)
             return .Some(aj)
         }
+        if s.tab.vm.is_waiting_sync_xhr() {
+            if !s.tab.vm.page.calls.is_empty() || !s.tab.blocked_fetches.is_empty() || !s.tab.vm.page.aborted.is_empty() {
+                s.tab.drain_page_fetches()
+            }
+            if !s.tab.flights.is_empty() {
+                let bodies_x: Map<u32, str> = Map.new()
+                s.tab.land(mut bodies_x)
+            }
+            drain_cdp_events(pid, mut s.tab, hub, cfg)
+            if s.tab.vm.is_waiting_sync_xhr() {
+                lane.slots.insert(pid, s)
+                return .Some(aj)
+            }
+        }
         let s_res: Result<Option<CdpExec>, Failure> = if aj.cdp_group == "\x00input" {
             try cdp_step_input_sliced(mut s.tab)
         } else {
@@ -7530,15 +7649,19 @@ priv fn Lane.start_bg_cdp_nav(mut lane: Lane, pid: u64, hub: Hub, cfg: Config) n
     if s.tab.vm.page.nav.is_some() && s.tab.check_beforeunload() {
         s.tab.cdp_beforeunload_nav = std.mem.replace(mut s.tab.vm.page.nav, .None)
         s.tab.cdp_beforeunload_action = 2u8
-        s.tab.vm.page.cdp_dialogs_open.push(("beforeunload", "", ""))
+        s.tab.vm.page.cdp_dialogs_open.push(("beforeunload", "", "", 0u32))
         drain_cdp_events(pid, mut s.tab, hub, cfg)
         lane.slots.insert(pid, s)
         return
     }
     let nav_res: Result<Option<(marrow.dom.AsyncRun, str, str)>, marrow.dom.TabError> = try s.tab.start_pending_nav()
     drain_cdp_events(pid, mut s.tab, hub, cfg)
+    let started_bg: bool = nav_res is .Ok(.Some(_))
+    let was_busy: bool = s.busy
+    if started_bg && !was_busy { s.busy = true }
     lane.slots.insert(pid, s)
     if nav_res is .Ok(.Some((run, fid, lid))) {
+        hub.active.with { a => { let _ = a.fetch_add(1, .Relaxed) } }
         let bg_job: Job = Job {
             conn: 0, id: "", method: "cdp_bg_nav", profile: pid, params: std.json.Value.Null, cdp: true, cdp_session: "",
         }
@@ -7816,7 +7939,7 @@ priv fn Lane.complete_job_ex(
         for inst in move deferred { lane.apply_install(move inst, hub, cfg) }
         if lane.slots.remove(pid) is .Some(after) {
             let s2: LaneSlot = after
-            if !s2.busy && s2.waiting.pop_front() is .Some(next_j) {
+            if !s2.busy && !s2.tab.bg_timer_sliced && s2.waiting.pop_front() is .Some(next_j) {
                 lane.local_tick += 1
                 s2.used = lane.local_tick
                 s2.busy = true
@@ -7829,7 +7952,7 @@ priv fn Lane.complete_job_ex(
         }
         return
     }
-    if s.waiting.pop_front() is .Some(next_j) {
+    if !s.tab.bg_timer_sliced && s.waiting.pop_front() is .Some(next_j) {
         lane.local_tick += 1
         s.used = lane.local_tick
         s.busy = true
