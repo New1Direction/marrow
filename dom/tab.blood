@@ -213,6 +213,13 @@ pub struct Tab {
     /// Pending `beforeunload` dialog action (`0` = none, `1` = `Page.close`, `2` = JS navigation).
     pub cdp_beforeunload_action: u8 = 0
     pub cdp_beforeunload_nav: Option<Nav> = .None
+    /// Whether `Page.setBypassCSP` is active for this tab and its frames.
+    pub cdp_bypass_csp: bool = false
+    /// Transient CSP / Referrer-Policy response headers staged for the imminent document commit.
+    pub pending_doc_csp: Vec<str> = []
+    pub pending_doc_ref_policy: str = ""
+    /// Last 200 document response `(url, raw_body, raw_content_type)` for HTTP 304 reload revalidation.
+    pub last_doc_cache: Option<(str, Vec<u8>, str)> = .None
     pub nav_history: Vec<(u64, str, str)>
     /// Parallel `page_gen` per `nav_history` entry so `Page.navigateToHistoryEntry` detects same-document traversals (`pushState`).
     pub nav_history_gen: Vec<u64> = []
@@ -387,6 +394,7 @@ pub struct AsyncRun {
     priv doc_id: u64
     priv doc_cdp_req_id: str
     priv doc_auth_attempts: u8 = 0
+    priv explicit_referrer: bool = false
     priv now_scripts: Vec<u32>
     priv later_scripts: Vec<u32>
     priv bodies: Map<u32, str>
@@ -836,7 +844,7 @@ priv fn Tab.request_image_url_cdp(mut t: Tab, orig_url: str, cur_url: str, hops:
     let doc_url: str = if fid > 0 {
         if t.frame_index(fid) is .Some(fi) { t.frames[fi].url.clone() } else { t.vm.page.url.clone() }
     } else { t.vm.page.url.clone() }
-    if !doc_url.is_empty() && doc_url != "about:blank" && !doc_url.starts_with("data:") {
+    if !doc_url.is_empty() && doc_url != "about:blank" && !doc_url.starts_with("data:") && !marrow.vault.ascii_lower(t.vm.page.referrer_policy).contains("no-referrer") {
         let ref_v: str = if origin_of(doc_url) == origin_of(cur_url) { doc_url.clone() } else { "${origin_of(doc_url)}/" }
         req.headers.push(("Referer", ref_v))
     }
@@ -1678,6 +1686,26 @@ pub fn Tab.hook(mut t: Tab, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Va
 
 pub fn Tab.cdp_hook(mut t: Tab, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } { t.hook(name, args) }
 
+/// Runs a prelude hook cooperatively with `quantum_ms` slicing so CDP `alert()`/`confirm()`/`prompt()`
+/// triggered by `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` suspends until `Page.handleJavaScriptDialog`.
+pub fn Tab.cdp_hook_sliced(mut t: Tab, name: str, args: Vec<marrow.js.Val>, quantum_ms: i64) -> Option<marrow.js.Val> needs { marrow.js.Host } {
+    if t.halted { return .Some(marrow.js.UNDEF) }
+    t.arm_script_budget()
+    let f: marrow.js.Val = t.vm.get_str(t.hooks, name) catch { _ => return .Some(marrow.js.UNDEF) }
+    let hooks: marrow.js.Val = t.hooks
+    let res: Option<marrow.js.Val> = t.vm.start_call_sliced(f, hooks, args, quantum_ms) catch { e => {
+        t.failed(e)
+        return .Some(marrow.js.UNDEF)
+    } }
+    if res is .Some(r) {
+        t.vm.roots.push(r)
+        t.microtasks()
+        let _ = try t.vm.roots.pop()
+        return .Some(r)
+    }
+    .None
+}
+
 /// Switches the DOM prelude's `activeFrameWin` for same-origin child iframe evaluation
 /// without resetting script budgets, draining microtasks, or clearing yielded `vm.native_cont`.
 pub fn Tab.cdp_set_active_frame(mut t: Tab, fid: u32) needs { marrow.js.Host } {
@@ -2159,6 +2187,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
     if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
+        t.start_prefetch_links()
         if !t.fetch_enabled { t.finish_css_loads() }
     }
     if has_img_or_style || !t.vm.page.ext_sheets.is_empty() {
@@ -2752,6 +2781,9 @@ priv fn Tab.relief_gc_if_needed(mut t: Tab) needs { marrow.js.Host } {
 
 pub fn Tab.run_init_scripts(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     if t.init_scripts.is_empty() || t.halted { return }
+    let prev_exempt: bool = t.vm.csp_exempt
+    t.vm.csp_exempt = true
+    defer { t.vm.csp_exempt = prev_exempt }
     let list: Vec<(str, str, str)> = t.init_scripts.clone()
     for entry in list {
         if entry.1.trim().is_empty() { continue }
@@ -2872,9 +2904,50 @@ priv fn Tab.eval_code(mut t: Tab, move source0: str, url: str) -> marrow.js.Val 
 }
 
 priv fn Tab.eval_code_sliced(mut t: Tab, move source0: str, url: str, quantum_ms: i64) -> Option<marrow.js.Val> needs { marrow.js.Host } fails { marrow.js.Throw } {
+    t.eval_code_sliced_at_line(move source0, url, 0u32, quantum_ms)?
+}
+
+priv fn Tab.eval_code_sliced_at_line(mut t: Tab, move source0: str, url: str, line_offset: u32, quantum_ms: i64) -> Option<marrow.js.Val> needs { marrow.js.Host } fails { marrow.js.Throw } {
     let f: marrow.js.Val = t.prepare_eval_closure(move source0, url)?
+    if line_offset > 0 && f.is_obj() {
+        let cl_i: u64 = t.vm.h.objs[f.id().to_u64()].data.to_u64()
+        if cl_i < t.vm.h.closures.items.len() {
+            let ci: u64 = t.vm.h.closures.items[cl_i].code.to_u64()
+            if ci < t.vm.codes.len() {
+                let si: u64 = t.vm.codes[ci].script.to_u64()
+                if si < t.vm.scripts.len() { t.vm.scripts[si].line_offset = line_offset }
+            }
+        }
+    }
     let global: marrow.js.Val = marrow.js.Val.obj_id(t.vm.r.global)
     t.vm.start_call_sliced(f, global, [], quantum_ms)?
+}
+
+priv fn Tab.eval_code_at_line(mut t: Tab, move source0: str, url: str, line_offset: u32) -> marrow.js.Val needs { marrow.js.Host } fails { marrow.js.Throw } {
+    let f: marrow.js.Val = t.prepare_eval_closure(move source0, url)?
+    if line_offset > 0 && f.is_obj() {
+        let cl_i: u64 = t.vm.h.objs[f.id().to_u64()].data.to_u64()
+        if cl_i < t.vm.h.closures.items.len() {
+            let ci: u64 = t.vm.h.closures.items[cl_i].code.to_u64()
+            if ci < t.vm.codes.len() {
+                let si: u64 = t.vm.codes[ci].script.to_u64()
+                if si < t.vm.scripts.len() { t.vm.scripts[si].line_offset = line_offset }
+            }
+        }
+    }
+    let global: marrow.js.Val = marrow.js.Val.obj_id(t.vm.r.global)
+    t.vm.call(f, global, [])?
+}
+
+priv fn Tab.evaluate_at_line(mut t: Tab, move source: str, url: str, line_offset: u32) needs { marrow.js.Host } {
+    if t.halted { return }
+    t.arm_script_budget()
+    let _ = t.eval_code_at_line(move source, url, line_offset) catch { e => {
+        t.failed(e)
+        marrow.js.UNDEF
+    } }
+    t.microtasks()
+    t.relief_gc_if_needed()
 }
 
 /// Evaluates source text as one task.
@@ -3021,6 +3094,8 @@ pub fn Tab.open_popup(mut t: Tab, url: str, referrer: str) needs { marrow.js.Hos
     let at: u64 = full.find("#") ?? full.len()
     if at < full.len() && !final_url.contains("#") { final_url.push(full[at..]) }
     let ref_hdr: str = if referrer.is_empty() { "" } else if origin_of(referrer) == origin_of(final_url) { referrer.clone() } else { "${origin_of(referrer)}/" }
+    t.pending_doc_csp = collect_csp_headers(r.headers)
+    t.pending_doc_ref_policy = (marrow.net.header(r.headers, "referrer-policy") ?? "").trim().clone()
     t.commit_with_charset(final_url, ref_hdr, r.status, text, mime, doc_charset)
     t.follow()?
 }
@@ -3117,7 +3192,10 @@ priv fn Tab.navigate(mut t: Tab, n: Nav, from: str) needs { marrow.js.Host, marr
     let req: marrow.net.Request = marrow.net.Request { method: n.method.clone(), url: n.url.clone(), headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")], body: std.bytes.of_str(n.body) }
     if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
     if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
-    if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
+    if !from.is_empty() {
+        let ref_val: str = if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" }
+        req.headers.push(("Referer", ref_val))
+    }
     let r: marrow.net.Response = t.document(move req, from)?
     // 204 leaves the current page in place; attachment downloads capture metadata without corrupting DOM.
     if r.status == 204 { return }
@@ -3145,6 +3223,8 @@ priv fn Tab.navigate(mut t: Tab, n: Nav, from: str) needs { marrow.js.Host, marr
     let url: str = r.url.clone()
     let at: u64 = n.url.find("#") ?? n.url.len()
     if at < n.url.len() && !url.contains("#") { url.push(n.url[at..]) }
+    t.pending_doc_csp = collect_csp_headers(r.headers)
+    t.pending_doc_ref_policy = (marrow.net.header(r.headers, "referrer-policy") ?? "").trim().clone()
     t.commit_with_charset(url, if from.is_empty() { "" } else if origin_of(from) == origin_of(url) { from.clone() } else { "${origin_of(from)}/" }, r.status, text, mime, doc_charset)
 }
 
@@ -3212,6 +3292,9 @@ priv fn Tab.reset_vm_for_nav(mut t: Tab, url: str, referrer: str, content_type: 
     page.clipboard_text = std.mem.take(mut old.page.clipboard_text)
     page.bg_override = old.page.bg_override
     page.js_disabled = old.page.js_disabled
+    page.bypass_csp = t.cdp_bypass_csp
+    page.csp_headers = std.mem.take(mut t.pending_doc_csp)
+    page.referrer_policy = std.mem.take(mut t.pending_doc_ref_policy)
     page.url = url.clone()
     page.referrer = referrer.clone()
     page.started = marrow.net.Sys.det_now_ms()
@@ -3273,6 +3356,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     let page: Page = t.reset_vm_for_nav(url, referrer, content_type, source.len())
     page.charset = if charset.is_empty() { "UTF-8" } else { charset.clone() }
     page.dom = if page.content_type.len() >= 13 && marrow.vault.ascii_lower(page.content_type).starts_with("image/svg+xml") { parse_svg_doc(source) } else { parse(source, !page.js_disabled) }
+    page.refresh_csp_eval()
     t.vm.page = page
     t.vm.cdp_trace = t.cdp_active
     t.vm.cdp_dbg_enabled = t.cdp_dbg_enabled
@@ -3328,6 +3412,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
+        t.start_prefetch_links()
         if !t.fetch_enabled { t.finish_css_loads() }
     } else {
         t.css_scan_nodes = t.vm.page.dom.nodes_added
@@ -3915,19 +4000,31 @@ priv fn Tab.cancel_stalled_subresources(mut t: Tab) needs { marrow.js.Host, marr
 }
 
 pub fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { marrow.js.Host } {
-    let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
+    let raw_src: str = t.vm.page.dom.attr(id, "src") ?? ""
+    let external: bool = !raw_src.is_empty()
+    let nonce: str = t.vm.page.dom.attr(id, "nonce") ?? ""
     let source: str = ""
     let url: str = t.vm.page.url.clone()
     if external {
+        if (try std.url.resolve(url, raw_src)).ok() is .Some(u) { url = u.text.clone() }
+        if !t.vm.page.csp_allows(0, "script-src", url, false, false, nonce) {
+            let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+            return
+        }
         let .Some(b) = bodies.remove(id) else {
             let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
             return
         }
         source = b
-        if (try std.url.resolve(url, t.vm.page.dom.attr(id, "src") ?? "")).ok() is .Some(u) { url = u.text.clone() }
-    } else { source = t.vm.page.dom.text_of(id) }
+    } else {
+        if !t.vm.page.csp_allows(0, "script-src", "", true, false, nonce) {
+            return
+        }
+        source = t.vm.page.dom.text_of(id)
+    }
+    let line_off: u32 = if external { 0u32 } else { t.vm.page.dom.script_line(id) }
     let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
-    t.evaluate(move source, url)
+    if line_off > 0 { t.evaluate_at_line(move source, url, line_off) } else { t.evaluate(move source, url) }
     let _ = t.hook("current", [marrow.js.Val.int(-1)])
     if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.TRUE]) }
 }
@@ -3935,8 +4032,47 @@ pub fn Tab.run_script(mut t: Tab, id: u32, mut bodies: Map<u32, str>) needs { ma
 priv fn Tab.request_script(mut t: Tab, id: u32, src: str) needs { marrow.js.Host, marrow.net.Sys } {
     let base: str = t.base_url()
     let .Some(u) = (try std.url.resolve(base, src)).ok() else { return }
+    let nonce: str = t.vm.page.dom.attr(id, "nonce") ?? ""
+    if !t.vm.page.csp_allows(0, "script-src", u.text, false, false, nonce) {
+        if t.awake {
+            let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+        }
+        return
+    }
     let same: bool = origin_of(u.text) == t.vm.page.origin()
     t.launch(Call { id: 0, method: "GET", url: u.text, headers: [], body: [], credentials: true, mode: if same { 0 } else { 2 }, preflight: "" }, id)
+}
+
+pub fn Tab.start_prefetch_links(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
+    let base: str = t.base_url()
+    let seen: Vec<str> = []
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "link") {
+            let rel: str = marrow.vault.ascii_lower(t.vm.page.dom.attr(n, "rel") ?? "")
+            let is_pf: bool = false
+            for tok in rel.split(" ") {
+                if tok.trim() == "prefetch" { is_pf = true; break }
+            }
+            if is_pf {
+                let href: str = (t.vm.page.dom.attr(n, "href") ?? "").trim().clone()
+                if !href.is_empty() {
+                    if (try std.url.resolve(base, href)).ok() is .Some(u) {
+                        if !seen.contains(u.text) {
+                            seen.push(u.text.clone())
+                            let same: bool = origin_of(u.text) == t.vm.page.origin()
+                            t.launch(Call {
+                                id: 0, method: "GET", url: u.text.clone(),
+                                headers: [("Sec-Purpose", "prefetch")], body: [],
+                                credentials: true, mode: if same { 0 } else { 2 }, preflight: "",
+                            }, NIL)
+                        }
+                    }
+                }
+            }
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
 }
 
 pub fn Tab.base_url(t: Tab) -> str {
@@ -4143,7 +4279,23 @@ priv fn Tab.launch_ex(mut t: Tab, call: Call, script: u32, mod_id: u32, mod_cred
     let cross: bool = origin_of(call.url) != own
     // An https page may not pull content over http.
     let mixed: bool = t.vm.page.url.starts_with("https:") && !call.url.starts_with("https:")
-    if mixed || (cross && call.mode == 3) { return t.reject_ex(call, script, mod_id) }
+    if mixed || (cross && call.mode == 3) {
+        if mixed && t.cdp_active {
+            let rid: str = "req-${t.next_req_id}"
+            t.next_req_id += 1
+            let mreq: marrow.net.Request = marrow.net.Request { method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: [] }
+            let kstr: str = if script != NIL || mod_id != marrow.js.NONE { "Script" } else if call.is_xhr { "XHR" } else { "Fetch" }
+            t.emit_net_req(rid, mreq, kstr)
+            let ts: str = marrow.js.num_to_str(marrow.net.Sys.det_unix_ms().to_f64() / 1000.0)
+            let rid_j: str = ""
+            json_str(mut rid_j, rid)
+            let ks_j: str = ""
+            json_str(mut ks_j, kstr)
+            let ev: str = "{\"requestId\":$rid_j,\"timestamp\":$ts,\"type\":$ks_j,\"errorText\":\"net::ERR_BLOCKED_BY_CLIENT\",\"canceled\":false,\"blockedReason\":\"mixed-content\"}"
+            t.push_cdp(CDP_NETWORK, "Network.loadingFailed", ev)
+        }
+        return t.reject_ex(call, script, mod_id)
+    }
     let req: marrow.net.Request = marrow.net.Request { method: call.method.clone(), url: call.url.clone(), headers: call.headers.clone(), body: call.body.clone() }
     let stage: u8 = if call.preflight.is_empty() { 0 } else { 1 }
     if stage == 1 {
@@ -4167,7 +4319,7 @@ priv fn Tab.dispatch_ex_cdp(
     req.headers = kept
     if (crossed && call.mode == 1) || (req.method != "GET" && req.method != "HEAD") { req.headers.push(("Origin", own.clone())) }
     let secure_down: bool = t.vm.page.url.starts_with("https:") && !req.url.starts_with("https:")
-    if !secure_down && own != "null" && !t.vm.page.url.starts_with("about:") {
+    if !secure_down && own != "null" && !t.vm.page.url.starts_with("about:") && !marrow.vault.ascii_lower(t.vm.page.referrer_policy).contains("no-referrer") {
         req.headers.push(("Referer", if crossed { "$own/" } else { t.vm.page.url[0..(t.vm.page.url.find("#") ?? t.vm.page.url.len())].clone() }))
     }
     let site: marrow.vault.Site = if site_between(t.vm.page.url, req.url) { .Same } else { .CrossResource }
@@ -4401,6 +4553,16 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
         if !readable {
             t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
             t.vm.log.push("Blocked by CORS: ${scrub_origin_path(f.call.url)}")
+            if t.cdp_active {
+                let cors_orig: str = if own.is_empty() { "null" } else { own.clone() }
+                let cors_msg: str = "Access to fetch at '${f.req.url}' from origin '$cors_orig' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+                let cmsg_j: str = ""
+                json_str(mut cmsg_j, cors_msg)
+                let curl_j: str = ""
+                json_str(mut curl_j, f.req.url)
+                let ts_c: str = marrow.js.num_to_str(marrow.net.Sys.det_unix_ms().to_f64())
+                t.push_cdp(CDP_LOG, "Log.entryAdded", "{\"entry\":{\"source\":\"network\",\"level\":\"error\",\"text\":$cmsg_j,\"timestamp\":$ts_c,\"url\":$curl_j}}")
+            }
             t.fetch_completions += 1
             t.fail_fetch(f.call.id)
             continue
@@ -5384,7 +5546,10 @@ priv fn Tab.begin_nav_into(mut t: Tab, n: Nav, from: str, mut r: AsyncRun) needs
     let req: marrow.net.Request = marrow.net.Request { method: n.method.clone(), url: n.url.clone(), headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")], body: std.bytes.of_str(n.body) }
     if !n.content_type.is_empty() { req.headers.push(("Content-Type", n.content_type.clone())) }
     if n.method != "GET" && !from.is_empty() { req.headers.push(("Origin", origin_of(from))) }
-    if !from.is_empty() { req.headers.push(("Referer", if origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" })) }
+    if !from.is_empty() {
+        let ref_val: str = if r.explicit_referrer || origin_of(from) == origin_of(n.url) { from.clone() } else { "${origin_of(from)}/" }
+        req.headers.push(("Referer", ref_val))
+    }
     let now_ms: i64 = marrow.net.Sys.now_ms()
     let until: i64 = now_ms + t.limits.load_ms
     if r.open_until == 0 {
@@ -5543,6 +5708,7 @@ pub fn Tab.start_open_cdp(mut t: Tab, url: str, referrer: str) -> AsyncRun needs
     let full: str = url.clone()
     let r: AsyncRun = AsyncRun.done()
     r.nav_hops = 10
+    r.explicit_referrer = !referrer.is_empty()
     t.begin_nav_into(Nav { url: full, replace: false, method: "GET", body: "", content_type: "" }, referrer, mut r)?
     r
 }
@@ -5740,6 +5906,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     let page: Page = t.reset_vm_for_nav(url, referrer, content_type, source.len())
     page.charset = if charset.is_empty() { "UTF-8" } else { charset.clone() }
     page.dom = if page.content_type.len() >= 13 && marrow.vault.ascii_lower(page.content_type).starts_with("image/svg+xml") { parse_svg_doc(source) } else { parse(source, !page.js_disabled) }
+    page.refresh_csp_eval()
     t.vm.page = page
     t.vm.cdp_trace = t.cdp_active
     t.vm.cdp_dbg_enabled = t.cdp_dbg_enabled
@@ -5800,6 +5967,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     if !t.vm.page.dom.shadows.is_empty() { has_f = true }
     if has_css_tag {
         t.start_css_loads()
+        t.start_prefetch_links()
     } else {
         t.css_scan_nodes = t.vm.page.dom.nodes_added
         t.css_scan_attrs = t.vm.page.dom.attrs_changed
@@ -5978,6 +6146,26 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             r.stage = 0
             return .None
         }
+        if resp.status == 304 {
+            if t.last_doc_cache is .Some((cu, cbody, _cct)) {
+                if cu == resp.url {
+                    resp.status = 200
+                    resp.status_text = "OK"
+                    resp.body = cbody.clone()
+                }
+            }
+        } else if resp.status == 200 && !t.cache_disabled {
+            if marrow.net.header(resp.headers, "etag").is_some() || marrow.net.header(resp.headers, "last-modified").is_some() {
+                let c_ct: str = marrow.net.header(resp.headers, "content-type") ?? "text/html"
+                if resp.body.len() <= 2 * 1024 * 1024 {
+                    t.last_doc_cache = .Some((resp.url.clone(), resp.body.clone(), c_ct))
+                } else {
+                    t.last_doc_cache = .None
+                }
+            } else {
+                t.last_doc_cache = .None
+            }
+        }
         if !r.doc_cdp_req_id.is_empty() { t.emit_net_resp(r.doc_cdp_req_id, resp, "Document") }
         let raw_ct: str = marrow.net.header(resp.headers, "content-type") ?? "text/html"
         let kind: str = marrow.vault.ascii_lower(raw_ct)
@@ -5999,6 +6187,8 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         let at: u64 = r.doc_nav_url.find("#") ?? r.doc_nav_url.len()
         if at < r.doc_nav_url.len() && !url.contains("#") { url.push(r.doc_nav_url[at..]) }
         let referrer: str = if r.doc_from.is_empty() { "" } else if origin_of(r.doc_from) == origin_of(url) { r.doc_from.clone() } else { "${origin_of(r.doc_from)}/" }
+        t.pending_doc_csp = if marrow.net.header(resp.headers, "content-security-policy").is_some() { collect_csp_headers(resp.headers) } else { [] }
+        t.pending_doc_ref_policy = (marrow.net.header(resp.headers, "referrer-policy") ?? "").trim().clone()
         t.commit_async_with_charset(url, referrer, resp.status, text, mime, doc_charset, mut r)
         return .None
     }
@@ -6054,23 +6244,35 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             if r.mod_scripts.lookup(id) is .Some(mod_id) {
                 t.run_module_script(id, mod_id)
             } else if !t.halted {
-                let external: bool = !(t.vm.page.dom.attr(id, "src") ?? "").is_empty()
+                let raw_src: str = t.vm.page.dom.attr(id, "src") ?? ""
+                let external: bool = !raw_src.is_empty()
+                let nonce: str = t.vm.page.dom.attr(id, "nonce") ?? ""
                 let source: str = ""
                 let url: str = t.vm.page.url.clone()
                 let have_src: bool = true
                 if external {
-                    if r.bodies.remove(id) is .Some(b) {
+                    if (try std.url.resolve(url, raw_src)).ok() is .Some(u) { url = u.text.clone() }
+                    if !t.vm.page.csp_allows(0, "script-src", url, false, false, nonce) {
+                        let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+                        have_src = false
+                    } else if r.bodies.remove(id) is .Some(b) {
                         source = b
-                        if (try std.url.resolve(url, t.vm.page.dom.attr(id, "src") ?? "")).ok() is .Some(u) { url = u.text.clone() }
                     } else {
                         let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
                         have_src = false
                     }
-                } else { source = t.vm.page.dom.text_of(id) }
+                } else {
+                    if !t.vm.page.csp_allows(0, "script-src", "", true, false, nonce) {
+                        have_src = false
+                    } else {
+                        source = t.vm.page.dom.text_of(id)
+                    }
+                }
                 if have_src {
+                    let line_off: u32 = if external { 0u32 } else { t.vm.page.dom.script_line(id) }
                     let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
                     t.arm_script_budget()
-                    let sres: Result<Option<marrow.js.Val>, marrow.js.Throw> = try t.eval_code_sliced(move source, url, 5)
+                    let sres: Result<Option<marrow.js.Val>, marrow.js.Throw> = try t.eval_code_sliced_at_line(move source, url, line_off, 5)
                     match sres {
                         .Ok(.None) => {
                             r.sliced_script_id = id
