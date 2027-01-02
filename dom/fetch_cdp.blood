@@ -24,6 +24,17 @@ pub struct PausedFetch {
     pub redirected_from_id: str
     pub send_cookies: bool = true
     pub site: marrow.vault.Site = .Same
+    pub worker_id: u32 = 0
+}
+
+pub struct PausedAuth {
+    pub fetch_id: str
+    pub net_id: u64
+    pub req: marrow.net.Request
+    pub orig_resp: marrow.net.Response
+    pub timeout_ms: i64
+    pub block_private_ips: bool
+    pub allowed_private_hosts: Vec<str>
 }
 
 /// CDP `Fetch.RequestPattern.urlPattern` glob matcher (`*` = 0+ chars, `?` = 1 char, `\` escapes).
@@ -280,12 +291,199 @@ pub fn Tab.cdp_fetch_fail(mut t: Tab, fetch_id: str, reason: str) -> bool {
     true
 }
 
+/// Returns `true` when dedicated worker `wid` has `Fetch.enable` active and matches `(url, resource_type)`.
+pub fn Tab.should_intercept_worker_request(t: Tab, wid: u32, url: str, resource_type: str) -> bool {
+    if !t.cdp_active { return false }
+    if !url.starts_with("http://") && !url.starts_with("https://") { return false }
+    let .Some(idx) = t.worker_index(wid) else { return false }
+    if !t.workers[idx].fetch_enabled { return false }
+    if t.workers[idx].fetch_patterns.is_empty() { return true }
+    for pat in t.workers[idx].fetch_patterns {
+        if !pat.request_stage.is_empty() && !std.text.eq_ignore_ascii_case(pat.request_stage, "Request") {
+            continue
+        }
+        if !pat.resource_type.is_empty() && !std.text.eq_ignore_ascii_case(pat.resource_type, resource_type) {
+            continue
+        }
+        if fetch_url_matches(pat.url_pattern, url) { return true }
+    }
+    false
+}
+
+/// Emits `Fetch.requestPaused` on dedicated worker `wid`'s CDP session and reserves a paused net id.
+pub fn Tab.pause_cdp_worker_fetch(
+    mut t: Tab, wid: u32, req: marrow.net.Request, cdp_req_id: str, resource_type: str,
+    timeout_ms: i64, block_private_ips: bool, allowed_private_hosts: Vec<str>,
+) -> u64 needs { marrow.net.Sys } {
+    let net_id: u64 = t.client.alloc_paused()
+    let fid_seq: u64 = t.next_fetch_id
+    t.next_fetch_id += 1
+    let fetch_id: str = "fetch-$fid_seq"
+
+    let out: str = "{\"requestId\":\""
+    out.push(fetch_id)
+    out.push("\",\"request\":{\"url\":")
+    json_str(mut out, req.url)
+    out.push(",\"method\":")
+    json_str(mut out, req.method)
+    out.push(",\"headers\":")
+    out.push(cdp_headers_json(req.headers))
+    if !req.body.is_empty() {
+        let body_txt: str = std.text.from_utf8_lossy(req.body.clone())
+        let body_b64: str = marrow.net.base64(req.body.view_of())
+        out.push(",\"hasPostData\":true,\"postData\":")
+        json_str(mut out, body_txt)
+        out.push(",\"postDataEntries\":[{\"bytes\":")
+        json_str(mut out, body_b64)
+        out.push("}]")
+    }
+    out.push("},\"frameId\":\"${t.cdp_frame_id_of(0)}\",\"resourceType\":\"$resource_type\"")
+    if !cdp_req_id.is_empty() {
+        out.push(",\"networkId\":")
+        json_str(mut out, cdp_req_id)
+    }
+    out.push("}")
+    if t.cdp_worker_events.len() < 1000 { t.cdp_worker_events.push((wid, "Fetch.requestPaused", out)) }
+
+    t.paused_fetches.push(PausedFetch {
+        fetch_id, net_id, cdp_req_id: cdp_req_id.clone(), frame_id: 0, resource_type: resource_type.clone(),
+        req: req.clone(), timeout_ms, block_private_ips, allowed_private_hosts: allowed_private_hosts.clone(),
+        redirected_from_id: "", worker_id: wid,
+    })
+    net_id
+}
+
+/// Disables `Fetch` interception on dedicated worker `wid` and continues its still-paused requests.
+pub fn Tab.cdp_fetch_disable_worker(mut t: Tab, wid: u32) needs { marrow.net.Sys } {
+    if t.worker_index(wid) is .Some(idx) {
+        t.workers[idx].fetch_enabled = false
+        t.workers[idx].fetch_patterns.clear()
+    }
+    if t.paused_fetches.is_empty() { return }
+    let kept: Vec<PausedFetch> = []
+    let cont: Vec<PausedFetch> = []
+    for pf in move std.mem.take(mut t.paused_fetches) {
+        if pf.worker_id == wid { cont.push(move pf) } else { kept.push(move pf) }
+    }
+    t.paused_fetches = kept
+    if cont.is_empty() { return }
+    if !t.guard.is_empty() {
+        if t.guard[0].firewall is .Some(fw) {
+            t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+        }
+    }
+    for pf in move cont {
+        t.client.continue_paused(pf.net_id, move pf.req, t.who.proxy.clone(), pf.timeout_ms, pf.block_private_ips, pf.allowed_private_hosts)
+    }
+}
+
+/// Parses `(scheme, realm)` from an HTTP `WWW-Authenticate` header value.
+priv fn parse_www_auth(raw: str) -> (str, str) {
+    let s: str = raw.trim().clone()
+    if s.is_empty() { return ("Basic", "") }
+    let sp: u64 = s.find(" ") ?? s.len()
+    let scheme: str = s[0..sp].clone()
+    let realm: str = ""
+    let rest: str = s[sp..].clone()
+    let low: str = marrow.vault.ascii_lower(rest)
+    if (try low.find("realm=")).ok() is .Some(at) {
+        let after: str = rest[(at + 6)..].trim().clone()
+        if after.starts_with("\"") {
+            let inner: str = after[1..].clone()
+            let end_q: u64 = (try inner.find("\"")).ok() ?? inner.len()
+            realm = inner[0..end_q].clone()
+        } else {
+            let end_c: u64 = (try after.find(",")).ok() ?? after.len()
+            realm = after[0..end_c].trim().clone()
+        }
+    }
+    (scheme, realm)
+}
+
+/// Emits CDP `Fetch.authRequired` (with redacted request headers) and reserves a paused flight
+/// awaiting `Fetch.continueWithAuth`. Credentials supplied by the client are NEVER logged or emitted.
+pub fn Tab.pause_cdp_auth(
+    mut t: Tab, req: marrow.net.Request, move orig_resp: marrow.net.Response,
+    fid: u32, resource_type: str, timeout_ms: i64,
+    block_private_ips: bool, allowed_private_hosts: Vec<str>,
+) -> u64 needs { marrow.net.Sys } {
+    let net_id: u64 = t.client.alloc_paused()
+    let fid_seq: u64 = t.next_fetch_id
+    t.next_fetch_id += 1
+    let fetch_id: str = "auth-$fid_seq"
+    let raw_auth: str = marrow.net.header(orig_resp.headers, "www-authenticate") ?? "Basic"
+    let (scheme, realm) = parse_www_auth(raw_auth)
+    let orig: str = origin_of(req.url)
+
+    let out: str = "{\"requestId\":\""
+    out.push(fetch_id)
+    out.push("\",\"request\":{\"url\":")
+    json_str(mut out, req.url)
+    out.push(",\"method\":")
+    json_str(mut out, req.method)
+    out.push(",\"headers\":")
+    out.push(cdp_headers_json(req.headers))
+    out.push("},\"frameId\":\"${t.cdp_frame_id_of(fid)}\",\"resourceType\":\"$resource_type\",\"authChallenge\":{\"source\":\"Server\",\"origin\":")
+    json_str(mut out, orig)
+    out.push(",\"scheme\":")
+    json_str(mut out, scheme)
+    out.push(",\"realm\":")
+    json_str(mut out, realm)
+    out.push("}}")
+    t.push_cdp(CDP_FETCH, "Fetch.authRequired", out)
+
+    t.paused_auths.push(PausedAuth {
+        fetch_id, net_id, req: req.clone(), orig_resp, timeout_ms, block_private_ips, allowed_private_hosts: allowed_private_hosts.clone(),
+    })
+    net_id
+}
+
+/// Resumes a paused `Fetch.authRequired` challenge (`ProvideCredentials`, `CancelAuth`, or `Default`).
+/// Attaches `Authorization: Basic ...` ONLY to the wire request; `cdp_headers_json` strictly strips it.
+pub fn Tab.cdp_fetch_continue_with_auth(mut t: Tab, fetch_id: str, response_kind: str, username: str, password: str) -> bool needs { marrow.net.Sys } {
+    let idx_opt: Option<u64> = t.paused_auths.find_index({ pa => pa.fetch_id == fetch_id })
+    let .Some(idx) = idx_opt else { return false }
+    let pa: PausedAuth = t.paused_auths.remove(idx) catch { _ => return false }
+    if response_kind == "ProvideCredentials" {
+        let cred_b64: str = marrow.net.base64(std.bytes.of_str("$username:$password"))
+        let req: marrow.net.Request = pa.req
+        let out_h: Vec<(str, str)> = []
+        for h in req.headers {
+            if std.text.eq_ignore_ascii_case(h.0, "authorization") { continue }
+            out_h.push((h.0.clone(), h.1.clone()))
+        }
+        out_h.push(("Authorization", "Basic $cred_b64"))
+        req.headers = out_h
+        if !t.guard.is_empty() {
+            if t.guard[0].firewall is .Some(fw) {
+                t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())
+            }
+        }
+        t.client.continue_paused(pa.net_id, move req, t.who.proxy.clone(), pa.timeout_ms, pa.block_private_ips, pa.allowed_private_hosts)
+        return true
+    }
+    t.client.fulfill_paused(pa.net_id, move pa.orig_resp)
+    true
+}
+
 /// Disables `Fetch` interception and automatically continues any still-paused requests.
 pub fn Tab.cdp_fetch_disable(mut t: Tab) needs { marrow.net.Sys } {
     t.fetch_enabled = false
+    t.fetch_handle_auth = false
     t.fetch_patterns.clear()
+    if !t.paused_auths.is_empty() {
+        for pa in move std.mem.take(mut t.paused_auths) {
+            t.client.fulfill_paused(pa.net_id, move pa.orig_resp)
+        }
+    }
     if t.paused_fetches.is_empty() { return }
-    let rem: Vec<PausedFetch> = std.mem.take(mut t.paused_fetches)
+    let kept: Vec<PausedFetch> = []
+    let rem: Vec<PausedFetch> = []
+    for pf in move std.mem.take(mut t.paused_fetches) {
+        if pf.worker_id == 0 { rem.push(move pf) } else { kept.push(move pf) }
+    }
+    t.paused_fetches = kept
+    if rem.is_empty() { return }
     if !t.guard.is_empty() {
         if t.guard[0].firewall is .Some(fw) {
             t.client.set_firewall(.Some(fw.clone_full()), t.vm.page.origin())

@@ -128,6 +128,7 @@ priv struct Flight {
     cdp_req_id: str
     /// Monotonic timestamp (ms) when this request started (for PerformanceResourceTiming).
     started_ms: i64 = 0
+    auth_attempts: u8 = 0
 }
 
 /// A pending stage-1 image fetch (header-probed on arrival; zero pixel allocation).
@@ -218,8 +219,10 @@ pub struct Tab {
     pub cdp_binding_calls: u64 = 0
     /// CDP `Fetch` domain request interception & `Network.setCacheDisabled` (inert/empty at rest -> 0 overhead).
     pub fetch_enabled: bool = false
+    pub fetch_handle_auth: bool = false
     pub fetch_patterns: Vec<FetchPattern> = []
     pub paused_fetches: Vec<PausedFetch> = []
+    pub paused_auths: Vec<PausedAuth> = []
     pub next_fetch_id: u64 = 1
     pub cache_disabled: bool = false
     /// Speculative exploration & side-effect firewall (inert with zero overhead when `.Live` / `false`).
@@ -329,6 +332,7 @@ pub struct AsyncRun {
     priv doc_hop: u32
     priv doc_id: u64
     priv doc_cdp_req_id: str
+    priv doc_auth_attempts: u8 = 0
     priv now_scripts: Vec<u32>
     priv later_scripts: Vec<u32>
     priv bodies: Map<u32, str>
@@ -1414,6 +1418,7 @@ pub fn Tab.cancel_inflight(mut t: Tab) needs { marrow.net.Sys } {
     t.doc_close_pending_load = false
     t.reset_font_loader()
     t.paused_fetches.clear()
+    t.paused_auths.clear()
     t.pending_mod_scripts.clear()
     t.vm.page.calls.clear()
     t.vm.page.scripts.clear()
@@ -3649,7 +3654,12 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
             if !f.cdp_req_id.is_empty() { t.emit_net_fail(f.cdp_req_id, net_kind, if is_to { "net::ERR_TIMED_OUT" } else { cdp_net_err_text(e) }) }
             if f.mod_id != marrow.js.NONE {
                 t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, if is_to { "Subresource timed out (${scrub_origin_path(f.req.url)})" } else { "Failed to fetch module ${scrub_origin_path(f.req.url)}: $e" })
-            } else if f.script == NIL {
+            } else if f.script != NIL {
+                if t.awake {
+                    let _ = t.hook("scriptEvent", [marrow.js.Val.int(f.script.to_i64()), marrow.js.FALSE])
+                    t.microtasks()
+                }
+            } else {
                 t.fetch_completions += 1
                 t.fail_fetch_reason(f.call.id, if is_to { "subresource timed out" } else { "network error" })
             }
@@ -3679,6 +3689,23 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
             t.dispatch_ex(f.call, req, 0, 0, f.script, f.mod_id, f.mod_creds, true)
             continue
         }
+        if t.cdp_active && t.fetch_handle_auth && r.status == 401 && f.auth_attempts < 2 {
+            let block_priv: bool = false
+            let allow_priv: Vec<str> = []
+            if !t.guard.is_empty() {
+                if t.guard[0].policy is .Some(pol) {
+                    block_priv = pol.block_private_ips
+                    if block_priv { allow_priv = pol.allow_domains.clone() }
+                }
+            }
+            let auth_id: u64 = t.pause_cdp_auth(f.req.clone(), move r, 0, net_kind, t.subresource_timeout(), block_priv, allow_priv)
+            t.flights.push(Flight {
+                id: auth_id, call: f.call, req: f.req, stage: f.stage, hops: f.hops,
+                script: f.script, mod_id: f.mod_id, mod_creds: f.mod_creds, crossed: f.crossed,
+                cdp_req_id: f.cdp_req_id, started_ms: f.started_ms, auth_attempts: f.auth_attempts + 1u8,
+            })
+            continue
+        }
         if f.call.credentials { t.absorb_cookies(r, marrow.net.Sys.det_unix_ms() / 1000) }
         let readable: bool = f.call.mode == 2 || !f.crossed || allowed(r, own, f.call.credentials)
         if marrow.net.redirect(r, f.req) is .Some(next) {
@@ -3689,7 +3716,12 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
             if f.hops >= 20 || !readable || (away && f.call.mode == 3) || (t.vm.page.url.starts_with("https:") && !next.url.starts_with("https:")) {
                 t.vm.page.effects.record_net(f.req.method, f.req.url, 0, true)
                 if f.mod_id != marrow.js.NONE { t.vm.fail_module_load(f.mod_id, marrow.js.E_TYPE, "Failed to follow module redirect: ${f.call.url}") }
-                    else if f.script == NIL { t.fail_fetch(f.call.id) }
+                    else if f.script != NIL {
+                        if t.awake {
+                            let _ = t.hook("scriptEvent", [marrow.js.Val.int(f.script.to_i64()), marrow.js.FALSE])
+                            t.microtasks()
+                        }
+                    } else { t.fail_fetch(f.call.id) }
                 continue
             }
             t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
@@ -3740,6 +3772,7 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
         }
         if f.script != NIL {
             t.vm.page.effects.record_net(f.req.method, f.req.url, r.status, false)
+            let ok_script: bool = false
             if r.status >= 200 && r.status < 300 {
                 let sct_raw: str = marrow.net.header(r.headers, "content-type") ?? ""
                 let sct: str = marrow.vault.ascii_lower(sct_raw)
@@ -3748,7 +3781,12 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
                     let attr_cs: str = t.vm.page.dom.attr(f.script, "charset") ?? ""
                     let stext: str = dom_decode_script(r.body, sct_raw, attr_cs, t.vm.page.charset)
                     bodies.insert(f.script, stext)
+                    ok_script = true
                 }
+            }
+            if !ok_script && t.awake {
+                let _ = t.hook("scriptEvent", [marrow.js.Val.int(f.script.to_i64()), marrow.js.FALSE])
+                t.microtasks()
             }
             continue
         }
@@ -5232,11 +5270,26 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
                 marrow.js.Host.net_cache_store(r.doc_req, resp)
             }
         }
+        if t.cdp_active && t.fetch_handle_auth && resp.status == 401 && r.doc_auth_attempts < 2 {
+            let block_priv: bool = false
+            let allow_priv: Vec<str> = []
+            if !t.guard.is_empty() {
+                if t.guard[0].policy is .Some(pol) {
+                    block_priv = pol.block_private_ips
+                    if block_priv { allow_priv = pol.allow_domains.clone() }
+                }
+            }
+            let auth_id: u64 = t.pause_cdp_auth(r.doc_req.clone(), move resp, 0, "Document", t.subresource_timeout(), block_priv, allow_priv)
+            r.doc_id = auth_id
+            r.doc_auth_attempts += 1u8
+            return .None
+        }
         t.vm.page.effects.record_net(r.doc_req.method, r.doc_req.url, resp.status, false)
         let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
         t.absorb_cookies(resp, now_s)
         if marrow.net.redirect(resp, r.doc_req) is .Some(next) {
             r.doc_hop += 1
+            r.doc_auth_attempts = 0u8
             t.vm.page.effects.record_nav_hop()
             if r.doc_hop >= 20 { fail .Net(.TooManyRedirects) }
             let orig_po: str = marrow.net.canonical_origin(r.doc_nav_url)

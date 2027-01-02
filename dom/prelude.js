@@ -21,8 +21,9 @@ class Event {
     o = o || {};
     this.type = String(type); this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable; this.composed = !!o.composed;
     this.target = null; this.currentTarget = null; this.eventPhase = 0; this.defaultPrevented = false;
-    this.timeStamp = $.now() - $.started(); def(this, { _stop: 0, _path: [], _passive: false });
+    def(this, { _ts: $.now() - $.started(), _stop: 0, _path: [], _passive: false });
   }
+  get timeStamp() { return this._ts; }
   get isTrusted() { return false; }
   preventDefault() { if (this.cancelable && !this._passive) this.defaultPrevented = true; }
   stopPropagation() { this._stop = Math.max(this._stop, 1); }
@@ -91,6 +92,8 @@ const invoke = (t, ev, phase, raw) => {
   }
 };
 let shadowCount = 0;
+let _transLs = 0;
+const _fireTrans = el => { if (_transLs > 0 && el[LS] && el[LS].get('transitionend') && el[LS].get('transitionend').length) setTimeout(() => fire(el, new Event('transitionend', { bubbles: true })), 0); };
 const parentOf = t => t instanceof Node ? (t.parentNode || (t === document ? W : (_ex && t.nodeType === 9 ? (t.defaultView || W) : null))) : null;
 const fire = (t, ev) => {
   if (shadowCount > 0) return _ex.fireShadow(t, ev);
@@ -119,7 +122,8 @@ class EventTarget {
     if (sig && sig.aborted) return;
     let map = self[LS];
     if (!map) Object.defineProperty(self, LS, { value: map = new Map(), writable: true, configurable: true });
-    const key = String(type);
+    let key = String(type);
+    if (key === 'transitionend') _transLs++;
     let all = map.get(key);
     if (!all) {
       map.set(key, [{ fn, capture: cap, once: isObj && !!o.once, passive: isObj && !!o.passive, gone: false }]);
@@ -568,8 +572,8 @@ class Element extends Node {
   get namespaceURI() { const c = $.ns(this[ID]) & 0x7F; return c === 0 ? 'http://www.w3.org/1999/xhtml' : c === 1 ? 'http://www.w3.org/2000/svg' : c === 2 ? 'http://www.w3.org/1998/Math/MathML' : c === 3 ? null : $.hyd(3, this[ID]); }
   _k(n) { n = String(n); return ($.ns(this[ID]) & 0x7F) === 0 ? n.toLowerCase() : n; }
   getAttribute(n) { return $.attr(this[ID], this._k(n)); } hasAttribute(n) { return $.attr(this[ID], this._k(n)) !== null; } hasAttributes() { return $.attrs(this[ID]).length > 0; }
-  setAttribute(n, v) { const raw = String(n), vs = String(v); if (!hasObs && !ceActive && shadowCount === 0) { const rc = $.setAttr(this[ID], raw, vs, 1); if (rc === 0) return; if (rc === -1) throw new DOMException(`'${this._k(raw)}' is not a valid attribute name.`, 'InvalidCharacterError'); const k = this._k(raw); if (rc === 2 && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (rc === 1) this._changed(k, null, vs); return; } n = this._k(raw); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); const watch = hasObs || (ceActive && _plat.ceWatch(this[ID], n)); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
-  removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; $.removeAttr(this[ID], n); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); if (hasObs || isF || (ceActive && _plat.ceWatch(this[ID], n)) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
+  setAttribute(n, v) { const raw = String(n), vs = String(v); if (!hasObs && !ceActive && shadowCount === 0 && _transLs === 0) { const rc = $.setAttr(this[ID], raw, vs, 1); if (rc === 0) return; if (rc === -1) throw new DOMException(`'${this._k(raw)}' is not a valid attribute name.`, 'InvalidCharacterError'); const k = this._k(raw); if (rc === 2 && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (rc === 1) this._changed(k, null, vs); return; } n = this._k(raw); if (!$.hyd(1, n)) throw new DOMException(`'${n}' is not a valid attribute name.`, 'InvalidCharacterError'); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); const watch = hasObs || (ceActive && _plat.ceWatch(this[ID], n)); const old = watch ? $.attr(this[ID], n) : null; $.setAttr(this[ID], n, vs); if (_transLs > 0 && (n === 'class' || n === 'style')) _fireTrans(this); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); if (watch || isF || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, vs); }
+  removeAttribute(n) { n = this._k(n); const old = $.attr(this[ID], n); if (old === null) return; $.removeAttr(this[ID], n); if (_transLs > 0 && (n === 'class' || n === 'style')) _fireTrans(this); if (n === 'open' && this.localName === 'dialog') $.topLayer(0, this[ID], false); if (n === 'popover' && $.topLayer(3, this[ID])) getExtras().popoverHide(this); const isF = (n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame'); if (hasObs || isF || (ceActive && _plat.ceWatch(this[ID], n)) || (n.length > 2 && n[0] === 'o' && n[1] === 'n') || (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot')))) this._changed(n, old, null); }
   _changed(n, old, v) { if (hasObs) _ex.mutated(this, { type: 'attributes', attributeName: n, oldValue: old }); if (ceActive) _plat.ceAttr(this, n, old, v); if (n.length > 2 && n[0] === 'o' && n[1] === 'n' && EVENTS_SET.has(n.slice(2))) inline(this, n.slice(2), v); if ((n === 'src' || n === 'srcdoc' || n === 'sandbox' || n === 'name') && (this.localName === 'iframe' || this.localName === 'frame') && this.isConnected) $.frame(5, this[ID]); if (shadowCount > 0 && (n === 'slot' || (n === 'name' && this.localName === 'slot'))) _ex.slotAttrChanged(this, n); }
   toggleAttribute(n, f) { const has = _elHasAttr.call(this, n); if (f === undefined ? !has : f) { if (!has) _elSetAttr.call(this, n, ''); return true; } _elRemAttr.call(this, n); return false; }
   getAttributeNS(x, n) { return $.hyd(4, this[ID], x == null ? '' : String(x), String(n)); }
@@ -1166,7 +1170,7 @@ class Document extends Node {
   createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createTreeWalker(root, what, filter); }
   createNodeIterator(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createNodeIterator(root, what, filter); }
   importNode(n, d = false) { const c = wrap($.hyd(17, this[ID], idOf(n), !!d)); if (ceActive) _plat.ceUpgradeTree(c[ID]); return c; } adoptNode(n) { const oldDoc = n.ownerDocument || document; if (n.parentNode) n.parentNode.removeChild(n); adoptTree(n, oldDoc, this); return n; }
-  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y), this[ID] >>> 22)); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y), this[ID] >>> 22).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand() { return false; } queryCommandSupported() { return false; }
+  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y), this[ID] >>> 22)); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y), this[ID] >>> 22).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand(c, ui, v) { return getExtras().execCommand(c, ui, v); } queryCommandSupported(c) { return getExtras().queryCommandSupported(c); }
   write(...a) {
     const html = a.join('');
     const di = this[ID] >>> 22;
@@ -1221,7 +1225,7 @@ const hist = () => entries || (entries = [{ url: $.url(), state: null }]);
 const go = (url, replace) => {
   let u; try { u = new _URL(url, document.baseURI); } catch { throw new DOMException(`'${url}' is not a valid URL.`, 'SyntaxError'); }
   const now = new _URL($.url());
-  if (u.hash && u.href.split('#')[0] === now.href.split('#')[0]) { if (u.href === now.href) return; const old = now.href; $.setUrl(u.href); const e = hist(); if (replace) e[at] = { url: u.href, state: null }; else { e.length = ++at; e.push({ url: u.href, state: null }); } setTimeout(() => fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: u.href })), 0); return; }
+  if ((u.hash || u.href.includes('#')) && u.href.split('#')[0] === now.href.split('#')[0]) { if (u.href === now.href) return; const old = now.href; $.setUrl(u.href); const e = hist(); if (replace) e[at] = { url: u.href, state: null }; else { e.length = ++at; e.push({ url: u.href, state: null }); } setTimeout(() => fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: u.href })), 0); return; }
   if (/^https?:$/.test(u.protocol)) $.navigate(u.href, !!replace, 'GET', '', '');
 };
 const location = {}; for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(location, k, { enumerable: true, get() { return new _URL($.url())[k]; }, set(v) { const u = new _URL($.url()); u[k] = v; go(u.href, false); } });
@@ -1828,8 +1832,14 @@ const ariaOptionsFor = e => {
   if (found.length === 0) addFrom(e);
   return found;
 };
-const _ISO_FWD = ['document', 'location', 'navigator', 'screen', 'history', 'performance', 'crypto', 'visualViewport', 'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'devicePixelRatio', 'closed', 'name', 'frameElement', 'parent', 'top', 'opener', 'frames', 'length', 'origin', 'isSecureContext', 'customElements'];
-const _ISO_FWD_SET = new Set(['window', 'self', 'globalThis', 'JSON', 'Math', 'Reflect', ..._ISO_FWD]);
+const _ISO_FWD = ['document', 'location', 'navigator', 'screen', 'history', 'performance', 'crypto', 'visualViewport', 'closed', 'name', 'frameElement', 'parent', 'top', 'opener', 'frames', 'length', 'origin', 'isSecureContext', 'customElements'];
+const _ISO_METRICS = {
+  innerWidth: _vw, innerHeight: _vh, outerWidth: _vw, outerHeight: _vh,
+  scrollX: () => $.actOp(1, 0), scrollY: () => $.actOp(1, 1),
+  pageXOffset: () => $.actOp(1, 0), pageYOffset: () => $.actOp(1, 1),
+  devicePixelRatio: () => $.actOp(16, 2) || 1,
+};
+const _ISO_FWD_SET = new Set(['window', 'self', 'globalThis', 'JSON', 'Math', 'Reflect', ..._ISO_FWD, ...Object.keys(_ISO_METRICS)]);
 const _ISO_FN_NAMES = ['getComputedStyle', 'matchMedia', 'getSelection', 'scrollTo', 'scrollBy', 'scroll', 'focus', 'blur', 'open', 'close', 'alert', 'confirm', 'prompt', 'addEventListener', 'removeEventListener', 'dispatchEvent', 'postMessage', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask', 'fetch', 'atob', 'btoa', 'structuredClone', 'reportError'];
 const _ISO_FN_SET = new Set(_ISO_FN_NAMES);
 const _ISO_SNAP = Object.create(null);
@@ -1887,6 +1897,10 @@ const _makeIsoWorld = targetWin => {
   Object.defineProperty(g, 'globalThis', { value: g, writable: true, enumerable: false, configurable: true });
   for (const k of _ISO_FWD) {
     Object.defineProperty(g, k, { get() { return tw[k]; }, set(v) { tw[k] = v; }, enumerable: true, configurable: true });
+  }
+  for (const k of Object.keys(_ISO_METRICS)) {
+    const fn = _ISO_METRICS[k];
+    Object.defineProperty(g, k, { get() { return tw === W ? fn() : tw[k]; }, set(v) { Object.defineProperty(g, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   }
   for (const k of _ISO_FN_NAMES) {
     const fn = _ISO_FUNCS[k] || tw[k];
@@ -1950,7 +1964,7 @@ return {
   drag(id, kind, x, y, mods, dataJson) { getExtras().cdpDrag(id, kind, x, y, mods, dataJson); },
   setFiles(id, flat) { getExtras().cdpSetFiles(id, flat); },
   emitScroll(ids) { getExtras().cdpEmitScroll(ids); },
-  key(kind, key, code, keyCode, text, mods, repeat) { return getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat); },
+  key(kind, key, code, keyCode, text, mods, repeat, cmds) { return getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat, cmds); },
   insertText(text) { getExtras().cdpInsertText(text); },
   mediaChanged() { if (_ex) _ex.cdpMediaChanged(); },
   geoUpdate() { if (_ex) _ex.cdpGeoUpdate(); },

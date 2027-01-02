@@ -1235,16 +1235,280 @@ const _setInputVal = (e, nextVal, caret) => {
   Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, nextVal);
   if (caret !== undefined) def(e, { _ss: caret, _se: caret });
 };
-const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
+const _wordBack = (v, pos) => {
+  let i = Math.max(0, Math.min(v.length, pos));
+  while (i > 0 && /\s/.test(v[i - 1])) i--;
+  if (i > 0 && /\w/.test(v[i - 1])) { while (i > 0 && /\w/.test(v[i - 1])) i--; }
+  else if (i > 0) { while (i > 0 && !/\s|\w/.test(v[i - 1])) i--; }
+  return i;
+};
+const _wordFwd = (v, pos) => {
+  let i = Math.max(0, Math.min(v.length, pos));
+  if (i < v.length && /\w/.test(v[i])) { while (i < v.length && /\w/.test(v[i])) i++; }
+  else if (i < v.length && !/\s/.test(v[i])) { while (i < v.length && !/\s|\w/.test(v[i])) i++; }
+  while (i < v.length && /\s/.test(v[i])) i++;
+  return i;
+};
+const _ceGet = e => {
+  const v = e.textContent || '';
+  let a = e._ceA, f = e._ceF;
+  if (a === undefined || f === undefined) { a = 0; f = 0; def(e, { _ceA: 0, _ceF: 0 }); }
+  a = Math.max(0, Math.min(v.length, a));
+  f = Math.max(0, Math.min(v.length, f));
+  return [v, Math.min(a, f), Math.max(a, f), a, f];
+};
+const _ceSyncSel = (e, a, f) => {
+  def(e, { _ceA: a, _ceF: f });
+  const lo = Math.min(a, f), hi = Math.max(a, f);
+  const sel = getSelection();
+  let t = null;
+  const walk = n => { for (const c of n.childNodes) { if (c.nodeType === 3) { t = c; return; } walk(c); if (t) return; } };
+  walk(e);
+  const r = new Range();
+  if (t && e.childNodes.length === 1 && e.firstChild === t) {
+    r.setStart(t, Math.min(lo, t.data.length));
+    r.setEnd(t, Math.min(hi, t.data.length));
+  } else if (lo === 0 && hi === (e.textContent || '').length && hi > 0) {
+    r.selectNodeContents(e);
+  } else if (t) {
+    r.setStart(t, Math.min(lo, t.data.length));
+    r.setEnd(t, Math.min(hi, t.data.length));
+  } else {
+    r.setStart(e, 0);
+    r.setEnd(e, 0);
+  }
+  sel.removeAllRanges();
+  sel.addRange(r);
+};
+const _ceSet = (e, nextVal, caret, pushUndo, burst) => {
+  const prevVal = e.textContent || '';
+  const prevA = e._ceA ?? 0, prevF = e._ceF ?? 0;
+  if (pushUndo) {
+    if (!e._ceUndo) def(e, { _ceUndo: [], _ceRedo: [], _ceLastOp: '' });
+    if (!(burst && e._ceLastOp === 'insert' && e._ceUndo.length > 0)) {
+      e._ceUndo.push({ v: prevVal, a: prevA, f: prevF });
+      if (e._ceUndo.length > 64) e._ceUndo.shift();
+    }
+    e._ceRedo.length = 0;
+    e._ceLastOp = burst ? 'insert' : 'other';
+  }
+  e.textContent = nextVal;
+  _ceSyncSel(e, caret, caret);
+};
+const _applyEditCmd = (e, cmd) => {
+  const isField = e && (e.localName === 'input' || e.localName === 'textarea');
+  const isCE = e && !isField && e.isContentEditable;
+  const lc = String(cmd || '').toLowerCase();
+  if (lc === 'selectall') {
+    if (isField) { e.select(); return true; }
+    if (isCE) { const len = (e.textContent || '').length; _ceSyncSel(e, 0, len); return true; }
+    const target = document.body || document.documentElement;
+    if (target) { getSelection().selectAllChildren(target); return true; }
+    return false;
+  }
+  if (lc === 'copy' || lc === 'cut') {
+    let txt = '';
+    if (isField) {
+      const v = e.value, ss = Math.max(0, Math.min(v.length, e.selectionStart)), se = Math.max(ss, Math.min(v.length, e.selectionEnd));
+      txt = v.slice(ss, se);
+    } else if (isCE) {
+      const [v, ss, se] = _ceGet(e);
+      txt = v.slice(ss, se);
+    } else {
+      txt = getSelection().toString();
+    }
+    const ev = trust(new ClipboardEvent(lc, { bubbles: true, cancelable: true, composed: true }));
+    if (!fire(e || document.body || document, ev)) return true;
+    $.actOp(17, 4, txt);
+    if (lc === 'cut' && e && !e.disabled && !e.readOnly) {
+      if (isField) {
+        const v = e.value, ss = Math.max(0, Math.min(v.length, e.selectionStart)), se = Math.max(ss, Math.min(v.length, e.selectionEnd));
+        if (se > ss) { _setInputVal(e, v.slice(0, ss) + v.slice(se), ss); fire(e, trust(new W.InputEvent('input', { bubbles: true, data: null, inputType: 'deleteByCut', composed: true }))); }
+      } else if (isCE) {
+        const [v, ss, se] = _ceGet(e);
+        if (se > ss) { _ceSet(e, v.slice(0, ss) + v.slice(se), ss, true, false); fire(e, trust(new W.InputEvent('input', { bubbles: true, data: null, inputType: 'deleteByCut', composed: true }))); }
+      }
+    }
+    return true;
+  }
+  if (lc === 'paste') {
+    if (!e || e.disabled || e.readOnly) return false;
+    const clip = $.actOp(17, 5) || '';
+    const ev = trust(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true }));
+    if (!fire(e, ev)) return true;
+    if (isField) {
+      const v = e.value, ss = Math.max(0, Math.min(v.length, e.selectionStart)), se = Math.max(ss, Math.min(v.length, e.selectionEnd));
+      _setInputVal(e, v.slice(0, ss) + clip + v.slice(se), ss + clip.length);
+      fire(e, trust(new W.InputEvent('input', { bubbles: true, data: clip, inputType: 'insertFromPaste', composed: true })));
+      return true;
+    }
+    if (isCE) {
+      const [v, ss, se] = _ceGet(e);
+      _ceSet(e, v.slice(0, ss) + clip + v.slice(se), ss + clip.length, true, false);
+      fire(e, trust(new W.InputEvent('input', { bubbles: true, data: clip, inputType: 'insertFromPaste', composed: true })));
+      return true;
+    }
+    return false;
+  }
+  if (lc === 'undo') {
+    if (isCE && e._ceUndo && e._ceUndo.length) {
+      const prev = e._ceUndo.pop();
+      e._ceRedo.push({ v: e.textContent || '', a: e._ceA ?? 0, f: e._ceF ?? 0 });
+      e._ceLastOp = 'undo';
+      e.textContent = prev.v;
+      _ceSyncSel(e, prev.a, prev.f);
+      fire(e, trust(new W.InputEvent('input', { bubbles: true, data: null, inputType: 'historyUndo', composed: true })));
+      return true;
+    }
+    return false;
+  }
+  if (lc === 'redo') {
+    if (isCE && e._ceRedo && e._ceRedo.length) {
+      const nxt = e._ceRedo.pop();
+      e._ceUndo.push({ v: e.textContent || '', a: e._ceA ?? 0, f: e._ceF ?? 0 });
+      e._ceLastOp = 'redo';
+      e.textContent = nxt.v;
+      _ceSyncSel(e, nxt.a, nxt.f);
+      fire(e, trust(new W.InputEvent('input', { bubbles: true, data: null, inputType: 'historyRedo', composed: true })));
+      return true;
+    }
+    return false;
+  }
+  if (lc === 'movewordbackwardandmodifyselection' || lc === 'movewordbackward') {
+    const mod = lc.endsWith('modifyselection');
+    if (isField) {
+      const v = e.value, ss = e.selectionStart, se = e.selectionEnd;
+      const anchor = e._selDir === 'backward' ? se : ss;
+      const focus = e._selDir === 'backward' ? ss : se;
+      const nxt = _wordBack(v, mod ? focus : (ss !== se ? ss : focus));
+      if (mod) def(e, { _ss: Math.min(anchor, nxt), _se: Math.max(anchor, nxt), _selDir: nxt < anchor ? 'backward' : 'forward' });
+      else def(e, { _ss: nxt, _se: nxt, _selDir: 'none' });
+      return true;
+    }
+    if (isCE) {
+      const [v, ss, se, a, f] = _ceGet(e);
+      const nxt = _wordBack(v, mod ? f : (ss !== se ? ss : f));
+      _ceSyncSel(e, mod ? a : nxt, nxt);
+      return true;
+    }
+  }
+  if (lc === 'movewordforwardandmodifyselection' || lc === 'movewordforward') {
+    const mod = lc.endsWith('modifyselection');
+    if (isField) {
+      const v = e.value, ss = e.selectionStart, se = e.selectionEnd;
+      const anchor = e._selDir === 'backward' ? se : ss;
+      const focus = e._selDir === 'backward' ? ss : se;
+      const nxt = _wordFwd(v, mod ? focus : (ss !== se ? se : focus));
+      if (mod) def(e, { _ss: Math.min(anchor, nxt), _se: Math.max(anchor, nxt), _selDir: nxt < anchor ? 'backward' : 'forward' });
+      else def(e, { _ss: nxt, _se: nxt, _selDir: 'none' });
+      return true;
+    }
+    if (isCE) {
+      const [v, ss, se, a, f] = _ceGet(e);
+      const nxt = _wordFwd(v, mod ? f : (ss !== se ? se : f));
+      _ceSyncSel(e, mod ? a : nxt, nxt);
+      return true;
+    }
+  }
+  if (lc === 'movetobeginningofdocumentandmodifyselection' || lc === 'movetobeginningoflineandmodifyselection' || lc === 'movetobeginningofdocument' || lc === 'movetobeginningofline') {
+    const mod = lc.endsWith('modifyselection');
+    if (isField) {
+      const anchor = e._selDir === 'backward' ? e.selectionEnd : e.selectionStart;
+      if (mod) def(e, { _ss: 0, _se: anchor, _selDir: 'backward' }); else def(e, { _ss: 0, _se: 0, _selDir: 'none' });
+      return true;
+    }
+    if (isCE) { const [, , , a] = _ceGet(e); _ceSyncSel(e, mod ? a : 0, 0); return true; }
+  }
+  if (lc === 'movetoendofdocumentandmodifyselection' || lc === 'movetoendoflineandmodifyselection' || lc === 'movetoendofdocument' || lc === 'movetoendofline') {
+    const mod = lc.endsWith('modifyselection');
+    if (isField) {
+      const len = e.value.length, anchor = e._selDir === 'backward' ? e.selectionEnd : e.selectionStart;
+      if (mod) def(e, { _ss: anchor, _se: len, _selDir: 'forward' }); else def(e, { _ss: len, _se: len, _selDir: 'none' });
+      return true;
+    }
+    if (isCE) { const [v, , , a] = _ceGet(e); _ceSyncSel(e, mod ? a : v.length, v.length); return true; }
+  }
+  if (lc === 'movebackwardandmodifyselection' || lc === 'movebackward') {
+    const mod = lc.endsWith('modifyselection');
+    if (isField) {
+      const ss = e.selectionStart, se = e.selectionEnd;
+      const anchor = e._selDir === 'backward' ? se : ss, focus = e._selDir === 'backward' ? ss : se;
+      const nxt = Math.max(0, (mod ? focus : (ss !== se ? ss : focus)) - 1);
+      if (mod) def(e, { _ss: Math.min(anchor, nxt), _se: Math.max(anchor, nxt), _selDir: nxt < anchor ? 'backward' : 'forward' });
+      else def(e, { _ss: nxt, _se: nxt, _selDir: 'none' });
+      return true;
+    }
+    if (isCE) { const [, ss, se, a, f] = _ceGet(e); const nxt = Math.max(0, (mod ? f : (ss !== se ? ss : f)) - 1); _ceSyncSel(e, mod ? a : nxt, nxt); return true; }
+  }
+  if (lc === 'moveforwardandmodifyselection' || lc === 'moveforward') {
+    const mod = lc.endsWith('modifyselection');
+    if (isField) {
+      const len = e.value.length, ss = e.selectionStart, se = e.selectionEnd;
+      const anchor = e._selDir === 'backward' ? se : ss, focus = e._selDir === 'backward' ? ss : se;
+      const nxt = Math.min(len, (mod ? focus : (ss !== se ? se : focus)) + 1);
+      if (mod) def(e, { _ss: Math.min(anchor, nxt), _se: Math.max(anchor, nxt), _selDir: nxt < anchor ? 'backward' : 'forward' });
+      else def(e, { _ss: nxt, _se: nxt, _selDir: 'none' });
+      return true;
+    }
+    if (isCE) { const [v, ss, se, a, f] = _ceGet(e); const nxt = Math.min(v.length, (mod ? f : (ss !== se ? se : f)) + 1); _ceSyncSel(e, mod ? a : nxt, nxt); return true; }
+  }
+  if (lc === 'deletewordbackward' && e && !e.disabled && !e.readOnly) {
+    if (isField) {
+      const v = e.value, ss = e.selectionStart, se = e.selectionEnd, wb = ss !== se ? ss : _wordBack(v, ss);
+      _setInputVal(e, v.slice(0, wb) + v.slice(se), wb);
+      fire(e, trust(new W.InputEvent('input', { bubbles: true, data: null, inputType: 'deleteWordBackward', composed: true })));
+      return true;
+    }
+    if (isCE) {
+      const [v, ss, se] = _ceGet(e), wb = ss !== se ? ss : _wordBack(v, ss);
+      _ceSet(e, v.slice(0, wb) + v.slice(se), wb, true, false);
+      fire(e, trust(new W.InputEvent('input', { bubbles: true, data: null, inputType: 'deleteWordBackward', composed: true })));
+      return true;
+    }
+  }
+  return false;
+};
+const execCommand = (cmd, _ui, val) => {
+  const lc = String(cmd || '').toLowerCase();
+  const e = document.activeElement || document.body || document.documentElement;
+  if (lc === 'copy' || lc === 'cut') {
+    if (!$.actOp(13, 0)) return false;
+    return _applyEditCmd(e, lc);
+  }
+  if (lc === 'selectall' || lc === 'paste' || lc === 'undo' || lc === 'redo') return _applyEditCmd(e, lc);
+  if (lc === 'inserttext') { cdpInsertText(String(val ?? '')); return true; }
+  if (lc === 'delete' || lc === 'forwarddelete') {
+    if (!e || e.disabled || e.readOnly) return false;
+    const isField = e.localName === 'input' || e.localName === 'textarea';
+    if (isField) {
+      const v = e.value, ss = e.selectionStart, se = e.selectionEnd;
+      const nv = ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : (lc === 'delete' ? (ss > 0 ? [v.slice(0, ss - 1) + v.slice(ss), ss - 1] : [v, 0]) : [v.slice(0, ss) + v.slice(ss + 1), ss]);
+      _setInputVal(e, nv[0], nv[1]);
+      return true;
+    }
+    if (e.isContentEditable) {
+      const [v, ss, se] = _ceGet(e);
+      const nv = ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : (lc === 'delete' ? (ss > 0 ? [v.slice(0, ss - 1) + v.slice(ss), ss - 1] : [v, 0]) : [v.slice(0, ss) + v.slice(ss + 1), ss]);
+      _ceSet(e, nv[0], nv[1], true, false);
+      return true;
+    }
+    return false;
+  }
+  return false;
+};
+const queryCommandSupported = cmd => ['selectall', 'copy', 'cut', 'paste', 'inserttext', 'delete', 'forwarddelete', 'undo', 'redo'].includes(String(cmd || '').toLowerCase());
+const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
   const e = document.activeElement || document.body || document.documentElement; if (!e) return;
   const loc = code && code.endsWith('Left') ? 1 : code && code.endsWith('Right') ? 2 : code && code.startsWith('Numpad') ? 3 : 0;
   const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, location: loc, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const isField = e.localName === 'input' || e.localName === 'textarea';
+  const isCE = !isField && e.isContentEditable;
   const edit = (fn, data, it) => {
     if (e.disabled || e.readOnly) return;
-    if (e.isContentEditable && !('value' in e)) {
-      const r = fn(e.textContent, e.textContent.length, e.textContent.length);
-      e.textContent = r[0];
+    if (isCE) {
+      const [v, ss, se] = _ceGet(e);
+      const r = fn(v, ss, se);
+      _ceSet(e, r[0], r[1], true, it === 'insertText');
     } else if (isField) {
       const v = e.value;
       const ss = Math.max(0, Math.min(v.length, e.selectionStart));
@@ -1257,6 +1521,11 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
   if (kind === 'keyDown' || kind === 'rawKeyDown') {
     $.actOp(13, 1);
     if (!fire(e, trust(new W.KeyboardEvent('keydown', o)))) return false;
+    if (cmds) {
+      let handled = false;
+      for (const c of String(cmds).split(',')) { if (c && _applyEditCmd(e, c)) handled = true; }
+      if (handled) return;
+    }
     if (key === 'Escape') {
       const openPops = $.topLayer(4, 0);
       for (let i = openPops.length - 1; i >= 0; i--) {
@@ -1280,30 +1549,42 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat) => {
       }
       return;
     }
-    if ((mods & 2 || mods & 4) && (key === 'a' || key === 'A') && isField) {
-      e.select();
+    if ((mods & 2 || mods & 4) && !(mods & 1)) {
+      const lk = (key || '').toLowerCase();
+      if (lk === 'a' || code === 'KeyA') { if (_applyEditCmd(e, 'selectAll')) return; }
+      if (lk === 'c' || code === 'KeyC') { if (_applyEditCmd(e, 'copy')) return; }
+      if (lk === 'x' || code === 'KeyX') { if (_applyEditCmd(e, 'cut')) return; }
+      if (lk === 'v' || code === 'KeyV') { if (_applyEditCmd(e, 'paste')) return; }
+      if (lk === 'z' || code === 'KeyZ') { if (_applyEditCmd(e, (mods & 8) ? 'redo' : 'undo')) return; }
+    }
+    if ((isField || isCE) && key === 'ArrowLeft') {
+      if ((mods & 1) || (mods & 2)) { _applyEditCmd(e, (mods & 8) ? 'moveWordBackwardAndModifySelection' : 'moveWordBackward'); return; }
+      if (mods & 4) { _applyEditCmd(e, (mods & 8) ? 'moveToBeginningOfLineAndModifySelection' : 'moveToBeginningOfLine'); return; }
+      _applyEditCmd(e, (mods & 8) ? 'moveBackwardAndModifySelection' : 'moveBackward');
       return;
     }
-    if (key === 'ArrowLeft' && isField) {
-      const ss = e.selectionStart, se = e.selectionEnd;
-      const next = (mods & 8) ? Math.max(0, ss - 1) : (ss !== se ? ss : Math.max(0, ss - 1));
-      def(e, { _ss: next, _se: (mods & 8) ? se : next });
+    if ((isField || isCE) && key === 'ArrowRight') {
+      if ((mods & 1) || (mods & 2)) { _applyEditCmd(e, (mods & 8) ? 'moveWordForwardAndModifySelection' : 'moveWordForward'); return; }
+      if (mods & 4) { _applyEditCmd(e, (mods & 8) ? 'moveToEndOfLineAndModifySelection' : 'moveToEndOfLine'); return; }
+      _applyEditCmd(e, (mods & 8) ? 'moveForwardAndModifySelection' : 'moveForward');
       return;
     }
-    if (key === 'ArrowRight' && isField) {
-      const len = e.value.length, ss = e.selectionStart, se = e.selectionEnd;
-      const next = (mods & 8) ? Math.min(len, se + 1) : (ss !== se ? se : Math.min(len, se + 1));
-      def(e, { _ss: (mods & 8) ? ss : next, _se: next });
+    if ((isField || isCE) && key === 'ArrowUp' && (mods & 4)) {
+      _applyEditCmd(e, (mods & 8) ? 'moveToBeginningOfDocumentAndModifySelection' : 'moveToBeginningOfDocument');
       return;
     }
-    if (key === 'Home' && isField) { def(e, { _ss: 0, _se: (mods & 8) ? e.selectionEnd : 0 }); return; }
-    if (key === 'End' && isField) { const len = e.value.length; def(e, { _ss: (mods & 8) ? e.selectionStart : len, _se: len }); return; }
+    if ((isField || isCE) && key === 'ArrowDown' && (mods & 4)) {
+      _applyEditCmd(e, (mods & 8) ? 'moveToEndOfDocumentAndModifySelection' : 'moveToEndOfDocument');
+      return;
+    }
+    if (key === 'Home' && (isField || isCE)) { _applyEditCmd(e, (mods & 8) ? 'moveToBeginningOfLineAndModifySelection' : 'moveToBeginningOfLine'); return; }
+    if (key === 'End' && (isField || isCE)) { _applyEditCmd(e, (mods & 8) ? 'moveToEndOfLineAndModifySelection' : 'moveToEndOfLine'); return; }
     if (key === 'Backspace') {
       edit((v, ss, se) => ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : (ss > 0 ? [v.slice(0, ss - 1) + v.slice(ss), ss - 1] : [v, 0]), null, 'deleteContentBackward');
     } else if (key === 'Delete') {
       edit((v, ss, se) => ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : [v.slice(0, ss) + v.slice(ss + 1), ss], null, 'deleteContentForward');
     } else if (key === 'Enter') {
-      if (e.localName === 'textarea') edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
+      if (e.localName === 'textarea' || isCE) edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
       else if (e.localName === 'input' && e.form) e.form.requestSubmit();
       else if (e.localName === 'button' || e.localName === 'a') e.click();
     } else if (text && kind === 'keyDown') {
@@ -1341,7 +1622,7 @@ const cdpInsertText = text => {
   if (!fire(e, ti)) return;
   if (e.isContentEditable && !('value' in e)) {
     const sel = getSelection();
-    const replace = sel && sel.rangeCount > 0 && (sel.containsNode(e, true) || e.contains(sel.anchorNode));
+    const replace = sel && sel.rangeCount > 0 && !sel.isCollapsed && (sel.containsNode(e, true) || e.contains(sel.anchorNode));
     if (text.indexOf('\n') >= 0) {
       if (replace) e.textContent = '';
       const parts = text.split('\n');
@@ -1349,10 +1630,12 @@ const cdpInsertText = text => {
         if (i > 0) e.appendChild(document.createElement('br'));
         if (parts[i]) e.appendChild(document.createTextNode(parts[i]));
       }
+      _ceSyncSel(e, (e.textContent || '').length, (e.textContent || '').length);
     } else if (replace) {
-      e.textContent = text;
+      _ceSet(e, text, text.length, true, false);
     } else {
-      e.textContent += text;
+      const [v, ss, se] = _ceGet(e);
+      _ceSet(e, v.slice(0, ss) + text + v.slice(se), ss + text.length, true, true);
     }
   }
   else if (e.localName === 'input' || e.localName === 'textarea') {
@@ -3545,7 +3828,7 @@ return {
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
-  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged,
+  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };

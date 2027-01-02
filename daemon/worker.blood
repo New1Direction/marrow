@@ -773,6 +773,9 @@ priv fn wal_process_batch(
                         if req.width > 0 && req.height > 0 { st.target_viewports.insert(pid, (req.width, req.height)) }
                         if req.is_popup && req.opener_pid > 0 {
                             st.target_openers.insert(pid, (req.opener_pid, req.opener_frame_id.clone(), req.can_access_opener))
+                            if req.popup_seq > 0 {
+                                st.popup_pids.insert((req.opener_pid << 32u64) | req.popup_seq.to_u64(), pid)
+                            }
                         }
                         if !req.browser_context_id.is_empty() {
                             st.target_ctx.insert(pid, req.browser_context_id.clone())
@@ -2179,7 +2182,7 @@ priv fn Lane.step_bg_frames(mut lane: Lane, hub: Hub, cfg: Config) needs { marro
             let s: LaneSlot = found
             let _ = s.tab.pump_frame_bg()
             drain_cdp_events(pid, mut s.tab, hub, cfg)
-            let want_nav: bool = !s.busy && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
+            let want_nav: bool = (!s.busy || (lane.active_cdp_evals != 0 && lane.has_only_cdp_eval(pid))) && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
             lane.slots.insert(pid, s)
             if want_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
         }
@@ -3110,7 +3113,7 @@ priv fn parse_popup_features(features: str) -> (str, u32, u32) {
 priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config) needs { marrow.net.Sys } {
     if !cfg.cdp_enabled() || !t.cdp_active { return }
     if !t.vm.page.cdp_bindings_out.is_empty() { t.flush_vm_bindings() }
-    let spawn_popups: Vec<(str, str, str, bool, bool, u32, u32)> = []
+    let spawn_popups: Vec<(str, str, str, bool, bool, u32, u32, u32)> = []
     if !t.vm.page.popup_reqs.is_empty() {
         for preq in std.mem.take(mut t.vm.page.popup_reqs) {
             let (feat_json, fw, fh) = parse_popup_features(preq.features)
@@ -3118,7 +3121,7 @@ priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config)
             let wo: str = "{\"url\":${quoted(p_url)},\"windowName\":${quoted(preq.target)},\"windowFeatures\":$feat_json,\"userGesture\":true}"
             t.cdp_events.push((marrow.dom.CDP_PAGE, "Page.windowOpen", wo))
             let ofid: str = t.cdp_frame_id_of(preq.opener_frame_id)
-            spawn_popups.push((p_url, preq.referrer.clone(), ofid, !preq.no_opener, preq.closed_immediately, fw, fh))
+            spawn_popups.push((p_url, preq.referrer.clone(), ofid, !preq.no_opener, preq.closed_immediately, fw, fh, preq.popup_seq))
         }
     }
     if !t.vm.page.file_chooser_reqs.is_empty() {
@@ -3190,7 +3193,12 @@ priv fn drain_cdp_events(pid: u64, mut t: marrow.dom.Tab, hub: Hub, cfg: Config)
         }
     }
     for sp in spawn_popups {
-        hub.cdp_spawn_popup(cfg, pid, sp.0, sp.1, sp.2, sp.3, sp.4, sp.5, sp.6)
+        hub.cdp_spawn_popup(cfg, pid, sp.0, sp.1, sp.2, sp.3, sp.4, sp.5, sp.6, sp.7)
+    }
+    if !t.vm.page.popup_close_seqs.is_empty() {
+        for pseq in std.mem.take(mut t.vm.page.popup_close_seqs) {
+            hub.cdp_close_popup(cfg, pid, pseq)
+        }
     }
     if t.vm.page.close_requested {
         t.vm.page.close_requested = false
@@ -3774,7 +3782,7 @@ priv fn Lane.dispatch(mut lane: Lane, move job: Job, hub: Hub, cfg: Config) need
             let allow_reenter: bool = job.cdp && cdp_m != "Page.close" && (
                 (lane.active_cdp_evals != 0 && lane.has_only_cdp_eval(pid))
                 || is_fetch_reentrant_cdp(cdp_m)
-                || (!s.tab.paused_fetches.is_empty() && cdp_m != "Page.navigate" && cdp_m != "Page.reload" && cdp_m != "Page.setDocumentContent" && cdp_m != "Runtime.runIfWaitingForDebugger")
+                || ((!s.tab.paused_fetches.is_empty() || !s.tab.paused_auths.is_empty()) && cdp_m != "Page.navigate" && cdp_m != "Page.reload" && cdp_m != "Page.setDocumentContent" && cdp_m != "Runtime.runIfWaitingForDebugger")
             )
             if allow_reenter {
                 s.used = ltick
@@ -7276,10 +7284,9 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
                 cdp_release_eval_pin(mut s.tab, aj.cdp_eval_frame_id, aj.eval_keep)
                 .Err(Failure { code: -32000, message: "Execution context was destroyed." })
             } else if !cdp_eval_promise_settled(s.tab, aj.cdp_eval_frame_id, aj.eval_val) {
-                let waiting_async: bool = s.tab.cdp_binding_calls > aj.before_ver || s.tab.has_open_streams() || s.tab.has_pending_frame_bg()
                 let elapsed_ms: i64 = marrow.net.Sys.now_ms() - aj.cdp_eval_started_ms
-                let cap_ms: i64 = 15_000
-                if waiting_async && elapsed_ms < cap_ms {
+                let cap_ms: i64 = 60_000
+                if s.tab.cdp_active && elapsed_ms < cap_ms {
                     aj.run = marrow.dom.AsyncRun.settle()
                     lane.slots.insert(pid, s)
                     return .Some(aj)
@@ -7297,7 +7304,7 @@ priv fn Lane.step_active(mut lane: Lane, move aj0: ActiveJob, hub: Hub, cfg: Con
         _ => .Err(Failure { code: -32603, message: "invalid async state" }),
     }
     let has_changed: bool = aj.want_snap && aj.want_diff && aj.snap_format == marrow.dom.FMT_A11Y && (aj.kind == 0 || aj.kind == 1)
-    let has_bg_nav: bool = (aj.kind == 6 || aj.kind == 7) && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
+    let has_bg_nav: bool = (aj.kind == 5 || aj.kind == 6 || aj.kind == 7) && s.tab.cdp_active && s.tab.vm.page.nav.is_some()
     lane.slots.insert(pid, s)
     lane.complete_job_ex(aj.job, res, .Some(aj.eff_base), aj.want_effects, has_changed, pre_flushed, hub, cfg)
     if has_bg_nav { lane.start_bg_cdp_nav(pid, hub, cfg) }
