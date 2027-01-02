@@ -620,6 +620,8 @@ pub struct CdpState {
     pub target_openers: Map<u64, (u64, str, bool)> = Map.new()
     /// Popup handle close map: `(opener_pid << 32) | popup_seq -> child_pid`.
     pub popup_pids: Map<u64, u64> = Map.new()
+    /// Reverse popup seq lookup: `child_pid -> popup_seq` (for `window.opener.postMessage` `event.source`).
+    pub popup_seq_of: Map<u64, u32> = Map.new()
     /// Popup initial nav deferred until `Runtime.runIfWaitingForDebugger` arrives.
     pub pending_popup_nav: Map<u64, CdpPopupNav> = Map.new()
     pub active_target: u64
@@ -634,6 +636,8 @@ pub struct CdpState {
     pub tracing_started_us: i64 = 0
     pub io_streams: Map<str, (Vec<u8>, u64)> = Map.new()
     pub next_io_stream: u64 = 1
+    /// Live Service Worker CDP targets `(owner_pid, sw_session_id, browser_context_id, script_url)` (empty at rest).
+    pub sw_targets: Vec<(u64, str, str, str)> = []
     pub outbox: Vec<OutMsg>
 }
 
@@ -649,7 +653,7 @@ pub fn CdpState.new() -> CdpState {
 pub fn cdp_sess_key(conn: u64, session_id: str) -> str { "$conn:$session_id" }
 
 pub fn cdp_event_json(method: str, params: str, session_id: str) -> str {
-    if method.starts_with("@w:") {
+    if method.starts_with("@w:") || method.starts_with("@sw:") {
         let (wsid, real_m) = cdp_split_worker_method(method)
         if !wsid.is_empty() {
             let out: str = "{\"method\":\"$real_m\",\"params\":$params,\"sessionId\":"
@@ -684,6 +688,8 @@ pub struct Config {
     pub cdp_exit_on_close: bool = false
     /// Optional default proxy URI parsed from Chromium `--proxy-server=...`.
     pub default_proxy: str = ""
+    /// Optional default user-agent override parsed from Chromium `--user-agent=...`.
+    pub default_user_agent: str = ""
     pub metrics_port: u32 = 0
     pub limits: marrow.dom.Limits
     /// Fds: reactor wakeup, fetcher wakeup, WAL writer wakeup, and per-lane wakeups.
@@ -1131,25 +1137,67 @@ pub fn Hub.cdp_send_nowake(h: Hub, conn: u64, kind: u8, move text: str) {
     h.cdp.with_mutex { mut st => st.outbox.push(OutMsg { conn, kind, text: move text }) }
 }
 
-/// Splits an internal worker-session CDP method tag `"@w:<wsid>:<real_method>"` into `(<wsid>, <real_method>)`.
+/// Splits an internal worker-session CDP method tag `"@w:<wsid>:<real_method>"` or `"@sw:<swsid>:<real_method>"` into `(<wsid>, <real_method>)`.
 pub fn cdp_split_worker_method(method: str) -> (str, str) {
-    if !method.starts_with("@w:") { return ("", method.clone()) }
-    let rest: str = method[3..].clone()
+    let pref_len: u64 = if method.starts_with("@w:") { 3 } else if method.starts_with("@sw:") { 4 } else { return ("", method.clone()) }
+    let rest: str = method[pref_len..].clone()
     let .Some(sep) = (try rest.find(":")).ok() else { return ("", method.clone()) }
     let wsid: str = rest[0..sep].clone()
     let real_m: str = rest[sep + 1..].clone()
     (wsid, real_m)
 }
 
-/// Parses a dedicated Web Worker CDP sessionId `"w-<pid>-<wid>"` into `(pid, wid)`.
+/// Parses a dedicated Web Worker (`"w-<pid>-<wid>"`) or Service Worker (`"sw-<pid>-<wid>"`) CDP sessionId into `(pid, wid)`.
 pub fn parse_worker_session_id(sid: str) -> Option<(u64, u32)> {
-    if !sid.starts_with("w-") { return .None }
-    let rest: str = sid[2..].clone()
+    let rest: str = if sid.starts_with("w-") {
+        sid[2..].clone()
+    } else if sid.starts_with("sw-") {
+        sid[3..].clone()
+    } else {
+        return .None
+    }
     let sep: u64 = (try rest.find("-")).ok() ?? { return .None }
     let pid: u64 = (try std.num.parse_u64(rest[0..sep])).ok() ?? { return .None }
     let wid: u32 = (try std.num.parse_u32(rest[sep + 1..])).ok() ?? { return .None }
     if pid == 0 || wid == 0 { return .None }
     .Some((pid, wid))
+}
+
+priv fn extract_json_str_field(raw: str, key: str) -> str {
+    let pat: str = "\"$key\":\""
+    let .Some(at) = (try raw.find(pat)).ok() else { return "" }
+    let rest: str = raw[(at + pat.len())..].clone()
+    let .Some(end_q) = (try rest.find("\"")).ok() else { return "" }
+    rest[0..end_q].clone()
+}
+
+/// Resolves `"__SW_CTX__"` in browser-level SW attach events and maintains `st.sw_targets`.
+priv fn cdp_track_sw_browser_event(mut st: CdpState, profile: u64, method: str, params: str) -> str {
+    let eff_params: str = params.clone()
+    if method == "Target.attachedToTarget" && eff_params.contains("\"type\":\"service_worker\"") {
+        let ctx: str = st.target_ctx.lookup(profile) ?? ""
+        let eff_ctx: str = if ctx.is_empty() { "default" } else { ctx }
+        if eff_params.contains("__SW_CTX__") {
+            eff_params = eff_params.replace("__SW_CTX__", eff_ctx)
+        }
+        let sid: str = extract_json_str_field(eff_params, "sessionId")
+        let surl: str = extract_json_str_field(eff_params, "url")
+        if !sid.is_empty() {
+            let exists: bool = false
+            for e in st.sw_targets { if e.1 == sid { exists = true; break } }
+            if !exists { st.sw_targets.push((profile, sid, eff_ctx, surl)) }
+        }
+    } else if method == "Target.detachedFromTarget" && eff_params.contains("\"sw-") {
+        let sid: str = extract_json_str_field(eff_params, "sessionId")
+        if !sid.is_empty() {
+            let kept: Vec<(u64, str, str, str)> = []
+            for e in move std.mem.take(mut st.sw_targets) {
+                if e.1 != sid { kept.push(move e) }
+            }
+            st.sw_targets = kept
+        }
+    }
+    eff_params
 }
 
 /// Fans out a CDP push event for `profile` to every session subscribed to `domain_mask`.
@@ -1167,19 +1215,22 @@ pub fn Hub.emit_cdp(h: Hub, cfg: Config, profile: u64, domain_mask: u32, method:
     let (wsid, eff_method) = cdp_split_worker_method(method)
     let sent: bool = h.cdp.with_mutex { mut st => {
         if domain_mask == marrow.dom.CDP_BROWSER {
+            let eff_p: str = if wsid.is_empty() { cdp_track_sw_browser_event(mut st, profile, eff_method, params) } else { params }
             let any_b: bool = false
             for cid in st.conns.keys_view() {
                 if st.conns.get_view(cid) is .Some(ci) {
                     if ci.is_browser {
-                        st.outbox.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json(eff_method, params, "") })
+                        st.outbox.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json(eff_method, eff_p, wsid) })
                         any_b = true
                     }
                 }
             }
-            for bk in st.browser_sessions.keys_view() {
-                if st.browser_sessions.get_view(bk) is .Some(bs) {
-                    st.outbox.push(OutMsg { conn: bs.conn, kind: 1, text: cdp_event_json(eff_method, params, bs.session_id) })
-                    any_b = true
+            if wsid.is_empty() {
+                for bk in st.browser_sessions.keys_view() {
+                    if st.browser_sessions.get_view(bk) is .Some(bs) {
+                        st.outbox.push(OutMsg { conn: bs.conn, kind: 1, text: cdp_event_json(eff_method, eff_p, bs.session_id) })
+                        any_b = true
+                    }
                 }
             }
             return any_b
@@ -1210,14 +1261,17 @@ pub fn Hub.emit_cdp_into_cache(h: Hub, cfg: Config, profile: u64, domain_mask: u
     let (wsid, eff_method) = cdp_split_worker_method(method)
     h.cdp.with_mutex { mut st => {
         if domain_mask == marrow.dom.CDP_BROWSER {
+            let eff_p: str = if wsid.is_empty() { cdp_track_sw_browser_event(mut st, profile, eff_method, params) } else { params }
             for cid in st.conns.keys_view() {
                 if st.conns.get_view(cid) is .Some(ci) {
-                    if ci.is_browser { dst.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json(eff_method, params, "") }) }
+                    if ci.is_browser { dst.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json(eff_method, eff_p, wsid) }) }
                 }
             }
-            for bk in st.browser_sessions.keys_view() {
-                if st.browser_sessions.get_view(bk) is .Some(bs) {
-                    dst.push(OutMsg { conn: bs.conn, kind: 1, text: cdp_event_json(eff_method, params, bs.session_id) })
+            if wsid.is_empty() {
+                for bk in st.browser_sessions.keys_view() {
+                    if st.browser_sessions.get_view(bk) is .Some(bs) {
+                        dst.push(OutMsg { conn: bs.conn, kind: 1, text: cdp_event_json(eff_method, eff_p, bs.session_id) })
+                    }
                 }
             }
             return .None
@@ -1246,14 +1300,17 @@ pub fn Hub.emit_cdp_into(h: Hub, cfg: Config, profile: u64, domain_mask: u32, me
     let (wsid, eff_method) = cdp_split_worker_method(method)
     let _ = h.cdp.with_mutex { mut st => {
         if domain_mask == marrow.dom.CDP_BROWSER {
+            let eff_p: str = if wsid.is_empty() { cdp_track_sw_browser_event(mut st, profile, eff_method, params) } else { params }
             for cid in st.conns.keys_view() {
                 if st.conns.get_view(cid) is .Some(ci) {
-                    if ci.is_browser { dst.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json(eff_method, params, "") }) }
+                    if ci.is_browser { dst.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json(eff_method, eff_p, wsid) }) }
                 }
             }
-            for bk in st.browser_sessions.keys_view() {
-                if st.browser_sessions.get_view(bk) is .Some(bs) {
-                    dst.push(OutMsg { conn: bs.conn, kind: 1, text: cdp_event_json(eff_method, params, bs.session_id) })
+            if wsid.is_empty() {
+                for bk in st.browser_sessions.keys_view() {
+                    if st.browser_sessions.get_view(bk) is .Some(bs) {
+                        dst.push(OutMsg { conn: bs.conn, kind: 1, text: cdp_event_json(eff_method, eff_p, bs.session_id) })
+                    }
                 }
             }
             return true
@@ -1379,6 +1436,14 @@ pub fn Hub.cdp_set_domain(h: Hub, cfg: Config, conn: u64, session_id: str, bit: 
 /// Also resolves dedicated Web Worker sessions `"w-<pid>-<wid>"` owned by `conn`.
 pub fn Hub.cdp_resolve_profile(h: Hub, conn: u64, session_id: str) -> Option<u64> {
     if parse_worker_session_id(session_id) is .Some((wpid, _wid)) {
+        if session_id.starts_with("sw-") {
+            return h.cdp.with_mutex { mut st => {
+                if st.conns.get_view(conn) is .Some(ci) {
+                    if ci.is_browser { return .Some(wpid) }
+                }
+                .None
+            } }
+        }
         return h.cdp.with_mutex { mut st => {
             if st.profile_sessions.get_view(wpid) is .Some(keys) {
                 for k in keys {
@@ -1520,6 +1585,7 @@ pub fn Hub.cdp_close_target_into(h: Hub, cfg: Config, pid: u64, mut out: Vec<Out
         let _ = st.target_titles.remove(pid)
         let _ = st.target_viewports.remove(pid)
         let _ = st.target_openers.remove(pid)
+        let _ = st.popup_seq_of.remove(pid)
         let _ = st.pending_popup_nav.remove(pid)
         if st.target_ctx.remove(pid) is .Some(ctx_id) {
             if st.contexts.remove(ctx_id) is .Some(c) {
@@ -1533,6 +1599,22 @@ pub fn Hub.cdp_close_target_into(h: Hub, cfg: Config, pid: u64, mut out: Vec<Out
         } else if had {
             if st.default_closed_profiles.len() < 64 && !st.default_closed_profiles.contains(pid) {
                 st.default_closed_profiles.push(pid)
+            }
+        }
+        if !st.sw_targets.is_empty() {
+            let kept_sw: Vec<(u64, str, str, str)> = []
+            let drop_sw: Vec<str> = []
+            for e in move std.mem.take(mut st.sw_targets) {
+                if e.0 == pid { drop_sw.push(e.1) } else { kept_sw.push(move e) }
+            }
+            st.sw_targets = kept_sw
+            for sw_sid in drop_sw {
+                let ev: str = "{\"sessionId\":${cdp_q(sw_sid)},\"targetId\":${cdp_q(sw_sid)}}"
+                for cid in st.conns.keys_view() {
+                    if st.conns.get_view(cid) is .Some(ci) {
+                        if ci.is_browser { out.push(OutMsg { conn: cid, kind: 1, text: cdp_event_json("Target.detachedFromTarget", ev, "") }) }
+                    }
+                }
             }
         }
         if st.profile_sessions.remove(pid) is .Some(keys) {
@@ -2131,6 +2213,17 @@ pub fn Hub.cdp_spawn_popup(
         h.cdp_close_popup(cfg, opener_pid, popup_seq)
         return
     }
+    if url == "\x00msg" {
+        let sep: u64 = (try opener_frame_id.find("\x00")).ok() ?? opener_frame_id.len()
+        let t_orig: str = opener_frame_id[0..sep].clone()
+        let s_orig: str = if sep + 1 < opener_frame_id.len() { opener_frame_id[sep + 1..].clone() } else { "" }
+        h.cdp_cross_tab_msg(cfg, opener_pid, popup_seq, referrer, t_orig, s_orig)
+        return
+    }
+    if url == "\x00sw_unreg" {
+        h.cdp_sw_unregister(cfg, opener_pid, referrer)
+        return
+    }
     let (ctx_id, proxy, init_cookies, owner_conn, vp_w, vp_h) = h.cdp.with_mutex { mut st => {
         let cid: str = st.target_ctx.lookup(opener_pid) ?? ""
         let px: str = ""
@@ -2169,6 +2262,33 @@ pub fn Hub.cdp_spawn_popup(
     marrow.net.Sys.event_set(cfg.wal_wake)
 }
 
+/// Delivers a cross-tab `window.opener.postMessage` / `popup.postMessage` payload across
+/// both in-process lanes and `--worker-procs N` child processes via the Coordinator.
+pub fn Hub.cdp_cross_tab_msg(
+    h: Hub, cfg: Config, src_pid: u64, seq: u32, payload: str, target_orig: str, sender_orig: str,
+) needs { marrow.net.Sys } {
+    if cfg.worker_child {
+        h.cdp_spawn_popup(cfg, src_pid, "\x00msg", payload, "$target_orig\x00$sender_orig", false, false, 0u32, 0u32, seq)
+        return
+    }
+    let (dest_pid, from_seq): (u64, u32) = h.cdp.with_mutex { st => {
+        if seq > 0 {
+            let dp: u64 = st.popup_pids.lookup((src_pid << 32u64) | seq.to_u64()) ?? 0u64
+            (dp, 0u32)
+        } else {
+            let (op_pid, _ofid, can_op) = st.target_openers.lookup(src_pid) ?? (0u64, "", false)
+            if op_pid > 0 && can_op {
+                let pseq: u32 = st.popup_seq_of.lookup(src_pid) ?? 0u32
+                (op_pid, pseq)
+            } else { (0u64, 0u32) }
+        }
+    } }
+    if dest_pid == 0 { return }
+    let msg_s: str = "{\"method\":\"Marrow.deliverCrossTabMsg\",\"params\":{\"fromSeq\":$from_seq,\"senderOrigin\":${quoted(sender_orig)},\"targetOrigin\":${quoted(target_orig)},\"payload\":${quoted(payload)}}}"
+    let msg_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(msg_s), 16) catch { _ => return }
+    h.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: dest_pid, params: msg_v, cdp: true, cdp_session: "" })
+}
+
 /// Closes a previously spawned popup target identified by `(opener_pid, popup_seq)`.
 pub fn Hub.cdp_close_popup(h: Hub, cfg: Config, opener_pid: u64, popup_seq: u32) needs { marrow.net.Sys } {
     if popup_seq == 0 { return }
@@ -2181,6 +2301,19 @@ pub fn Hub.cdp_close_popup(h: Hub, cfg: Config, opener_pid: u64, popup_seq: u32)
     if child_opt is .Some(cpid) {
         let _ = h.cdp_close_target(cfg, cpid)
     }
+}
+
+/// Delivers a cross-tab `Marrow.swUnregister` request for `scope` to `host_pid`, routing through
+/// the Coordinator in `--worker-procs N` mode so it reaches the owning worker process and lane.
+pub fn Hub.cdp_sw_unregister(h: Hub, cfg: Config, host_pid: u64, scope: str) needs { marrow.net.Sys } {
+    if host_pid == 0 || scope.is_empty() { return }
+    if cfg.worker_child {
+        h.cdp_spawn_popup(cfg, host_pid, "\x00sw_unreg", scope, "", false, false, 0u32, 0u32, 0u32)
+        return
+    }
+    let sw_s: str = "{\"method\":\"Marrow.swUnregister\",\"params\":{\"scope\":${quoted(scope)}}}"
+    let sw_v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(sw_s), 16) catch { _ => return }
+    h.dispatch_job(cfg, Job { conn: 0, id: "", method: "cdp", profile: host_pid, params: sw_v, cdp: true, cdp_session: "" })
 }
 
 /// Pops any deferred popup initial navigation for `pid` when `Runtime.runIfWaitingForDebugger` arrives.

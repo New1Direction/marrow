@@ -187,6 +187,10 @@ const ceUpgrade = root => {
 // ---- Native CSSOM: StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule & adoptedStyleSheets ----
 class StyleSheet {
   constructor() { this.type = 'text/css'; this.href = null; this.ownerNode = null; this.parentStyleSheet = null; this.title = null; }
+  get disabled() { return !!this._dis; }
+  set disabled(v) { this._dis = !!v; if (this._sid) $.plat(108, this._sid, this._dis); }
+  get media() { return this._med; }
+  set media(v) { if (this._med) this._med.mediaText = typeof v === 'string' ? v : String(v && v.mediaText !== undefined ? v.mediaText : (v || '')); }
   get [Symbol.toStringTag]() { return 'StyleSheet'; }
 }
 class StyleSheetList extends Array {
@@ -225,44 +229,62 @@ const splitAtRuleBlock = raw => {
   return [s.slice(0, bi).trim(), s.slice(bi + 1, ei).trim()];
 };
 class CSSGroupingRule extends CSSRule {
-  constructor(type, cssText, innerBody, sheet) {
+  constructor(type, cssText, innerBody, sheet, head, idx) {
     super(type, cssText, sheet);
     const inner = new CSSStyleSheet();
     if (innerBody) inner.replaceSync(innerBody);
-    def(this, { _in: inner });
+    def(this, { _in: inner, _head: head || '', _pidx: idx ?? -1 });
+    if (sheet && idx !== undefined && idx >= 0) {
+      def(inner, { _onMut: () => this._syncParent() });
+    }
+  }
+  _syncParent() {
+    if (!this.parentStyleSheet || this._pidx < 0) return;
+    const len = $.plat(114, this._in._sid), parts = [];
+    for (let i = 0; i < len; i++) {
+      const r = $.plat(115, this._in._sid, i);
+      if (r && r[1]) parts.push(r[1]);
+    }
+    const nextTxt = `${this._head} { ${parts.join(' ')} }`;
+    this.cssText = nextTxt;
+    $.plat(116, this.parentStyleSheet._sid, this._pidx, nextTxt);
+    if (this.parentStyleSheet._gmap && this.parentStyleSheet._gmap.has(this._pidx)) {
+      this.parentStyleSheet._gmap.get(this._pidx)._raw = nextTxt;
+    }
+    if (this.parentStyleSheet._onMut) this.parentStyleSheet._onMut();
   }
   get cssRules() { return this._in.cssRules; }
-  insertRule(rule, index = 0) { return this._in.insertRule(rule, index); }
-  deleteRule(index) { this._in.deleteRule(index); }
+  insertRule(rule, index = 0) { const rc = this._in.insertRule(rule, index); this._syncParent(); return rc; }
+  deleteRule(index) { this._in.deleteRule(index); this._syncParent(); }
 }
 class CSSConditionRule extends CSSGroupingRule {
-  constructor(type, cssText, cond, innerBody, sheet) {
-    super(type, cssText, innerBody, sheet);
+  constructor(type, cssText, cond, innerBody, sheet, head, idx) {
+    super(type, cssText, innerBody, sheet, head, idx);
     this.conditionText = String(cond || '');
   }
 }
 class CSSMediaRule extends CSSConditionRule {
-  constructor(cssText, sheet) {
+  constructor(cssText, sheet, idx) {
     const [head, body] = splitAtRuleBlock(cssText);
     const cond = head.replace(/^@media\b/i, '').trim();
-    super(4, cssText, cond, body, sheet);
+    super(4, cssText, cond, body, sheet, head, idx);
     def(this, { _ml: new MediaList(null, cond) });
   }
   get media() { return this._ml; }
   get [Symbol.toStringTag]() { return 'CSSMediaRule'; }
 }
 class CSSSupportsRule extends CSSConditionRule {
-  constructor(cssText, sheet) {
+  constructor(cssText, sheet, idx) {
     const [head, body] = splitAtRuleBlock(cssText);
     const cond = head.replace(/^@supports\b/i, '').trim();
-    super(12, cssText, cond, body, sheet);
+    super(12, cssText, cond, body, sheet, head, idx);
   }
   get [Symbol.toStringTag]() { return 'CSSSupportsRule'; }
 }
 class CSSLayerBlockRule extends CSSGroupingRule {
-  constructor(cssText, sheet) {
+  constructor(cssText, sheet, idx) {
     const [head, body] = splitAtRuleBlock(cssText);
-    super(0, cssText, body, sheet);
+    super(0, cssText, body, sheet, head, idx);
     this.name = head.replace(/^@layer\b/i, '').trim();
   }
   get [Symbol.toStringTag]() { return 'CSSLayerBlockRule'; }
@@ -335,7 +357,7 @@ class CSSImportRule extends CSSRule {
 const makeRuleStyle = (sheet, idx, initialText, ownerRule) => {
   let curText = initialText || '';
   const read = () => { const o = {}; for (const d of curText.split(/;(?![^(]*\))/)) { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); } return o; };
-  const write = o => { curText = Object.entries(o).map(([k, v]) => `${k}: ${v};`).join(' '); if (sheet && idx >= 0) $.plat(112, sheet._sid, idx, curText); };
+  const write = o => { curText = Object.entries(o).map(([k, v]) => `${k}: ${v};`).join(' '); if (sheet && idx >= 0) { $.plat(112, sheet._sid, idx, curText); if (sheet._onMut) sheet._onMut(); } if (ownerRule && ownerRule._sel !== undefined) ownerRule.cssText = `${ownerRule._sel} { ${curText} }`; };
   const dash = s => s.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
   const key = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : dash(k).replace(/^(webkit|moz|ms)-/, '-$1-');
   const api = Object.create(W.CSSStyleDeclaration.prototype);
@@ -349,7 +371,7 @@ const makeRuleStyle = (sheet, idx, initialText, ownerRule) => {
   });
   return new Proxy(api, {
     get: (t, k) => typeof k === 'symbol' ? t[k] : k === 'cssText' ? curText : k === 'length' ? Object.keys(read()).length : k === 'parentRule' ? (ownerRule || null) : Object.prototype.hasOwnProperty.call(t, k) || k === 'constructor' || k === 'toString' || k === 'valueOf' ? t[k] : /^\d+$/.test(k) ? t.item(+k) : t.getPropertyValue(key(k)),
-    set: (t, k, v) => { if (typeof k === 'symbol') { t[k] = v; return true; } if (k === 'cssText') { curText = String(v || ''); if (sheet && idx >= 0) $.plat(112, sheet._sid, idx, curText); } else t.setProperty(key(k), v); return true; },
+    set: (t, k, v) => { if (typeof k === 'symbol') { t[k] = v; return true; } if (k === 'cssText') { curText = String(v || ''); if (sheet && idx >= 0) { $.plat(112, sheet._sid, idx, curText); if (sheet._onMut) sheet._onMut(); } } else t.setProperty(key(k), v); return true; },
     has: (t, k) => typeof k === 'symbol' ? k in t : true
   });
 };
@@ -379,12 +401,12 @@ const makeRuleList = sheet => {
       if (cached._raw === txt) return cached.rule;
     }
     let rule;
-    if (rt === 4) rule = new CSSMediaRule(txt, sheet);
-    else if (rt === 12) rule = new CSSSupportsRule(txt, sheet);
+    if (rt === 4) rule = new CSSMediaRule(txt, sheet, idx);
+    else if (rt === 12) rule = new CSSSupportsRule(txt, sheet, idx);
     else if (rt === 7) rule = new CSSKeyframesRule(txt, sheet);
     else if (rt === 5) rule = new CSSFontFaceRule(txt, sheet);
     else if (rt === 3) rule = new CSSImportRule(txt, sheet);
-    else if (/^@layer\b/i.test(txt)) rule = txt.includes('{') ? new CSSLayerBlockRule(txt, sheet) : new CSSLayerStatementRule(txt, sheet);
+    else if (/^@layer\b/i.test(txt)) rule = txt.includes('{') ? new CSSLayerBlockRule(txt, sheet, idx) : new CSSLayerStatementRule(txt, sheet);
     else rule = new CSSRule(rt, txt, sheet);
     if (rule instanceof CSSGroupingRule || rule instanceof CSSKeyframesRule) {
       if (!sheet._gmap) def(sheet, { _gmap: new Map() });
@@ -433,10 +455,6 @@ class CSSStyleSheet extends StyleSheet {
     def(this, { _sid: sid, _dis: disabled, _med: makeMediaList(this, media), _rl: null, _gmap: null });
     this.title = null; this.ownerNode = _owner || null; this.href = null; this.type = 'text/css'; this.parentStyleSheet = null;
   }
-  get disabled() { return this._dis; }
-  set disabled(v) { this._dis = !!v; $.plat(108, this._sid, this._dis); }
-  get media() { return this._med; }
-  set media(v) { this._med.mediaText = typeof v === 'string' ? v : String(v && v.mediaText !== undefined ? v.mediaText : (v || '')); }
   get cssRules() { return this._rl || (this._rl = makeRuleList(this)); }
   get rules() { return this.cssRules; }
   replaceSync(text) { if (this._gmap) this._gmap.clear(); $.plat(104, this._sid, String(text ?? '')); }
@@ -460,7 +478,11 @@ class CSSStyleSheet extends StyleSheet {
 }
 const getStyleSheets = doc => {
   const out = new StyleSheetList();
-  for (const el of doc.querySelectorAll('style')) {
+  for (const el of doc.querySelectorAll('style,link')) {
+    if (el.localName === 'link') {
+      const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      if (!rel.includes('stylesheet')) continue;
+    }
     const sh = el.sheet;
     if (sh) out.push(sh);
   }
@@ -470,6 +492,18 @@ const styleSheetFor = el => {
   const media = el.getAttribute('media') || '', disabled = el.hasAttribute('disabled');
   const sid = $.plat(113, el[ID], el.textContent || '', media, disabled, document.baseURI);
   return new CSSStyleSheet({ media, disabled }, sid, el);
+};
+const linkSheetFor = el => {
+  const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+  if (!rel.includes('stylesheet')) return null;
+  const css = $.plat(117, el[ID]);
+  if (css === null || css === undefined) return null;
+  const media = el.getAttribute('media') || '', disabled = el.hasAttribute('disabled');
+  const href = el.href || '';
+  const sid = $.plat(113, el[ID], css, media, disabled, href || document.baseURI);
+  const sh = new CSSStyleSheet({ media, disabled, baseURL: href || document.baseURI }, sid, el);
+  sh.href = href || null;
+  return sh;
 };
 const syncAdopted = (root, arr) => {
   const sids = [];
@@ -676,11 +710,15 @@ const makeCompStream = (op, format) => {
   });
 };
 class CompressionStream {
-  constructor(format) { const ts = makeCompStream(0, format); this.readable = ts.readable; this.writable = ts.writable; }
+  constructor(format) { const ts = makeCompStream(0, format); def(this, { _readable: ts.readable, _writable: ts.writable }); }
+  get readable() { return this._readable; }
+  get writable() { return this._writable; }
   get [Symbol.toStringTag]() { return 'CompressionStream'; }
 }
 class DecompressionStream {
-  constructor(format) { const ts = makeCompStream(1, format); this.readable = ts.readable; this.writable = ts.writable; }
+  constructor(format) { const ts = makeCompStream(1, format); def(this, { _readable: ts.readable, _writable: ts.writable }); }
+  get readable() { return this._readable; }
+  get writable() { return this._writable; }
   get [Symbol.toStringTag]() { return 'DecompressionStream'; }
 }
 
@@ -720,9 +758,10 @@ class TextEncoderStream {
         }
       }
     });
-    this.readable = ts.readable;
-    this.writable = ts.writable;
+    def(this, { _readable: ts.readable, _writable: ts.writable });
   }
+  get readable() { return this._readable; }
+  get writable() { return this._writable; }
   get encoding() { return 'utf-8'; }
   get [Symbol.toStringTag]() { return 'TextEncoderStream'; }
 }
@@ -741,9 +780,10 @@ class TextDecoderStream {
         if (out.length > 0) ctrl.enqueue(out);
       }
     });
-    this.readable = ts.readable;
-    this.writable = ts.writable;
+    def(this, { _readable: ts.readable, _writable: ts.writable });
   }
+  get readable() { return this._readable; }
+  get writable() { return this._writable; }
   get encoding() { return this._dec.encoding; }
   get fatal() { return this._dec.fatal; }
   get ignoreBOM() { return this._dec.ignoreBOM; }
@@ -1946,7 +1986,7 @@ wEnum(StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRul
 return {
   ceDefine, ceGet, ceGetName, ceWhenDefined, ceUpgrade, ceNew, ceWatch, ceAttr, ceUpgradeOne, ceConnect, ceDisconnect, ceUpgradeTree, ceAdopt,
   formElems, formReset, formEntries, ric, blobStream, readStream,
-  StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, styleSheetFor, getStyleSheets, getAdopted, setAdopted,
+  StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, styleSheetFor, linkSheetFor, getStyleSheets, getAdopted, setAdopted,
   ElementInternals, CustomStateSet, attachInternals,
   URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream,
   ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, makeCtx2d,
