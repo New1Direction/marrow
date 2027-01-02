@@ -314,10 +314,16 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
         "Page.setLifecycleEventsEnabled" => {
             let en: bool = bool_param(p, "enabled", false)
             if en {
-                t.emit_lifecycle("commit")
-                t.emit_lifecycle("DOMContentLoaded")
-                t.emit_lifecycle("load")
-                t.emit_lifecycle("networkIdle")
+                if t.cdp_pending_popup_nav {
+                    t.emit_lifecycle("init")
+                } else {
+                    t.emit_lifecycle("commit")
+                    t.emit_lifecycle("DOMContentLoaded")
+                    if !t.doc_close_pending_load && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() {
+                        t.emit_lifecycle("load")
+                        t.emit_lifecycle("networkIdle")
+                    }
+                }
             }
             .Done("{}")
         },
@@ -333,7 +339,7 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
             if t.check_beforeunload() {
                 t.cdp_beforeunload_action = 1u8
                 t.cdp_beforeunload_nav = .None
-                t.vm.page.cdp_dialogs_open.push(("beforeunload", "", ""))
+                t.vm.page.cdp_dialogs_open.push(("beforeunload", "", "", 0u32))
                 return .Done("{}")
             }
             .CloseTarget
@@ -565,6 +571,9 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
                 if cl.get_view("width") is .Some(vw) { cw = vw.as_f64() ?? 0.0 }
                 if cl.get_view("height") is .Some(vh) { ch = vh.as_f64() ?? 0.0 }
             }
+            if t.vm.page.anim_active && t.awake && !t.halted {
+                let _ = t.cdp_hook("tickAnims", [])
+            }
             let pr: marrow.dom.PagePaintResult = marrow.dom.paint_page_encoded_ex(mut t, cx, cy, cw, ch, full, fmt, qual_i) catch { e => {
                 fail Failure { code: -32000, message: "Tier-2 page paint failed: ${e.message}" }
             } }
@@ -573,6 +582,9 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
             out.push_str("{\"data\":\"")
             marrow.net.base64_into(pr.png, mut out)
             out.push_str("\"}")
+            if pr.width.to_u64() * pr.height.to_u64() >= 1_000_000u64 {
+                marrow.net.Sys.trim_if_over(128 * 1_048_576)
+            }
             .Done(std.bytes.Bytes.into_str_lossy(move out))
         },
 
@@ -905,6 +917,29 @@ pub fn cdp_start(mut t: marrow.dom.Tab, message: std.json.Value, _conn: u64, ses
         "Marrow.swUnregister" => {
             let scope: str = text_param(p, "scope")
             if !scope.is_empty() { t.sw_unregister_remote_scope(scope) }
+            .Done("{}")
+        },
+        "Marrow.markPendingPopupNav" => {
+            t.cdp_pending_popup_nav = true
+            .Done("{}")
+        },
+        "Marrow.registerPopupPid" => {
+            let seq: u32 = (number_param(p, "seq") ?? 0).to_u32()
+            let ppid: u64 = number_param(p, "pid") ?? 0
+            t.register_popup_pid(seq, ppid)
+            .Done("{}")
+        },
+        "Marrow.emitPopupDialog" => {
+            let payload: str = text_param(p, "payload")
+            if !payload.is_empty() {
+                t.cdp_deferred_popup_dialogs.push((marrow.net.Sys.det_now_ms() + 15, payload))
+            }
+            .Done("{}")
+        },
+        "Marrow.resolvePopupDialog" => {
+            let accept: bool = cdp_bool(p, "accept", false)
+            let ptxt: str = text_param(p, "promptText")
+            let _ = t.vm.resolve_js_dialog(accept, ptxt)
             .Done("{}")
         },
         "Marrow.deliverCrossTabMsg" => {
@@ -2003,13 +2038,13 @@ pub fn cdp_step_eval_sliced(
 pub fn cdp_step_input_sliced(mut t: marrow.dom.Tab) -> Option<CdpExec> needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
     let v_opt: Option<marrow.js.Val> = t.vm.resume_sliced(50) catch { e => {
         t.failed(e)
-        return .Some(input_exec(t))
+        return .Some(input_exec(mut t))
     } }
     if v_opt is .Some(r) {
         t.vm.roots.push(r)
         t.microtasks()
         let _ = try t.vm.roots.pop()
-        return .Some(input_exec(t))
+        return .Some(input_exec(mut t))
     }
     .None
 }
@@ -2789,8 +2824,21 @@ priv fn encode_dom_node_with_dom(t: marrow.dom.Tab, d: view marrow.dom.Dom, doc_
             let child_d: i64 = if pierce && depth != 0 { depth - 1 } else { 0 }
             out.push(",\"contentDocument\":${encode_dom_node_in_frame(t, cfid, 0, child_d, pierce)}")
         }
-    } else if n.kind == marrow.dom.ELEMENT && n.parent == 0 {
-        out.push(",\"frameId\":${quoted(t.cdp_frame_id_of(fid))}")
+    } else if n.kind == marrow.dom.ELEMENT {
+        let adopted_ppid: u64 = 0u64
+        if fid == 0 && !t.vm.page.adopted_popup_nodes.is_empty() {
+            for ap in t.vm.page.adopted_popup_nodes {
+                if ap.0 == id {
+                    adopted_ppid = t.popup_pid_of(ap.1)
+                    break
+                }
+            }
+        }
+        if adopted_ppid > 0 {
+            out.push(",\"frameId\":\"p$adopted_ppid\"")
+        } else if n.parent == 0 {
+            out.push(",\"frameId\":${quoted(t.cdp_frame_id_of(fid))}")
+        }
     }
     if n.kind == marrow.dom.ELEMENT && !n.attrs.is_empty() {
         out.push(",\"attributes\":[")
@@ -3538,7 +3586,7 @@ priv fn cdp_dom_set_file_input_files(mut t: marrow.dom.Tab, p: std.json.Value) -
             marrow.dom.pack_node(t.frames[idx].sub_doc, id)
         } else { id }
         t.cdp_child_set_files(host_fid, packed_c, move loaded)
-        return input_exec(t)
+        return input_exec(mut t)
     }
     let packed: u32 = if fid == 0 { id } else if t.frame_index(fid) is .Some(idx) {
         marrow.dom.pack_node(t.frames[idx].sub_doc, id)
@@ -3559,7 +3607,7 @@ priv fn cdp_dom_set_file_input_files(mut t: marrow.dom.Tab, p: std.json.Value) -
     }
     let arr_v: marrow.js.Val = t.vm.new_array(flat)
     let _ = t.cdp_hook("setFiles", [marrow.js.Val.int(packed.to_i64()), arr_v])
-    input_exec(t)
+    input_exec(mut t)
 }
 
 priv fn cdp_input_drag(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
@@ -3617,7 +3665,7 @@ priv fn cdp_input_drag(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec need
                 let _ = t.cdp_hook("drag", [marrow.js.Val.int(-1), k_end, marrow.js.Val.num(x), marrow.js.Val.num(y), marrow.js.Val.int(mods), d_end])
             }
         }
-        return input_exec(t)
+        return input_exec(mut t)
     }
     let hit_id: i64 = if hit == marrow.dom.NIL {
         if hfid > 0 {
@@ -3633,14 +3681,18 @@ priv fn cdp_input_drag(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec need
         marrow.js.Val.int(hit_id), k_val, marrow.js.Val.num(lx), marrow.js.Val.num(ly),
         marrow.js.Val.int(mods), d_val,
     ])
-    input_exec(t)
+    input_exec(mut t)
 }
 
 // ---- Input helpers ----
 
-priv fn input_exec(t: marrow.dom.Tab) -> CdpExec needs { marrow.net.Sys } {
+priv fn input_exec(mut t: marrow.dom.Tab) -> CdpExec needs { marrow.net.Sys } {
     if t.cdp_active {
-        if t.vm.page.nav.is_some() { return .Done("{}") }
+        if t.vm.page.nav is .Some(n) {
+            let ev: str = "{\"frameId\":\"${t.cdp_frame_id_of(0)}\",\"reason\":\"anchorClick\",\"url\":${quoted(n.url)},\"disposition\":\"currentTab\"}"
+            t.cdp_events.push((marrow.dom.CDP_PAGE, "Page.frameRequestedNavigation", ev))
+            return .Done("{}")
+        }
         if !t.vm.page.scripts.is_empty() || !t.vm.pending_imports.is_empty() {
             return .Input { run: marrow.dom.AsyncRun.settle() }
         }
@@ -3679,7 +3731,7 @@ priv fn cdp_input_mouse(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec nee
         } else { hit.to_i64() }
         t.cdp_child_input_mouse(host_fid, hit_id, kind, lx, ly, btn, buttons, clicks, mods, dx, dy)
         if kind == "mousePressed" { cdp_sync_cross_frame_focus(mut t, host_fid) }
-        return input_exec(t)
+        return input_exec(mut t)
     }
     if kind == "mousePressed" { cdp_sync_cross_frame_focus(mut t, 0) }
     let hit_id: i64 = if hit == marrow.dom.NIL {
@@ -3697,7 +3749,7 @@ priv fn cdp_input_mouse(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec nee
         marrow.js.Val.num(dx), marrow.js.Val.num(dy),
     ], 50)
     if mres.is_none() { return .InputSliced }
-    input_exec(t)
+    input_exec(mut t)
 }
 
 priv fn cdp_input_touch(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
@@ -3740,7 +3792,7 @@ priv fn cdp_input_touch(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec nee
     let k_val: marrow.js.Val = t.vm.h.str(kind)
     let pts_val: marrow.js.Val = t.vm.h.str("[${std.text.join(pts_rows, ",")}]")
     let _ = t.cdp_hook("touch", [marrow.js.Val.int(hit_id), k_val, pts_val, marrow.js.Val.int(mods)])
-    input_exec(t)
+    input_exec(mut t)
 }
 
 priv fn cdp_input_key(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
@@ -3775,7 +3827,7 @@ priv fn cdp_input_key(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs
     }
     if t.focused_frame_id > 0 && t.frame_index(t.focused_frame_id).is_some() {
         t.cdp_child_input_key(t.focused_frame_id, kind, key, code, vk, text, mods, rep)
-        return input_exec(t)
+        return input_exec(mut t)
     }
     t.wake()
     if kind == "keyDown" && !text.is_empty() && key != "Enter" && cmds_s.is_empty() {
@@ -3793,7 +3845,7 @@ priv fn cdp_input_key(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs
             let v_cmds2: marrow.js.Val = t.vm.h.str("")
             let _ = t.cdp_hook("key", [v_ch, v_key2, v_code2, marrow.js.Val.int(vk), v_text2, marrow.js.Val.int(mods), marrow.js.Val.of_bool(rep), v_cmds2])
         }
-        return input_exec(t)
+        return input_exec(mut t)
     }
     let v_kind: marrow.js.Val = t.vm.h.str(kind)
     let v_key: marrow.js.Val = t.vm.h.str(key)
@@ -3801,7 +3853,7 @@ priv fn cdp_input_key(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs
     let v_text: marrow.js.Val = t.vm.h.str(text)
     let v_cmds: marrow.js.Val = t.vm.h.str(cmds_s)
     let _ = t.cdp_hook("key", [v_kind, v_key, v_code, marrow.js.Val.int(vk), v_text, marrow.js.Val.int(mods), marrow.js.Val.of_bool(rep), v_cmds])
-    input_exec(t)
+    input_exec(mut t)
 }
 
 priv fn cdp_input_insert_text(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpExec needs { marrow.js.Host, marrow.net.Sys } fails { Failure } {
@@ -3816,12 +3868,12 @@ priv fn cdp_input_insert_text(mut t: marrow.dom.Tab, p: std.json.Value) -> CdpEx
     }
     if t.focused_frame_id > 0 && t.frame_index(t.focused_frame_id).is_some() {
         t.cdp_child_input_insert_text(t.focused_frame_id, text)
-        return input_exec(t)
+        return input_exec(mut t)
     }
     t.wake()
     let v_text: marrow.js.Val = t.vm.h.str(text)
     let _ = t.cdp_hook("insertText", [v_text])
-    input_exec(t)
+    input_exec(mut t)
 }
 
 // ---- Network cookie helpers ----

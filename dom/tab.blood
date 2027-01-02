@@ -141,6 +141,7 @@ priv struct Flight {
     /// Monotonic timestamp (ms) when this request started (for PerformanceResourceTiming).
     started_ms: i64 = 0
     auth_attempts: u8 = 0
+    resp_headers_emitted: bool = false
 }
 
 /// A pending stage-1 image fetch (header-probed on arrival; zero pixel allocation).
@@ -191,6 +192,7 @@ pub struct Tab {
     priv last_snap_sanitized: bool = false
     /// CDP session state (all inert with zero overhead when `cdp_active == false`).
     pub cdp_active: bool
+    pub cdp_mask: u32 = 0xFFFF_FFFFu32
     /// Default User-Agent restored when `Emulation.setUserAgentOverride` passes empty `userAgent`.
     pub default_user_agent: str = ""
     pub extra_headers: Vec<(str, str)>
@@ -325,6 +327,14 @@ pub struct Tab {
     /// True after `document.close()` emitted `DOMContentLoaded` while in-flight subresources (`<img>`/`<link>`)
     /// are still loading in CDP mode; cleared once those finish and `load` / `networkIdle` fire.
     pub doc_close_pending_load: bool = false
+    /// True while a popup target created with `waitingForDebugger: true` is waiting to start its initial non-blank URL navigation.
+    pub cdp_pending_popup_nav: bool = false
+    /// True while a background timer callback (`pump_frame_bg`) is cooperatively suspended (e.g. sync XHR).
+    pub bg_timer_sliced: bool = false
+    /// Maps opener-local `popup_seq -> popup_pid` for adopted-element `ownerFrame()` (`EH-061`).
+    pub popup_pids: Vec<(u32, u64)> = []
+    /// Delayed popup `Page.javascriptDialogOpening` payloads `(due_ms, json)` so Playwright completes `reportAsNew` first (`PO-005`).
+    pub cdp_deferred_popup_dialogs: Vec<(i64, str)> = []
     /// CDP `Page.setInterceptFileChooserDialog` and `Input.setInterceptDrags` flags.
     pub intercept_file_chooser: bool = false
     pub intercept_drags: bool = false
@@ -382,6 +392,7 @@ pub struct AsyncRun {
     pub nav_hops: u32
     pub navigated: bool
     pub emit_idle: bool
+    pub defer_bg_nav: bool = false
     /// Result produced when a cooperatively time-sliced `start_eval` (`stage == 4`) completes.
     pub has_eval_res: bool = false
     pub eval_res: marrow.js.Val = marrow.js.UNDEF
@@ -410,6 +421,7 @@ pub struct AsyncRun {
     priv had_style_el: bool = false
     priv pre_script_nodes: u64 = 0
     priv pre_script_attrs: u64 = 0
+    priv static_fast: bool = false
 }
 
 pub fn AsyncRun.is_sliced(r: AsyncRun) -> bool {
@@ -1096,13 +1108,19 @@ pub fn Tab.fetch_extra_image_urls(mut t: Tab, urls: Vec<str>) needs { marrow.js.
 
 priv fn Tab.wait_img_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     if t.img_flights.is_empty() { return }
-    let until: i64 = marrow.net.Sys.now_ms() + t.subresource_timeout()
+    if t.cdp_active && !t.paused_fetches.is_empty() {
+        t.client.pump(0, -1)
+        t.land_img_flights()
+        return
+    }
+    let cap: i64 = if t.cdp_active { std.num.min(t.subresource_timeout(), 2_000i64) } else { t.subresource_timeout() }
+    let until: i64 = marrow.net.Sys.now_ms() + cap
     while !t.img_flights.is_empty() && marrow.net.Sys.now_ms() < until {
         let left: i64 = std.num.clamp(until - marrow.net.Sys.now_ms(), 1, 100)
         t.pump_all(left)
         t.land_img_flights()
     }
-    if !t.img_flights.is_empty() {
+    if !t.img_flights.is_empty() && !t.cdp_active {
         for imf in move std.mem.take(mut t.img_flights) {
             t.client.cancel(imf.net_id)
             t.record_img_broken(imf.orig_url)
@@ -1246,7 +1264,7 @@ pub fn Tab.send_client_req(mut t: Tab, move req: marrow.net.Request, timeout_ms:
     if t.vm.page.offline {
         fail .Protocol("net::ERR_INTERNET_DISCONNECTED")
     }
-    if !t.cache_disabled && !t.fetch_enabled && marrow.net.Sys.det_mode() == 0 {
+    if !t.cache_disabled && !t.fetch_enabled && !t.cdp_net_enabled && t.extra_headers.is_empty() && marrow.net.Sys.det_mode() == 0 {
         if marrow.js.Host.net_cache_lookup(req) is .Some(cached) {
             return t.client.push_cached_response(move cached)
         }
@@ -1607,24 +1625,39 @@ pub fn Tab.close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
 /// Cancels all in-flight network requests, pending scripts/modules, and stops JS fuel on this tab.
 pub fn Tab.cancel_inflight(mut t: Tab) needs { marrow.net.Sys } {
     for f in std.mem.take(mut t.flights) {
+        t.drop_paused_fetch_by_net(f.id)
         if !f.cdp_req_id.is_empty() {
-            let k: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else if (f.call.mode & 128) != 0 { "XHR" } else { "Fetch" }
+            let k: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else if f.call.is_xhr { "XHR" } else { "Fetch" }
             t.emit_net_fail_ex(f.cdp_req_id, k, "net::ERR_ABORTED", true)
         }
         t.client.cancel(f.id)
     }
-    for ff in t.frame_flights { t.client.cancel(ff.net_id) }
-    t.frame_flights.clear()
+    for ff in std.mem.take(mut t.frame_flights) {
+        t.drop_paused_fetch_by_net(ff.net_id)
+        t.client.cancel(ff.net_id)
+        if !ff.cdp_req_id.is_empty() {
+            let fk: str = if ff.kind == FF_DOC { "Document" }
+                else if ff.kind == FF_SAME_CSS || ff.kind == FF_CROSS_CSS { "Stylesheet" }
+                else if ff.kind == FF_SAME_SCRIPT || ff.kind == FF_CROSS_SCRIPT || ff.kind == FF_SAME_MOD || ff.kind == FF_CROSS_MOD { "Script" }
+                else { "Fetch" }
+            t.emit_net_fail_ex(ff.cdp_req_id, fk, "net::ERR_ABORTED", true)
+        }
+    }
     for wf in t.worker_flights { t.client.cancel(wf.net_id) }
     t.worker_flights.clear()
     t.cancel_css_flights()
     for imf in std.mem.take(mut t.img_flights) {
+        t.drop_paused_fetch_by_net(imf.net_id)
         if !imf.cdp_req_id.is_empty() { t.emit_net_fail_ex(imf.cdp_req_id, "Image", "net::ERR_ABORTED", true) }
         t.client.cancel(imf.net_id)
     }
     t.doc_close_pending_load = false
+    t.bg_timer_sliced = false
     t.reset_font_loader()
-    t.paused_fetches.clear()
+    for pf in std.mem.take(mut t.paused_fetches) {
+        t.client.cancel(pf.net_id)
+        if !pf.cdp_req_id.is_empty() { t.emit_net_fail_ex(pf.cdp_req_id, pf.resource_type, "net::ERR_ABORTED", true) }
+    }
     t.paused_auths.clear()
     t.pending_mod_scripts.clear()
     t.vm.page.calls.clear()
@@ -2365,13 +2398,21 @@ pub fn Tab.cdp_frame_id_of(t: Tab, fid: u32) -> str {
 }
 
 priv fn cdp_frame_json(t: Tab) -> str {
-    let host: str = if (try std.url.parse(t.vm.page.url)).ok() is .Some(u) { u.host.clone() } else { "" }
+    let eff_url: str = if t.cdp_pending_popup_nav && t.vm.page.url == "about:blank" { "" } else { t.vm.page.url.clone() }
+    let host: str = ""
+    let sec_orig: str = "null"
+    if (try std.url.parse(eff_url)).ok() is .Some(u) {
+        host = u.host.clone()
+        if !t.vm.page.opaque_origin { sec_orig = marrow.js.url_origin(u) }
+    } else if !t.vm.page.opaque_origin && eff_url != t.vm.page.url {
+        sec_orig = t.vm.page.origin()
+    }
     let out: str = "{\"id\":\"${t.cdp_frame_id_of(0)}\",\"loaderId\":\"loader-${t.main_loader_seq}\",\"url\":"
-    json_str(mut out, t.vm.page.url)
+    json_str(mut out, eff_url)
     out.push(",\"domainAndRegistry\":")
     json_str(mut out, host)
     out.push(",\"securityOrigin\":")
-    json_str(mut out, t.vm.page.origin())
+    json_str(mut out, sec_orig)
     out.push(",\"mimeType\":\"text/html\"}")
     out
 }
@@ -2416,7 +2457,7 @@ pub fn Tab.maybe_emit_screencast_frame(mut t: Tab, force: bool) needs { marrow.j
 }
 
 pub fn Tab.emit_lifecycle(mut t: Tab, name: str) needs { marrow.net.Sys } {
-    if !t.cdp_active { return }
+    if !t.cdp_active || (t.cdp_mask & (CDP_PAGE | CDP_LIFECYCLE)) != (CDP_PAGE | CDP_LIFECYCLE) { return }
     let ts: str = cdp_ts()
     t.push_cdp(CDP_PAGE | CDP_LIFECYCLE, "Page.lifecycleEvent", "{\"frameId\":\"${t.cdp_frame_id_of(0)}\",\"loaderId\":\"loader-${t.main_loader_seq}\",\"name\":\"$name\",\"timestamp\":$ts}")
 }
@@ -2479,7 +2520,7 @@ pub fn Tab.emit_net_req_redirect_for_frame(
     let mime: str = ct[0..(ct.find(";") ?? ct.len())].trim().clone()
     let redir_hdrs: Vec<(str, str)> = if !redir_resp.wire_headers.is_empty() { redir_resp.wire_headers } else { redir_resp.headers }
     let (head_text, head_len) = cdp_resp_headers_text(redir_resp)
-    let has_extra: bool = t.cdp_net_enabled && !redir_resp.synthetic && (!redir_resp.wire_req_headers.is_empty() || !redir_resp.wire_headers.is_empty())
+    let has_extra: bool = t.cdp_net_enabled && !redir_resp.synthetic && !redir_resp.wire_req_headers.is_empty()
     if has_extra {
         t.emit_net_extra_info(req_id, redir_resp, head_text)
     }
@@ -2514,21 +2555,53 @@ pub fn Tab.emit_net_resp(mut t: Tab, req_id: str, resp: marrow.net.Response, kin
     t.emit_net_resp_for_frame(req_id, resp, kind, 0, "loader-${t.main_loader_seq}")
 }
 
+pub fn Tab.cdp_loader_id_of(t: Tab, fid: u32) -> str {
+    if fid == 0 { return "loader-${t.main_loader_seq}" }
+    if t.frame_index(fid) is .Some(fi) { return "loader-${t.frames[fi].loader_seq}" }
+    "loader-${t.main_loader_seq}"
+}
+
+pub fn Tab.popup_pid_of(t: Tab, seq: u32) -> u64 {
+    for pair in t.popup_pids {
+        if pair.0 == seq { return pair.1 }
+    }
+    0u64
+}
+
+pub fn Tab.register_popup_pid(mut t: Tab, seq: u32, ppid: u64) {
+    if seq == 0 || ppid == 0 { return }
+    for i in 0..t.popup_pids.len() {
+        if t.popup_pids[i].0 == seq {
+            t.popup_pids[i] = (seq, ppid)
+            return
+        }
+    }
+    if t.popup_pids.len() < 128 { t.popup_pids.push((seq, ppid)) }
+}
+
 /// Emits `Network.responseReceived` (plus ExtraInfo when wire metadata is present) WITHOUT `Network.loadingFinished`.
 /// Returns `(timestamp_str, total_encoded_data_len)` for callers that follow up with `loadingFinished` or `loadingFailed`.
 pub fn Tab.emit_net_resp_only_for_frame(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str, fid: u32, loader_id: str) -> (str, u64) needs { marrow.net.Sys } {
+    t.emit_net_resp_only_ex(req_id, resp, kind, fid, loader_id, true)
+}
+
+pub fn Tab.emit_net_resp_headers_for_frame(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str, fid: u32, loader_id: str) needs { marrow.net.Sys } {
+    let _ = t.emit_net_resp_only_ex(req_id, resp, kind, fid, loader_id, false)
+}
+
+priv fn Tab.emit_net_resp_only_ex(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str, fid: u32, loader_id: str, store_body: bool) -> (str, u64) needs { marrow.net.Sys } {
     if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return ("0", 0) }
     let ts: str = cdp_ts()
     let ct: str = marrow.net.header(resp.headers, "content-type") ?? "text/plain"
     let mime: str = ct[0..(ct.find(";") ?? ct.len())].trim().clone()
-    if t.cdp_net_enabled && resp.body.len() <= 2_097_152 {
+    if store_body && t.cdp_net_enabled && resp.body.len() <= 2_097_152 {
         if t.cdp_resp_bodies.len() >= 256 { let _ = try t.cdp_resp_bodies.remove(0) }
         t.cdp_resp_bodies.push((req_id.clone(), resp.body.clone()))
     }
     let resp_hdrs: Vec<(str, str)> = if !resp.wire_headers.is_empty() { resp.wire_headers } else { resp.headers }
     let (head_text, head_len) = cdp_resp_headers_text(resp)
     let body_len: u64 = if resp.wire_head_len > 0 || resp.wire_body_len > 0 { resp.wire_body_len } else { resp.body.len() }
-    let has_extra: bool = t.cdp_net_enabled && !resp.synthetic && (!resp.wire_req_headers.is_empty() || !resp.wire_headers.is_empty())
+    let has_extra: bool = t.cdp_net_enabled && !resp.synthetic && !resp.wire_req_headers.is_empty()
     if has_extra {
         t.emit_net_extra_info(req_id, resp, head_text)
     }
@@ -2553,6 +2626,19 @@ pub fn Tab.emit_net_resp_only_for_frame(mut t: Tab, req_id: str, resp: marrow.ne
     out.push(",\"encodedDataLength\":$head_len},\"frameId\":\"${t.cdp_frame_id_of(fid)}\"}")
     t.push_cdp(CDP_NETWORK, "Network.responseReceived", out)
     (ts, head_len + body_len)
+}
+
+pub fn Tab.emit_net_loading_finished(mut t: Tab, req_id: str, resp: marrow.net.Response) needs { marrow.net.Sys } {
+    if !t.cdp_active || (!t.cdp_net_enabled && !t.fetch_enabled) || req_id.is_empty() { return }
+    if t.cdp_net_enabled && resp.body.len() <= 2_097_152 {
+        if t.cdp_resp_bodies.len() >= 256 { let _ = try t.cdp_resp_bodies.remove(0) }
+        t.cdp_resp_bodies.push((req_id.clone(), resp.body.clone()))
+    }
+    let ts: str = cdp_ts()
+    let (_ht, head_len) = cdp_resp_headers_text(resp)
+    let body_len: u64 = if resp.wire_head_len > 0 || resp.wire_body_len > 0 { resp.wire_body_len } else { resp.body.len() }
+    let total_len: u64 = head_len + body_len
+    t.push_cdp(CDP_NETWORK, "Network.loadingFinished", "{\"requestId\":\"$req_id\",\"timestamp\":$ts,\"encodedDataLength\":$total_len}")
 }
 
 pub fn Tab.emit_net_resp_for_frame(mut t: Tab, req_id: str, resp: marrow.net.Response, kind: str, fid: u32, loader_id: str) needs { marrow.net.Sys } {
@@ -2740,7 +2826,8 @@ priv fn Tab.create_init_worlds(mut t: Tab) {
 
 /// Effective per-subresource fetch timeout (never exceeds `load_ms`).
 pub fn Tab.subresource_timeout(t: Tab) -> i64 {
-    std.num.max(std.num.min(t.limits.subresource_ms, t.limits.load_ms), 100)
+    let lim: i64 = if t.cdp_active { std.num.max(t.limits.subresource_ms, 15_000) } else { t.limits.subresource_ms }
+    std.num.max(std.num.min(lim, t.limits.load_ms), 100)
 }
 
 /// Effective total subresource budget within `open` (never exceeds `load_ms`).
@@ -3329,7 +3416,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     t.reset_css_loader()
     t.pending_mod_scripts.clear()
     t.blocked_fetches.clear()
-    t.refs = Map.new()
+    if !t.refs.is_empty() { t.refs = Map.new() }
     t.by_ref.clear()
     t.snap_history.clear()
     t.page_gen += 1
@@ -3338,15 +3425,15 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     if t.cdp_css_cov { t.cdp_snapshot_css_usage() }
     let old_ctx: u64 = t.ctx_seq
     let old_worlds: Vec<(u64, str)> = std.mem.take(mut t.isolated_worlds)
-    if t.cdp_active {
+    if t.cdp_active && (t.cdp_mask & CDP_RUNTIME) != 0 {
         if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":$old_ctx}") }
         for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
         if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextsCleared", "{}") }
     }
-    t.obj_groups = Map.new()
-    t.obj_frames = Map.new()
-    t.obj_worlds = Map.new()
-    t.isolated_world_globals = Map.new()
+    if !t.obj_groups.is_empty() { t.obj_groups = Map.new() }
+    if !t.obj_frames.is_empty() { t.obj_frames = Map.new() }
+    if !t.obj_worlds.is_empty() { t.obj_worlds = Map.new() }
+    if !t.isolated_world_globals.is_empty() { t.isolated_world_globals = Map.new() }
     t.cur_iso_ctx_id = 0
     t.init_scripts_ran.clear()
     t.cdp_beforeunload_action = 0
@@ -3366,7 +3453,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     if t.cdp_active {
         t.record_nav(url.clone())
         t.push_cdp(CDP_PAGE, "Page.frameNavigated", "{\"frame\":${cdp_frame_json(t)}}")
-        t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}")
+        if (t.cdp_mask & CDP_DOM) != 0 { t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}") }
         t.emit_lifecycle("init")
     }
     // Single initial DOM pass to avoid 5 redundant tree walks on simple pages.
@@ -3448,7 +3535,9 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     t.awake = true
     if !t.boot() { return }
     if t.cdp_active {
-        t.push_cdp(CDP_RUNTIME, "Runtime.executionContextCreated", t.context_created_json(t.ctx_seq, "", true))
+        if (t.cdp_mask & CDP_RUNTIME) != 0 {
+            t.push_cdp(CDP_RUNTIME, "Runtime.executionContextCreated", t.context_created_json(t.ctx_seq, "", true))
+        }
         t.create_init_worlds()
     }
     if !t.cdp_bindings.is_empty() { t.install_cdp_bindings() }
@@ -4083,6 +4172,7 @@ pub fn Tab.base_url(t: Tab) -> str {
 
 /// `<meta http-equiv=refresh>` with a short delay counts as a navigation.
 priv fn Tab.refresh_tag(mut t: Tab) {
+    if !t.vm.page.dom.has_meta_csp { return }
     let n: u32 = t.vm.page.dom.following(0, 0)
     while n != NIL {
         if t.vm.page.dom.is(n, "meta") && std.text.eq_ignore_ascii_case(t.vm.page.dom.attr(n, "http-equiv") ?? "", "refresh") {
@@ -4327,14 +4417,16 @@ priv fn Tab.dispatch_ex_cdp(
     marrow.net.dress_for(mut req, t.who, t.vm.page.jar, marrow.net.Sys.det_unix_ms() / 1000, site, call.credentials && stage == 0)
     let cdp_req_id: str = reuse_cdp_req_id.clone()
     let kind_str: str = if stage == 1 { "Preflight" } else if script != NIL || mod_id != marrow.js.NONE { "Script" } else if call.is_xhr { "XHR" } else { "Fetch" }
+    let req_fid: u32 = if stage == 0 && script == NIL && mod_id == marrow.js.NONE { call.frame_id } else { 0u32 }
+    let req_lid: str = t.cdp_loader_id_of(req_fid)
     let defer_sw_net: bool = !t.bypass_service_worker && stage == 0 && redir_resp.is_none() && ((t.sw_count > 0 && t.controlling_sw_for(req.url, false, 0).is_some()) || (t.sw_host_pid > 0 && t.sw_count == 0))
     if t.cdp_active && stage == 0 {
         if redir_resp is .Some(rr) && !cdp_req_id.is_empty() {
-            t.emit_net_req_redirect_for_frame(cdp_req_id, req, rr, kind_str, 0, "loader-${t.main_loader_seq}")
+            t.emit_net_req_redirect_for_frame(cdp_req_id, req, rr, kind_str, req_fid, req_lid)
         } else {
             cdp_req_id = "req-${t.next_req_id}"
             t.next_req_id += 1
-            if !defer_sw_net { t.emit_net_req(cdp_req_id, req, kind_str) }
+            if !defer_sw_net { t.emit_net_req_for_frame(cdp_req_id, req, kind_str, req_fid, req_lid) }
         }
     } else if t.cdp_active && stage == 1 && t.fetch_enabled {
         cdp_req_id = "req-${t.next_req_id}"
@@ -4343,7 +4435,7 @@ priv fn Tab.dispatch_ex_cdp(
     }
     let redir_from: str = if redir_resp.is_some() { cdp_req_id.clone() } else { "" }
     let id: u64 = try {
-        t.send_client_req_cdp_sw(req.clone(), t.subresource_timeout(), 0, cdp_req_id, kind_str, redir_from, defer_sw_net)?
+        t.send_client_req_cdp_sw(req.clone(), t.subresource_timeout(), req_fid, cdp_req_id, kind_str, redir_from, defer_sw_net)?
     } catch { e => {
         if !cdp_req_id.is_empty() { t.emit_net_fail(cdp_req_id, kind_str, cdp_net_err_text(e)) }
         if e is .PolicyBlocked(rule, pm, pu) {
@@ -4395,7 +4487,64 @@ priv fn listed(value: str, name: str) -> bool {
 
 /// Handles every finished request. Script bodies go to `bodies`; fetches go to the page.
 pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, marrow.net.Sys } {
-    for id in t.client.ready() {
+    let ready_ids: Vec<u64> = t.client.ready()
+    // Emit streaming `Network.responseReceived` (and resolve JS `fetch()` early on headers) for in-flight
+    // responses whose headers arrived while their body is still streaming (`NE-037`, `NE-143`).
+    if !t.flights.is_empty() {
+        let own_p: str = t.vm.page.origin()
+        let fi: u64 = 0
+        while fi < t.flights.len() {
+            if !t.flights[fi].resp_headers_emitted && t.flights[fi].stage == 0 && t.flights[fi].script == NIL && t.flights[fi].mod_id == marrow.js.NONE && !ready_ids.contains(t.flights[fi].id) {
+                if t.client.peek_response_headers(t.flights[fi].id) is .Some((st_code, _pu, hdrs)) {
+                    let is_redir: bool = st_code == 301 || st_code == 302 || st_code == 303 || st_code == 307 || st_code == 308
+                    let is_auth: bool = t.cdp_active && t.fetch_handle_auth && st_code == 401 && t.flights[fi].auth_attempts < 2
+                    if !is_redir && !is_auth {
+                        t.flights[fi].resp_headers_emitted = true
+                        let f_cdp_id: str = t.flights[fi].cdp_req_id.clone()
+                        let f_is_xhr: bool = t.flights[fi].call.is_xhr
+                        let f_fid: u32 = t.flights[fi].call.frame_id
+                        let f_call_id: u64 = t.flights[fi].call.id
+                        let f_mode: u8 = t.flights[fi].call.mode
+                        let f_creds: bool = t.flights[fi].call.credentials
+                        let f_crossed: bool = t.flights[fi].crossed
+                        let f_url: str = t.flights[fi].req.url.clone()
+                        let st_txt: str = reason(st_code)
+                        let partial_resp: marrow.net.Response = marrow.net.Response {
+                            status: st_code, headers: hdrs.clone(), body: [], url: f_url.clone(),
+                            http2: false, status_text: st_txt.clone(), wire_headers: [], synthetic: true,
+                        }
+                        if !f_cdp_id.is_empty() {
+                            let nk: str = if f_is_xhr { "XHR" } else { "Fetch" }
+                            let lid: str = t.cdp_loader_id_of(f_fid)
+                            t.emit_net_resp_headers_for_frame(f_cdp_id, partial_resp, nk, f_fid, lid)
+                        }
+                        if !f_is_xhr && t.awake && !t.halted && !t.vm.time_sliced {
+                            let readable_p: bool = f_mode == 2 || !f_crossed || allowed(partial_resp, own_p, f_creds)
+                            if readable_p {
+                                let opaque_p: bool = f_crossed && f_mode == 2
+                                let exposed_p: str = marrow.net.header(hdrs, "access-control-expose-headers") ?? ""
+                                let flat_p: Vec<marrow.js.Val> = []
+                                for h in hdrs {
+                                    let hlow: str = marrow.vault.ascii_lower(h.0)
+                                    let safe: bool = match hlow { "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true, _ => false }
+                                    if hlow == "set-cookie" || (f_crossed && !safe && !listed(exposed_p, hlow) && !(exposed_p == "*" && !f_creds)) { continue }
+                                    flat_p.push(t.vm.h.str(h.0))
+                                    flat_p.push(t.vm.h.str(h.1))
+                                }
+                                let list_p: marrow.js.Val = t.vm.new_array(flat_p)
+                                let _ = t.hook("onFetchHeaders", [
+                                    marrow.js.Val.size(f_call_id), marrow.js.Val.int(st_code.to_i64()),
+                                    t.vm.h.str(st_txt), t.vm.h.str(f_url), list_p, marrow.js.Val.of_bool(opaque_p),
+                                ])
+                            }
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+    }
+    for id in ready_ids {
         if id == t.active_doc_id || t.is_frame_flight(id) || t.is_worker_flight(id) || t.is_css_flight(id) || t.is_img_flight(id) || t.is_font_flight(id) { continue }
         let .Some(i) = t.flights.find_index({ f => f.id == id }) else {
             t.client.cancel(id)
@@ -4493,7 +4642,13 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
             continue
         }
         marrow.net.decompress(mut r) catch { _ => r.body.clear() }
-        if !f.cdp_req_id.is_empty() { t.emit_net_resp(f.cdp_req_id, r, net_kind) }
+        if !f.cdp_req_id.is_empty() {
+            if f.resp_headers_emitted {
+                t.emit_net_loading_finished(f.cdp_req_id, r)
+            } else {
+                t.emit_net_resp_for_frame(f.cdp_req_id, r, net_kind, f.call.frame_id, t.cdp_loader_id_of(f.call.frame_id))
+            }
+        }
         if t.vm.page.perf_resources.len() < 256 {
             let now_ms: i64 = marrow.net.Sys.det_now_ms()
             let st_ms: f64 = std.num.max(f.started_ms - t.vm.page.started, 0).to_f64()
@@ -4595,8 +4750,16 @@ pub fn Tab.land(mut t: Tab, mut bodies: Map<u32, str>) needs { marrow.js.Host, m
             let text: str = marrow_encoding.decode_utf8_with_bom(r.body)
             t.vm.h.str(text)
         }
-        let args: Vec<marrow.js.Val> = [marrow.js.Val.size(f.call.id), marrow.js.Val.int(r.status.to_i64()), t.vm.h.str(cdp_status_text(r)), t.vm.h.str(r.url), list, body_str, marrow.js.UNDEF, marrow.js.Val.of_bool(opaque), raw]
-        let _ = t.hook("onFetch", args)
+        if t.vm.waiting_sync_xhr_id() == f.call.id {
+            let sres: marrow.js.Val = t.vm.new_array([
+                marrow.js.Val.int(r.status.to_i64()), t.vm.h.str(cdp_status_text(r)), t.vm.h.str(r.url),
+                list, body_str, marrow.js.UNDEF, raw,
+            ])
+            let _ = t.vm.resolve_sync_xhr(f.call.id, sres)
+        } else {
+            let args: Vec<marrow.js.Val> = [marrow.js.Val.size(f.call.id), marrow.js.Val.int(r.status.to_i64()), t.vm.h.str(cdp_status_text(r)), t.vm.h.str(r.url), list, body_str, marrow.js.UNDEF, marrow.js.Val.of_bool(opaque), raw]
+            let _ = t.hook("onFetch", args)
+        }
     }
 }
 
@@ -4605,6 +4768,15 @@ priv fn Tab.fail_fetch(mut t: Tab, id: u64) needs { marrow.js.Host } {
 }
 
 priv fn Tab.fail_fetch_reason(mut t: Tab, id: u64, msg: str) needs { marrow.js.Host } {
+    if t.vm.waiting_sync_xhr_id() == id {
+        let empty_h: marrow.js.Val = t.vm.new_array([])
+        let sres: marrow.js.Val = t.vm.new_array([
+            marrow.js.Val.int(0), t.vm.h.str(""), t.vm.h.str(""), empty_h,
+            t.vm.h.str(""), t.vm.h.str(msg), marrow.js.UNDEF,
+        ])
+        let _ = t.vm.resolve_sync_xhr(id, sres)
+        return
+    }
     let why: marrow.js.Val = t.vm.h.str(msg)
     let u: marrow.js.Val = marrow.js.UNDEF
     let _ = t.hook("onFetch", [marrow.js.Val.size(id), u, u, u, u, u, why, u])
@@ -5681,6 +5853,7 @@ pub fn Tab.try_same_doc_hash_nav(mut t: Tab, url: str) -> bool needs { marrow.js
 
 pub fn Tab.start_open_cdp(mut t: Tab, url: str, referrer: str) -> AsyncRun needs { marrow.js.Host, marrow.net.Sys } fails { TabError } {
     t.cdp_activate()
+    t.cdp_pending_popup_nav = false
     t.cdp_nav_download = false
     t.loader_seq += 1
     t.main_loader_seq = t.loader_seq
@@ -5857,29 +6030,37 @@ priv fn Tab.commit_async_with_type(mut t: Tab, url: str, referrer: str, status: 
 priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, status: u32, source: str, content_type: str, charset: str, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } {
     marrow.net.Sys.det_bind(t.profile_id)
     for f in std.mem.take(mut t.flights) {
+        t.drop_paused_fetch_by_net(f.id)
         if !f.cdp_req_id.is_empty() {
-            let k: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else if (f.call.mode & 128) != 0 { "XHR" } else { "Fetch" }
+            let k: str = if f.script != NIL || f.mod_id != marrow.js.NONE { "Script" } else if f.call.is_xhr { "XHR" } else { "Fetch" }
             t.emit_net_fail_ex(f.cdp_req_id, k, "net::ERR_ABORTED", true)
         }
         t.client.cancel(f.id)
     }
     for imf in std.mem.take(mut t.img_flights) {
+        t.drop_paused_fetch_by_net(imf.net_id)
         if !imf.cdp_req_id.is_empty() { t.emit_net_fail_ex(imf.cdp_req_id, "Image", "net::ERR_ABORTED", true) }
         t.client.cancel(imf.net_id)
     }
     for ff in std.mem.take(mut t.font_flights) {
+        t.drop_paused_fetch_by_net(ff.net_id)
         if !ff.cdp_req_id.is_empty() { t.emit_net_fail_ex(ff.cdp_req_id, "Font", "net::ERR_ABORTED", true) }
         t.client.cancel(ff.net_id)
     }
     t.doc_close_pending_load = false
+    t.bg_timer_sliced = false
     t.reset_font_loader()
     t.close_streams()
     t.close_frames()
     t.close_dedicated_workers()
     t.reset_css_loader()
+    for pf in std.mem.take(mut t.paused_fetches) {
+        t.client.cancel(pf.net_id)
+        if !pf.cdp_req_id.is_empty() { t.emit_net_fail_ex(pf.cdp_req_id, pf.resource_type, "net::ERR_ABORTED", true) }
+    }
     t.pending_mod_scripts.clear()
     t.blocked_fetches.clear()
-    t.refs = Map.new()
+    if !t.refs.is_empty() { t.refs = Map.new() }
     t.by_ref.clear()
     t.snap_history.clear()
     t.page_gen += 1
@@ -5888,15 +6069,15 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     if t.cdp_css_cov { t.cdp_snapshot_css_usage() }
     let old_ctx: u64 = t.ctx_seq
     let old_worlds: Vec<(u64, str)> = std.mem.take(mut t.isolated_worlds)
-    if t.cdp_active {
+    if t.cdp_active && (t.cdp_mask & CDP_RUNTIME) != 0 {
         if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":$old_ctx}") }
         for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
         if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextsCleared", "{}") }
     }
-    t.obj_groups = Map.new()
-    t.obj_frames = Map.new()
-    t.obj_worlds = Map.new()
-    t.isolated_world_globals = Map.new()
+    if !t.obj_groups.is_empty() { t.obj_groups = Map.new() }
+    if !t.obj_frames.is_empty() { t.obj_frames = Map.new() }
+    if !t.obj_worlds.is_empty() { t.obj_worlds = Map.new() }
+    if !t.isolated_world_globals.is_empty() { t.isolated_world_globals = Map.new() }
     t.cur_iso_ctx_id = 0
     t.init_scripts_ran.clear()
     t.cdp_beforeunload_action = 0
@@ -5916,7 +6097,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     if t.cdp_active {
         t.record_nav(url.clone())
         t.push_cdp(CDP_PAGE, "Page.frameNavigated", "{\"frame\":${cdp_frame_json(t)}}")
-        t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}")
+        if (t.cdp_mask & CDP_DOM) != 0 { t.push_cdp(CDP_DOM, "DOM.documentUpdated", "{}") }
         t.emit_lifecycle("init")
     }
     // Single initial DOM pass to avoid 5 redundant tree walks on every CDP/async navigation.
@@ -6009,7 +6190,9 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
         return
     }
     if t.cdp_active {
-        t.push_cdp(CDP_RUNTIME, "Runtime.executionContextCreated", t.context_created_json(t.ctx_seq, "", true))
+        if (t.cdp_mask & CDP_RUNTIME) != 0 {
+            t.push_cdp(CDP_RUNTIME, "Runtime.executionContextCreated", t.context_created_json(t.ctx_seq, "", true))
+        }
         t.create_init_worlds()
     }
     if !t.cdp_bindings.is_empty() { t.install_cdp_bindings() }
@@ -6022,8 +6205,8 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     }
     r.now_scripts.clear()
     r.later_scripts.clear()
-    r.bodies = Map.new()
-    r.mod_scripts = Map.new()
+    if !r.bodies.is_empty() { r.bodies = Map.new() }
+    if !r.mod_scripts.is_empty() { r.mod_scripts = Map.new() }
     r.pre_script_nodes = t.vm.page.dom.nodes_added
     r.pre_script_attrs = t.vm.page.dom.attrs_changed
     if !t.vm.page.js_disabled && !t.init_scripts.is_empty() {
@@ -6043,6 +6226,11 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     }
     let s_until: i64 = marrow.net.Sys.now_ms() + t.subresource_budget()
     r.script_until = if r.open_until > 0 { std.num.min(s_until, r.open_until) } else { s_until }
+    r.static_fast = !has_script && !has_on_attr && !has_f && t.init_scripts.is_empty() && t.cdp_bindings.is_empty()
+        && !t.vm.page.dom.has_autofocus && !t.vm.page.dom.has_anim_css && t.vm.page.ext_sheets.is_empty()
+        && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty()
+        && t.sw_count == 0 && t.frames.is_empty() && t.workers.is_empty() && !t.cdp_dbg_enabled
+        && !t.vm.page.dom.has_meta_csp && t.vm.page.timers.is_empty() && t.flights.is_empty()
     r.stage = 2
 }
 
@@ -6193,16 +6381,134 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
         return .None
     }
     if r.stage == 2 {
+        if r.static_fast && !t.vm.page.nav_stopped && t.vm.page.nav.is_none() {
+            r.static_fast = false
+            let fast_s: marrow.js.Val = t.vm.h.str("fast")
+            let _ = t.hook("ready", [fast_s])
+            if t.cdp_active {
+                let ts_f: str = cdp_ts()
+                t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts_f}")
+                t.emit_lifecycle("DOMContentLoaded")
+                t.push_cdp(CDP_PAGE, "Page.loadEventFired", "{\"timestamp\":$ts_f}")
+                t.emit_lifecycle("load")
+            }
+            r.stage = 0
+            return .None
+        }
+        if t.vm.page.nav_stopped {
+            t.cancel_active_nav(mut r)
+            return .None
+        }
         t.land(mut r.bodies)
         let _ = t.land_css_flights()
         t.land_img_flights()
         let _ = t.land_font_flights()
-        if (t.script_flights() > 0 || !t.css_flights.is_empty()) && marrow.net.Sys.now_ms() < r.script_until {
+        // Run leading inline/ready classic `now_scripts` before waiting on deferred/module script flights
+        // so inline scripts (e.g. `setTimeout(() => window.stop(), 100)`) execute while modules download.
+        while !r.now_scripts.is_empty() && r.sliced_script_id == NIL {
+            let peek_id: u32 = r.now_scripts[0]
+            let peek_src: str = t.vm.page.dom.attr(peek_id, "src") ?? ""
+            if !peek_src.is_empty() && r.bodies.lookup(peek_id).is_none() && t.script_flights() > 0 { break }
+            if t.vm.page.nav.is_some() || t.vm.page.nav_stopped || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
+            let id: u32 = r.now_scripts.remove(0) catch { _ => break }
+            if r.mod_scripts.lookup(id) is .Some(mod_id) {
+                t.run_module_script(id, mod_id)
+            } else if !t.halted {
+                let raw_src: str = t.vm.page.dom.attr(id, "src") ?? ""
+                let external: bool = !raw_src.is_empty()
+                let nonce: str = t.vm.page.dom.attr(id, "nonce") ?? ""
+                let source: str = ""
+                let url: str = t.vm.page.url.clone()
+                let have_src: bool = true
+                if external {
+                    if (try std.url.resolve(url, raw_src)).ok() is .Some(u) { url = u.text.clone() }
+                    if !t.vm.page.csp_allows(0, "script-src", url, false, false, nonce) {
+                        let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+                        have_src = false
+                    } else if r.bodies.remove(id) is .Some(b) {
+                        source = b
+                    } else {
+                        let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.FALSE])
+                        have_src = false
+                    }
+                } else {
+                    if !t.vm.page.csp_allows(0, "script-src", "", true, false, nonce) {
+                        have_src = false
+                    } else {
+                        source = t.vm.page.dom.text_of(id)
+                    }
+                }
+                if have_src {
+                    let line_off: u32 = if external { 0u32 } else { t.vm.page.dom.script_line(id) }
+                    let _ = t.hook("current", [marrow.js.Val.int(id.to_i64())])
+                    t.arm_script_budget()
+                    let sres: Result<Option<marrow.js.Val>, marrow.js.Throw> = try t.eval_code_sliced_at_line(move source, url, line_off, 5)
+                    match sres {
+                        .Ok(.None) => {
+                            r.sliced_script_id = id
+                            r.sliced_script_ext = external
+                            return .Some(0)
+                        },
+                        .Ok(.Some(_)) => {
+                            t.microtasks()
+                            t.relief_gc_if_needed()
+                        },
+                        .Err(e) => {
+                            t.failed(e)
+                            t.microtasks()
+                            t.relief_gc_if_needed()
+                        },
+                    }
+                    let _ = t.hook("current", [marrow.js.Val.int(-1)])
+                    if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(id.to_i64()), marrow.js.TRUE]) }
+                }
+            }
+        }
+        if t.vm.page.nav_stopped {
+            t.cancel_active_nav(mut r)
+            return .None
+        }
+        if t.vm.page.nav.is_some() {
+            r.stage = 0
+            return .None
+        }
+        // Pump due JS timers while waiting on deferred/module scripts (e.g. `setTimeout(() => window.stop(), 100)`).
+        if t.script_flights() > 0 && !t.vm.page.timers.is_empty() && !t.halted {
+            let tnow: i64 = marrow.net.Sys.det_now_ms()
+            let tdue: Option<u64> = .None
+            for ti in 0..t.vm.page.timers.len() {
+                if t.vm.page.timers[ti].1 <= tnow { tdue = .Some(ti); break }
+            }
+            if tdue is .Some(bi) {
+                if (try t.vm.page.timers.remove(bi)).ok() is .Some(tm) {
+                    let _ = t.hook("onTimer", [marrow.js.Val.size(tm.0)])
+                    t.microtasks()
+                }
+            }
+            if t.vm.page.nav_stopped {
+                t.cancel_active_nav(mut r)
+                return .None
+            }
+            if t.vm.page.nav.is_some() {
+                r.stage = 0
+                return .None
+            }
+        }
+        let wait_css_before_dcl: bool = !t.css_flights.is_empty() && (!t.cdp_active || !r.now_scripts.is_empty() || !r.later_scripts.is_empty())
+        if (t.script_flights() > 0 || wait_css_before_dcl) && marrow.net.Sys.now_ms() < r.script_until {
             let left: i64 = r.script_until - marrow.net.Sys.now_ms()
-            return .Some(std.num.clamp(left, 1, 250))
+            let wait_ms: i64 = std.num.clamp(left, 1, 250)
+            if t.script_flights() > 0 && !t.vm.page.timers.is_empty() {
+                let tnow2: i64 = marrow.net.Sys.det_now_ms()
+                for tm in t.vm.page.timers {
+                    let dt: i64 = std.num.max(tm.1 - tnow2, 1)
+                    if dt < wait_ms { wait_ms = dt }
+                }
+            }
+            return .Some(wait_ms)
         }
         if t.script_flights() > 0 { t.cancel_stalled_script_flights() }
-        if !t.css_flights.is_empty() { t.cancel_stalled_css_flights() }
+        if wait_css_before_dcl && !t.css_flights.is_empty() { t.cancel_stalled_css_flights() }
         if r.sliced_script_id != NIL {
             let sid: u32 = r.sliced_script_id
             let sext: bool = r.sliced_script_ext
@@ -6303,8 +6609,8 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             if t.is_heavy_load() { marrow.net.Sys.trim_if_over(64 * 1_048_576) }
             if t.vm.page.nav.is_some() || (r.open_until > 0 && marrow.net.Sys.now_ms() >= r.open_until) { break }
         }
-        r.bodies = Map.new()
-        r.mod_scripts = Map.new()
+        if !r.bodies.is_empty() { r.bodies = Map.new() }
+        if !r.mod_scripts.is_empty() { r.mod_scripts = Map.new() }
         if t.is_heavy_load() { marrow.net.Sys.trim_if_over(64 * 1_048_576) }
         if t.vm.page.nav.is_some() {
             r.stage = 0
@@ -6339,19 +6645,33 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             r.stage = 0
             return .None
         }
-        if t.cdp_active && !t.img_flights.is_empty() {
+        if t.cdp_active && (!t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty() || !t.frame_flights.is_empty()) {
+            let _ = t.land_css_flights()
             t.land_img_flights()
-            let now_i: i64 = marrow.net.Sys.now_ms()
-            if !t.img_flights.is_empty() && now_i < r.script_until {
-                r.stage = 5
-                return .Some(std.num.clamp(r.script_until - now_i, 1, 100))
+            let _ = t.land_font_flights()
+            t.land_frame_flights()
+            if !t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty() || !t.frame_flights.is_empty() {
+                // Defer `load` / `networkIdle` to background pump (`step_bg_frames`) so `Page.navigate`
+                // returns `{ frameId, loaderId }` once `DOMContentLoaded` fires (matching Chromium CDP),
+                // allowing `goto({ waitUntil: 'domcontentloaded' })` and `waitForLoadState('load')` to work.
+                t.doc_close_pending_load = true
+                t.refresh_tag()
+                r.emit_idle = false
+                r.stage = 0
+                return .None
             }
         }
         t.finish_nav_load(mut r)
         return .None
     }
     if r.stage == 5 {
+        if t.vm.page.nav_stopped {
+            t.cancel_active_nav(mut r)
+            return .None
+        }
+        let _ = t.land_css_flights()
         t.land_img_flights()
+        let _ = t.land_font_flights()
         let now_i: i64 = marrow.net.Sys.now_ms()
         if r.open_until > 0 && now_i >= r.open_until {
             t.cancel_stalled_subresources()
@@ -6359,13 +6679,50 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             r.stage = 0
             return .None
         }
-        if !t.img_flights.is_empty() && now_i < r.script_until {
+        if (!t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.font_flights.is_empty()) && now_i < r.script_until {
             return .Some(std.num.clamp(r.script_until - now_i, 1, 100))
         }
         t.finish_nav_load(mut r)
         return .None
     }
     .None
+}
+
+/// Cancels an in-flight navigation `r` cleanly (aborts pending main-doc / script / subresource flights
+/// and emits CDP `Network.loadingFailed { errorText: "net::ERR_ABORTED", canceled: true }`).
+pub fn Tab.cancel_active_nav(mut t: Tab, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } {
+    if r.stage == 1 && r.doc_id != 0 {
+        t.client.cancel(r.doc_id)
+        if t.cdp_active && !r.doc_cdp_req_id.is_empty() {
+            t.emit_net_fail_ex(r.doc_cdp_req_id, "Document", "net::ERR_ABORTED", true)
+        }
+        r.doc_id = 0
+        t.active_doc_id = 0
+    }
+    if t.script_flights() > 0 { t.cancel_stalled_script_flights() }
+    if !t.css_flights.is_empty() { t.cancel_css_flights() }
+    for imf in std.mem.take(mut t.img_flights) {
+        t.drop_paused_fetch_by_net(imf.net_id)
+        if !imf.cdp_req_id.is_empty() { t.emit_net_fail_ex(imf.cdp_req_id, "Image", "net::ERR_ABORTED", true) }
+        t.client.cancel(imf.net_id)
+    }
+    for ff in std.mem.take(mut t.font_flights) {
+        t.drop_paused_fetch_by_net(ff.net_id)
+        if !ff.cdp_req_id.is_empty() { t.emit_net_fail_ex(ff.cdp_req_id, "Font", "net::ERR_ABORTED", true) }
+        t.client.cancel(ff.net_id)
+    }
+    for pf in std.mem.take(mut t.paused_fetches) {
+        t.client.cancel(pf.net_id)
+        if !pf.cdp_req_id.is_empty() { t.emit_net_fail_ex(pf.cdp_req_id, pf.resource_type, "net::ERR_ABORTED", true) }
+    }
+    r.now_scripts.clear()
+    r.later_scripts.clear()
+    if !r.bodies.is_empty() { r.bodies = Map.new() }
+    if !r.mod_scripts.is_empty() { r.mod_scripts = Map.new() }
+    r.stage = 0
+    r.emit_idle = false
+    t.doc_close_pending_load = false
+    t.bg_timer_sliced = false
 }
 
 priv fn Tab.finish_nav_load(mut t: Tab, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } {
@@ -6413,7 +6770,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
     marrow.net.Sys.det_bind(t.profile_id)
     loop {
         if r.stage == 0 {
-            if std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
+            if !r.defer_bg_nav && std.mem.replace(mut t.vm.page.nav, .None) is .Some(n) {
                 r.navigated = true
                 if r.nav_hops > 0 {
                     r.nav_hops -= 1
@@ -6499,6 +6856,7 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             elapsed_s3b > sb2
         } else { false }
         if t.vm.page.nav.is_some() || t.halted || past_open2 || past_settle2 {
+            if t.cdp_active && t.vm.page.nav.is_some() { r.defer_bg_nav = true }
             if past_open2 || past_settle2 {
                 let soft2: bool = if past_open2 { false } else { t.effective_settle_budget().1 }
                 t.cancel_stalled_subresources_ex(soft2)
@@ -6525,7 +6883,18 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
             let v_before: u64 = t.vm.page.dom.version
             let c_before: u64 = t.vm.page.calls.len()
             let s_before: u64 = t.vm.page.scripts.len()
-            let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
+            if t.cdp_active {
+                if t.cdp_hook_sliced("onTimer", [marrow.js.Val.size(id)], 5).is_none() {
+                    t.bg_timer_sliced = true
+                    if !t.vm.page.calls.is_empty() || !t.blocked_fetches.is_empty() || !t.vm.page.aborted.is_empty() {
+                        t.drain_page_fetches()
+                    }
+                    r.stage = 0
+                    continue
+                }
+            } else {
+                let _ = t.hook("onTimer", [marrow.js.Val.size(id)])
+            }
             let did_work: bool = t.vm.page.dom.version != v_before
                 || t.vm.page.calls.len() > c_before
                 || t.vm.page.scripts.len() > s_before
@@ -6574,6 +6943,18 @@ pub fn Tab.step_run(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { marrow.j
         let next: i64 = std.num.min(f_next, w_next)
         for x in t.vm.page.timers { next = std.num.min(next, x.1 - now) }
         let cdp_nav_done: bool = t.cdp_active && r.emit_idle && (now - r.began >= 100)
+        let flights_only_streaming: bool = cdp_nav_done && !t.flights.is_empty()
+        if flights_only_streaming {
+            for f in t.flights {
+                if !f.resp_headers_emitted { flights_only_streaming = false; break }
+            }
+        }
+        if flights_only_streaming && !f_busy && !w_busy && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() {
+            r.emit_idle = false
+            t.push_cdp(CDP_PAGE, "Page.frameStoppedLoading", "{\"frameId\":\"${t.cdp_frame_id_of(0)}\"}")
+            r.stage = 0
+            continue
+        }
         let stream_busy: bool = !cdp_nav_done && t.has_active_stream_work() && (now - r.quiet_since <= t.limits.settle_ms)
         if !stream_busy && !f_busy && !w_busy && t.flights.is_empty() && t.css_flights.is_empty() && t.img_flights.is_empty() && t.font_flights.is_empty() && t.vm.page.calls.is_empty() && t.vm.page.scripts.is_empty() && t.vm.pending_imports.is_empty() && t.pending_mod_scripts.is_empty() && (cdp_nav_done || next > 500 || now - r.quiet_since > t.limits.settle_ms || (r.idle_timer_fires >= 4u32 && now - r.last_meaningful_ms >= 250)) {
             r.stage = 0

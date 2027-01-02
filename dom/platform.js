@@ -1237,6 +1237,169 @@ Object.defineProperty(CanvasRenderingContext2D.prototype, 'imageSmoothingEnabled
   set(v) { this._st.imageSmoothingEnabled = !!v; }
 });
 const makeCtx2d = (canvas, opts) => new CanvasRenderingContext2D(CANVAS_TOK, canvas, opts);
+class WebGLRenderingContext {
+  constructor(tok, canvas, opts) {
+    if (tok !== CANVAS_TOK) throw new TypeError('Illegal constructor');
+    const c2d = new CanvasRenderingContext2D(CANVAS_TOK, canvas, opts);
+    def(this, {
+      _cv: canvas, _2d: c2d, _cc: [0, 0, 0, 0], _vp: null, _prog: null,
+      _buf: null, _attribs: new Map(), _attrs: { alpha: !(opts && opts.alpha === false), depth: true, antialias: true, preserveDrawingBuffer: !!(opts && opts.preserveDrawingBuffer) },
+      _err: 0,
+    });
+  }
+  get canvas() { return this._cv; }
+  get drawingBufferWidth() { return Math.max(0, Math.trunc(Number(this._cv && this._cv.width) || 0)); }
+  get drawingBufferHeight() { return Math.max(0, Math.trunc(Number(this._cv && this._cv.height) || 0)); }
+  getContextAttributes() { return { ...this._attrs }; }
+  isContextLost() { return false; }
+  getError() { const e = this._err; this._err = 0; return e; }
+  viewport(x, y, w, h) { this._vp = [Number(x) || 0, Number(y) || 0, Number(w) || 0, Number(h) || 0]; }
+  scissor() {}
+  enable() {}
+  disable() {}
+  blendFunc() {}
+  depthFunc() {}
+  cullFace() {}
+  frontFace() {}
+  pixelStorei() {}
+  flush() {}
+  finish() {}
+  clearColor(r, g, b, a) { this._cc = [Number(r) || 0, Number(g) || 0, Number(b) || 0, Number(a) ?? 1]; }
+  clearDepth() {}
+  clearStencil() {}
+  clear(mask) {
+    if ((Number(mask) & 0x4000) === 0) return;
+    const w = this.drawingBufferWidth, h = this.drawingBufferHeight;
+    if (w <= 0 || h <= 0) return;
+    const [vx, vy, vw, vh] = this._vp || [0, 0, w, h];
+    const c = this._cc;
+    const r = Math.round(Math.max(0, Math.min(1, c[0])) * 255);
+    const g = Math.round(Math.max(0, Math.min(1, c[1])) * 255);
+    const b = Math.round(Math.max(0, Math.min(1, c[2])) * 255);
+    const a = Math.max(0, Math.min(1, c[3]));
+    this._2d.save();
+    this._2d.setTransform(1, 0, 0, 1, 0, 0);
+    this._2d.globalAlpha = 1;
+    this._2d.globalCompositeOperation = 'copy';
+    this._2d.fillStyle = `rgba(${r}, ${g}, ${b}, ${a})`;
+    this._2d.fillRect(vx, h - vy - vh, vw, vh);
+    this._2d.restore();
+  }
+  createShader(type) { return { _type: type, _src: '', _ok: false }; }
+  shaderSource(s, src) { if (s) s._src = String(src || ''); }
+  compileShader(s) { if (s) s._ok = true; }
+  getShaderParameter(s, p) { if (p === 0x8B81) return !!(s && s._ok); return null; }
+  getShaderInfoLog() { return ''; }
+  deleteShader() {}
+  createProgram() { return { _vs: null, _fs: null, _ok: false, _locs: new Map(), _nextLoc: 0, _wDiv: 1, _fragRgba: [0, 0, 0, 1] }; }
+  attachShader(p, s) { if (!p || !s) return; if (s._type === 0x8B31) p._vs = s; else p._fs = s; }
+  linkProgram(p) {
+    if (!p) return;
+    p._ok = true;
+    const vs = (p._vs && p._vs._src) || '';
+    const wm = /gl_Position\s*=\s*vec4\s*\([^,]+,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*\)/.exec(vs);
+    if (wm) { const wv = parseFloat(wm[1]); if (wv && Number.isFinite(wv)) p._wDiv = wv; }
+    const fs = (p._fs && p._fs._src) || '';
+    const fm = /gl_FragColor\s*=\s*vec4\s*\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)/.exec(fs);
+    if (fm) p._fragRgba = [parseFloat(fm[1]) || 0, parseFloat(fm[2]) || 0, parseFloat(fm[3]) || 0, parseFloat(fm[4]) ?? 1];
+  }
+  getProgramParameter(p, param) { if (param === 0x8B82) return !!(p && p._ok); return null; }
+  getProgramInfoLog() { return ''; }
+  useProgram(p) { this._prog = p || null; }
+  deleteProgram() {}
+  createBuffer() { return { _data: null }; }
+  bindBuffer(target, buf) { if (target === 0x8892) this._buf = buf || null; }
+  bufferData(target, data) {
+    if (target !== 0x8892 || !this._buf) return;
+    if (data instanceof Float32Array) this._buf._data = new Float32Array(data);
+    else if (ArrayBuffer.isView(data)) this._buf._data = new Float32Array(data.buffer, data.byteOffset, Math.floor(data.byteLength / 4));
+    else if (data instanceof ArrayBuffer) this._buf._data = new Float32Array(data);
+  }
+  deleteBuffer() {}
+  getAttribLocation(p, name) {
+    if (!p) return -1;
+    const k = String(name);
+    if (!p._locs.has(k)) p._locs.set(k, p._nextLoc++);
+    return p._locs.get(k);
+  }
+  enableVertexAttribArray(loc) { const cur = this._attribs.get(loc) || {}; cur.enabled = true; this._attribs.set(loc, cur); }
+  disableVertexAttribArray(loc) { const cur = this._attribs.get(loc); if (cur) cur.enabled = false; }
+  vertexAttribPointer(loc, size, type, norm, stride, offset) {
+    const cur = this._attribs.get(loc) || {};
+    cur.size = Number(size) || 2;
+    cur.stride = Number(stride) || 0;
+    cur.offset = Number(offset) || 0;
+    cur.buf = this._buf;
+    this._attribs.set(loc, cur);
+  }
+  getUniformLocation(p, name) { return { _name: String(name) }; }
+  uniform1f() {} uniform2f() {} uniform3f() {} uniform4f() {} uniform1i() {} uniformMatrix4fv() {}
+  getParameter(p) {
+    if (p === 0x1F00) return 'Marrow';
+    if (p === 0x1F01) return 'Marrow Software WebGL';
+    if (p === 0x1F02) return 'WebGL 1.0';
+    if (p === 0x0D33) return 4096;
+    return null;
+  }
+  getExtension() { return null; }
+  getSupportedExtensions() { return []; }
+  drawArrays(mode, first, count) {
+    const p = this._prog;
+    if (!p || !count) return;
+    let attr = null;
+    for (const a of this._attribs.values()) { if (a.enabled && a.buf && a.buf._data) { attr = a; break; } }
+    if (!attr) return;
+    const data = attr.buf._data, sz = attr.size || 2;
+    const step = attr.stride > 0 ? Math.floor(attr.stride / 4) : sz;
+    const off0 = Math.floor((attr.offset || 0) / 4);
+    const w = this.drawingBufferWidth, h = this.drawingBufferHeight;
+    if (w <= 0 || h <= 0) return;
+    const [vx, vy, vw, vh] = this._vp || [0, 0, w, h];
+    const wd = p._wDiv || 1;
+    const pt = i => {
+      const base = off0 + (first + i) * step;
+      const nx = (data[base] || 0) / wd;
+      const ny = (sz >= 2 ? (data[base + 1] || 0) : 0) / wd;
+      return [vx + (nx * 0.5 + 0.5) * vw, h - (vy + (ny * 0.5 + 0.5) * vh)];
+    };
+    const c = p._fragRgba;
+    const r = Math.round(Math.max(0, Math.min(1, c[0])) * 255);
+    const g = Math.round(Math.max(0, Math.min(1, c[1])) * 255);
+    const b = Math.round(Math.max(0, Math.min(1, c[2])) * 255);
+    const a = Math.max(0, Math.min(1, c[3]));
+    this._2d.save();
+    this._2d.setTransform(1, 0, 0, 1, 0, 0);
+    this._2d.globalAlpha = 1;
+    this._2d.globalCompositeOperation = 'source-over';
+    this._2d.fillStyle = `rgba(${r}, ${g}, ${b}, ${a})`;
+    const drawTri = (i0, i1, i2) => {
+      const p0 = pt(i0), p1 = pt(i1), p2 = pt(i2);
+      this._2d.beginPath();
+      this._2d.moveTo(p0[0], p0[1]);
+      this._2d.lineTo(p1[0], p1[1]);
+      this._2d.lineTo(p2[0], p2[1]);
+      this._2d.closePath();
+      this._2d.fill();
+    };
+    if (mode === 4) { for (let i = 0; i + 2 < count; i += 3) drawTri(i, i + 1, i + 2); }
+    else if (mode === 5) { for (let i = 0; i + 2 < count; i++) drawTri(i, i + 1, i + 2); }
+    else if (mode === 6) { for (let i = 1; i + 1 < count; i++) drawTri(0, i, i + 1); }
+    this._2d.restore();
+  }
+  get [Symbol.toStringTag]() { return 'WebGLRenderingContext'; }
+}
+const _GL_CONSTS = {
+  COLOR_BUFFER_BIT: 0x4000, DEPTH_BUFFER_BIT: 0x0100, STENCIL_BUFFER_BIT: 0x0400,
+  POINTS: 0, LINES: 1, LINE_LOOP: 2, LINE_STRIP: 3, TRIANGLES: 4, TRIANGLE_STRIP: 5, TRIANGLE_FAN: 6,
+  ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88E4, DYNAMIC_DRAW: 0x88E8, STREAM_DRAW: 0x88E0,
+  BYTE: 0x1400, UNSIGNED_BYTE: 0x1401, SHORT: 0x1402, UNSIGNED_SHORT: 0x1403, INT: 0x1404, UNSIGNED_INT: 0x1405, FLOAT: 0x1406,
+  FRAGMENT_SHADER: 0x8B30, VERTEX_SHADER: 0x8B31, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82,
+  RGBA: 0x1908, RGB: 0x1907, NO_ERROR: 0, BLEND: 0x0BE2, DEPTH_TEST: 0x0B71, CULL_FACE: 0x0B44, SCISSOR_TEST: 0x0C11,
+  SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303, VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02, MAX_TEXTURE_SIZE: 0x0D33,
+};
+Object.assign(WebGLRenderingContext, _GL_CONSTS);
+Object.assign(WebGLRenderingContext.prototype, _GL_CONSTS);
+const makeCtxWebgl = (canvas, opts) => new WebGLRenderingContext(CANVAS_TOK, canvas, opts);
 class OffscreenCanvas extends EventTarget {
   constructor(width = 0, height = 0) {
     super();
@@ -1367,20 +1530,38 @@ class FontFaceSet extends EventTarget {
       if (this._cssSeen.has(key)) continue;
       this._cssSeen.add(key);
       const ff = new FontFace(fam, 'url("' + url + '")', { weight, style });
-      this.add(ff);
-      ff.load().catch(() => {});
+      ff._fromCss = true;
+      ff.status = $.plat(423) > 0 ? 'loading' : 'loaded';
+      this._s.add(ff);
+      ff._inSet = true;
     }
   }
   get ready() {
     this._scanAtFontFace();
     const pending = [];
     for (const ff of this._s) {
+      if (ff._fromCss) continue;
       if (ff.status === 'unloaded') pending.push(ff.load().catch(() => {}));
       else if (ff.status === 'loading') pending.push(ff.loaded.catch(() => {}));
+    }
+    if ($.plat(423) > 0) {
+      if (!this._natP) this._natP = new Promise(r => { this._natRes = r; });
+      pending.push(this._natP);
     }
     if (!pending.length) { this.status = 'loaded'; return Promise.resolve(this); }
     this.status = 'loading';
     return Promise.all(pending).then(() => { this.status = 'loaded'; return this; });
+  }
+  _notifyNativeReady() {
+    for (const ff of this._s) {
+      if (ff._fromCss && ff.status === 'loading') ff.status = 'loaded';
+    }
+    if (this._natRes) {
+      const r = this._natRes;
+      this._natRes = null;
+      this._natP = null;
+      r();
+    }
   }
   get size() { this._scanAtFontFace(); return this._s.size; }
   add(ff) {
@@ -1430,7 +1611,9 @@ class FontFaceSet extends EventTarget {
   get [Symbol.toStringTag]() { return 'FontFaceSet'; }
 }
 handlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
-const makeFonts = () => new FontFaceSet();
+let _fontsSet = null;
+const makeFonts = () => (_fontsSet = new FontFaceSet());
+const onFontsReady = () => { if (_fontsSet) _fontsSet._notifyNativeReady(); };
 
 // ---- Cooperative Prioritized Task Scheduling (`scheduler.yield` / `scheduler.postTask`) ----
 const TASK_PRIOS = { 'user-blocking': 0, 'user-visible': 0, background: 1 };
@@ -1980,8 +2163,891 @@ class PerformanceObserver {
   takeRecords() { const q = this._q.slice(); this._q.length = 0; return q; }
 }
 
+// ---- W3C Web Animations, CSS Animations (@keyframes) & CSS Transitions ----
+class AnimationEvent extends Event {
+  constructor(type, o = {}) { super(type, o); def(this, { animationName: String(o.animationName ?? ''), elapsedTime: Number(o.elapsedTime ?? 0), pseudoElement: String(o.pseudoElement ?? '') }); }
+}
+class TransitionEvent extends Event {
+  constructor(type, o = {}) { super(type, o); def(this, { propertyName: String(o.propertyName ?? ''), elapsedTime: Number(o.elapsedTime ?? 0), pseudoElement: String(o.pseudoElement ?? '') }); }
+}
+const _animNow = () => $.now();
+const _kebab = s => s.startsWith('--') ? s : s.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+const _parseTimeMs = s => {
+  if (typeof s === 'number') return s;
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))(ms|s)\s*$/i.exec(String(s || ''));
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  return m[2].toLowerCase() === 's' ? v * 1000 : v;
+};
+const _splitTop = (str, byComma) => {
+  const out = []; let cur = '', d = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '(') d++;
+    else if (ch === ')' && d > 0) d--;
+    const sep = byComma ? (ch === ',') : (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r');
+    if (d === 0 && sep) { if (cur.trim()) out.push(cur.trim()); cur = ''; }
+    else cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+};
+const _parseDeclsStr = css => {
+  const out = [];
+  for (const part of String(css || '').split(/;(?![^(]*\))/)) {
+    const ci = part.indexOf(':');
+    if (ci <= 0) continue;
+    const prop = part.slice(0, ci).trim().toLowerCase();
+    let val = part.slice(ci + 1).trim();
+    let imp = false;
+    if (/!important\s*$/i.test(val)) { imp = true; val = val.replace(/\s*!important\s*$/i, '').trim(); }
+    if (prop) out.push({ prop, val, imp });
+  }
+  return out;
+};
+const _parseCssAnimSheet = (rawCss, kfMap, rules) => {
+  const css = String(rawCss || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  let i = 0, n = css.length;
+  const readBlock = () => {
+    let d = 1, start = i;
+    while (i < n && d > 0) { const c = css[i++]; if (c === '{') d++; else if (c === '}') d--; }
+    return css.slice(start, d === 0 ? i - 1 : i);
+  };
+  while (i < n) {
+    while (i < n && /\s/.test(css[i])) i++;
+    if (i >= n) break;
+    let hStart = i;
+    while (i < n && css[i] !== '{' && css[i] !== ';') i++;
+    if (i >= n) break;
+    if (css[i] === ';') { i++; continue; }
+    const hdr = css.slice(hStart, i).trim();
+    i++; // skip '{'
+    const body = readBlock();
+    const kfM = /^@(?:-[a-z]+-)?keyframes\s+([^\s{]+)\s*$/i.exec(hdr);
+    if (kfM) {
+      const name = kfM[1].replace(/^['"]|['"]$/g, '');
+      const stops = [];
+      let j = 0, bn = body.length;
+      while (j < bn) {
+        while (j < bn && /\s/.test(body[j])) j++;
+        let s0 = j;
+        while (j < bn && body[j] !== '{') j++;
+        if (j >= bn) break;
+        const selStr = body.slice(s0, j).trim();
+        j++;
+        let d = 1, b0 = j;
+        while (j < bn && d > 0) { if (body[j] === '{') d++; else if (body[j] === '}') d--; j++; }
+        const declStr = body.slice(b0, d === 0 ? j - 1 : j);
+        const props = {};
+        for (const dl of _parseDeclsStr(declStr)) props[dl.prop] = dl.val;
+        for (const tok of selStr.split(',')) {
+          const t = tok.trim().toLowerCase();
+          let off = null;
+          if (t === 'from') off = 0;
+          else if (t === 'to') off = 1;
+          else if (t.endsWith('%')) { const p = parseFloat(t); if (!Number.isNaN(p)) off = p / 100; }
+          if (off !== null) stops.push({ offset: off, props });
+        }
+      }
+      stops.sort((a, b) => a.offset - b.offset);
+      if (stops.length) kfMap.set(name, stops);
+      continue;
+    }
+    if (hdr.startsWith('@media') || hdr.startsWith('@supports') || hdr.startsWith('@layer')) {
+      if (!/@media\s+print\b/i.test(hdr)) _parseCssAnimSheet(body, kfMap, rules);
+      continue;
+    }
+    if (hdr.startsWith('@')) continue;
+    if (body.includes('animation') || body.includes('transition')) {
+      const decls = _parseDeclsStr(body).filter(d => d.prop.startsWith('animation') || d.prop.startsWith('transition'));
+      if (decls.length) {
+        const sels = _splitTop(hdr, true).filter(s => !/::?(?:before|after|first-line|first-letter|marker|placeholder|selection)\b/i.test(s));
+        if (sels.length) rules.push({ sel: sels.join(', '), decls });
+      }
+    }
+  }
+};
+const _rootSheetCache = new WeakMap();
+const _getRootSheetInfo = root => {
+  if (!root || !root.querySelectorAll) return { kf: new Map(), rules: [], hasTrans: false, hasAnim: false };
+  const parts = [];
+  for (const st of root.querySelectorAll('style')) parts.push(st.textContent || '');
+  const adopted = root.adoptedStyleSheets;
+  if (adopted && adopted.length) {
+    for (const sh of adopted) {
+      try { if (sh._sid) parts.push(Array.from(sh.cssRules || []).map(r => r.cssText || '').join('\n')); } catch {}
+    }
+  }
+  const key = parts.join('\x00');
+  const prev = _rootSheetCache.get(root);
+  if (prev && prev.key === key) return prev;
+  const kf = new Map(), rules = [];
+  for (const p of parts) if (p) _parseCssAnimSheet(p, kf, rules);
+  let hasTrans = false, hasAnim = false;
+  for (const r of rules) for (const d of r.decls) {
+    if (d.prop.startsWith('transition')) hasTrans = true;
+    if (d.prop.startsWith('animation')) hasAnim = true;
+  }
+  const info = { key, kf, rules, hasTrans, hasAnim };
+  _rootSheetCache.set(root, info);
+  return info;
+};
+const _isTimingKw = t => /^(?:linear|ease|ease-in|ease-out|ease-in-out|step-start|step-end)$/i.test(t) || /^(?:cubic-bezier|steps)\(/i.test(t);
+const _isDirKw = t => /^(?:normal|reverse|alternate|alternate-reverse)$/i.test(t);
+const _isFillKw = t => /^(?:none|forwards|backwards|both)$/i.test(t);
+const _isStateKw = t => /^(?:running|paused)$/i.test(t);
+const _applyAnimShorthand = (st, val) => {
+  const layers = _splitTop(val, true);
+  st.names = []; st.durs = []; st.delays = []; st.iters = []; st.dirs = []; st.fills = []; st.easings = []; st.states = [];
+  for (const layer of layers) {
+    let dur = 0, delay = 0, sawDur = false, iter = 1, dir = 'normal', fill = 'none', easing = 'ease', state = 'running', name = 'none';
+    for (const tok of _splitTop(layer, false)) {
+      const lo = tok.toLowerCase();
+      const tm = _parseTimeMs(tok);
+      if (tm !== null) { if (!sawDur) { dur = tm; sawDur = true; } else delay = tm; }
+      else if (lo === 'infinite') iter = Infinity;
+      else if (_isTimingKw(tok)) easing = lo;
+      else if (_isDirKw(tok) && dir === 'normal') dir = lo;
+      else if (_isFillKw(tok) && fill === 'none' && lo !== 'none') fill = lo;
+      else if (_isStateKw(tok) && state === 'running') state = lo;
+      else if (/^(?:\d+\.?\d*|\.\d+)$/.test(tok)) iter = parseFloat(tok);
+      else name = tok;
+    }
+    st.names.push(name); st.durs.push(dur); st.delays.push(delay); st.iters.push(iter);
+    st.dirs.push(dir); st.fills.push(fill); st.easings.push(easing); st.states.push(state);
+  }
+};
+const _applyTransShorthand = (st, val) => {
+  const layers = _splitTop(val, true);
+  st.tProps = []; st.tDurs = []; st.tDelays = []; st.tEasings = [];
+  for (const layer of layers) {
+    let prop = 'all', dur = 0, delay = 0, sawDur = false, easing = 'ease';
+    for (const tok of _splitTop(layer, false)) {
+      const lo = tok.toLowerCase();
+      const tm = _parseTimeMs(tok);
+      if (tm !== null) { if (!sawDur) { dur = tm; sawDur = true; } else delay = tm; }
+      else if (_isTimingKw(tok)) easing = lo;
+      else prop = lo;
+    }
+    st.tProps.push(prop); st.tDurs.push(dur); st.tDelays.push(delay); st.tEasings.push(easing);
+  }
+};
+const _computeElSpec = (el, info) => {
+  const decls = [];
+  for (const r of info.rules) {
+    try { if (el.matches(r.sel)) for (const d of r.decls) decls.push({ ...d, prio: d.imp ? 3 : 1 }); } catch {}
+  }
+  const inlineStr = el.getAttribute('style') || '';
+  if (inlineStr && (inlineStr.includes('animation') || inlineStr.includes('transition'))) {
+    for (const d of _parseDeclsStr(inlineStr)) {
+      if (d.prop.startsWith('animation') || d.prop.startsWith('transition')) decls.push({ ...d, prio: d.imp ? 4 : 2 });
+    }
+  }
+  decls.sort((a, b) => a.prio - b.prio);
+  const st = { names: [], durs: [0], delays: [0], iters: [1], dirs: ['normal'], fills: ['none'], easings: ['ease'], states: ['running'], timeline: '', tProps: [], tDurs: [0], tDelays: [0], tEasings: ['ease'] };
+  for (const d of decls) {
+    switch (d.prop) {
+      case 'animation': _applyAnimShorthand(st, d.val); break;
+      case 'animation-name': st.names = _splitTop(d.val, true); break;
+      case 'animation-duration': st.durs = _splitTop(d.val, true).map(t => _parseTimeMs(t) ?? 0); break;
+      case 'animation-delay': st.delays = _splitTop(d.val, true).map(t => _parseTimeMs(t) ?? 0); break;
+      case 'animation-iteration-count': st.iters = _splitTop(d.val, true).map(t => t.toLowerCase() === 'infinite' ? Infinity : (parseFloat(t) || 0)); break;
+      case 'animation-direction': st.dirs = _splitTop(d.val, true).map(t => t.toLowerCase()); break;
+      case 'animation-fill-mode': st.fills = _splitTop(d.val, true).map(t => t.toLowerCase()); break;
+      case 'animation-timing-function': st.easings = _splitTop(d.val, true).map(t => t.toLowerCase()); break;
+      case 'animation-play-state': st.states = _splitTop(d.val, true).map(t => t.toLowerCase()); break;
+      case 'animation-timeline': st.timeline = d.val.trim().toLowerCase(); break;
+      case 'transition': _applyTransShorthand(st, d.val); break;
+      case 'transition-property': st.tProps = _splitTop(d.val, true).map(t => t.toLowerCase()); break;
+      case 'transition-duration': st.tDurs = _splitTop(d.val, true).map(t => _parseTimeMs(t) ?? 0); break;
+      case 'transition-delay': st.tDelays = _splitTop(d.val, true).map(t => _parseTimeMs(t) ?? 0); break;
+      case 'transition-timing-function': st.tEasings = _splitTop(d.val, true).map(t => t.toLowerCase()); break;
+    }
+  }
+  const anims = [];
+  if (!st.timeline || st.timeline === 'auto' || st.timeline === 'none') {
+    for (let i = 0; i < st.names.length; i++) {
+      const nm = st.names[i];
+      if (!nm || nm === 'none') continue;
+      anims.push({
+        name: nm,
+        duration: st.durs[i % st.durs.length] ?? 0,
+        delay: st.delays[i % st.delays.length] ?? 0,
+        iterations: st.iters[i % st.iters.length] ?? 1,
+        direction: st.dirs[i % st.dirs.length] || 'normal',
+        fill: st.fills[i % st.fills.length] || 'none',
+        easing: st.easings[i % st.easings.length] || 'ease',
+        playState: st.states[i % st.states.length] || 'running',
+      });
+    }
+  }
+  const trans = [];
+  for (let i = 0; i < st.tProps.length; i++) {
+    const p = st.tProps[i];
+    const dur = st.tDurs[i % st.tDurs.length] ?? 0;
+    const delay = st.tDelays[i % st.tDelays.length] ?? 0;
+    if (!p || p === 'none' || (dur <= 0 && delay <= 0)) continue;
+    trans.push({ property: p, duration: dur, delay, easing: st.tEasings[i % st.tEasings.length] || 'ease' });
+  }
+  return { anims, trans };
+};
+const _TRANS_SHORTHAND = {
+  margin: ['margin-top', 'margin-right', 'margin-bottom', 'margin-left'],
+  padding: ['padding-top', 'padding-right', 'padding-bottom', 'padding-left'],
+  inset: ['top', 'right', 'bottom', 'left'],
+  'border-width': ['border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width'],
+  'border-color': ['border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color'],
+  background: ['background-color'],
+};
+const _ALL_TRANS_PROPS = ['transform', 'filter', 'margin-left', 'margin-right', 'margin-top', 'margin-bottom', 'left', 'top', 'right', 'bottom', 'width', 'height', 'opacity', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'background-color', 'color', 'font-size'];
+const _matchTransSpec = (trans, prop) => {
+  let hit = null;
+  for (const t of trans) {
+    if (t.property === 'all' || t.property === prop) hit = t;
+    else if (_TRANS_SHORTHAND[t.property] && _TRANS_SHORTHAND[t.property].includes(prop)) hit = t;
+  }
+  return hit;
+};
+const _cubicBezier = (x1, y1, x2, y2, x) => {
+  if (x <= 0) return 0; if (x >= 1) return 1;
+  let t = x;
+  for (let i = 0; i < 6; i++) {
+    const mt = 1 - t;
+    const cx = 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t;
+    const dx = 3 * mt * mt * x1 + 6 * mt * t * (x2 - x1) + 3 * t * t * (1 - x2);
+    if (Math.abs(cx - x) < 1e-5 || Math.abs(dx) < 1e-6) break;
+    t = Math.max(0, Math.min(1, t - (cx - x) / dx));
+  }
+  const mt = 1 - t;
+  return 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t;
+};
+const _applyEasing = (easing, p) => {
+  const e = String(easing || 'linear').trim().toLowerCase();
+  if (e === 'linear') return p;
+  if (e === 'ease') return _cubicBezier(0.25, 0.1, 0.25, 1, p);
+  if (e === 'ease-in') return _cubicBezier(0.42, 0, 1, 1, p);
+  if (e === 'ease-out') return _cubicBezier(0, 0, 0.58, 1, p);
+  if (e === 'ease-in-out') return _cubicBezier(0.42, 0, 0.58, 1, p);
+  if (e === 'step-start') return p >= 0 ? 1 : 0;
+  if (e === 'step-end') return p >= 1 ? 1 : 0;
+  const cb = /^cubic-bezier\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)$/.exec(e);
+  if (cb) return _cubicBezier(parseFloat(cb[1]), parseFloat(cb[2]), parseFloat(cb[3]), parseFloat(cb[4]), p);
+  const st = /^steps\(\s*(\d+)(?:\s*,\s*(start|end|jump-start|jump-end))?\s*\)$/.exec(e);
+  if (st) { const k = Math.max(1, parseInt(st[1], 10)); const isStart = st[2] === 'start' || st[2] === 'jump-start'; return Math.min(1, Math.floor(p * k + (isStart ? 1 : 0)) / k); }
+  return p;
+};
+const _parseNumUnit = s => {
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))([a-z%]*)\s*$/i.exec(String(s || ''));
+  return m ? { v: parseFloat(m[1]), u: m[2].toLowerCase() } : null;
+};
+const _toDeg = (v, u) => u === 'rad' ? v * 180 / Math.PI : u === 'turn' ? v * 360 : u === 'grad' ? v * 0.9 : v;
+const _parseTfList = s => {
+  const t = String(s || '').trim();
+  if (!t || t === 'none') return [];
+  const fns = [], re = /([a-zA-Z0-9]+)\(([^)]*)\)/g;
+  let m;
+  while ((m = re.exec(t))) fns.push({ fn: m[1].toLowerCase(), args: m[2].split(',').map(a => _parseNumUnit(a)) });
+  return fns;
+};
+const _identTfFor = f => {
+  const n = f.fn;
+  if (n.startsWith('rotate') || n.startsWith('skew')) return { fn: n, args: [{ v: 0, u: 'deg' }] };
+  if (n === 'scale' || n === 'scalex' || n === 'scaley' || n === 'scalez') return { fn: n, args: f.args.map(() => ({ v: 1, u: '' })) };
+  if (n.startsWith('translate')) return { fn: n, args: f.args.map(a => ({ v: 0, u: (a && a.u) || 'px' })) };
+  return { fn: n, args: f.args.map(a => ({ v: 0, u: (a && a.u) || '' })) };
+};
+const _lerpTransform = (aStr, bStr, p) => {
+  let fa = _parseTfList(aStr), fb = _parseTfList(bStr);
+  if (!fa.length && !fb.length) return 'none';
+  if (!fa.length) fa = fb.map(_identTfFor);
+  if (!fb.length) fb = fa.map(_identTfFor);
+  if (fa.length !== fb.length) return p < 0.5 ? aStr : bStr;
+  const parts = [];
+  for (let i = 0; i < fa.length; i++) {
+    const a = fa[i], b = fb[i];
+    const fnA = a.fn === 'rotatez' ? 'rotate' : a.fn, fnB = b.fn === 'rotatez' ? 'rotate' : b.fn;
+    if (fnA !== fnB) return p < 0.5 ? aStr : bStr;
+    const len = Math.max(a.args.length, b.args.length), outArgs = [];
+    for (let k = 0; k < len; k++) {
+      const x = a.args[k] || (fnA.startsWith('scale') ? { v: 1, u: '' } : { v: 0, u: (b.args[k] && b.args[k].u) || 'px' });
+      const y = b.args[k] || (fnA.startsWith('scale') ? { v: 1, u: '' } : { v: 0, u: x.u || 'px' });
+      if (fnA.startsWith('rotate') || fnA.startsWith('skew')) {
+        const av = _toDeg(x.v, x.u), bv = _toDeg(y.v, y.u);
+        outArgs.push(`${(av + (bv - av) * p).toFixed(4)}deg`);
+      } else {
+        const u = x.u || y.u || '';
+        outArgs.push(`${(x.v + (y.v - x.v) * p).toFixed(4)}${u}`);
+      }
+    }
+    parts.push(`${fnA}(${outArgs.join(', ')})`);
+  }
+  return parts.join(' ');
+};
+const _parseColorRgba = s => {
+  const t = String(s || '').trim().toLowerCase();
+  const named = { transparent: [0,0,0,0], black: [0,0,0,1], white: [255,255,255,1], red: [255,0,0,1], green: [0,128,0,1], blue: [0,0,255,1], yellow: [255,255,0,1], cyan: [0,255,255,1], magenta: [255,0,255,1], gray: [128,128,128,1], grey: [128,128,128,1] };
+  if (named[t]) return named[t];
+  const rm = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)$/.exec(t);
+  if (rm) return [+rm[1], +rm[2], +rm[3], rm[4] !== undefined ? +rm[4] : 1];
+  const hm = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(t);
+  if (hm) {
+    const h = hm[1];
+    if (h.length === 3) return [parseInt(h[0]+h[0],16), parseInt(h[1]+h[1],16), parseInt(h[2]+h[2],16), 1];
+    return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16), 1];
+  }
+  return null;
+};
+const _interpProp = (prop, a, b, p) => {
+  if (prop === 'transform') return _lerpTransform(a, b, p);
+  const na = _parseNumUnit(a), nb = _parseNumUnit(b);
+  if (na && nb) {
+    const u = na.u || nb.u || '';
+    if (na.u === nb.u || na.v === 0 || nb.v === 0) return `${(na.v + (nb.v - na.v) * p).toFixed(4)}${u}`;
+  }
+  if (prop.includes('color')) {
+    const ca = _parseColorRgba(a), cb = _parseColorRgba(b);
+    if (ca && cb) {
+      const r = Math.round(ca[0] + (cb[0] - ca[0]) * p), g = Math.round(ca[1] + (cb[1] - ca[1]) * p), bl = Math.round(ca[2] + (cb[2] - ca[2]) * p), al = ca[3] + (cb[3] - ca[3]) * p;
+      return al >= 0.999 ? `rgb(${r}, ${g}, ${bl})` : `rgba(${r}, ${g}, ${bl}, ${al.toFixed(4)})`;
+    }
+  }
+  return p < 0.5 ? a : b;
+};
+const _normKeyframes = kf => {
+  if (!kf) return [];
+  let arr = [];
+  if (Array.isArray(kf)) {
+    arr = kf.map(f => {
+      const props = {};
+      let off = null;
+      if (f && typeof f === 'object') {
+        for (const k of Object.keys(f)) {
+          if (k === 'offset') off = f[k] == null ? null : Number(f[k]);
+          else if (k === 'easing' || k === 'composite') continue;
+          else props[_kebab(k)] = String(f[k]);
+        }
+      }
+      return { offset: off, props };
+    });
+  } else if (typeof kf === 'object') {
+    const keys = Object.keys(kf).filter(k => k !== 'offset' && k !== 'easing' && k !== 'composite');
+    let maxLen = 0;
+    for (const k of keys) maxLen = Math.max(maxLen, Array.isArray(kf[k]) ? kf[k].length : 1);
+    for (let i = 0; i < maxLen; i++) {
+      const props = {};
+      for (const k of keys) { const v = kf[k]; props[_kebab(k)] = String(Array.isArray(v) ? v[Math.min(i, v.length - 1)] : v); }
+      arr.push({ offset: null, props });
+    }
+  }
+  if (arr.length === 1 && arr[0].offset === null) arr[0].offset = 1;
+  else if (arr.length > 1) {
+    if (arr[0].offset === null) arr[0].offset = 0;
+    if (arr[arr.length - 1].offset === null) arr[arr.length - 1].offset = 1;
+    let last = 0;
+    for (let i = 1; i < arr.length; i++) {
+      if (arr[i].offset !== null) {
+        const span = i - last;
+        if (span > 1) {
+          const d = (arr[i].offset - arr[last].offset) / span;
+          for (let j = last + 1; j < i; j++) arr[j].offset = arr[last].offset + d * (j - last);
+        }
+        last = i;
+      }
+    }
+  }
+  return arr;
+};
+const _normTiming = opts => {
+  if (typeof opts === 'number') return { duration: opts, delay: 0, endDelay: 0, iterations: 1, direction: 'normal', fill: 'none', easing: 'linear' };
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const dur = o.duration === undefined || o.duration === 'auto' ? 0 : Number(o.duration);
+  return {
+    duration: Number.isNaN(dur) ? 0 : Math.max(0, dur),
+    delay: Number(o.delay ?? 0) || 0,
+    endDelay: Number(o.endDelay ?? 0) || 0,
+    iterations: o.iterations === undefined ? 1 : Number(o.iterations),
+    direction: String(o.direction || 'normal'),
+    fill: String(o.fill || 'none'),
+    easing: String(o.easing || 'linear'),
+  };
+};
+class KeyframeEffect {
+  constructor(target, keyframes, options) {
+    def(this, {
+      target: target || null,
+      pseudoElement: (options && typeof options === 'object' && options.pseudoElement) ? String(options.pseudoElement) : null,
+      _frames: _normKeyframes(keyframes),
+      _timing: _normTiming(options),
+      _anim: null,
+    });
+  }
+  getKeyframes() { return this._frames.map(f => ({ offset: f.offset, computedOffset: f.offset, ...f.props })); }
+  setKeyframes(kf) { this._frames = _normKeyframes(kf); }
+  getTiming() { return { ...this._timing }; }
+  updateTiming(o = {}) { Object.assign(this._timing, _normTiming({ ...this._timing, ...o })); }
+  _endTimeVal() {
+    const t = this._timing;
+    const activeDuration = t.iterations === 0 ? 0 : (t.iterations === Infinity ? Infinity : t.duration * t.iterations);
+    return Math.max(0, t.delay + activeDuration + t.endDelay);
+  }
+  getComputedTiming() {
+    const t = this._timing;
+    const activeDuration = t.iterations === 0 ? 0 : (t.iterations === Infinity ? Infinity : t.duration * t.iterations);
+    const endTime = Math.max(0, t.delay + activeDuration + t.endDelay);
+    const lt = this._anim ? this._anim._readTime(_animNow(), false) : null;
+    const progress = lt === null ? null : this._progressAt(lt);
+    const currentIteration = (lt === null || lt < t.delay || t.duration <= 0) ? null : Math.floor((lt - t.delay) / t.duration);
+    return { ...t, activeDuration, endTime, localTime: lt, progress, currentIteration };
+  }
+  _progressAt(lt) {
+    const t = this._timing;
+    const activeDuration = t.iterations === 0 ? 0 : (t.iterations === Infinity ? Infinity : t.duration * t.iterations);
+    if (lt < t.delay) {
+      if (t.fill === 'backwards' || t.fill === 'both') {
+        const rev = t.direction === 'reverse' || t.direction === 'alternate-reverse';
+        return _applyEasing(t.easing, rev ? 1 : 0);
+      }
+      return null;
+    }
+    const at = lt - t.delay;
+    if (at >= activeDuration) {
+      if (t.fill === 'forwards' || t.fill === 'both') {
+        const iter = Math.max(0, Math.ceil(t.iterations) - 1);
+        let p = t.iterations === 0 ? 0 : (t.iterations % 1 === 0 ? 1 : t.iterations % 1);
+        if (t.direction === 'reverse' || (t.direction === 'alternate' && iter % 2 === 1) || (t.direction === 'alternate-reverse' && iter % 2 === 0)) p = 1 - p;
+        return _applyEasing(t.easing, p);
+      }
+      return null;
+    }
+    const raw = t.duration > 0 ? at / t.duration : 0;
+    const iter = Math.floor(raw);
+    let p = raw - iter;
+    if (t.direction === 'reverse' || (t.direction === 'alternate' && iter % 2 === 1) || (t.direction === 'alternate-reverse' && iter % 2 === 0)) p = 1 - p;
+    return _applyEasing(t.easing, p);
+  }
+  _sampleAt(lt) {
+    const p = this._progressAt(lt);
+    if (p === null || !this._frames.length) return null;
+    const fs = this._frames;
+    if (fs.length === 1) return { ...fs[0].props };
+    let lo = fs[0], hi = fs[fs.length - 1];
+    for (let i = 0; i < fs.length - 1; i++) {
+      if (p >= fs[i].offset && p <= fs[i + 1].offset) { lo = fs[i]; hi = fs[i + 1]; break; }
+    }
+    const span = hi.offset - lo.offset;
+    const f = span > 0 ? Math.max(0, Math.min(1, (p - lo.offset) / span)) : (p >= hi.offset ? 1 : 0);
+    const out = {};
+    const keys = new Set([...Object.keys(lo.props), ...Object.keys(hi.props)]);
+    for (const k of keys) {
+      const a = lo.props[k], b = hi.props[k];
+      if (a !== undefined && b !== undefined) out[k] = _interpProp(k, a, b, f);
+      else out[k] = f < 0.5 ? (a ?? b) : (b ?? a);
+    }
+    return out;
+  }
+}
+
+const _elAnims = new Map(); // packedNodeId -> { el, list: Animation[] }
+let _animTimer = 0, _animTimerAt = Infinity;
+const _scheduleAnimTick = () => {
+  let nextAt = Infinity;
+  const nowMs = _animNow();
+  for (const entry of _elAnims.values()) {
+    for (const anim of entry.list) {
+      if (anim._playState !== 'running' || anim._startTime === null || anim._playbackRate === 0) continue;
+      const end = anim._endTime();
+      if (anim._playbackRate > 0 && Number.isFinite(end)) {
+        const at = anim._startTime + end / anim._playbackRate;
+        if (at < nextAt) nextAt = at;
+      } else if (anim._playbackRate < 0) {
+        if (anim._startTime < nextAt) nextAt = anim._startTime;
+      }
+    }
+  }
+  if (!Number.isFinite(nextAt)) {
+    if (_animTimer) { clearTimeout(_animTimer); _animTimer = 0; _animTimerAt = Infinity; }
+    return;
+  }
+  if (_animTimer && _animTimerAt <= nextAt + 1) return;
+  if (_animTimer) clearTimeout(_animTimer);
+  _animTimerAt = nextAt;
+  const delay = Math.max(0, Math.ceil(nextAt - nowMs));
+  _animTimer = setTimeout(() => { _animTimer = 0; _animTimerAt = Infinity; tickAnims(); _scheduleAnimTick(); }, delay);
+};
+const _updateAnimFlag = () => { $.plat(460, 1, _elAnims.size > 0); _scheduleAnimTick(); };
+const _registerAnim = anim => {
+  const el = anim.effect && anim.effect.target;
+  if (!el || el[ID] === undefined) return;
+  const id = el[ID];
+  let entry = _elAnims.get(id);
+  if (!entry) { entry = { el, list: [] }; _elAnims.set(id, entry); }
+  if (!entry.list.includes(anim)) entry.list.push(anim);
+  _updateAnimFlag();
+};
+const _unregisterAnim = anim => {
+  const el = anim.effect && anim.effect.target;
+  if (!el || el[ID] === undefined) return;
+  const id = el[ID];
+  const entry = _elAnims.get(id);
+  if (!entry) return;
+  const idx = entry.list.indexOf(anim);
+  if (idx >= 0) entry.list.splice(idx, 1);
+  if (entry.list.length === 0) {
+    _elAnims.delete(id);
+    $.plat(460, 0, id, '');
+  }
+  _updateAnimFlag();
+};
+const _applyElAnims = (el, nowMs) => {
+  if (!el || el[ID] === undefined) return;
+  const id = el[ID];
+  const entry = _elAnims.get(id);
+  if (!entry || !entry.list.length) { $.plat(460, 0, id, ''); return; }
+  const merged = {};
+  const toDrop = [];
+  for (const anim of entry.list.slice()) {
+    if (anim._playState === 'idle') { toDrop.push(anim); continue; }
+    const ct = anim._readTime(nowMs, true);
+    if (ct === null) continue;
+    const sample = anim.effect._sampleAt(ct);
+    if (sample) Object.assign(merged, sample);
+    if (anim._playState === 'finished' && anim._kind === 'transition') toDrop.push(anim);
+  }
+  for (const d of toDrop) {
+    const idx = entry.list.indexOf(d);
+    if (idx >= 0) entry.list.splice(idx, 1);
+  }
+  if (!entry.list.length) _elAnims.delete(id);
+  const parts = [];
+  for (const k of Object.keys(merged)) parts.push(`${k}: ${merged[k]};`);
+  $.plat(460, 0, id, parts.join(' '));
+  _updateAnimFlag();
+};
+
+class Animation extends EventTarget {
+  constructor(effect, timeline) {
+    super();
+    def(this, {
+      id: '',
+      effect: effect || null,
+      timeline: timeline || document.timeline,
+      _playState: 'idle',
+      _startTime: null,
+      _holdTime: null,
+      _playbackRate: 1,
+      _kind: 'waapi',
+      _finEvFired: false,
+    });
+    if (this.effect) this.effect._anim = this;
+  }
+  get playState() { this._readTime(_animNow(), true); return this._playState; }
+  get pending() { return false; }
+  get ready() { return Promise.resolve(this); }
+  get finished() {
+    if (this._playState === 'finished') return Promise.resolve(this);
+    if (!this._finP) this._finP = new Promise((res, rej) => { this._finRes = res; this._finRej = rej; });
+    return this._finP;
+  }
+  get playbackRate() { return this._playbackRate; }
+  set playbackRate(v) { this.updatePlaybackRate(v); }
+  updatePlaybackRate(v) {
+    const r = Number(v);
+    const ct = this._readTime(_animNow(), false);
+    this._playbackRate = r;
+    if (this._playState === 'running') {
+      if (r === 0) { this._holdTime = ct ?? 0; this._startTime = null; }
+      else { this._startTime = _animNow() - (ct ?? 0) / r; this._holdTime = null; }
+    }
+  }
+  get startTime() { return this._startTime; }
+  set startTime(v) {
+    this._startTime = v == null ? null : Number(v);
+    if (this._startTime !== null && this._playbackRate !== 0) this._holdTime = null;
+    if (this.effect && this.effect.target) _applyElAnims(this.effect.target, _animNow());
+  }
+  get currentTime() { return this._readTime(_animNow(), true); }
+  set currentTime(v) {
+    const t = v == null ? null : Number(v);
+    if (t === null) { this._holdTime = null; this._startTime = null; return; }
+    if (this._playState === 'paused' || this._playState === 'finished' || this._playbackRate === 0) {
+      this._holdTime = t;
+    } else {
+      this._startTime = _animNow() - t / this._playbackRate;
+      this._holdTime = null;
+    }
+    if (this.effect && this.effect.target) _applyElAnims(this.effect.target, _animNow());
+  }
+  _endTime() { return this.effect ? this.effect._endTimeVal() : 0; }
+  _readTime(nowMs, checkFinish) {
+    if (this._playState === 'idle') return null;
+    if (this._holdTime !== null) return this._holdTime;
+    if (this._playbackRate === 0 || this._startTime === null) return this._holdTime ?? 0;
+    let t = (nowMs - this._startTime) * this._playbackRate;
+    const end = this._endTime();
+    if (checkFinish) {
+      if (this._playbackRate > 0 && Number.isFinite(end) && t >= end) {
+        t = end;
+        this._markFinished(t);
+      } else if (this._playbackRate < 0 && t <= 0) {
+        t = 0;
+        this._markFinished(0);
+      }
+    }
+    return t;
+  }
+  _markFinished(t) {
+    if (this._playState === 'finished') return;
+    this._holdTime = t;
+    this._playState = 'finished';
+    if (this._finRes) { const r = this._finRes; this._finRes = this._finRej = null; r(this); }
+    if (!this._finEvFired) {
+      this._finEvFired = true;
+      const anim = this, target = this.effect && this.effect.target;
+      const elapsed = Math.max(0, (t - (this.effect ? this.effect._timing.delay : 0)) / 1000);
+      queueMicrotask(() => {
+        const ev = new Event('finish');
+        ev.currentTime = t; ev.timelineTime = _animNow();
+        fire(anim, ev);
+        if (target && target.isConnected) {
+          if (anim._kind === 'transition') fire(target, new TransitionEvent('transitionend', { bubbles: true, propertyName: anim.transitionProperty || '', elapsedTime: elapsed }));
+          else if (anim._kind === 'css') fire(target, new AnimationEvent('animationend', { bubbles: true, animationName: anim.animationName || '', elapsedTime: elapsed }));
+        }
+      });
+    }
+  }
+  play() {
+    const nowMs = _animNow();
+    const end = this._endTime();
+    let cur = this._playState === 'idle' ? 0 : (this._readTime(nowMs, false) ?? 0);
+    if (this._playState === 'finished' || (this._playbackRate > 0 && Number.isFinite(end) && cur >= end)) cur = 0;
+    this._playState = 'running';
+    this._finEvFired = false;
+    if (this._playbackRate === 0) { this._holdTime = cur; this._startTime = null; }
+    else { this._startTime = nowMs - cur / this._playbackRate; this._holdTime = null; }
+    _registerAnim(this);
+    if (this.effect && this.effect.target) _applyElAnims(this.effect.target, nowMs);
+  }
+  pause() {
+    const nowMs = _animNow();
+    this._holdTime = this._readTime(nowMs, false) ?? 0;
+    this._startTime = null;
+    this._playState = 'paused';
+    _registerAnim(this);
+    if (this.effect && this.effect.target) _applyElAnims(this.effect.target, nowMs);
+  }
+  finish() {
+    if (this._playbackRate === 0) throw new DOMException('Cannot finish Animation with a playbackRate of 0.', 'InvalidStateError');
+    const end = this._endTime();
+    if (this._playbackRate > 0 && !Number.isFinite(end)) throw new DOMException('Cannot finish Animation with an infinite target effect end.', 'InvalidStateError');
+    const t = this._playbackRate > 0 ? end : 0;
+    this._markFinished(t);
+    const fill = this.effect ? this.effect._timing.fill : 'none';
+    if (this._kind === 'transition' || (fill !== 'forwards' && fill !== 'both')) {
+      _unregisterAnim(this);
+    }
+    if (this.effect && this.effect.target) _applyElAnims(this.effect.target, _animNow());
+  }
+  cancel() {
+    const wasActive = this._playState !== 'idle';
+    this._playState = 'idle';
+    this._holdTime = null;
+    this._startTime = null;
+    this._finEvFired = false;
+    _unregisterAnim(this);
+    if (this.effect && this.effect.target) _applyElAnims(this.effect.target, _animNow());
+    if (wasActive) {
+      if (this._finRej) { const rej = this._finRej; this._finRes = this._finRej = null; rej(new DOMException('The user aborted a request.', 'AbortError')); }
+      const anim = this, target = this.effect && this.effect.target;
+      queueMicrotask(() => {
+        const ev = new Event('cancel');
+        ev.currentTime = null; ev.timelineTime = _animNow();
+        fire(anim, ev);
+        if (target && target.isConnected) {
+          if (anim._kind === 'transition') fire(target, new TransitionEvent('transitioncancel', { bubbles: true, propertyName: anim.transitionProperty || '', elapsedTime: 0 }));
+          else if (anim._kind === 'css') fire(target, new AnimationEvent('animationcancel', { bubbles: true, animationName: anim.animationName || '', elapsedTime: 0 }));
+        }
+      });
+    }
+  }
+  reverse() { this.updatePlaybackRate(-this._playbackRate); if (this._playState !== 'running') this.play(); }
+  persist() {}
+  commitStyles() {
+    const target = this.effect && this.effect.target;
+    if (!target || !target.style) return;
+    const ct = this._readTime(_animNow(), false);
+    const s = ct === null ? null : this.effect._sampleAt(ct);
+    if (s) for (const k of Object.keys(s)) target.style.setProperty(k, s[k]);
+  }
+}
+handlers(Animation.prototype, ['finish', 'cancel', 'remove']);
+class CSSAnimation extends Animation {
+  constructor(effect, name) { super(effect); def(this, { animationName: String(name || ''), _kind: 'css' }); }
+}
+class CSSTransition extends Animation {
+  constructor(effect, prop) { super(effect); def(this, { transitionProperty: String(prop || ''), _kind: 'transition' }); }
+}
+
+const _syncElCssAnims = (el, info, emitStart) => {
+  const spec = _computeElSpec(el, info);
+  const id = el[ID];
+  const entry = _elAnims.get(id);
+  const existingCss = entry ? entry.list.filter(a => a._kind === 'css') : [];
+  const keepNames = new Set();
+  const nowMs = _animNow();
+  for (const aSpec of spec.anims) {
+    const stops = info.kf.get(aSpec.name);
+    if (!stops || !stops.length) continue;
+    keepNames.add(aSpec.name);
+    const cur = existingCss.find(a => a.animationName === aSpec.name);
+    if (cur) {
+      cur.effect._timing.duration = aSpec.duration;
+      cur.effect._timing.delay = aSpec.delay;
+      cur.effect._timing.iterations = aSpec.iterations;
+      cur.effect._timing.direction = aSpec.direction;
+      cur.effect._timing.fill = aSpec.fill;
+      cur.effect._timing.easing = aSpec.easing;
+      if (aSpec.playState === 'paused' && cur._playState === 'running') cur.pause();
+      else if (aSpec.playState === 'running' && cur._playState === 'paused') cur.play();
+    } else {
+      const kf = stops.map(s => ({ offset: s.offset, ...s.props }));
+      const eff = new KeyframeEffect(el, kf, { duration: aSpec.duration, delay: aSpec.delay, iterations: aSpec.iterations, direction: aSpec.direction, fill: aSpec.fill, easing: aSpec.easing });
+      const anim = new CSSAnimation(eff, aSpec.name);
+      if (aSpec.playState === 'paused') anim.pause(); else anim.play();
+      if (emitStart) {
+        queueMicrotask(() => { if (el.isConnected) fire(el, new AnimationEvent('animationstart', { bubbles: true, animationName: aSpec.name, elapsedTime: 0 })); });
+      }
+    }
+  }
+  for (const old of existingCss) {
+    if (!keepNames.has(old.animationName)) old.cancel();
+  }
+  if (entry) {
+    const existingTrans = entry.list.filter(a => a._kind === 'transition');
+    for (const tr of existingTrans) {
+      if (!_matchTransSpec(spec.trans, tr.transitionProperty)) tr.cancel();
+    }
+  }
+  _applyElAnims(el, nowMs);
+  return spec;
+};
+const syncAnims = root => {
+  const r = root || document;
+  const info = _getRootSheetInfo(r);
+  if (!info.hasAnim && !info.kf.size) return;
+  for (const rule of info.rules) {
+    if (!rule.decls.some(d => d.prop.startsWith('animation'))) continue;
+    let els = [];
+    try { els = r.querySelectorAll(rule.sel); } catch { continue; }
+    for (const el of els) _syncElCssAnims(el, info, false);
+  }
+  if (r.querySelectorAll) {
+    for (const el of r.querySelectorAll('[style*="animation"]')) _syncElCssAnims(el, info, false);
+  }
+};
+const beforeStyleMut = el => {
+  if (!el || el.nodeType !== 1 || !el.isConnected) return null;
+  const root = el.getRootNode();
+  const info = _getRootSheetInfo(root);
+  const inlineStr = el.getAttribute('style') || '';
+  const hasEntry = _elAnims.has(el[ID]);
+  if (!info.hasTrans && !inlineStr.includes('transition') && !hasEntry) return null;
+  tickAnims();
+  const preSpec = _computeElSpec(el, info);
+  const props = new Set();
+  if (preSpec.trans.length || info.hasTrans) {
+    const wantAll = !preSpec.trans.length || preSpec.trans.some(t => t.property === 'all');
+    if (wantAll) { for (const p of _ALL_TRANS_PROPS) props.add(p); }
+    else {
+      for (const t of preSpec.trans) {
+        if (_TRANS_SHORTHAND[t.property]) for (const sp of _TRANS_SHORTHAND[t.property]) props.add(sp);
+        else props.add(t.property);
+      }
+    }
+  }
+  if (!props.size) return null;
+  const vals = {};
+  for (const p of props) vals[p] = $.computedStyle(el[ID], p, '');
+  return { root, vals };
+};
+const afterStyleMut = (el, snap) => {
+  if (!el || el.nodeType !== 1 || !el.isConnected) return;
+  const root = (snap && snap.root) || el.getRootNode();
+  const info = _getRootSheetInfo(root);
+  const spec = _syncElCssAnims(el, info, true);
+  if (!snap || !spec.trans.length) return;
+  const id = el[ID];
+  const hadEntry = _elAnims.has(id);
+  if (hadEntry) $.plat(460, 0, id, '');
+  const nowMs = _animNow();
+  const started = [];
+  for (const prop of Object.keys(snap.vals)) {
+    const tSpec = _matchTransSpec(spec.trans, prop);
+    if (!tSpec || tSpec.duration <= 0) continue;
+    const fromVal = snap.vals[prop];
+    const toVal = $.computedStyle(id, prop, '');
+    if (fromVal === toVal) continue;
+    const entry = _elAnims.get(id);
+    if (entry) {
+      for (const old of entry.list.slice()) {
+        if (old._kind === 'transition' && old.transitionProperty === prop) _unregisterAnim(old);
+      }
+    }
+    const eff = new KeyframeEffect(el, [{ [prop]: fromVal }, { [prop]: toVal }], { duration: tSpec.duration, delay: tSpec.delay, iterations: 1, easing: tSpec.easing, fill: 'none' });
+    const tr = new CSSTransition(eff, prop);
+    tr.play();
+    started.push(prop);
+  }
+  _applyElAnims(el, nowMs);
+  for (const prop of started) {
+    queueMicrotask(() => { if (el.isConnected) fire(el, new TransitionEvent('transitionrun', { bubbles: true, propertyName: prop, elapsedTime: 0 })); });
+  }
+};
+const tickAnims = () => {
+  if (_elAnims.size === 0) return;
+  const nowMs = _animNow();
+  for (const [id, entry] of Array.from(_elAnims.entries())) {
+    if (!entry.el || !entry.el.isConnected) {
+      _elAnims.delete(id);
+      $.plat(460, 0, id, '');
+      continue;
+    }
+    _applyElAnims(entry.el, nowMs);
+  }
+  _updateAnimFlag();
+};
+const elAnimate = (el, kf, opts) => {
+  const eff = new KeyframeEffect(el, kf, opts);
+  const anim = new Animation(eff, document.timeline);
+  if (opts && typeof opts === 'object' && opts.id !== undefined) anim.id = String(opts.id);
+  anim.play();
+  return anim;
+};
+const _activeListFor = entry => entry ? entry.list.filter(a => a._playState === 'running' || a._playState === 'paused' || (a._playState === 'finished' && a._kind !== 'transition' && (a.effect._timing.fill === 'forwards' || a.effect._timing.fill === 'both'))) : [];
+const getAnims = (el, opts) => {
+  if (!el || el[ID] === undefined) return [];
+  syncAnims(el.getRootNode());
+  tickAnims();
+  if (opts && opts.subtree) {
+    const out = [];
+    for (const entry of _elAnims.values()) {
+      if (entry.el && el.contains(entry.el)) out.push(..._activeListFor(entry));
+    }
+    return out;
+  }
+  return _activeListFor(_elAnims.get(el[ID]));
+};
+const getRootAnims = root => {
+  syncAnims(root);
+  tickAnims();
+  const out = [];
+  for (const entry of _elAnims.values()) {
+    if (entry.el && entry.el.isConnected && entry.el.getRootNode() === root) out.push(..._activeListFor(entry));
+  }
+  return out;
+};
+
 const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of Object.getOwnPropertyNames(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = Object.getOwnPropertyDescriptor(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(p, k, d); } } } };
-wEnum(StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, ElementInternals, CustomStateSet, URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream, ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, FontFace, FontFaceSet, TaskController, TaskSignal, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceEventTiming, PerformanceObserver, PerformanceObserverEntryList, DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix, Highlight, HighlightRegistry, SubtleCrypto);
+wEnum(StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, ElementInternals, CustomStateSet, URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream, ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, FontFace, FontFaceSet, TaskController, TaskSignal, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceEventTiming, PerformanceObserver, PerformanceObserverEntryList, DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix, Highlight, HighlightRegistry, SubtleCrypto, Animation, KeyframeEffect, CSSAnimation, CSSTransition, AnimationEvent, TransitionEvent);
 
 return {
   ceDefine, ceGet, ceGetName, ceWhenDefined, ceUpgrade, ceNew, ceWatch, ceAttr, ceUpgradeOne, ceConnect, ceDisconnect, ceUpgradeTree, ceAdopt,
@@ -1989,11 +3055,13 @@ return {
   StyleSheet, StyleSheetList, MediaList, CSSStyleSheet, CSSRule, CSSStyleRule, CSSRuleList, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframesRule, CSSKeyframeRule, CSSFontFaceRule, CSSImportRule, styleSheetFor, linkSheetFor, getStyleSheets, getAdopted, setAdopted,
   ElementInternals, CustomStateSet, attachInternals,
   URLPattern, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream,
-  ImageData, CanvasRenderingContext2D, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, makeCtx2d,
-  FontFace, FontFaceSet, makeFonts, scheduler, TaskController, TaskSignal,
+  ImageData, CanvasRenderingContext2D, WebGLRenderingContext, OffscreenCanvas, Path2D, CanvasGradient, CanvasPattern, TextMetrics, makeCtx2d, makeCtxWebgl,
+  FontFace, FontFaceSet, makeFonts, onFontsReady, scheduler, TaskController, TaskSignal,
   PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformanceEventTiming, PerformanceObserver, PerformanceObserverEntryList,
   perfMark, perfMeasure, perfGetEntries, perfGetByType, perfGetByName, perfClearMarks, perfClearMeasures, perfNotifyResource,
   DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix,
-  Highlight, HighlightRegistry, getHighlights, SubtleCrypto, getSubtle
+  Highlight, HighlightRegistry, getHighlights, SubtleCrypto, getSubtle,
+  Animation, KeyframeEffect, CSSAnimation, CSSTransition, AnimationEvent, TransitionEvent,
+  elAnimate, getAnims, getRootAnims, syncAnims, beforeStyleMut, afterStyleMut, tickAnims
 };
 })
