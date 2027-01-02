@@ -58,8 +58,20 @@ pub const CDP_AX: u32 = 32
 pub const CDP_LOG: u32 = 64
 pub const CDP_SECURITY: u32 = 128
 pub const CDP_FETCH: u32 = 256
+pub const CDP_CSS: u32 = 512
+pub const CDP_DEBUGGER: u32 = 1024
 /// Browser-root CDP event channel (delivered without `sessionId` to browser connections, e.g. `Browser.download*`).
 pub const CDP_BROWSER: u32 = 0x8000_0000u32
+
+/// One CDP CSS stylesheet entry registered for `CSS.styleSheetAdded`, `CSS.getStyleSheetText`, and rule coverage.
+pub struct CdpStyleSheet {
+    pub id: str
+    pub url: str
+    pub text: str
+    pub node_id: u32
+    pub ext_url: str
+    pub page_gen: u64
+}
 
 /// Maps common IANA timezone names and `UTC±H[:MM]` / `Etc/GMT±N` strings to minutes east of UTC.
 pub fn tz_offset_of(tz: str) -> f64 {
@@ -312,6 +324,14 @@ pub struct Tab {
     pub cdp_nav_download: bool = false
     /// In-flight streaming CDP downloads awaiting body EOF or cancellation.
     pub cdp_pending_downloads: Vec<PendingCdpDownload> = []
+    /// CDP Debugger/Profiler & CSS coverage state (empty / false when unused -> 0 heap allocs).
+    pub cdp_dbg_enabled: bool = false
+    pub cdp_prof_cov: bool = false
+    pub cdp_css_enabled: bool = false
+    pub cdp_css_cov: bool = false
+    pub cdp_sheet_seq: u64 = 1
+    pub cdp_sheets: Vec<CdpStyleSheet> = []
+    pub cdp_css_saved_usage: Vec<(str, u64, u64)> = []
 }
 
 /// Non-blocking progression state for one navigation/settle run inside a sharded worker lane.
@@ -1596,6 +1616,11 @@ pub fn Tab.flush_vm_console(mut t: Tab) needs { marrow.net.Sys } {
             t.cdp_events.push((CDP_RUNTIME, "Runtime.exceptionThrown", params))
         }
     }
+    if t.cdp_dbg_enabled && !t.vm.cdp_new_scripts.is_empty() {
+        for si in std.mem.take(mut t.vm.cdp_new_scripts) {
+            t.cdp_emit_script_parsed(si)
+        }
+    }
     if !t.frames.is_empty() {
         let ts2: str = marrow.js.num_to_str(marrow.net.Sys.det_unix_ms().to_f64())
         for i in 0..t.frames.len() {
@@ -1615,6 +1640,282 @@ pub fn Tab.flush_vm_console(mut t: Tab) needs { marrow.net.Sys } {
             }
         }
     }
+}
+
+/// Emits `Debugger.scriptParsed` for any scripts loaded since the last flush.
+pub fn Tab.flush_cdp_scripts(mut t: Tab) {
+    if t.cdp_dbg_enabled && !t.vm.cdp_new_scripts.is_empty() {
+        for si in std.mem.take(mut t.vm.cdp_new_scripts) {
+            t.cdp_emit_script_parsed(si)
+        }
+    }
+}
+
+/// Emits `Debugger.scriptParsed` for VM script index `si` (skipping internal `marrow:*` scripts).
+pub fn Tab.cdp_emit_script_parsed(mut t: Tab, si: u32) {
+    if !t.cdp_active || !t.cdp_dbg_enabled { return }
+    let idx: u64 = si.to_u64()
+    if idx >= t.vm.scripts.len() { return }
+    let raw_url: str = t.vm.scripts[idx].url.clone()
+    if raw_url.starts_with("marrow:") { return }
+    let url: str = if raw_url == "eval" { "" } else { raw_url }
+    let slen: u64 = t.vm.scripts[idx].source.len()
+    let out: str = "{\"scriptId\":\"$si\",\"url\":"
+    json_str(mut out, url)
+    out.push(",\"startLine\":0,\"startColumn\":0,\"endLine\":0,\"endColumn\":$slen,\"executionContextId\":${t.ctx_seq},\"hash\":\"\",\"length\":$slen}")
+    t.push_cdp(CDP_DEBUGGER, "Debugger.scriptParsed", out)
+}
+
+/// Extracts `/*# sourceURL=... */` or `/*@ sourceURL=... */` from CSS text.
+priv fn extract_css_source_url(css: str) -> str {
+    let b: [u8] = css
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let found: str = ""
+    while i + 14 < n {
+        if b[i] == '/' && b[i + 1] == '*' && (b[i + 2] == '#' || b[i + 2] == '@') {
+            let j: u64 = i + 3
+            while j < n && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+            if j + 10 <= n && css[j..j + 10] == "sourceURL=" {
+                let u0: u64 = j + 10
+                let u1: u64 = u0
+                while u1 + 1 < n && !(b[u1] == '*' && b[u1 + 1] == '/') { u1 += 1 }
+                let cand: str = css[u0..u1].trim().clone()
+                if !cand.is_empty() { found = cand }
+                i = if u1 + 1 < n { u1 + 2 } else { n }
+                continue
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Registers any newly discovered parser `<style>` or external `<link rel=stylesheet>` sheets and emits `CSS.styleSheetAdded`.
+pub fn Tab.cdp_scan_stylesheets(mut t: Tab) {
+    if !t.cdp_active || !t.cdp_css_enabled { return }
+    let fid: str = t.cdp_frame_id_of(0)
+    let page_url: str = t.vm.page.url.clone()
+    let n: u32 = t.vm.page.dom.following(0, 0)
+    while n != NIL {
+        if t.vm.page.dom.is(n, "style") {
+            let from_parser: bool = false
+            for ps in t.vm.page.parser_styles {
+                if ps == n { from_parser = true; break }
+            }
+            let stxt: str = t.vm.page.dom.text_of(n)
+            let su: str = extract_css_source_url(stxt)
+            let eff_url: str = if !su.is_empty() { su } else if from_parser { page_url.clone() } else { "" }
+            if !eff_url.is_empty() {
+                let seen: bool = false
+                for sh in t.cdp_sheets {
+                    if sh.page_gen == t.page_gen && sh.node_id == n && sh.ext_url.is_empty() { seen = true; break }
+                }
+                if !seen {
+                    let sid: str = "css-${t.cdp_sheet_seq}"
+                    t.cdp_sheet_seq += 1
+                    t.cdp_sheets.push(CdpStyleSheet { id: sid.clone(), url: eff_url.clone(), text: stxt.clone(), node_id: n, ext_url: "", page_gen: t.page_gen })
+                    let out: str = "{\"header\":{\"styleSheetId\":\"$sid\",\"frameId\":\"$fid\",\"sourceURL\":"
+                    json_str(mut out, eff_url)
+                    out.push(",\"origin\":\"regular\",\"title\":\"\",\"disabled\":false,\"isInline\":true,\"isMutable\":false,\"isConstructed\":false,\"startLine\":0,\"startColumn\":0,\"length\":${stxt.len()},\"endLine\":0,\"endColumn\":${stxt.len()}}}")
+                    t.push_cdp(CDP_CSS, "CSS.styleSheetAdded", out)
+                }
+            }
+        }
+        n = t.vm.page.dom.following(n, 0)
+    }
+    for es in t.vm.page.ext_sheets {
+        let su: str = extract_css_source_url(es.css_text)
+        let eff_url: str = if !su.is_empty() { su } else { es.url.clone() }
+        if eff_url.is_empty() { continue }
+        let seen: bool = false
+        for sh in t.cdp_sheets {
+            if sh.page_gen == t.page_gen && sh.node_id == es.owner_node && sh.ext_url == es.url { seen = true; break }
+        }
+        if !seen {
+            let sid: str = "css-${t.cdp_sheet_seq}"
+            t.cdp_sheet_seq += 1
+            t.cdp_sheets.push(CdpStyleSheet { id: sid.clone(), url: eff_url.clone(), text: es.css_text.clone(), node_id: es.owner_node, ext_url: es.url.clone(), page_gen: t.page_gen })
+            let out: str = "{\"header\":{\"styleSheetId\":\"$sid\",\"frameId\":\"$fid\",\"sourceURL\":"
+            json_str(mut out, eff_url)
+            out.push(",\"origin\":\"regular\",\"title\":\"\",\"disabled\":false,\"isInline\":false,\"isMutable\":false,\"isConstructed\":false,\"startLine\":0,\"startColumn\":0,\"length\":${es.css_text.len()},\"endLine\":0,\"endColumn\":${es.css_text.len()}}}")
+            t.push_cdp(CDP_CSS, "CSS.styleSheetAdded", out)
+        }
+    }
+}
+
+priv fn css_cov_skip_ws_comments(b: [u8], pos: u64, end: u64) -> u64 {
+    let i: u64 = pos
+    while i < end {
+        let c: u8 = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { i += 1; continue }
+        if c == '/' && i + 1 < end && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < end && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < end { i + 2 } else { end }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn css_cov_find_brace_close(b: [u8], open_at: u64, end: u64) -> u64 {
+    let i: u64 = open_at + 1
+    let depth: u32 = 1
+    let q: u8 = 0
+    while i < end {
+        let c: u8 = b[i]
+        if q != 0 {
+            if c == '\\' && i + 1 < end { i += 2; continue }
+            if c == q { q = 0 }
+        } else {
+            if c == '"' || c == '\'' { q = c }
+            else if c == '/' && i + 1 < end && b[i + 1] == '*' {
+                i += 2
+                while i + 1 < end && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+                i = if i + 1 < end { i + 2 } else { end }
+                continue
+            } else if c == '{' { depth += 1 }
+            else if c == '}' {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn css_cov_selector_used(d: Dom, raw_sel: str) -> bool {
+    let clean: str = strip_css_comments(raw_sel).trim().clone()
+    if clean.is_empty() { return false }
+    // Strip trailing pseudo-elements (`::before`, `::after`, `:before`, `:after`) for matching.
+    let base: str = clean
+    for suf in ["::before", "::after", ":before", ":after", "::placeholder", "::selection", "::first-line", "::first-letter"] {
+        if marrow.vault.ascii_lower(base).ends_with(suf) {
+            base = base[0..base.len() - suf.len()].trim().clone()
+        }
+    }
+    if base.is_empty() { return false }
+    let .Some(sel) = (try Selector.parse(base)).ok() else { return false }
+    let hits: Vec<u32> = sel.select(d, 0, 1)
+    !hits.is_empty()
+}
+
+/// Scans CSS text byte slice `[from..to)` and appends matched `(startOffset, endOffset)` ranges
+/// matching Chromium CDP `CSS.stopRuleUsageTracking` semantics (including `@media` prelude ranges).
+priv fn collect_css_rule_usage(d: Dom, media_env: MediaEnv, vp: (u32, u32), css: str, from: u64, to: u64, mut out: Vec<(u64, u64)>) -> bool {
+    let b: [u8] = css
+    let i: u64 = from
+    let any_used: bool = false
+    while i < to {
+        i = css_cov_skip_ws_comments(b, i, to)
+        if i >= to { break }
+        if b[i] == '@' {
+            let at_start: u64 = i
+            let name_end: u64 = i + 1
+            while name_end < to && !((b[name_end] == ' ' || b[name_end] == '\t' || b[name_end] == '\n' || b[name_end] == '\r' || b[name_end] == '{' || b[name_end] == ';' || b[name_end] == '(')) {
+                name_end += 1
+            }
+            let at_name: str = marrow.vault.ascii_lower(css[at_start + 1..name_end])
+            // Scan to `{` or `;`
+            let j: u64 = name_end
+            let q: u8 = 0
+            while j < to {
+                let c: u8 = b[j]
+                if q != 0 {
+                    if c == '\\' && j + 1 < to { j += 2; continue }
+                    if c == q { q = 0 }
+                } else {
+                    if c == '"' || c == '\'' { q = c }
+                    else if c == '{' || c == ';' { break }
+                }
+                j += 1
+            }
+            if j >= to { break }
+            if b[j] == ';' { i = j + 1; continue }
+            let close_b: u64 = css_cov_find_brace_close(b, j, to)
+            if at_name == "media" {
+                let cond_start: u64 = css_cov_skip_ws_comments(b, name_end, j)
+                let cond_txt: str = css[cond_start..j].trim().clone()
+                if cond_txt.is_empty() || eval_media_query_env(cond_txt, vp.0.to_f64(), vp.1.to_f64(), media_env) {
+                    let sub: Vec<(u64, u64)> = []
+                    let inner_used: bool = collect_css_rule_usage(d, media_env, vp, css, j + 1, close_b, mut sub)
+                    if inner_used {
+                        if cond_start < j { out.push((cond_start, j)) }
+                        for r in sub { out.push(r) }
+                        any_used = true
+                    }
+                }
+            } else if at_name == "supports" || at_name == "layer" || at_name == "container" {
+                let inner_used: bool = collect_css_rule_usage(d, media_env, vp, css, j + 1, close_b, mut out)
+                if inner_used { any_used = true }
+            }
+            i = if close_b < to { close_b + 1 } else { to }
+            continue
+        }
+        // Regular style rule: `<selector> { <decls> }`
+        let rule_start: u64 = i
+        let j: u64 = i
+        let q: u8 = 0
+        while j < to {
+            let c: u8 = b[j]
+            if q != 0 {
+                if c == '\\' && j + 1 < to { j += 2; continue }
+                if c == q { q = 0 }
+            } else {
+                if c == '"' || c == '\'' { q = c }
+                else if c == '/' && j + 1 < to && b[j + 1] == '*' {
+                    j += 2
+                    while j + 1 < to && !(b[j] == '*' && b[j + 1] == '/') { j += 1 }
+                    j = if j + 1 < to { j + 2 } else { to }
+                    continue
+                } else if c == '{' || c == '}' { break }
+            }
+            j += 1
+        }
+        if j >= to { break }
+        if b[j] == '}' { i = j + 1; continue }
+        let close_b: u64 = css_cov_find_brace_close(b, j, to)
+        let rule_end: u64 = if close_b < to { close_b + 1 } else { to }
+        let sel_str: str = css[rule_start..j].clone()
+        if css_cov_selector_used(d, sel_str) {
+            out.push((rule_start, rule_end))
+            any_used = true
+        }
+        i = rule_end
+    }
+    any_used
+}
+
+/// Snapshots rule usage of the current document's stylesheets before navigation (`resetOnNavigation: false`).
+pub fn Tab.cdp_snapshot_css_usage(mut t: Tab) {
+    if !t.cdp_css_cov { return }
+    for sh in t.cdp_sheets {
+        if sh.page_gen != t.page_gen { continue }
+        let ranges: Vec<(u64, u64)> = []
+        let _ = collect_css_rule_usage(t.vm.page.dom, t.vm.page.media_env, t.vm.page.viewport, sh.text, 0, sh.text.len(), mut ranges)
+        for r in ranges { t.cdp_css_saved_usage.push((sh.id.clone(), r.0, r.1)) }
+    }
+}
+
+/// Builds the JSON payload for `CSS.stopRuleUsageTracking`.
+pub fn Tab.cdp_css_rule_usage_json(mut t: Tab) -> str {
+    t.cdp_scan_stylesheets()
+    let rows: Vec<str> = []
+    for su in t.cdp_css_saved_usage {
+        rows.push("{\"styleSheetId\":\"${su.0}\",\"startOffset\":${su.1},\"endOffset\":${su.2},\"used\":true}")
+    }
+    for sh in t.cdp_sheets {
+        if sh.page_gen != t.page_gen { continue }
+        let ranges: Vec<(u64, u64)> = []
+        let _ = collect_css_rule_usage(t.vm.page.dom, t.vm.page.media_env, t.vm.page.viewport, sh.text, 0, sh.text.len(), mut ranges)
+        for r in ranges {
+            rows.push("{\"styleSheetId\":\"${sh.id}\",\"startOffset\":${r.0},\"endOffset\":${r.1},\"used\":true}")
+        }
+    }
+    "{\"ruleUsage\":[${std.text.join(rows, ",")}]}"
 }
 
 /// Completes a `document.open() / write() / close()` replacement (including Playwright `page.setContent`):
@@ -1643,6 +1944,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
     let has_f: bool = false
     let has_script: bool = false
     let scan_n: u32 = t.vm.page.dom.following(0, 0)
+    t.vm.page.parser_styles.clear()
     while scan_n != NIL {
         let nd: view Node = t.vm.page.dom.at(scan_n)
         if nd.kind == ELEMENT {
@@ -1651,6 +1953,7 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
                     has_css_tag = true
                     has_font_tag = true
                 } else if nd.name == "style" {
+                    t.vm.page.parser_styles.push(scan_n)
                     let stxt: str = t.vm.page.dom.text_of(scan_n)
                     if stxt.contains("@") {
                         has_css_tag = true
@@ -1714,24 +2017,27 @@ pub fn Tab.finish_doc_close(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys }
     let _ = t.hook("ready", [inter])
     t.microtasks()
     t.flush_vm_console()
+    if t.cdp_css_enabled { t.cdp_scan_stylesheets() }
     if t.cdp_active {
         let ts1: str = cdp_ts()
         t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts1}")
         t.emit_lifecycle("DOMContentLoaded")
     }
-    if t.cdp_active && (!t.img_flights.is_empty() || !t.css_flights.is_empty()) {
-        // Defer `load` until subresources started by `document.write` finish (or fail/timeout),
+    if t.cdp_active && (!t.img_flights.is_empty() || !t.css_flights.is_empty() || !t.frame_flights.is_empty()) {
+        // Defer `load` until subresources and iframes started by `document.write` finish (or fail/timeout),
         // keeping `document.close()` non-blocking while honoring Playwright `setContent` load/timeout semantics.
         t.doc_close_pending_load = true
         t.client.pump(0, -1)
         t.refresh_tag()
         return
     }
+    if t.cdp_css_enabled { t.cdp_scan_stylesheets() }
     t.complete_doc_close_load()
 }
 
 pub fn Tab.complete_doc_close_load(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys } {
     t.doc_close_pending_load = false
+    if t.cdp_css_enabled { t.cdp_scan_stylesheets() }
     let done: marrow.js.Val = t.vm.h.str("complete")
     let _ = t.hook("ready", [done])
     t.microtasks()
@@ -2669,11 +2975,13 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     t.page_gen += 1
     t.status = status
     t.halted = false
+    if t.cdp_css_cov { t.cdp_snapshot_css_usage() }
     let old_ctx: u64 = t.ctx_seq
     let old_worlds: Vec<(u64, str)> = std.mem.take(mut t.isolated_worlds)
     if t.cdp_active {
         if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":$old_ctx}") }
         for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
+        if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextsCleared", "{}") }
     }
     t.obj_groups = Map.new()
     t.obj_frames = Map.new()
@@ -2690,6 +2998,8 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     page.dom = parse(source, true)
     t.vm.page = page
     t.vm.cdp_trace = t.cdp_active
+    t.vm.cdp_dbg_enabled = t.cdp_dbg_enabled
+    t.vm.cdp_prof_cov = t.cdp_prof_cov
     t.vm.cdp_gen = t.page_gen
     t.awake = false
     if t.cdp_active {
@@ -2714,6 +3024,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
                     has_css_tag = true
                     has_font_tag = true
                 } else if nd.name == "style" {
+                    t.vm.page.parser_styles.push(scan_n)
                     let stxt: str = t.vm.page.dom.text_of(scan_n)
                     if stxt.contains("@") {
                         has_css_tag = true
@@ -2746,6 +3057,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
         t.css_scan_attrs = t.vm.page.dom.attrs_changed
         t.css_scan_text = t.vm.page.dom.text_changed
     }
+    if t.cdp_css_enabled { t.cdp_scan_stylesheets() }
     let ext_sig0: u64 = (t.vm.page.ext_sheets.len() << 16u64) | (t.vm.page.cssom.len() & 0xFFFFu64)
     if has_img_or_style || !t.vm.page.ext_sheets.is_empty() {
         t.scan_and_fetch_images()
@@ -2806,6 +3118,8 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
         let _ = t.pump_workers()
     }
     if t.vm.page.nav.is_some() { return }
+    t.flush_cdp_scripts()
+    if t.cdp_css_enabled { t.cdp_scan_stylesheets() }
     if t.cdp_active {
         let ts1: str = cdp_ts()
         t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts1}")
@@ -2814,6 +3128,7 @@ pub fn Tab.commit_with_charset(mut t: Tab, url: str, referrer: str, status: u32,
     let done: marrow.js.Val = t.vm.h.str("complete")
     t.vm.page.perf_nav_load_end = std.num.max(marrow.net.Sys.det_now_ms() - t.vm.page.started, 0)
     let _ = t.hook("ready", [done])
+    t.flush_cdp_scripts()
     if t.cdp_active {
         let ts2: str = cdp_ts()
         t.push_cdp(CDP_PAGE, "Page.loadEventFired", "{\"timestamp\":$ts2}")
@@ -2955,6 +3270,9 @@ priv fn Tab.boot(mut t: Tab) -> bool needs { marrow.js.Host } {
         old.close_wasm()
         t.vm.page = old.page
         t.vm.cdp_trace = t.cdp_active
+        t.vm.cdp_dbg_enabled = t.cdp_dbg_enabled
+        t.vm.cdp_prof_cov = t.cdp_prof_cov
+        if t.cdp_prof_cov { t.vm.cov_hits = Vec.filled(t.vm.codes.len(), 0u32) }
         t.vm.cdp_gen = t.page_gen
         t.vm.tz_offset = tz_offset_of(t.timezone)
         if !t.limits.wasm_enabled { t.vm.disable_wasm() }
@@ -2966,6 +3284,9 @@ priv fn Tab.boot(mut t: Tab) -> bool needs { marrow.js.Host } {
     t.vm = marrow.js.Vm.new(t.limits.heap, t.limits.init_fuel())
     t.vm.page = page
     t.vm.cdp_trace = t.cdp_active
+    t.vm.cdp_dbg_enabled = t.cdp_dbg_enabled
+    t.vm.cdp_prof_cov = t.cdp_prof_cov
+    if t.cdp_prof_cov { t.vm.cov_hits = Vec.filled(t.vm.codes.len(), 0u32) }
     t.vm.cdp_gen = t.page_gen
     t.vm.tz_offset = tz_offset_of(t.timezone)
     if !t.limits.wasm_enabled { t.vm.disable_wasm() }
@@ -5085,11 +5406,13 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     t.page_gen += 1
     t.status = status
     t.halted = false
+    if t.cdp_css_cov { t.cdp_snapshot_css_usage() }
     let old_ctx: u64 = t.ctx_seq
     let old_worlds: Vec<(u64, str)> = std.mem.take(mut t.isolated_worlds)
     if t.cdp_active {
         if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":$old_ctx}") }
         for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
+        if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextsCleared", "{}") }
     }
     t.obj_groups = Map.new()
     t.obj_frames = Map.new()
@@ -5106,6 +5429,8 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
     page.dom = parse(source, true)
     t.vm.page = page
     t.vm.cdp_trace = t.cdp_active
+    t.vm.cdp_dbg_enabled = t.cdp_dbg_enabled
+    t.vm.cdp_prof_cov = t.cdp_prof_cov
     t.vm.cdp_gen = t.page_gen
     t.awake = false
     if t.cdp_active {
@@ -5133,6 +5458,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
                     has_font_tag = true
                 } else if nd.name == "style" {
                     had_style_el = true
+                    t.vm.page.parser_styles.push(scan_n)
                     let stxt: str = t.vm.page.dom.text_of(scan_n)
                     if stxt.contains("@") {
                         has_css_tag = true
@@ -5166,6 +5492,7 @@ priv fn Tab.commit_async_with_charset(mut t: Tab, url: str, referrer: str, statu
         t.css_scan_attrs = t.vm.page.dom.attrs_changed
         t.css_scan_text = t.vm.page.dom.text_changed
     }
+    if t.cdp_css_enabled { t.cdp_scan_stylesheets() }
     let ext_sig0: u64 = (t.vm.page.ext_sheets.len() << 16u64) | (t.vm.page.cssom.len() & 0xFFFFu64)
     if has_img_or_style || !t.vm.page.ext_sheets.is_empty() {
         t.scan_and_fetch_images()
@@ -5474,6 +5801,7 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
             }
         }
         if t.cdp_active {
+            t.flush_cdp_scripts()
             let ts1: str = cdp_ts()
             t.push_cdp(CDP_PAGE, "Page.domContentEventFired", "{\"timestamp\":$ts1}")
             t.emit_lifecycle("DOMContentLoaded")
@@ -5520,6 +5848,7 @@ priv fn Tab.step_nav_stage(mut t: Tab, mut r: AsyncRun) -> Option<i64> needs { m
 priv fn Tab.finish_nav_load(mut t: Tab, mut r: AsyncRun) needs { marrow.js.Host, marrow.net.Sys } {
     let done: marrow.js.Val = t.vm.h.str("complete")
     let _ = t.hook("ready", [done])
+    t.flush_cdp_scripts()
     if t.cdp_active {
         let ts2: str = cdp_ts()
         t.push_cdp(CDP_PAGE, "Page.loadEventFired", "{\"timestamp\":$ts2}")

@@ -1023,6 +1023,9 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     if (mdOk) {
       const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
       if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e); else focusTo(null);
+      if (btn === 0 && clicks >= 3 && (e.localName === 'textarea' || e.localName === 'input') && typeof e.select === 'function') {
+        e.select();
+      }
     }
     if (btn === 2) fire(e, trust(new W.MouseEvent('contextmenu', o)));
   } else if (kind === 'mouseReleased') {
@@ -1099,6 +1102,93 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     _updateHover(e, o);
     const we = trust(new W.WheelEvent('wheel', { ...o, deltaX: dx || 0, deltaY: dy || 0, deltaZ: 0, deltaMode: 0 }));
     if (fire(e, we)) _scrollWheelAt(e, dx || 0, dy || 0);
+  }
+};
+class Touch {
+  constructor(o = {}) {
+    this.identifier = Number(o.identifier || 0);
+    this.target = o.target || null;
+    this.clientX = Number(o.clientX || 0); this.clientY = Number(o.clientY || 0);
+    this.pageX = Number(o.pageX ?? this.clientX); this.pageY = Number(o.pageY ?? this.clientY);
+    this.screenX = Number(o.screenX ?? this.clientX); this.screenY = Number(o.screenY ?? this.clientY);
+    this.radiusX = Number(o.radiusX ?? 1); this.radiusY = Number(o.radiusY ?? 1);
+    this.rotationAngle = Number(o.rotationAngle ?? 0);
+    this.force = Number(o.force ?? 1);
+  }
+}
+class TouchList extends Array {
+  static get [Symbol.species]() { return Array; }
+  item(i) { return this[i] || null; }
+}
+const _mkTouchList = arr => Object.setPrototypeOf(arr.slice(), TouchList.prototype);
+const TouchEvent = sub('TouchEvent', W.UIEvent, { touches: _mkTouchList([]), targetTouches: _mkTouchList([]), changedTouches: _mkTouchList([]), altKey: false, ctrlKey: false, metaKey: false, shiftKey: false });
+let _activeTouches = [], _touchStartCanceled = false, _touchPtrDownCanceled = false, _touchDownEl = null;
+const cdpTouch = (id, kind, ptsJson, mods) => {
+  let rawPts = [];
+  try { rawPts = JSON.parse(ptsJson || '[]'); } catch {}
+  let e = id >= 0 ? wrap(id) : (document.body || document.documentElement);
+  if (e && e.nodeType === 9) e = e.body || e.documentElement || e;
+  if (!e) return;
+  const di = e[ID] !== undefined ? (e[ID] >>> 22) : 0;
+  const viewW = di > 0 ? subWin(di) : W;
+  const sx = di === 0 ? $.actOp(1, 0) : 0, sy = di === 0 ? $.actOp(1, 1) : 0;
+  const modFlags = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const mkTouch = (pt, tgt) => new Touch({
+    identifier: pt.id ?? 0, target: tgt,
+    clientX: pt.x ?? 0, clientY: pt.y ?? 0,
+    pageX: (pt.x ?? 0) + sx, pageY: (pt.y ?? 0) + sy,
+    screenX: pt.x ?? 0, screenY: pt.y ?? 0,
+    radiusX: pt.radiusX ?? 1, radiusY: pt.radiusY ?? 1,
+    rotationAngle: pt.rotationAngle ?? 0, force: pt.force ?? 1,
+  });
+  const p0 = rawPts[0] || (_activeTouches[0] ? { x: _activeTouches[0].clientX, y: _activeTouches[0].clientY, id: _activeTouches[0].identifier } : { x: 0, y: 0, id: 0 });
+  const x = Math.floor(p0.x || 0), y = Math.floor(p0.y || 0);
+  const po = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x + sx, pageY: y + sy, screenX: x, screenY: y, pointerId: (p0.id ?? 0) + 2, pointerType: 'touch', isPrimary: true, width: (p0.radiusX ?? 1) * 2, height: (p0.radiusY ?? 1) * 2, button: 0, buttons: kind === 'touchEnd' || kind === 'touchCancel' ? 0 : 1, pressure: kind === 'touchEnd' || kind === 'touchCancel' ? 0 : (p0.force ?? 1), ...modFlags };
+  const mo = { bubbles: true, cancelable: true, composed: true, view: viewW, clientX: x, clientY: y, pageX: x + sx, pageY: y + sy, screenX: x, screenY: y, button: 0, buttons: 0, detail: 1, ...modFlags };
+  if (kind === 'touchStart') {
+    $.actOp(13, 1);
+    const touches = rawPts.map(pt => mkTouch(pt, e));
+    _activeTouches = touches;
+    _touchDownEl = e;
+    fire(e, trust(new W.PointerEvent('pointerover', po)));
+    fire(e, trust(new W.PointerEvent('pointerenter', { ...po, bubbles: false, cancelable: false })));
+    _touchPtrDownCanceled = !fire(e, trust(new W.PointerEvent('pointerdown', po)));
+    const te = trust(new TouchEvent('touchstart', { bubbles: true, cancelable: true, composed: true, view: viewW, touches: _mkTouchList(touches), targetTouches: _mkTouchList(touches), changedTouches: _mkTouchList(touches), ...modFlags }));
+    _touchStartCanceled = !fire(e, te);
+  } else if (kind === 'touchMove') {
+    const tgt = _aliveEl(_touchDownEl) || e;
+    const touches = rawPts.map(pt => mkTouch(pt, tgt));
+    _activeTouches = touches;
+    fire(tgt, trust(new W.PointerEvent('pointermove', po)));
+    const te = trust(new TouchEvent('touchmove', { bubbles: true, cancelable: true, composed: true, view: viewW, touches: _mkTouchList(touches), targetTouches: _mkTouchList(touches), changedTouches: _mkTouchList(touches), ...modFlags }));
+    fire(tgt, te);
+  } else if (kind === 'touchEnd' || kind === 'touchCancel') {
+    $.actOp(13, 1);
+    const tgt = _aliveEl(_touchDownEl) || e;
+    const rem = rawPts.map(pt => mkTouch(pt, tgt));
+    const changed = _activeTouches.length ? _activeTouches : [mkTouch(p0, tgt)];
+    _activeTouches = rem;
+    const evKind = kind === 'touchCancel' ? 'touchcancel' : 'touchend';
+    fire(tgt, trust(new W.PointerEvent(kind === 'touchCancel' ? 'pointercancel' : 'pointerup', po)));
+    fire(tgt, trust(new W.PointerEvent('pointerout', po)));
+    fire(tgt, trust(new W.PointerEvent('pointerleave', { ...po, bubbles: false, cancelable: false })));
+    const te = trust(new TouchEvent(evKind, { bubbles: true, cancelable: kind !== 'touchCancel', composed: true, view: viewW, touches: _mkTouchList(rem), targetTouches: _mkTouchList(rem), changedTouches: _mkTouchList(changed), ...modFlags }));
+    const endCanceled = !fire(tgt, te);
+    if (kind === 'touchEnd' && !_touchStartCanceled && !endCanceled) {
+      fire(tgt, trust(new W.MouseEvent('mouseover', mo)));
+      fire(tgt, trust(new W.MouseEvent('mouseenter', { ...mo, bubbles: false, cancelable: false })));
+      fire(tgt, trust(new W.MouseEvent('mousemove', mo)));
+      if (!_touchPtrDownCanceled) {
+        const mdOk = fire(tgt, trust(new W.MouseEvent('mousedown', { ...mo, buttons: 1 })));
+        if (mdOk) {
+          const f = tgt.closest ? tgt.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
+          if (f && !f.disabled) focusTo(f); else if (tgt.isContentEditable) focusTo(tgt); else focusTo(null);
+        }
+        fire(tgt, trust(new W.MouseEvent('mouseup', mo)));
+      }
+      activate(tgt, trust(new W.PointerEvent('click', { ...mo, pointerType: 'touch', pointerId: (p0.id ?? 0) + 2, pressure: 0 })));
+    }
+    if (rem.length === 0) { _touchDownEl = null; _touchStartCanceled = false; _touchPtrDownCanceled = false; }
   }
 };
 const cdpDrag = (id, kind, rx, ry, mods, dataJson) => {
@@ -1498,9 +1588,14 @@ const execCommand = (cmd, _ui, val) => {
 };
 const queryCommandSupported = cmd => ['selectall', 'copy', 'cut', 'paste', 'inserttext', 'delete', 'forwarddelete', 'undo', 'redo'].includes(String(cmd || '').toLowerCase());
 const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
-  const e = document.activeElement || document.body || document.documentElement; if (!e) return;
+  let e = document.activeElement || document.body || document.documentElement;
+  while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
+    e = e.contentDocument.activeElement;
+  }
+  if (!e) return;
+  const evWin = (e.ownerDocument && e.ownerDocument.defaultView) || W;
   const loc = code && code.endsWith('Left') ? 1 : code && code.endsWith('Right') ? 2 : code && code.startsWith('Numpad') ? 3 : 0;
-  const o = { bubbles: true, cancelable: true, composed: true, view: W, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, location: loc, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
+  const o = { bubbles: true, cancelable: true, composed: true, view: evWin, key: key || '', code: code || '', keyCode: keyCode || 0, which: keyCode || 0, charCode: text ? text.charCodeAt(0) : 0, location: loc, repeat: !!repeat, altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const isField = e.localName === 'input' || e.localName === 'textarea';
   const isCE = !isField && e.isContentEditable;
   const edit = (fn, data, it) => {
@@ -1584,9 +1679,12 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
     } else if (key === 'Delete') {
       edit((v, ss, se) => ss !== se ? [v.slice(0, ss) + v.slice(se), ss] : [v.slice(0, ss) + v.slice(ss + 1), ss], null, 'deleteContentForward');
     } else if (key === 'Enter') {
-      if (e.localName === 'textarea' || isCE) edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
-      else if (e.localName === 'input' && e.form) e.form.requestSubmit();
-      else if (e.localName === 'button' || e.localName === 'a') e.click();
+      const kpo = { ...o, keyCode: 13, which: 13, charCode: 13 };
+      if (fire(e, trust(new W.KeyboardEvent('keypress', kpo)))) {
+        if (e.localName === 'textarea' || isCE) edit((v, ss, se) => [v.slice(0, ss) + '\n' + v.slice(se), ss + 1], '\n', 'insertLineBreak');
+        else if (e.localName === 'input' && e.form) e.form.requestSubmit();
+        else if (e.localName === 'button' || e.localName === 'a') e.click();
+      }
     } else if (text && kind === 'keyDown') {
       if (fire(e, trust(new W.KeyboardEvent('keypress', o)))) {
         const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
@@ -1614,7 +1712,11 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
   return true;
 };
 const cdpInsertText = text => {
-  const e = document.activeElement || document.body; if (!e || !text || e.disabled || e.readOnly) return;
+  let e = document.activeElement || document.body;
+  while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
+    e = e.contentDocument.activeElement;
+  }
+  if (!e || !text || e.disabled || e.readOnly) return;
   const bi = trust(new W.InputEvent('beforeinput', { bubbles: true, cancelable: true, data: text, inputType: 'insertText', composed: true }));
   if (!fire(e, bi)) return;
   const ti = trust(new W.Event('textInput', { bubbles: true, cancelable: true, composed: true }));
@@ -3812,8 +3914,179 @@ const FR_STATES = { EMPTY: 0, LOADING: 1, DONE: 2 };
 Object.assign(FileReader, FR_STATES); def(FileReader.prototype, FR_STATES);
 handlers(FileReader.prototype, ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend']);
 
+const _cspAllows = (dir, url, isInline) => {
+  const metas = document.querySelectorAll('meta[http-equiv]');
+  if (!metas || !metas.length) return true;
+  for (let i = 0; i < metas.length; i++) {
+    const he = (metas[i].getAttribute('http-equiv') || '').trim().toLowerCase();
+    if (he !== 'content-security-policy') continue;
+    const content = metas[i].getAttribute('content') || '';
+    const parts = content.split(';');
+    let rule = null, defRule = null;
+    for (const p of parts) {
+      const toks = p.trim().split(/\s+/).filter(Boolean);
+      if (!toks.length) continue;
+      const d = toks[0].toLowerCase();
+      if (d === dir) rule = toks.slice(1);
+      else if (d === 'default-src') defRule = toks.slice(1);
+    }
+    const srcs = rule || defRule;
+    if (!srcs) continue;
+    if (isInline) {
+      if (!srcs.some(s => s.toLowerCase() === "'unsafe-inline'")) return false;
+    } else if (url) {
+      let resolved;
+      try { resolved = new _URL(url, W.location.href); } catch { return false; }
+      let ok = false;
+      for (const s0 of srcs) {
+        const s = s0.toLowerCase();
+        if (s === "'none'") { ok = false; break; }
+        if (s === '*') { ok = true; break; }
+        if (s === "'self'" && resolved.origin === W.location.origin) { ok = true; break; }
+        if (s === resolved.origin.toLowerCase() || s === resolved.protocol.toLowerCase() || s === resolved.host.toLowerCase()) { ok = true; break; }
+      }
+      if (!ok) return false;
+    }
+  }
+  return true;
+};
+const notifyStyleLink = n => {
+  if (!n || !n.isConnected) return;
+  if (n.localName === 'style') {
+    const ok = _cspAllows('style-src', '', true);
+    if (!ok) n._cspBlocked = true;
+    setTimeout(() => fire(n, new Event(ok ? 'load' : 'error')), 0);
+  } else if (n.localName === 'link') {
+    const rel = (n.getAttribute('rel') || '').toLowerCase();
+    const href = n.getAttribute('href') || '';
+    if (rel.split(/\s+/).includes('stylesheet') && href && !_cspAllows('style-src', href, false)) {
+      n._cspBlocked = true;
+      setTimeout(() => fire(n, new Event('error')), 0);
+    }
+  }
+};
+const isVisEl = el => !!el && !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !/display\s*:\s*none|visibility\s*:\s*hidden/i.test(el.getAttribute('style') || '');
+const ariaOptionsFor = e => {
+  const found = [], seen = new Set();
+  const addFrom = root => {
+    if (!root) return;
+    for (const o of root.querySelectorAll('[role="option"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],option')) {
+      if (!seen.has(o) && isVisEl(o)) { seen.add(o); found.push(o); }
+    }
+  };
+  const ids = ((e.getAttribute('aria-controls') || '') + ' ' + (e.getAttribute('aria-owns') || '')).trim().split(/\s+/).filter(Boolean);
+  const rootNode = e.getRootNode && e.getRootNode();
+  for (const cid of ids) {
+    const c = (rootNode && rootNode.getElementById ? rootNode.getElementById(cid) : null) || document.getElementById(cid);
+    if (isVisEl(c)) addFrom(c);
+  }
+  if (found.length === 0) addFrom(e);
+  return found;
+};
+const ariaSelect = (e, v, clickEl) => {
+  let opts = ariaOptionsFor(e);
+  if (opts.length === 0 && e.getAttribute('aria-expanded') !== 'true') {
+    clickEl(e);
+    opts = ariaOptionsFor(e);
+    if (opts.length === 0) {
+      for (const box of document.querySelectorAll('[role="listbox"],[role="menu"]')) {
+        if (isVisEl(box)) {
+          for (const o of box.querySelectorAll('[role="option"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"]')) if (isVisEl(o)) opts.push(o);
+        }
+      }
+    }
+  }
+  const want = String(v);
+  const hit = opts.find(o => o.getAttribute('data-value') === want || o.getAttribute('value') === want)
+    || opts.find(o => o.textContent.replace(/\s+/g, ' ').trim() === want || (o.getAttribute('aria-label') || '').trim() === want);
+  if (!hit || hit.disabled || hit.getAttribute('aria-disabled') === 'true') return false;
+  clickEl(hit);
+  return true;
+};
+let _isoCache = null;
+const makeIsolatedWorld = (targetWin, wKeysStr, core, lazyMap, _vw, _vh) => {
+  const cr = core._cr, dp = core._dp, gopn = core._gopn, gopd = core._gopd;
+  if (!_isoCache) {
+    const fwd = ['document', 'location', 'navigator', 'screen', 'history', 'performance', 'crypto', 'visualViewport', 'closed', 'name', 'frameElement', 'parent', 'top', 'opener', 'frames', 'length', 'origin', 'isSecureContext', 'customElements'];
+    const metrics = {
+      innerWidth: _vw, innerHeight: _vh, outerWidth: _vw, outerHeight: _vh,
+      scrollX: () => $.actOp(1, 0), scrollY: () => $.actOp(1, 1),
+      pageXOffset: () => $.actOp(1, 0), pageYOffset: () => $.actOp(1, 1),
+      devicePixelRatio: () => $.actOp(16, 2) || 1,
+    };
+    const fwdSet = new Set(['window', 'self', 'globalThis', 'JSON', 'Math', 'Reflect', ...fwd, ...Object.keys(metrics)]);
+    const fnNames = ['getComputedStyle', 'matchMedia', 'getSelection', 'scrollTo', 'scrollBy', 'scroll', 'focus', 'blur', 'open', 'close', 'alert', 'confirm', 'prompt', 'addEventListener', 'removeEventListener', 'dispatchEvent', 'postMessage', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask', 'fetch', 'atob', 'btoa', 'structuredClone', 'reportError'];
+    const fnSet = new Set(fnNames);
+    const snap = cr(null), getters = cr(null), funcs = cr(null);
+    for (const k of wKeysStr.split('\0')) {
+      if (!k || fwdSet.has(k) || (k in lazyMap)) continue;
+      if (fnSet.has(k)) {
+        const pv = (k in core) ? core[k] : W[k];
+        if (typeof pv === 'function') funcs[k] = pv;
+        continue;
+      }
+      if (k in core && k[0] !== '_') { snap[k] = core[k]; continue; }
+      const d = gopd(W, k);
+      if (d && 'value' in d) snap[k] = d.value;
+      else if (d && typeof d.get === 'function') getters[k] = d.get;
+    }
+    const mathSrc = cr(null), reflSrc = cr(null);
+    for (const k of gopn(core._m)) mathSrc[k] = core._m[k];
+    for (const k of gopn(core._r)) reflSrc[k] = core._r[k];
+    _isoCache = { fwd, metrics, fwdSet, fnNames, snap, getters, funcs, jp: core._jp, js: core._js, mathSrc, reflSrc };
+  }
+  const c = _isoCache, tw = targetWin || W, g = cr(core.Object.prototype);
+  for (const k of gopn(c.snap)) {
+    const imm = k === 'undefined' || k === 'NaN' || k === 'Infinity';
+    dp(g, k, { value: c.snap[k], writable: !imm, enumerable: false, configurable: !imm });
+  }
+  for (const k of gopn(c.getters)) {
+    const getter = c.getters[k];
+    dp(g, k, {
+      configurable: true, enumerable: false,
+      get() { return getter.call(tw); },
+      set(v) { dp(g, k, { value: v, writable: true, enumerable: false, configurable: true }); },
+    });
+  }
+  for (const k of gopn(lazyMap)) {
+    if (c.fwdSet.has(k) || (k in c.snap)) continue;
+    const loader = lazyMap[k];
+    dp(g, k, {
+      configurable: true, enumerable: false,
+      get() { const v = loader()[k]; dp(g, k, { value: v, writable: true, enumerable: false, configurable: true }); return v; },
+      set(v) { dp(g, k, { value: v, writable: true, enumerable: false, configurable: true }); },
+    });
+  }
+  const jObj = cr(core.Object.prototype);
+  jObj.parse = c.jp; jObj.stringify = c.js;
+  dp(g, 'JSON', { value: jObj, writable: true, enumerable: false, configurable: true });
+  const mObj = cr(core.Object.prototype);
+  for (const k of gopn(c.mathSrc)) mObj[k] = c.mathSrc[k];
+  dp(g, 'Math', { value: mObj, writable: true, enumerable: false, configurable: true });
+  const rObj = cr(core.Object.prototype);
+  for (const k of gopn(c.reflSrc)) rObj[k] = c.reflSrc[k];
+  dp(g, 'Reflect', { value: rObj, writable: true, enumerable: false, configurable: true });
+  dp(g, 'window', { value: g, writable: true, enumerable: true, configurable: true });
+  dp(g, 'self', { value: g, writable: true, enumerable: true, configurable: true });
+  dp(g, 'globalThis', { value: g, writable: true, enumerable: false, configurable: true });
+  for (const k of c.fwd) {
+    dp(g, k, { get() { return tw[k]; }, set(v) { tw[k] = v; }, enumerable: true, configurable: true });
+  }
+  for (const k of gopn(c.metrics)) {
+    const fn = c.metrics[k];
+    dp(g, k, { get() { return tw === W ? fn() : tw[k]; }, set(v) { dp(g, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
+  }
+  for (const k of c.fnNames) {
+    const fn = c.funcs[k] || tw[k];
+    if (typeof fn === 'function') {
+      dp(g, k, { value(...a) { return fn.apply(tw, a); }, writable: true, enumerable: false, configurable: true });
+    }
+  }
+  return g;
+};
+
 const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of Object.getOwnPropertyNames(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = Object.getOwnPropertyDescriptor(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(p, k, d); } } } };
-wEnum(DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
+wEnum(Touch, TouchList, TouchEvent, DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
 
 return {
   ...svgExport, svgCtor, FileReader, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, getPerfTiming, SecurityPolicyViolationEvent, navProp,
@@ -3828,8 +4101,9 @@ return {
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
-  cdpMouse, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
+  cdpMouse, cdpTouch, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
+  Touch, TouchList, TouchEvent, notifyStyleLink, ariaSelect, makeIsolatedWorld,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };
 })
