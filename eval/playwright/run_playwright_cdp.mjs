@@ -251,19 +251,31 @@ async function runSuiteForEngine({ suiteName, engine, args, workDir, fakeBrowser
   const artifactsDir = path.join(sideDir, 'artifacts');
 
   const baseEnv = { ...process.env };
-  for (const k of ['CI', 'PW_TEST_CONNECT_WS_ENDPOINT', 'PWTEST_CHANNEL', 'PWTEST_MODE', 'EXTRA_LAUNCH_OPTIONS', 'DEBUGGER_ATTACHED', 'MARROW_TIER3_BIN', 'MARROW_TIER3_CDP', 'MARROW_AUTO_ESCALATE']) {
+  for (const k of ['CI', 'CONTROL_CONNECT', 'PW_TEST_CONNECT_WS_ENDPOINT', 'PWTEST_CHANNEL', 'PWTEST_MODE', 'EXTRA_LAUNCH_OPTIONS', 'DEBUGGER_ATTACHED', 'MARROW_TIER3_BIN', 'MARROW_TIER3_CDP', 'MARROW_AUTO_ESCALATE']) {
     delete baseEnv[k];
   }
-  baseEnv.CONTROL_CONNECT = CONNECT_CJS;
   baseEnv.MARROW_PW_ENGINE = engine;
   if (engine === 'chrome') {
+    baseEnv.CONTROL_CONNECT = CONNECT_CJS;
     baseEnv.CHROME_BIN = args.chromeBin;
     baseEnv.CRPATH = args.chromeBin;
   } else {
     baseEnv.MARROW_DAEMON_BIN = args.marrowdBin;
-    // Direct Playwright executablePath launch of Marrow Tier 2 (never falls back to Chrome).
+    // Native Playwright executablePath launch of Marrow Tier 2:
+    // - Do NOT set CONTROL_CONNECT (connectOverCDP leaves _browser.options.customExecutablePath unset,
+    //   which would let recorderApp fall back to system Chrome!).
+    // - Poison alternate Chromium env paths so zero Chromium fallback is possible.
     baseEnv.CRPATH = args.marrowdBin;
+    baseEnv.CHROMIUM = '/nonexistent/marrow-blocks-chromium';
+    baseEnv.BLOOD_CHROMIUM_FULL = '/nonexistent/marrow-blocks-chromium';
+    baseEnv.CHROMIUM_HEADED = '/nonexistent/marrow-blocks-chromium';
   }
+
+  const listChromePids = () => {
+    const out = safeExec('pgrep', ['-f', 'Google Chrome|chrome-headless-shell|Chromium']);
+    return new Set(out.split('\n').map(s => s.trim()).filter(Boolean));
+  };
+  const chromeBefore = engine === 'marrow' ? listChromePids() : new Set();
 
   let totalSeconds = 0;
   let lastExit = 0;
@@ -326,6 +338,13 @@ async function runSuiteForEngine({ suiteName, engine, args, workDir, fakeBrowser
     runIdx++;
   }
 
+  if (engine === 'marrow') {
+    const chromeAfter = listChromePids();
+    const spawned = [...chromeAfter].filter(pid => !chromeBefore.has(pid));
+    if (spawned.length > 0) {
+      throw new Error(`Chromium fallback detected during Marrow-only run! New Chrome PIDs: ${spawned.join(', ')}`);
+    }
+  }
   const counts = {};
   for (const v of Object.values(tests)) {
     counts[v.status] = (counts[v.status] || 0) + 1;

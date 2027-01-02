@@ -560,7 +560,7 @@ class ElementInternals {
   get shadowRoot() { return wrap($.plat(18, this._id)); }
   get states() { return this._st; }
   get form() { const f = this._el.getAttribute('form'); return f ? (this._el.ownerDocument || document).getElementById(f) : this._el.closest('form'); }
-  get labels() { const id = this._el.id; return listOf([...(id ? document.querySelectorAll(`label[for="${CSS.escape(id)}"]`) : []), ...(this._el.closest('label') ? [this._el.closest('label')] : [])]); }
+  get labels() { const root = this._el.getRootNode(); if (!root || !root.querySelectorAll) return listOf([]); const out = []; for (const l of root.querySelectorAll('label')) if (l.control === this._el) out.push(l); return listOf(out); }
   setFormValue(val, state) {
     const st = state === undefined ? null : (state === null ? null : String(state));
     this._fvBlob = null;

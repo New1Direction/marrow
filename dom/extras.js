@@ -1,6 +1,7 @@
 // Lazy DOM/Web Platform extras, compiled once per page only when first accessed.
-(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0, Event, EventTarget, MessageEvent, ArrayBuffer, handlers, ShadowRoot, Document, makeNode, nodes, EVENTS, report, invoke, setTimeout, setInterval, clearTimeout, clearInterval, incShadow, getView, clear, sub, toIndex, isBufSrc, HTMLFormElement, listOf, start, calls, Headers, Request, ProgressEvent, setHasObs, multipart, readBlobUrl, snapshotBlobs, adoptTree, DOMRectReadOnly, OD, _URL) {
+(function ($, W, document, Node, Element, CharacterData, Text, DOMException, CSS, wrap, ID, rect, def, fire, activate, focusTo, _sel0, Event, EventTarget, MessageEvent, ArrayBuffer, handlers, ShadowRoot, Document, makeNode, nodes, EVENTS, report, invoke, setTimeout, setInterval, clearTimeout, clearInterval, incShadow, getView, clear, sub, toIndex, isBufSrc, HTMLFormElement, listOf, start, calls, Headers, Request, ProgressEvent, setHasObs, multipart, readBlobUrl, snapshotBlobs, adoptTree, DOMRectReadOnly, OD, _URL, _getCtrlSelText, _getFocused, _IC) {
 'use strict';
+const _oC = _IC._cr, _oDP = _IC._dp, _oGOPN = _IC._gopn, _oGOPD = _IC._gopd, _oHOP = _IC.Object.prototype.hasOwnProperty, Array = _IC.Array;
 const { DataView, TextEncoder, TextDecoder, Blob, File, FormData, FormDataEvent } = W;
 
 // ---- DOMImplementation & DOMParser ----
@@ -63,7 +64,12 @@ class XMLSerializer {
   serializeToString(n) {
     if (!n || typeof n !== 'object') return '';
     const t = n.nodeType;
-    if (t === 10) return `<!DOCTYPE ${n.name || n.nodeName || 'html'}>`;
+    if (t === 10) {
+      const nm = n.name || n.nodeName || 'html', pub = n.publicId || '', sys = n.systemId || '';
+      if (pub) return `<!DOCTYPE ${nm} PUBLIC "${pub}"${sys ? ` "${sys}"` : ''}>`;
+      if (sys) return `<!DOCTYPE ${nm} SYSTEM "${sys}">`;
+      return `<!DOCTYPE ${nm}>`;
+    }
     if (t === 9) return (n.doctype ? this.serializeToString(n.doctype) : '') + (n.documentElement ? n.documentElement.outerHTML : '');
     if (t === 1) return n.outerHTML;
     if (t === 3) return String(n.data || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -215,7 +221,10 @@ class Selection {
   setBaseAndExtent(an, ao, fn, fo) { const r = new Range(); r.setStart(an, ao); r.setEnd(fn, fo); this._r = [r]; }
   containsNode(n, partial = false) { if (!this._r.length || !(n instanceof Node)) return false; const r = this._r[0]; if (r.commonAncestorContainer === n || n.contains(r.startContainer) || n.contains(r.endContainer)) return !!partial || (r.startContainer === n && r.endContainer === n); return r.commonAncestorContainer.contains(n); }
   deleteFromDocument() { if (this._r.length) this._r[0].deleteContents(); }
-  toString() { return this._r.map(r => r.toString()).join(''); }
+  toString() {
+    if (this._r.length) return this._r.map(r => r.toString()).join('');
+    return _getCtrlSelText ? _getCtrlSelText() : '';
+  }
 }
 let _sel = null;
 if (_sel0) { Object.setPrototypeOf(_sel0, Selection.prototype); def(_sel0, { _r: [] }); _sel = _sel0; }
@@ -1053,10 +1062,10 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     _dragDownX = x; _dragDownY = y; _dragging = false; _dragAccepted = false; _dragOverFired = false;
     _dragSrc = btn === 0 ? _findDraggable(e) : null;
     const _doc = e.ownerDocument || document;
-    const prevAe = _doc.activeElement;
-    fire(e, trust(new W.PointerEvent('pointerdown', o)));
+    const prevAe = (_getFocused && _getFocused()) || _doc.activeElement;
+    fire(e, trust(new W.PointerEvent('pointerdown', { ...o, detail: 0 })));
     const mdOk = fire(e, trust(new W.MouseEvent('mousedown', o)));
-    if (mdOk && _doc.activeElement === prevAe) {
+    if (mdOk && ((_getFocused && _getFocused()) || _doc.activeElement) === prevAe) {
       const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
       if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e); else focusTo(null);
       if (btn === 0 && clicks >= 3 && (e.localName === 'textarea' || e.localName === 'input') && typeof e.select === 'function') {
@@ -1079,7 +1088,7 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
       if (srcAlive) fire(srcAlive, trust(new DragEvent('dragend', { ...o, dataTransfer: dt })));
       _dragging = false; _dragSrc = null; _dragOverEl = null; _dragDT = null; _dragAccepted = false; _dragOverFired = false;
     } else {
-      fire(e, trust(new W.PointerEvent('pointerup', { ...o, pressure: 0 })));
+      fire(e, trust(new W.PointerEvent('pointerup', { ...o, detail: 0, pressure: 0 })));
       fire(e, trust(new W.MouseEvent('mouseup', o)));
       const clickTarget = prevDown && _aliveEl(e) ? (_commonAnc(prevDown, e) || e) : e;
       if (btn === 0) {
@@ -1093,8 +1102,24 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     if (!wasDragging) _dragSrc = null;
   } else if (kind === 'mouseMoved') {
     _updateHover(e, o);
-    fire(e, trust(new W.PointerEvent('pointermove', o)));
+    fire(e, trust(new W.PointerEvent('pointermove', { ...o, detail: 0 })));
     fire(e, trust(new W.MouseEvent('mousemove', o)));
+    if ((btns & 1) && !_dragging && !_dragSrc && _downEl && (_downEl.localName === 'textarea' || _downEl.localName === 'input') && (Math.abs(x - _dragDownX) >= 4 || Math.abs(y - _dragDownY) >= 4)) {
+      const te = _downEl, tv = String(te.value || ''), tr = te[ID] !== undefined ? $.layoutRect(te[ID]) : null;
+      if (tv.length > 0 && tr) {
+        const lh = 16, cw = 8;
+        const posAt = (px, py) => {
+          const rx = Math.max(0, px - tr[0] - 2), ry = Math.max(0, py - tr[1] - 2);
+          if (te.localName === 'input') return Math.min(tv.length, Math.round(rx / cw));
+          const cols = Math.max(1, Math.floor((tr[2] - 4) / cw));
+          const row = Math.floor(ry / lh), col = Math.floor(rx / cw);
+          if (py >= tr[1] + tr[3] - 4 || row * cols + col >= tv.length) return tv.length;
+          return Math.max(0, Math.min(tv.length, row * cols + col));
+        };
+        const a = posAt(_dragDownX, _dragDownY), b = posAt(x, y);
+        te.setSelectionRange(Math.min(a, b), Math.max(a, b));
+      }
+    }
     if (_dragSrc && !_dragging && (btns & 1) && (Math.abs(x - _dragDownX) >= 1 || Math.abs(y - _dragDownY) >= 1)) {
       const dt = new DataTransfer();
       if (_dragSrc.localName === 'a' && _dragSrc.hasAttribute('href')) {
@@ -1310,12 +1335,16 @@ const cdpSetFiles = (id, flat) => {
   const hadFiles = !!(el._fl && el._fl.length > 0);
   const files = [];
   if (Array.isArray(flat)) {
-    for (let i = 0; i + 3 < flat.length; i += 4) {
+    const stride = (flat.length % 5 === 0 && (flat.length === 0 || typeof flat[4] === 'string')) ? 5 : 4;
+    for (let i = 0; i + 3 < flat.length; i += stride) {
       const name = String(flat[i] || '');
       const mime = String(flat[i + 1] || '');
       const mtime = Number(flat[i + 2] || Date.now());
       const ab = flat[i + 3];
-      files.push(new W.File(ab ? [ab] : [], name, { type: mime, lastModified: mtime }));
+      const rel = stride === 5 ? String(flat[i + 4] || '') : '';
+      const f = new W.File(ab ? [ab] : [], name, { type: mime, lastModified: mtime });
+      if (rel) Object.defineProperty(f, 'webkitRelativePath', { value: rel, writable: false, enumerable: true, configurable: true });
+      files.push(f);
     }
   }
   def(el, { _fl: makeFileList(files) });
@@ -1335,6 +1364,7 @@ const cdpEmitScroll = ids => {
       if (el) fire(el, new Event('scroll'));
     }
   }
+  _ioCheck();
 };
 const _isTabbable = el => {
   if (!el || el.nodeType !== 1 || el.disabled || el.hidden || !$.visible(el[ID])) return false;
@@ -1343,10 +1373,10 @@ const _isTabbable = el => {
   const ln = el.localName;
   if (ln === 'input' && el.type === 'hidden') return false;
   if ((ln === 'a' || ln === 'area') && !el.hasAttribute('href')) return false;
-  return /^(a|area|button|input|select|textarea|iframe|summary)$/.test(ln) || el.isContentEditable;
+  return /^(a|area|button|input|select|textarea|iframe|frame|summary)$/.test(ln) || el.isContentEditable;
 };
-const _tabOrder = () => {
-  const all = [...document.querySelectorAll('a[href],area[href],button,input,select,textarea,iframe,summary,[tabindex],[contenteditable]')].filter(_isTabbable);
+const _tabOrderDoc = doc => {
+  const all = [...doc.querySelectorAll('a[href],area[href],button,input,select,textarea,iframe,frame,summary,[tabindex],[contenteditable]')].filter(_isTabbable);
   const pos = [], zero = [];
   for (let i = 0; i < all.length; i++) {
     const ti = parseInt(all[i].getAttribute('tabindex'), 10);
@@ -1354,8 +1384,18 @@ const _tabOrder = () => {
     else zero.push(all[i]);
   }
   pos.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  return [...pos.map(x => x[2]), ...zero];
+  const flat = [];
+  for (const el of [...pos.map(x => x[2]), ...zero]) {
+    if (el.localName === 'iframe' || el.localName === 'frame') {
+      let inner = null;
+      try { const cd = el.contentDocument; if (cd) inner = _tabOrderDoc(cd); } catch {}
+      if (inner && inner.length > 0) { for (const k of inner) flat.push(k); continue; }
+    }
+    flat.push(el);
+  }
+  return flat;
 };
+const _tabOrder = () => _tabOrderDoc(document);
 const _setInputVal = (e, nextVal, caret) => {
   const P = e.localName === 'textarea' ? W.HTMLTextAreaElement : W.HTMLInputElement;
   Object.getOwnPropertyDescriptor(P.prototype, 'value').set.call(e, nextVal);
@@ -1594,9 +1634,18 @@ const _applyEditCmd = (e, cmd) => {
   }
   return false;
 };
+const _deepActive = () => {
+  const f = _getFocused && _getFocused();
+  if (f && f.isConnected) return f;
+  let e = document.activeElement;
+  while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
+    e = e.contentDocument.activeElement;
+  }
+  return e;
+};
 const execCommand = (cmd, _ui, val) => {
   const lc = String(cmd || '').toLowerCase();
-  const e = document.activeElement || document.body || document.documentElement;
+  const e = _deepActive() || document.body || document.documentElement;
   if (lc === 'copy' || lc === 'cut') {
     if (!$.actOp(13, 0)) return false;
     return _applyEditCmd(e, lc);
@@ -1624,7 +1673,7 @@ const execCommand = (cmd, _ui, val) => {
 };
 const queryCommandSupported = cmd => ['selectall', 'copy', 'cut', 'paste', 'inserttext', 'delete', 'forwarddelete', 'undo', 'redo'].includes(String(cmd || '').toLowerCase());
 const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
-  let e = document.activeElement || document.body || document.documentElement;
+  let e = _deepActive() || document.body || document.documentElement;
   while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
     e = e.contentDocument.activeElement;
   }
@@ -1669,7 +1718,7 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
     if (key === 'Tab') {
       const list = _tabOrder();
       if (list.length === 0) return;
-      const cur = document.activeElement;
+      const cur = (_getFocused && _getFocused()) || document.activeElement;
       const idx = list.indexOf(cur);
       const back = !!(mods & 8);
       if (idx < 0) { focusTo(back ? list[list.length - 1] : list[0]); }
@@ -1748,7 +1797,7 @@ const cdpKey = (kind, key, code, keyCode, text, mods, repeat, cmds) => {
   return true;
 };
 const cdpInsertText = text => {
-  let e = document.activeElement || document.body;
+  let e = _deepActive() || document.body;
   while (e && (e.localName === 'iframe' || e.localName === 'frame') && e.contentDocument && e.contentDocument.activeElement) {
     e = e.contentDocument.activeElement;
   }
@@ -1770,7 +1819,16 @@ const cdpInsertText = text => {
       }
       _ceSyncSel(e, (e.textContent || '').length, (e.textContent || '').length);
     } else if (replace) {
-      _ceSet(e, text, text.length, true, false);
+      const r = sel.getRangeAt(0);
+      const anc = r.commonAncestorContainer;
+      if (anc && anc !== e && e.contains(anc)) {
+        r.deleteContents();
+        const tn = (e.ownerDocument || document).createTextNode(text);
+        r.insertNode(tn);
+        sel.collapse(tn, text.length);
+      } else {
+        _ceSet(e, text, text.length, true, false);
+      }
     } else {
       const [v, ss, se] = _ceGet(e);
       _ceSet(e, v.slice(0, ss) + text + v.slice(se), ss + text.length, true, true);
@@ -2045,12 +2103,46 @@ const slotAttrChanged = (el, n) => {
 const attachShadow = (el, o) => {
   if (!o || typeof o !== 'object' || (o.mode !== 'open' && o.mode !== 'closed')) throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit'.");
   if (el._sr) throw new DOMException('Shadow root cannot be created on a host which already hosts a shadow tree.', 'NotSupportedError');
-  const mode = o.mode, di = el[ID] >>> 22, rootId = $.create(11, '', '', 0, di), f = makeNode(ShadowRoot.prototype, rootId);
+  const mode = o.mode, di = el[ID] >>> 22, rootId = $.create(11, '', o.serializable ? 's' : '', 0, di), f = makeNode(ShadowRoot.prototype, rootId);
   $.frame(11, el[ID], rootId, mode === 'closed');
   incShadow();
   def(el, { _sr: f, shadowRoot: mode === 'closed' ? null : f });
-  def(f, { host: el, mode, delegatesFocus: !!o.delegatesFocus, slotAssignment: o.slotAssignment === 'manual' ? 'manual' : 'named' });
+  def(f, { host: el, mode, delegatesFocus: !!o.delegatesFocus, slotAssignment: o.slotAssignment === 'manual' ? 'manual' : 'named', serializable: !!o.serializable });
   return f;
+};
+const _VOID_HTML = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
+const _escHtmlTxt = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const _escHtmlAttr = s => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+const getHTML = (root, o = {}) => {
+  const serAll = !!(o && o.serializableShadowRoots);
+  const explicit = (o && Array.isArray(o.shadowRoots)) ? new Set(o.shadowRoots) : null;
+  const serChildren = n => {
+    let out = '';
+    for (const c of n.childNodes) {
+      const t = c.nodeType;
+      if (t === 3) {
+        const pn = n.nodeType === 1 ? n.localName : '';
+        out += (pn === 'script' || pn === 'style' || pn === 'xmp' || pn === 'iframe' || pn === 'noembed' || pn === 'noframes' || pn === 'plaintext' || pn === 'noscript') ? c.data : _escHtmlTxt(c.data);
+      } else if (t === 8) out += `<!--${c.data}-->`;
+      else if (t === 1) {
+        const tag = c.localName;
+        out += '<' + tag;
+        for (const an of c.getAttributeNames()) out += ` ${an}="${_escHtmlAttr(c.getAttribute(an) ?? '')}"`;
+        out += '>';
+        if (_VOID_HTML.has(tag)) continue;
+        const sr = c._sr || c.shadowRoot;
+        if (sr && ((serAll && sr.serializable) || (explicit && explicit.has(sr)))) {
+          out += `<template shadowrootmode="${sr.mode || 'open'}"`;
+          if (sr.delegatesFocus) out += ' shadowrootdelegatesfocus=""';
+          if (sr.serializable) out += ' shadowrootserializable=""';
+          out += '>' + serChildren(sr) + '</template>';
+        }
+        out += serChildren(c) + '</' + tag + '>';
+      }
+    }
+    return out;
+  };
+  return serChildren(root);
 };
 const parentShadow = (t, composed, targetRoot) => {
   if (!(t instanceof Node)) return null;
@@ -2456,6 +2548,7 @@ const subDoc = d => (subDocs && subDocs.get(d)) || document;
 const subWin = d => (subWins && subWins.get(d)) || W;
 const subLoc = d => (subWins && subWins.get(d) ? subWins.get(d).location : W.location);
 const fidOfSubDoc = d => (subWins && subWins.get(d) ? subWins.get(d)._fid : 0);
+const frameElOfSubDoc = d => (subWins && subWins.get(d) ? subWins.get(d)._el : null);
 const navSubDoc = (di, u, m, body, ct) => { const fw = subWins && subWins.get(di); if (fw) $.frame(7, fw._fid, u, m, body, ct); };
 const frameAllowsForm = di => { const fw = subWins && subWins.get(di); const el = fw && fw._el; return !(el && el.hasAttribute('sandbox') && !el.sandbox.contains('allow-forms')); };
 const inlineFrame = (e, n, code) => {
@@ -2623,23 +2716,29 @@ class SharedWorker extends EventTarget {
 }
 handlers(SharedWorker.prototype, ['error']);
 
-// ---- Cache Storage API (`caches`, `CacheStorage`, `Cache`) ----
-const _cacheStores = new Map();
+// ---- Cache Storage API (`caches`, `CacheStorage`, `Cache`) backed by host `$.plat(456)` ----
 const _cacheKey = req => {
   const u = req instanceof Request ? req.url : new URL(String(req), $.url()).href;
   return u;
 };
+const _cacheEntryToRes = e => {
+  let hdrs = [];
+  try { hdrs = JSON.parse(e[2] || '[]'); } catch {}
+  const r = new Response(e[3], { status: e[0], statusText: e[1], headers: hdrs });
+  def(r, { _url: e[4] || '' });
+  return r;
+};
 class Cache {
-  constructor(name, map) { def(this, { _name: name, _m: map }); }
+  constructor(name) { def(this, { _name: name }); }
   put(req, res) {
     const key = _cacheKey(req);
     const cloned = res && typeof res.clone === 'function' ? res.clone() : res;
     if (!cloned || typeof cloned.arrayBuffer !== 'function') return Promise.reject(new TypeError('Invalid Response'));
     const hdrs = [];
     if (cloned.headers && typeof cloned.headers.forEach === 'function') cloned.headers.forEach((v, k) => hdrs.push([k, v]));
-    const st = cloned.status, stt = cloned.statusText || '', u = cloned.url || key;
+    const st = cloned.status, stt = cloned.statusText || '';
     return cloned.arrayBuffer().then(ab => {
-      this._m.set(key, { status: st, statusText: stt, headers: hdrs, ab: ab.slice(0), url: u });
+      $.plat(456, 1, this._name, key, st, stt, JSON.stringify(hdrs), ab);
     });
   }
   add(req) {
@@ -2652,50 +2751,33 @@ class Cache {
   addAll(reqs) { return Promise.all([...reqs].map(r => this.add(r))); }
   match(req, opts) {
     const key = _cacheKey(req);
-    let e = this._m.get(key);
-    if (!e && opts && opts.ignoreSearch) {
-      const base = key.split('?')[0];
-      for (const [k, v] of this._m) if (k.split('?')[0] === base) { e = v; break; }
-    }
-    if (!e) return Promise.resolve(undefined);
-    const r = new Response(e.ab.slice(0), { status: e.status, statusText: e.statusText, headers: e.headers });
-    def(r, { _url: e.url });
-    return Promise.resolve(r);
+    const e = $.plat(456, 2, this._name, key, !!(opts && opts.ignoreSearch), ArrayBuffer.prototype);
+    return Promise.resolve(e ? _cacheEntryToRes(e) : undefined);
   }
   matchAll(req, opts) {
     if (req === undefined) {
-      const out = [];
-      for (const e of this._m.values()) {
-        const r = new Response(e.ab.slice(0), { status: e.status, statusText: e.statusText, headers: e.headers });
-        def(r, { _url: e.url });
-        out.push(r);
-      }
-      return Promise.resolve(out);
+      const list = $.plat(456, 3, this._name, ArrayBuffer.prototype) || [];
+      return Promise.resolve(list.map(_cacheEntryToRes));
     }
     return this.match(req, opts).then(r => r ? [r] : []);
   }
-  delete(req) { return Promise.resolve(this._m.delete(_cacheKey(req))); }
-  keys() { return Promise.resolve([...this._m.keys()].map(u => new Request(u))); }
+  delete(req) { return Promise.resolve(!!$.plat(456, 4, this._name, _cacheKey(req))); }
+  keys() { const list = $.plat(456, 5, this._name) || []; return Promise.resolve(list.map(u => new Request(u))); }
   get [Symbol.toStringTag]() { return 'Cache'; }
 }
 class CacheStorage {
   open(name) {
     const k = String(name);
-    let m = _cacheStores.get(k);
-    if (!m) { m = new Map(); _cacheStores.set(k, m); }
-    return Promise.resolve(new Cache(k, m));
+    $.plat(456, 0, k);
+    return Promise.resolve(new Cache(k));
   }
-  has(name) { return Promise.resolve(_cacheStores.has(String(name))); }
-  delete(name) { return Promise.resolve(_cacheStores.delete(String(name))); }
-  keys() { return Promise.resolve([..._cacheStores.keys()]); }
+  has(name) { return Promise.resolve(!!$.plat(456, 6, String(name))); }
+  delete(name) { return Promise.resolve(!!$.plat(456, 7, String(name))); }
+  keys() { return Promise.resolve($.plat(456, 8) || []); }
   match(req, opts) {
-    if (opts && opts.cacheName) {
-      const m = _cacheStores.get(String(opts.cacheName));
-      return m ? new Cache(String(opts.cacheName), m).match(req, opts) : Promise.resolve(undefined);
-    }
-    const iter = [..._cacheStores.entries()];
-    const step = i => i >= iter.length ? Promise.resolve(undefined) : new Cache(iter[i][0], iter[i][1]).match(req, opts).then(r => r !== undefined ? r : step(i + 1));
-    return step(0);
+    const cn = (opts && opts.cacheName) ? String(opts.cacheName) : '';
+    const e = $.plat(456, 2, cn, _cacheKey(req), !!(opts && opts.ignoreSearch), ArrayBuffer.prototype);
+    return Promise.resolve(e ? _cacheEntryToRes(e) : undefined);
   }
   get [Symbol.toStringTag]() { return 'CacheStorage'; }
 }
@@ -3200,7 +3282,13 @@ const sendForm = (f, b) => {
   const url = new URL((b && b.getAttribute('formaction')) ? new URL(b.getAttribute('formaction'), doc.baseURI).href : f.action), method = ((b && b.getAttribute('formmethod')) || f.method).toLowerCase();
   if (method === 'dialog') { const d = f.closest('dialog'); if (d) d.close(b ? b.value : undefined); return; }
   const pairs = [], flatPairs = []; for (const [k, v] of fd) { const sv = v instanceof Blob ? (v.name || 'blob') : v; pairs.push([k, sv]); flatPairs.push(k, sv); }
+  const targetAttr = ((b && b.getAttribute('formtarget')) || f.target || '').toLowerCase();
   const goTo = (u, m, body, ct) => {
+    if (targetAttr === '_blank') {
+      const fid = di > 0 ? fidOfSubDoc(di) : 0;
+      $.actOp(2, u, '_blank', '', (fid << 1) | 0);
+      return;
+    }
     if (di > 0) navSubDoc(di, u, m, body, ct);
     else $.navigate(u, false, m, body, ct, true);
   };
@@ -3230,7 +3318,28 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   open(m, u) { def(this, { _q: { m: String(m).toUpperCase(), u: new _URL(u, document.baseURI).href } }); this._s(1); } setRequestHeader(k, v) { this._h.append(k, v); }
   overrideMimeType(m) { if (this._rs === 3 || this._rs === 4) throw new DOMException("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MIME type cannot be overridden when the state is LOADING or DONE.", 'InvalidStateError'); this._om = String(m); }
   _s(n) { this._rs = n; fire(this, new Event('readystatechange')); }
-  send(b) { const o = { method: this._q.m, headers: this._h, credentials: this._wc ? 'include' : 'same-origin' }; if (b !== undefined && b !== null && !/^(GET|HEAD)$/.test(o.method)) o.body = b; const end = t => { fire(this, new ProgressEvent(t)); fire(this, new ProgressEvent('loadend')); }; fire(this, new ProgressEvent('loadstart'));
+  send(b) {
+    const o = { method: this._q.m, headers: this._h, credentials: this._wc ? 'include' : 'same-origin' };
+    const hasBody = b !== undefined && b !== null && !/^(GET|HEAD)$/.test(o.method);
+    if (hasBody) o.body = b;
+    let totalBytes = 0;
+    if (hasBody) {
+      if (typeof b === 'string') totalBytes = new W.TextEncoder().encode(b).byteLength;
+      else if (b instanceof W.Blob) totalBytes = b.size;
+      else if ($.abIs(b) || $.taKind(b) >= 0) totalBytes = b.byteLength;
+    }
+    const end = t => {
+      if (hasBody) {
+        const upEv = { lengthComputable: true, loaded: t === 'load' ? totalBytes : 0, total: totalBytes };
+        if (t === 'load') fire(this._up, new ProgressEvent('progress', upEv));
+        fire(this._up, new ProgressEvent(t, upEv));
+        fire(this._up, new ProgressEvent('loadend', upEv));
+      }
+      fire(this, new ProgressEvent(t));
+      fire(this, new ProgressEvent('loadend'));
+    };
+    fire(this, new ProgressEvent('loadstart'));
+    if (hasBody) fire(this._up, new ProgressEvent('loadstart', { lengthComputable: true, loaded: 0, total: totalBytes }));
     def(this, { _id: start(new Request(this._q.u, o), x => { if (this._to) clear(this._t, 0); if (x.error) { this._s(4); return end('error'); } this._st = x.status; this._stt = x.text || ''; this._rurl = x.url; def(this, { _r: x.headers, _raw: x.raw || null }); this._s(2); const rct = this.getResponseHeader('content-type') || ''; this._rt = (x.raw || this._om) ? $.encOp(4, x.raw || x.body, this._om, rct) : x.body; this._s(3); this._s(4); end('load'); }, true) }); if (this._to) def(this, { _t: setTimeout(() => { calls.delete(this._id); $.abort(this._id); this._s(4); end('timeout'); }, this._to) }); }
   abort() { if (this._id && calls.delete(this._id)) { $.abort(this._id); this._s(4); fire(this, new ProgressEvent('abort')); fire(this, new ProgressEvent('loadend')); } this._rs = 0; }
   get response() { return this._rtype === 'json' ? (() => { try { return JSON.parse(this._rt); } catch { return null; } })() : this._rtype === 'arraybuffer' ? (this._raw ? this._raw.slice(0) : $.utf8Buf(this._rt, ArrayBuffer.prototype)) : this._rtype === 'blob' ? new Blob([this._raw || this._rt]) : this._rt; } get responseXML() { return null; }
@@ -3322,7 +3431,7 @@ class IntersectionObserver {
       return [Number(m[1]), m[2]];
     });
     const mg = [rmVals[0], rmVals[1] || rmVals[0], rmVals[2] || rmVals[0], rmVals[3] || rmVals[1] || rmVals[0]];
-    def(this, { _f: f, _t: new Set(), _p: new Set(), _tm: 0, _mg: mg });
+    def(this, { _f: f, _t: new Set(), _p: new Set(), _prev: new Map(), _tm: 0, _mg: mg });
     this.root = (o && o.root) || null;
     this.rootMargin = mg.map(x => x[0] + x[1]).join(' ');
     this.thresholds = Object.freeze(thresholds);
@@ -3345,15 +3454,31 @@ class IntersectionObserver {
     const irect = hit ? new DOMRectReadOnly(il, it, Math.max(0, iw), Math.max(0, ih)) : rect();
     return new IntersectionObserverEntry({ target: e, isIntersecting: hit, intersectionRatio: ratio, boundingClientRect: br, intersectionRect: irect, rootBounds: rb, time: $.now() - $.started() });
   }
-  observe(e) {
-    if (!(e instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
-    this._t.add(e); this._p.add(e);
+  _schedule() {
     if (!this._tm) this._tm = setTimeout(() => { this._tm = 0; const list = this.takeRecords(); if (list.length) try { this._f(list, this); } catch (x) { report(x); } }, 0);
   }
-  unobserve(e) { this._t.delete(e); this._p.delete(e); }
-  disconnect() { this._t.clear(); this._p.clear(); if (this._tm) { clear(this._tm, 0); this._tm = 0; } }
-  takeRecords() { const out = []; for (const e of this._p) if (this._t.has(e)) out.push(this._entry(e)); this._p.clear(); return out; }
+  observe(e) {
+    if (!(e instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
+    this._t.add(e); this._p.add(e); _ioSet.add(this);
+    this._schedule();
+  }
+  unobserve(e) { this._t.delete(e); this._p.delete(e); this._prev.delete(e); if (this._t.size === 0) _ioSet.delete(this); }
+  disconnect() { this._t.clear(); this._p.clear(); this._prev.clear(); _ioSet.delete(this); if (this._tm) { clear(this._tm, 0); this._tm = 0; } }
+  takeRecords() { const out = []; for (const e of this._p) if (this._t.has(e)) { const ent = this._entry(e); this._prev.set(e, ent.isIntersecting); out.push(ent); } this._p.clear(); return out; }
 }
+const _ioSet = new Set();
+const _ioCheck = () => {
+  if (_ioSet.size === 0) return;
+  for (const io of _ioSet) {
+    let any = false;
+    for (const el of io._t) {
+      const ent = io._entry(el);
+      const prev = io._prev.get(el);
+      if (prev === undefined || prev !== ent.isIntersecting) { io._p.add(el); any = true; }
+    }
+    if (any) io._schedule();
+  }
+};
 class ResizeObserverEntry {
   constructor(tok, init) {
     if (tok !== ENTRY_TOK) throw new TypeError('Illegal constructor');
@@ -4188,6 +4313,68 @@ class Navigation extends EventTarget {
   get [Symbol.toStringTag]() { return 'Navigation'; }
 }
 handlers(Navigation.prototype, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']);
+const tryNavIntercept = url => {
+  if (!_navInst) return false;
+  let sameOrig = false;
+  try { sameOrig = new _URL(url).origin === W.location.origin; } catch {}
+  let intercepted = false, handler = null;
+  const ev = new Event('navigate', { cancelable: true });
+  def(ev, {
+    navigationType: 'push',
+    canIntercept: sameOrig,
+    userInitiated: true,
+    hashChange: false,
+    downloadRequest: null,
+    formData: null,
+    info: undefined,
+    destination: { url, key: '', id: '', index: -1, sameDocument: false, getState: () => undefined },
+    intercept(opts = {}) {
+      if (!sameOrig) throw new DOMException('Cannot intercept cross-origin navigation.', 'SecurityError');
+      intercepted = true;
+      if (opts && typeof opts.handler === 'function') handler = opts.handler;
+    },
+    scroll() {}
+  });
+  const notCanceled = fire(_navInst, ev);
+  if (!notCanceled) return true;
+  if (!intercepted) return false;
+  if (W.history) W.history.pushState(null, '', url);
+  if (handler) {
+    Promise.resolve().then(() => handler()).then(
+      () => fire(_navInst, new Event('navigatesuccess')),
+      err => fire(_navInst, new W.ErrorEvent('navigateerror', { error: err, message: String(err) }))
+    );
+  } else {
+    Promise.resolve().then(() => fire(_navInst, new Event('navigatesuccess')));
+  }
+  return true;
+};
+class DeviceOrientationEvent extends Event {
+  constructor(type, o = {}) {
+    super(type, o);
+    this.alpha = o && o.alpha !== undefined ? o.alpha : null;
+    this.beta = o && o.beta !== undefined ? o.beta : null;
+    this.gamma = o && o.gamma !== undefined ? o.gamma : null;
+    this.absolute = !!(o && o.absolute);
+  }
+}
+class DeviceMotionEvent extends Event {
+  constructor(type, o = {}) {
+    super(type, o);
+    const xyz = a => a ? { x: a.x ?? null, y: a.y ?? null, z: a.z ?? null } : { x: null, y: null, z: null };
+    const rot = r => r ? { alpha: r.alpha ?? null, beta: r.beta ?? null, gamma: r.gamma ?? null } : { alpha: null, beta: null, gamma: null };
+    this.acceleration = xyz(o && o.acceleration);
+    this.accelerationIncludingGravity = xyz(o && o.accelerationIncludingGravity);
+    this.rotationRate = rot(o && o.rotationRate);
+    this.interval = Number((o && o.interval) || 0);
+  }
+}
+class PublicKeyCredential {
+  constructor() { throw new TypeError('Illegal constructor'); }
+  static isUserVerifyingPlatformAuthenticatorAvailable() { return Promise.resolve(false); }
+  static isConditionalMediationAvailable() { return Promise.resolve(false); }
+  static getClientCapabilities() { return Promise.resolve({}); }
+}
 class ServiceWorkerContainer extends EventTarget {
   constructor() {
     super();
@@ -4337,7 +4524,94 @@ const navProp = (nav, k) => {
     clearWatch: id => { _geoWatchers.delete(id); },
   };
   else if (k === 'mediaDevices') v = Object.assign(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getSupportedConstraints: () => ({}), getUserMedia: () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError')) });
-  else if (k === 'storage') v = { estimate: () => Promise.resolve({ quota: 1073741824, usage: 0 }), persisted: () => Promise.resolve(false), persist: () => Promise.resolve(false) };
+  else if (k === 'storage') {
+    const _opfsDir = (prefix, name) => ({
+      kind: 'directory',
+      name,
+      async getFileHandle(fn, opts = {}) {
+        const nm = String(fn);
+        if (!nm || nm.includes('/') || nm === '.' || nm === '..') throw new DOMException('Invalid file name', 'TypeError');
+        const full = prefix ? `${prefix}/${nm}` : nm;
+        const cur = $.plat(457, 1, full, ArrayBuffer.prototype);
+        if (cur === null) {
+          if (!opts || !opts.create) throw new DOMException('File not found', 'NotFoundError');
+          $.plat(457, 2, full, new ArrayBuffer(0));
+        }
+        return {
+          kind: 'file',
+          name: nm,
+          async getFile() {
+            const ab = $.plat(457, 1, full, ArrayBuffer.prototype);
+            if (ab === null) throw new DOMException('File not found', 'NotFoundError');
+            return new W.File([ab], nm, { type: '' });
+          },
+          async createWritable() {
+            let chunks = [];
+            return {
+              async write(data) {
+                if (typeof data === 'string') chunks.push(new W.TextEncoder().encode(data));
+                else if (data instanceof W.Blob) chunks.push(new W.Uint8Array(await data.arrayBuffer()));
+                else if ($.abIs(data)) chunks.push(new W.Uint8Array(data.slice(0)));
+                else if ($.taKind(data) >= 0) chunks.push(new W.Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)));
+                else if (data && typeof data === 'object' && data.type === 'write' && data.data !== undefined) await this.write(data.data);
+              },
+              async close() {
+                let total = 0; for (const c of chunks) total += c.byteLength;
+                const merged = new W.Uint8Array(total);
+                let off = 0; for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+                $.plat(457, 2, full, merged.buffer);
+                chunks = [];
+              },
+              async abort() { chunks = []; }
+            };
+          },
+          async isSameEntry(other) { return !!other && other.kind === 'file' && other.name === nm; }
+        };
+      },
+      async getDirectoryHandle(dn, opts = {}) {
+        const nm = String(dn);
+        if (!nm || nm.includes('/') || nm === '.' || nm === '..') throw new DOMException('Invalid dir name', 'TypeError');
+        const full = prefix ? `${prefix}/${nm}` : nm;
+        const all = $.plat(457, 0) || [];
+        const has = all.some(p => p === full + '/.dir' || p.startsWith(full + '/'));
+        if (!has) {
+          if (!opts || !opts.create) throw new DOMException('Directory not found', 'NotFoundError');
+          $.plat(457, 2, full + '/.dir', new ArrayBuffer(0));
+        }
+        return _opfsDir(full, nm);
+      },
+      async removeEntry(nm, opts = {}) {
+        const full = prefix ? `${prefix}/${String(nm)}` : String(nm);
+        if (!$.plat(457, 3, full, !!(opts && opts.recursive))) throw new DOMException('Entry not found', 'NotFoundError');
+      },
+      async *entries() {
+        const all = $.plat(457, 0) || [], pfx = prefix ? prefix + '/' : '', seen = new Set();
+        for (const p of all) {
+          if (pfx && !p.startsWith(pfx)) continue;
+          const rest = pfx ? p.slice(pfx.length) : p;
+          if (!rest || rest === '.dir') continue;
+          const slash = rest.indexOf('/');
+          if (slash >= 0) {
+            const dn = rest.slice(0, slash);
+            if (!seen.has('d:' + dn)) { seen.add('d:' + dn); yield [dn, _opfsDir(prefix ? `${prefix}/${dn}` : dn, dn)]; }
+          } else if (!seen.has('f:' + rest)) {
+            seen.add('f:' + rest);
+            yield [rest, await this.getFileHandle(rest)];
+          }
+        }
+      },
+      async *keys() { for await (const [k] of this.entries()) yield k; },
+      async *values() { for await (const [, v] of this.entries()) yield v; },
+      [Symbol.asyncIterator]() { return this.entries(); },
+      async isSameEntry(other) { return !!other && other.kind === 'directory' && other.name === name; }
+    });
+    v = {
+      estimate: () => Promise.resolve({ quota: 1073741824, usage: 0 }),
+      persisted: () => Promise.resolve(false),
+      persist: () => Promise.resolve(false),
+      getDirectory: () => Promise.resolve(_opfsDir('', ''))
+    };
+  }
   else v = Object.assign(new EventTarget(), { effectiveType: '4g', type: 'unknown', rtt: 50, downlink: 10, saveData: false, onchange: null });
   Object.defineProperty(nav, ck, { value: v, writable: true, configurable: true });
   return v;
@@ -4566,7 +4840,7 @@ const makeIsolatedWorld = (targetWin, wKeysStr, core, lazyMap, _vw, _vh) => {
   return g;
 };
 
-const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of Object.getOwnPropertyNames(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = Object.getOwnPropertyDescriptor(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(p, k, d); } } } };
+const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !_oHOP.call(p, Symbol.toStringTag)) _oDP(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of _oGOPN(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = _oGOPD(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; _oDP(p, k, d); } } } };
 wEnum(Touch, TouchList, TouchEvent, DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalScope, ServiceWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, FetchEvent, CacheStorage, Cache, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
 
 return {
@@ -4584,7 +4858,8 @@ return {
   iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW, pmDecode, postMessageCrossTab,
   cdpMouse, cdpTouch, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
-  Touch, TouchList, TouchEvent, notifyStyleLink, ariaSelect, makeIsolatedWorld,
+  Touch, TouchList, TouchEvent, DeviceOrientationEvent, DeviceMotionEvent, PublicKeyCredential, notifyStyleLink, ariaSelect, makeIsolatedWorld,
+  getHTML, frameElOfSubDoc, tryNavIntercept, onScroll: _ioCheck,
   makeAttrsMap, setAttrNode, removeAttrNode, tokenSupports, iterHelp
 };
 })
