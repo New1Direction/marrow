@@ -21,8 +21,9 @@ class Event {
     o = o || {};
     this.type = String(type); this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable; this.composed = !!o.composed;
     this.target = null; this.currentTarget = null; this.eventPhase = 0; this.defaultPrevented = false;
-    this.timeStamp = $.now() - $.started(); def(this, { _stop: 0, _path: [], _passive: false });
+    def(this, { _ts: $.now() - $.started(), _stop: 0, _path: [], _passive: false });
   }
+  get timeStamp() { return this._ts; }
   get isTrusted() { return false; }
   preventDefault() { if (this.cancelable && !this._passive) this.defaultPrevented = true; }
   stopPropagation() { this._stop = Math.max(this._stop, 1); }
@@ -1166,7 +1167,7 @@ class Document extends Node {
   createTreeWalker(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createTreeWalker(root, what, filter); }
   createNodeIterator(root, what = 0xFFFFFFFF, filter = null) { return getExtras().createNodeIterator(root, what, filter); }
   importNode(n, d = false) { const c = wrap($.hyd(17, this[ID], idOf(n), !!d)); if (ceActive) _plat.ceUpgradeTree(c[ID]); return c; } adoptNode(n) { const oldDoc = n.ownerDocument || document; if (n.parentNode) n.parentNode.removeChild(n); adoptTree(n, oldDoc, this); return n; }
-  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y), this[ID] >>> 22)); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y), this[ID] >>> 22).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand() { return false; } queryCommandSupported() { return false; }
+  getSelection() { return getSel(); } elementFromPoint(x, y) { return wrap($.elementFromPoint(Number(x), Number(y), this[ID] >>> 22)); } elementsFromPoint(x, y) { return $.plat(411, Number(x), Number(y), this[ID] >>> 22).map(wrap).filter(Boolean); } caretPositionFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); return h ? { offsetNode: wrap(h[0]), offset: h[1], getClientRect() { const r = document.createRange(); r.setStart(wrap(h[0]), h[1]); r.setEnd(wrap(h[0]), Math.min(h[1] + 1, (wrap(h[0]).data || '').length)); return r.getBoundingClientRect(); } } : null; } caretRangeFromPoint(x, y) { const h = $.plat(429, Number(x), Number(y)); if (!h) return null; const r = document.createRange(); const n = wrap(h[0]); r.setStart(n, h[1]); r.setEnd(n, h[1]); return r; } execCommand(c, ui, v) { return getExtras().execCommand(c, ui, v); } queryCommandSupported(c) { return getExtras().queryCommandSupported(c); }
   write(...a) {
     const html = a.join('');
     const di = this[ID] >>> 22;
@@ -1221,7 +1222,7 @@ const hist = () => entries || (entries = [{ url: $.url(), state: null }]);
 const go = (url, replace) => {
   let u; try { u = new _URL(url, document.baseURI); } catch { throw new DOMException(`'${url}' is not a valid URL.`, 'SyntaxError'); }
   const now = new _URL($.url());
-  if (u.hash && u.href.split('#')[0] === now.href.split('#')[0]) { if (u.href === now.href) return; const old = now.href; $.setUrl(u.href); const e = hist(); if (replace) e[at] = { url: u.href, state: null }; else { e.length = ++at; e.push({ url: u.href, state: null }); } setTimeout(() => fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: u.href })), 0); return; }
+  if ((u.hash || u.href.includes('#')) && u.href.split('#')[0] === now.href.split('#')[0]) { if (u.href === now.href) return; const old = now.href; $.setUrl(u.href); const e = hist(); if (replace) e[at] = { url: u.href, state: null }; else { e.length = ++at; e.push({ url: u.href, state: null }); } setTimeout(() => fire(W, new HashChangeEvent('hashchange', { oldURL: old, newURL: u.href })), 0); return; }
   if (/^https?:$/.test(u.protocol)) $.navigate(u.href, !!replace, 'GET', '', '');
 };
 const location = {}; for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(location, k, { enumerable: true, get() { return new _URL($.url())[k]; }, set(v) { const u = new _URL($.url()); u[k] = v; go(u.href, false); } });
@@ -1828,8 +1829,14 @@ const ariaOptionsFor = e => {
   if (found.length === 0) addFrom(e);
   return found;
 };
-const _ISO_FWD = ['document', 'location', 'navigator', 'screen', 'history', 'performance', 'crypto', 'visualViewport', 'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'devicePixelRatio', 'closed', 'name', 'frameElement', 'parent', 'top', 'opener', 'frames', 'length', 'origin', 'isSecureContext', 'customElements'];
-const _ISO_FWD_SET = new Set(['window', 'self', 'globalThis', 'JSON', 'Math', 'Reflect', ..._ISO_FWD]);
+const _ISO_FWD = ['document', 'location', 'navigator', 'screen', 'history', 'performance', 'crypto', 'visualViewport', 'closed', 'name', 'frameElement', 'parent', 'top', 'opener', 'frames', 'length', 'origin', 'isSecureContext', 'customElements'];
+const _ISO_METRICS = {
+  innerWidth: _vw, innerHeight: _vh, outerWidth: _vw, outerHeight: _vh,
+  scrollX: () => $.actOp(1, 0), scrollY: () => $.actOp(1, 1),
+  pageXOffset: () => $.actOp(1, 0), pageYOffset: () => $.actOp(1, 1),
+  devicePixelRatio: () => $.actOp(16, 2) || 1,
+};
+const _ISO_FWD_SET = new Set(['window', 'self', 'globalThis', 'JSON', 'Math', 'Reflect', ..._ISO_FWD, ...Object.keys(_ISO_METRICS)]);
 const _ISO_FN_NAMES = ['getComputedStyle', 'matchMedia', 'getSelection', 'scrollTo', 'scrollBy', 'scroll', 'focus', 'blur', 'open', 'close', 'alert', 'confirm', 'prompt', 'addEventListener', 'removeEventListener', 'dispatchEvent', 'postMessage', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask', 'fetch', 'atob', 'btoa', 'structuredClone', 'reportError'];
 const _ISO_FN_SET = new Set(_ISO_FN_NAMES);
 const _ISO_SNAP = Object.create(null);
@@ -1887,6 +1894,10 @@ const _makeIsoWorld = targetWin => {
   Object.defineProperty(g, 'globalThis', { value: g, writable: true, enumerable: false, configurable: true });
   for (const k of _ISO_FWD) {
     Object.defineProperty(g, k, { get() { return tw[k]; }, set(v) { tw[k] = v; }, enumerable: true, configurable: true });
+  }
+  for (const k of Object.keys(_ISO_METRICS)) {
+    const fn = _ISO_METRICS[k];
+    Object.defineProperty(g, k, { get() { return tw === W ? fn() : tw[k]; }, set(v) { Object.defineProperty(g, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   }
   for (const k of _ISO_FN_NAMES) {
     const fn = _ISO_FUNCS[k] || tw[k];
@@ -1950,7 +1961,7 @@ return {
   drag(id, kind, x, y, mods, dataJson) { getExtras().cdpDrag(id, kind, x, y, mods, dataJson); },
   setFiles(id, flat) { getExtras().cdpSetFiles(id, flat); },
   emitScroll(ids) { getExtras().cdpEmitScroll(ids); },
-  key(kind, key, code, keyCode, text, mods, repeat) { return getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat); },
+  key(kind, key, code, keyCode, text, mods, repeat, cmds) { return getExtras().cdpKey(kind, key, code, keyCode, text, mods, repeat, cmds); },
   insertText(text) { getExtras().cdpInsertText(text); },
   mediaChanged() { if (_ex) _ex.cdpMediaChanged(); },
   geoUpdate() { if (_ex) _ex.cdpGeoUpdate(); },

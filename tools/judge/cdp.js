@@ -1170,6 +1170,51 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
         Boolean(cfLoad && cfLoad.params.name === 'load'),
         cfRead.result && cfRead.result.result && cfRead.result.result.value === 'loaded',
       ], [true, true, true, true]);
+
+      // Wave 8: Event.prototype.timeStamp override, SVG hit-test, isolated innerWidth, deep ref chain error, execCommand, <a href="#"> same-doc nav
+      const w8Target = await pipeSend('Target.createTarget', { url: 'about:blank' });
+      const w8Tid = w8Target.result.targetId;
+      const w8Att = await pipeSend('Target.attachToTarget', { targetId: w8Tid, flatten: true });
+      const w8Sid = w8Att.result.sessionId;
+      await pipeSend('Page.enable', {}, w8Sid);
+      await pipeSend('Runtime.enable', {}, w8Sid);
+      await pipeSend('Page.setDocumentContent', {
+        frameId: w8Tid,
+        html: `<!doctype html><body><svg width="100" height="100"><circle id="c1" cx="50" cy="50" r="30"/></svg><a id="hashA" href="#" onclick="window.__hc=(window.__hc||0)+1">H</a><div id="ce" contenteditable>123</div></body>`,
+      }, w8Sid);
+      const w8Core = await pipeSend('Runtime.evaluate', {
+        expression: `(() => {
+          Object.defineProperty(Event.prototype, 'timeStamp', { get() { return 4242; }, configurable: true });
+          const tsOk = new MessageEvent('message').timeStamp === 4242;
+          const r = document.getElementById('c1').getBoundingClientRect();
+          const svgOk = r.width >= 59 && r.height >= 59;
+          document.getElementById('hashA').click();
+          const hashOk = window.__hc === 1 && location.href.endsWith('#');
+          document.getElementById('ce').focus();
+          const saOk = document.execCommand('selectAll');
+          const cpOk = document.execCommand('copy');
+          Object.defineProperty(window, 'innerWidth', { value: 0, configurable: true });
+          return JSON.stringify([tsOk, svgOk, hashOk, saOk, cpOk]);
+        })()`,
+        returnByValue: true,
+        userGesture: true,
+      }, w8Sid);
+      const w8Iso = await pipeSend('Page.createIsolatedWorld', { frameId: w8Tid, worldName: 'w8_iso' }, w8Sid);
+      const w8IsoW = await pipeSend('Runtime.evaluate', {
+        contextId: w8Iso.result.executionContextId,
+        expression: 'window.innerWidth > 0',
+        returnByValue: true,
+      }, w8Sid);
+      const w8Deep = await pipeSend('Runtime.evaluate', {
+        expression: `(() => { let n = {}; for (let i = 0; i < 300; i++) n = { c: n }; return n; })()`,
+        returnByValue: true,
+      }, w8Sid);
+      await pipeSend('Target.closeTarget', { targetId: w8Tid });
+      check('Wave 8 Event.timeStamp, SVG bbox, hash nav, execCommand, iso innerWidth, deep ref error', [
+        w8Core.result && w8Core.result.result && w8Core.result.result.value === '[true,true,true,true,true]',
+        w8IsoW.result && w8IsoW.result.result && w8IsoW.result.result.value === true,
+        Boolean(w8Deep.error && String(w8Deep.error.message || '').includes('Object reference chain is too long')),
+      ], [true, true, true]);
       for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
       const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');
       const dPort = Number(ap[0]);
