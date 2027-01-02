@@ -76,6 +76,33 @@ const server = http.createServer((req, res) => {
     res.end('<!doctype html><html><head><title>Page Two</title></head><body><h2>Second</h2></body></html>');
     return;
   }
+  if (req.url === '/w10-sw-page.html') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><head><title>W10 SW</title></head><body><div id="out">init</div></body></html>`);
+    return;
+  }
+  if (req.url === '/w10-sw.js') {
+    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+    res.end(`
+      self.addEventListener('activate', e => e.waitUntil(clients.claim()));
+      self.addEventListener('fetch', e => {
+        if (e.request.url.endsWith('/w10-intercepted')) {
+          e.respondWith(new Response('sw-ok-42', { status: 200, headers: { 'Content-Type': 'text/plain' } }));
+        }
+      });
+    `);
+    return;
+  }
+  if (req.url === '/w10-dyn.css') {
+    res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
+    res.end('#dyn-probe { color: rgb(1, 2, 3); }');
+    return;
+  }
+  if (req.url === '/w10-dyn.mjs') {
+    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+    res.end('export const val = 77;');
+    return;
+  }
   if (req.url === '/dl-test') {
     res.writeHead(200, {
       'Content-Type': 'application/octet-stream',
@@ -1273,6 +1300,116 @@ const stopDaemon = async () => { daemon.kill('SIGTERM'); return daemon.done; };
         w9HasFn,
         w9HasCss,
         Boolean(w9TraceEnd.result),
+      ], [true, true, true, true, true, true, true]);
+
+      // Wave 10 regression checks: Service Worker register/claim/fetch/cross-tab unregister,
+      // HeapProfiler.collectGarbage + O_SPREAD WeakRef GC, dynamic import() + <link> stylesheet on idle tab,
+      // CSS transform quads, CSS anchor positioning, flex innerText, pushState history nav, screencast, O(N) RegExp split.
+      const w10AutoResume = msg => {
+        if (msg.method === 'Target.attachedToTarget' && msg.params && msg.params.targetInfo && msg.params.targetInfo.type === 'service_worker') {
+          pipeIn.write(JSON.stringify({ id: pidSeq++, method: 'Runtime.runIfWaitingForDebugger', params: {}, sessionId: msg.params.sessionId }) + '\0');
+        }
+      };
+      const origPush = pMsgs.push.bind(pMsgs);
+      pMsgs.push = (...items) => { for (const it of items) w10AutoResume(it); return origPush(...items); };
+      await pipeSend('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+      const w10Ctx = await pipeSend('Target.createBrowserContext', {});
+      const w10Cid = w10Ctx.result.browserContextId;
+      const w10T1 = await pipeSend('Target.createTarget', { url: 'about:blank', browserContextId: w10Cid });
+      const w10Tid1 = w10T1.result.targetId;
+      const w10Att1 = await pipeSend('Target.attachToTarget', { targetId: w10Tid1, flatten: true });
+      const w10Sid1 = w10Att1.result.sessionId;
+      await pipeSend('Page.enable', {}, w10Sid1);
+      await pipeSend('Runtime.enable', {}, w10Sid1);
+      await pipeSend('DOM.enable', {}, w10Sid1);
+      await pipeSend('Page.navigate', { url: site + '/w10-sw-page.html' }, w10Sid1);
+      await sleep(120);
+      const w10Sw = await pipeSend('Runtime.evaluate', {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          const ctrlP = new Promise(r => navigator.serviceWorker.addEventListener('controllerchange', () => r(true), { once: true }));
+          await navigator.serviceWorker.register('/w10-sw.js');
+          await ctrlP;
+          const txt = await (await fetch('/w10-intercepted')).text();
+          const regs = await navigator.serviceWorker.getRegistrations();
+          return JSON.stringify([txt, regs.length >= 1, typeof navigator.platform === 'string' && navigator.platform.length > 0]);
+        })()`,
+      }, w10Sid1);
+      // Cross-tab sibling sees registration via getRegistrations() and unregisters it cleanly.
+      const w10T2 = await pipeSend('Target.createTarget', { url: 'about:blank', browserContextId: w10Cid });
+      const w10Tid2 = w10T2.result.targetId;
+      const w10Att2 = await pipeSend('Target.attachToTarget', { targetId: w10Tid2, flatten: true });
+      const w10Sid2 = w10Att2.result.sessionId;
+      await pipeSend('Page.enable', {}, w10Sid2);
+      await pipeSend('Runtime.enable', {}, w10Sid2);
+      await pipeSend('Page.navigate', { url: site + '/w10-sw-page.html' }, w10Sid2);
+      await sleep(120);
+      const w10Unreg = await pipeSend('Runtime.evaluate', {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          let ok = false;
+          for (const r of regs) ok = (await r.unregister()) || ok;
+          return JSON.stringify([regs.length >= 1, ok]);
+        })()`,
+      }, w10Sid2);
+      await sleep(80);
+      const w10AfterUnreg = await pipeSend('Runtime.evaluate', {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => (await navigator.serviceWorker.getRegistrations()).length)()`,
+      }, w10Sid1);
+      // Dynamic <link> CSS + dynamic import() + WeakRef GC + flex innerText + pushState + O(N) RegExp split + screencast.
+      const w10Dyn = await pipeSend('Runtime.evaluate', {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          const l = document.createElement('link');
+          l.rel = 'stylesheet';
+          l.href = '/w10-dyn.css';
+          const cssLoaded = new Promise(r => { l.onload = () => r(true); setTimeout(() => r(false), 3000); });
+          document.head.appendChild(l);
+          const p = document.createElement('div');
+          p.id = 'dyn-probe';
+          p.innerHTML = '<div style="display:flex"><span>A</span><span>B</span></div>';
+          document.body.appendChild(p);
+          const [cssOk, mod] = await Promise.all([cssLoaded, import('/w10-dyn.mjs')]);
+          const col = getComputedStyle(p).color;
+          const flexTxt = p.firstElementChild.innerText.replace(/\\s+/g, '');
+          const wr = (() => { let o = { k: 1 }; const s = new Set([o]); const a = [...s]; const ref = new WeakRef(o); o = null; return ref; })();
+          window.__w10Wr = wr;
+          history.pushState({ step: 1 }, '', '/w10-pushed');
+          const spLen = 'a'.repeat(4000).split(/a/).length;
+          return JSON.stringify([cssOk, col === 'rgb(1, 2, 3)', mod.val === 77, flexTxt === 'AB', location.pathname === '/w10-pushed', spLen === 4001]);
+        })()`,
+      }, w10Sid1);
+      await pipeSend('HeapProfiler.collectGarbage', {}, w10Sid1);
+      const w10Gc = await pipeSend('Runtime.evaluate', {
+        expression: 'window.__w10Wr.deref() === undefined',
+        returnByValue: true,
+      }, w10Sid1);
+      const w10Hist = await pipeSend('Page.getNavigationHistory', {}, w10Sid1);
+      const w10HistEntries = (w10Hist.result && w10Hist.result.entries) || [];
+      const w10BackRes = w10HistEntries.length >= 2
+        ? await pipeSend('Page.navigateToHistoryEntry', { entryId: w10HistEntries[w10HistEntries.length - 2].id }, w10Sid1)
+        : null;
+      const w10BackPath = await pipeSend('Runtime.evaluate', { expression: 'location.pathname', returnByValue: true }, w10Sid1);
+      const w10ScStart = await pipeSend('Page.startScreencast', { format: 'jpeg', quality: 60 }, w10Sid1);
+      const w10ScStop = await pipeSend('Page.stopScreencast', {}, w10Sid1);
+      await pipeSend('Target.closeTarget', { targetId: w10Tid2 });
+      await pipeSend('Target.closeTarget', { targetId: w10Tid1 });
+      await pipeSend('Target.disposeBrowserContext', { browserContextId: w10Cid });
+      pMsgs.push = origPush;
+      check('Wave 10 SW register/claim/fetch/cross-tab unregister, GC, dyn CSS/import, pushState nav, screencast', [
+        w10Sw.result && w10Sw.result.result && w10Sw.result.result.value === '["sw-ok-42",true,true]',
+        w10Unreg.result && w10Unreg.result.result && w10Unreg.result.result.value === '[true,true]',
+        w10AfterUnreg.result && w10AfterUnreg.result.result && w10AfterUnreg.result.result.value === 0,
+        w10Dyn.result && w10Dyn.result.result && w10Dyn.result.result.value === '[true,true,true,true,true,true]',
+        w10Gc.result && w10Gc.result.result && w10Gc.result.result.value === true,
+        Boolean(w10BackRes && w10BackRes.result) && w10BackPath.result && w10BackPath.result.result && w10BackPath.result.result.value === '/w10-sw-page.html',
+        Boolean(w10ScStart.result) && Boolean(w10ScStop.result),
       ], [true, true, true, true, true, true, true]);
       for (let i = 0; i < 40 && !fs.existsSync(udd + '/DevToolsActivePort'); i++) await sleep(25);
       const ap = fs.readFileSync(udd + '/DevToolsActivePort', 'utf8').trim().split('\n');

@@ -4,7 +4,7 @@ namespace marrow.dom
 
 const MAX_FRAMES: u64 = 64
 const MAX_SUB_DOMS: u64 = 64
-pub const MAX_FRAME_DEPTH: u32 = 4
+pub const MAX_FRAME_DEPTH: u32 = 6
 
 /// FrameFlight kinds.
 const FF_DOC: u8 = 0
@@ -15,6 +15,7 @@ const FF_CROSS_PREFLIGHT: u8 = 4
 pub const FF_SAME_MOD: u8 = 5
 pub const FF_SAME_CSS: u8 = 6
 const FF_CROSS_CSS: u8 = 7
+const FF_CROSS_MOD: u8 = 8
 
 /// Live state for one connected `<iframe>` element inside a `Tab`.
 pub struct FrameSlot {
@@ -830,7 +831,7 @@ priv fn Tab.sync_iframe_in(mut t: Tab, host_fid: u32, owner_node: u32, defer_inl
         if defer_inline {
             let (opaque, pred_orig, pred_same) = compute_frame_origin("about:srcdoc", true, allow_same_origin, parent_orig)
             if host_fid == 0 && pred_same && existing_sub_doc == 0 && t.vm.page.sub_doms.len() < MAX_SUB_DOMS {
-                t.vm.page.sub_doms.push(parse(srcdoc_attr, true))
+                t.vm.page.sub_doms.push(parse(srcdoc_attr, !t.vm.page.js_disabled))
                 t.vm.page.sub_urls.push("about:srcdoc")
                 let sd: u32 = t.vm.page.sub_doms.len().to_u32()
                 if t.frame_index(fid) is .Some(idx) {
@@ -1053,14 +1054,111 @@ priv fn Tab.ensure_frame_win_chain(mut t: Tab, frame_id: u32) -> u32 needs { mar
     last_obj
 }
 
+/// Runs GC across the main page VM, live cross-origin iframe VMs, and live worker VMs
+/// (used by CDP `HeapProfiler.collectGarbage` / Playwright `page.requestGC()`).
+pub fn Tab.collect_garbage(mut t: Tab) needs { marrow.js.Host } {
+    if t.awake { t.vm.collect() }
+    for i in 0..t.frames.len() {
+        if std.mem.replace(mut t.frames[i].child_vm, .None) is .Some(m) {
+            let cvm: marrow.js.Vm = m
+            cvm.collect()
+            t.frames[i].child_vm = .Some(cvm)
+        }
+    }
+    for i in 0..t.workers.len() {
+        if std.mem.replace(mut t.workers[i].vm, .None) is .Some(m) {
+            let wvm: marrow.js.Vm = m
+            wvm.collect()
+            t.workers[i].vm = .Some(wvm)
+        }
+    }
+}
+
+/// Removes and detaches every descendant `FrameSlot` under `ancestor_fid` before committing
+/// a new document into `ancestor_fid`, so newly parsed child iframes get fresh `FrameSlot`s
+/// and emit `Page.frameAttached` after the parent's `Page.frameNavigated`.
+priv fn Tab.prune_descendant_frames(mut t: Tab, ancestor_fid: u32) needs { marrow.js.Host, marrow.net.Sys } {
+    if ancestor_fid == 0 || t.frames.is_empty() { return }
+    let doomed: Vec<u32> = [ancestor_fid]
+    for _pass in 0..8u32 {
+        let added: bool = false
+        for fr in t.frames {
+            if !doomed.contains(fr.frame_id) && (doomed.contains(fr.parent_frame_id) || doomed.contains(fr.owner_host_frame_id)) {
+                doomed.push(fr.frame_id)
+                added = true
+            }
+        }
+        if !added { break }
+    }
+    if doomed.len() <= 1 { return }
+    let removed_ids: Vec<u32> = []
+    let removed_same: Vec<(u32, u32)> = []
+    let removed_cdp: Vec<(u32, u64, Vec<(u64, str)>, bool)> = []
+    let kept: Vec<FrameSlot> = []
+    for fr in move std.mem.take(mut t.frames) {
+        if fr.frame_id != ancestor_fid && doomed.contains(fr.frame_id) {
+            removed_ids.push(fr.frame_id)
+            if fr.same_origin && fr.owner_host_frame_id == 0 && fr.sub_doc > 0 {
+                removed_same.push((fr.frame_id, fr.sub_doc))
+            }
+            if fr.frame_id == t.focused_frame_id { t.focused_frame_id = 0 }
+            if t.cdp_active {
+                removed_cdp.push((fr.frame_id, fr.ctx_id, fr.isolated_worlds, fr.cdp_attached))
+            }
+            if fr.child_vm is .Some(cvm) {
+                let mvm: marrow.js.Vm = cvm
+                mvm.close_wasm()
+            }
+        } else {
+            kept.push(move fr)
+        }
+    }
+    t.frames = kept
+    for fid in removed_ids { t.cancel_frame_flights(fid) }
+    let rci: u64 = removed_cdp.len()
+    while rci > 0 {
+        rci -= 1
+        let item: view (u32, u64, Vec<(u64, str)>, bool) = removed_cdp[rci]
+        t.emit_frame_detached(item.0, item.1, item.2.clone(), item.3)
+    }
+    if !removed_same.is_empty() && t.awake {
+        for rs in removed_same {
+            let _ = t.hook("ext", [marrow.js.Val.int(15), marrow.js.Val.int(rs.0.to_i64()), marrow.js.Val.int(rs.1.to_i64())])
+        }
+    }
+    if !t.vm.page.frame_links.is_empty() {
+        let kept_links: Vec<FrameLinkInfo> = []
+        for fl in move std.mem.take(mut t.vm.page.frame_links) {
+            if !removed_ids.contains(fl.frame_id) { kept_links.push(move fl) }
+        }
+        t.vm.page.frame_links = kept_links
+    }
+    for i in 0..t.frames.len() {
+        if t.frames[i].child_vm is .Some(_) {
+            if std.mem.replace(mut t.frames[i].child_vm, .None) is .Some(m) {
+                let hvm: marrow.js.Vm = m
+                if !hvm.page.frame_links.is_empty() {
+                    let hl: Vec<FrameLinkInfo> = []
+                    for fl in move std.mem.take(mut hvm.page.frame_links) {
+                        if !removed_ids.contains(fl.frame_id) { hl.push(move fl) }
+                    }
+                    hvm.page.frame_links = hl
+                }
+                t.frames[i].child_vm = .Some(hvm)
+            }
+        }
+    }
+}
+
 priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: u32, html: str, from_srcdoc: bool) needs { marrow.js.Host, marrow.net.Sys } {
+    t.prune_descendant_frames(frame_id)
     let .Some(idx) = t.frame_index(frame_id) else { return }
     let owner_node: u32 = t.frames[idx].owner_node
     let owner_host: u32 = t.frames[idx].owner_host_frame_id
     let parent_fid: u32 = t.frames[idx].parent_frame_id
     let fdepth: u32 = t.frames[idx].depth
     let fname: str = t.frames[idx].name.clone()
-    let allow_scripts: bool = t.frames[idx].allow_scripts
+    let allow_scripts: bool = t.frames[idx].allow_scripts && !t.vm.page.js_disabled
     let allow_same_origin: bool = t.frames[idx].allow_same_origin
     let allow_forms: bool = t.frames[idx].allow_forms
     let parent_orig: str = t.host_origin(owner_host)
@@ -1100,7 +1198,7 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
         t.frames[idx].child_halted = false
         t.frames[idx].child_hooks = marrow.js.UNDEF
 
-        let parsed: Dom = parse(html, true)
+        let parsed: Dom = parse(html, !t.vm.page.js_disabled)
         let has_nested: bool = child_dom_has_nested_iframe(parsed)
         t.frames[idx].has_nested_iframe = fdepth >= MAX_FRAME_DEPTH && has_nested
         // Same-origin child `<script type="module">` executes natively in Tier 2!
@@ -1118,9 +1216,16 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
         } else {
             let si: u64 = (sd - 1).to_u64()
             clear_ran_for_subdoc(t.vm.page.sub_doms[si], sd, mut t.vm.page.ran)
+            t.vm.page.cssom_clear_subdoc(sd)
             t.vm.page.sub_doms[si] = parsed
             t.vm.page.sub_urls[si] = final_url.clone()
             if si < t.vm.page.sub_layouts.len() { t.vm.page.sub_layouts[si] = .None }
+            if si < t.vm.page.sub_scrolls.len() { t.vm.page.sub_scrolls[si] = (0.0, 0.0) }
+            if si < t.vm.page.sub_ext_sheets.len() { t.vm.page.sub_ext_sheets[si].clear() }
+            t.frames[idx].frame_win_obj = marrow.js.NONE
+            if t.awake {
+                let _ = t.hook("ext", [marrow.js.Val.int(15), marrow.js.Val.int(frame_id.to_i64()), marrow.js.Val.int(sd.to_i64())])
+            }
         }
         t.upsert_frame_link_in(0, FrameLinkInfo {
             frame_id, owner_node, parent_frame_id: parent_fid, depth: fdepth,
@@ -1221,7 +1326,7 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
         t.frames[idx].child_halted = false
         t.frames[idx].child_hooks = marrow.js.UNDEF
 
-        let parsed: Dom = parse(html, true)
+        let parsed: Dom = parse(html, !t.vm.page.js_disabled)
         let has_nested: bool = child_dom_has_nested_iframe(parsed)
         let has_js: bool = allow_scripts && scripted(parsed)
         t.frames[idx].has_nested_iframe = fdepth >= MAX_FRAME_DEPTH && has_nested
@@ -1249,6 +1354,7 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
                 hvm.page.sub_doms[si2] = parsed
                 hvm.page.sub_urls[si2] = final_url.clone()
                 if si2 < hvm.page.sub_layouts.len() { hvm.page.sub_layouts[si2] = .None }
+                if si2 < hvm.page.sub_ext_sheets.len() { hvm.page.sub_ext_sheets[si2].clear() }
                 installed_sd = sd
             }
             if installed_sd > 0 && allow_scripts {
@@ -1358,7 +1464,8 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
     cpage.languages = t.vm.page.languages.clone()
     cpage.timezone = t.vm.page.timezone.clone()
     cpage.user_agent = t.vm.page.user_agent.clone()
-    cpage.viewport = t.vm.page.viewport
+    cpage.platform = t.vm.page.platform.clone()
+    cpage.viewport = t.frame_content_viewport(frame_id)
     cpage.media_env = t.vm.page.media_env.clone()
     cpage.device_scale_factor = t.vm.page.device_scale_factor
     cpage.touch_enabled = t.vm.page.touch_enabled
@@ -1368,7 +1475,8 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
     cpage.permissions = t.vm.page.permissions.clone()
     cpage.clipboard_text = t.vm.page.clipboard_text.clone()
     cpage.started = marrow.net.Sys.det_now_ms()
-    cpage.dom = parse(html, true)
+    cpage.js_disabled = t.vm.page.js_disabled
+    cpage.dom = parse(html, !t.vm.page.js_disabled)
     let child_has_nested: bool = child_dom_has_nested_iframe(cpage.dom)
     let child_has_any_iframe: bool = has_iframes(cpage.dom)
     t.frames[idx].has_nested_iframe = fdepth >= MAX_FRAME_DEPTH && child_has_nested
@@ -1415,8 +1523,9 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
     if fdepth < MAX_FRAME_DEPTH && child_has_any_iframe {
         t.scan_iframes_in_host(frame_id, 0, frame_id, fdepth + 1, true)
     }
-    // Collect classic scripts and external stylesheets in isolated child VM.
+    // Collect classic scripts, module scripts, importmaps and external stylesheets in isolated child VM.
     let scripts: Vec<u32> = []
+    let mod_sids: Vec<u32> = []
     let base: str = final_url.clone()
     let ext_reqs: Vec<(u32, str)> = []
     let css_reqs: Vec<(u32, str)> = []
@@ -1425,26 +1534,63 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
         if opt_vm is .Some(m) {
             let child: marrow.js.Vm = m
             base = frame_base_url(child.page.dom, final_url, final_url)
+            let all_scripts: Vec<u32> = []
             let n: u32 = child.page.dom.following(0, 0)
             while n != NIL {
                 if child.page.dom.is(n, "script") && child.page.ran.insert(n) {
-                    let kind: str = marrow.vault.ascii_lower(child.page.dom.attr(n, "type") ?? "").trim().clone()
-                    if is_script_type(kind) && !child.page.dom.has_attr(n, "nomodule") {
-                        scripts.push(n)
-                        let ssrc: str = child.page.dom.attr(n, "src") ?? ""
-                        if !ssrc.is_empty() { ext_reqs.push((n, ssrc)) }
-                    }
+                    all_scripts.push(n)
                 } else if is_stylesheet_link(child.page.dom, n) && !child.page.dom.has_attr(n, "disabled") {
                     let href: str = (child.page.dom.attr(n, "href") ?? "").trim().clone()
                     if !href.is_empty() { css_reqs.push((n, href)) }
                 }
                 n = child.page.dom.following(n, 0)
             }
+            // Pass 1: parse `<script type="importmap">`.
+            for sid in all_scripts {
+                let kind: str = marrow.vault.ascii_lower(child.page.dom.attr(sid, "type") ?? "").trim().clone()
+                if kind != "importmap" { continue }
+                if !(child.page.dom.attr(sid, "src") ?? "").is_empty() { continue }
+                let text: str = child.page.dom.text_of(sid)
+                let imap: marrow.js.ImportMap = match std.mem.replace(mut t.frames[i2].import_map, .None) {
+                    .Some(im) => im,
+                    .None => marrow.js.ImportMap.empty(),
+                }
+                if imap.parse_and_merge(text, base) is .Err(msg) { t.vm.log.push(msg) }
+                t.frames[i2].import_map = .Some(imap)
+            }
+            // Pass 2: separate classic scripts vs `<script type="module">`.
+            for sid in all_scripts {
+                let kind: str = marrow.vault.ascii_lower(child.page.dom.attr(sid, "type") ?? "").trim().clone()
+                if kind == "importmap" { continue }
+                if kind == "module" {
+                    mod_sids.push(sid)
+                    continue
+                }
+                if is_script_type(kind) && !child.page.dom.has_attr(sid, "nomodule") {
+                    scripts.push(sid)
+                    let ssrc: str = child.page.dom.attr(sid, "src") ?? ""
+                    if !ssrc.is_empty() { ext_reqs.push((sid, ssrc)) }
+                }
+            }
             t.frames[i2].child_vm = .Some(child)
             t.frames[i2].pending_scripts = scripts
         }
     }
+    if t.sw_count > 0 { t.sync_sw_controller_in(frame_id, false) }
     let ext_count: u64 = 0
+    let pending_mods: Vec<(u32, u32)> = []
+    for msid in mod_sids {
+        let mod_id: u32 = t.start_cross_module_element(frame_id, msid, base)
+        pending_mods.push((msid, mod_id))
+        if t.frame_index(frame_id) is .Some(im) {
+            if t.frames[im].child_vm is .Some(cvm) {
+                if cvm.module_graph_ready(mod_id) == 0 { ext_count += 1 }
+            }
+        }
+    }
+    if t.frame_index(frame_id) is .Some(i3) {
+        t.frames[i3].pending_mod_scripts = pending_mods
+    }
     for pair in ext_reqs {
         if t.request_frame_script(frame_id, pair.0, base, pair.1, FF_CROSS_SCRIPT, orig) { ext_count += 1 }
     }
@@ -1456,7 +1602,7 @@ priv fn Tab.commit_frame_doc(mut t: Tab, frame_id: u32, final_url: str, status: 
     }
 }
 
-priv fn frame_base_url(d: Dom, frame_url: str, fallback: str) -> str {
+pub fn frame_base_url(d: Dom, frame_url: str, fallback: str) -> str {
     let base_ref: str = if frame_url == "about:srcdoc" || frame_url == "about:blank" { fallback } else { frame_url }
     let b: u32 = d.find(0, "base")
     if b != NIL {
@@ -1621,7 +1767,7 @@ priv fn child_microtasks(mut cvm: marrow.js.Vm, hooks: marrow.js.Val, fuel: u64,
     cvm.roots.truncate(keep_roots)
 }
 
-priv fn child_hook_call(mut cvm: marrow.js.Vm, hooks: marrow.js.Val, fuel: u64, mut halted: bool, mut parent_log: Vec<str>, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
+pub fn child_hook_call(mut cvm: marrow.js.Vm, hooks: marrow.js.Val, fuel: u64, mut halted: bool, mut parent_log: Vec<str>, name: str, args: Vec<marrow.js.Val>) -> marrow.js.Val needs { marrow.js.Host } {
     if halted { return marrow.js.UNDEF }
     cvm.arm_budget(fuel, 5_000)
     let f: marrow.js.Val = cvm.get_str(hooks, name) catch { _ => return marrow.js.UNDEF }
@@ -1776,6 +1922,186 @@ pub fn Tab.run_frame_module_script(mut t: Tab, sd: u32, sid: u32, mod_id: u32) n
     if external { let _ = t.hook("scriptEvent", [marrow.js.Val.int(pack_node(sd, sid).to_i64()), marrow.js.Val.of_bool(ok)]) }
 }
 
+priv fn Tab.start_cross_module_element(mut t: Tab, frame_id: u32, sid: u32, base: str) -> u32 needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.frame_index(frame_id) else { return marrow.js.NONE }
+    let src: str = ""
+    let inline_src: str = ""
+    let use_creds: bool = false
+    if std.mem.replace(mut t.frames[idx].child_vm, .None) is .Some(m) {
+        let cvm: marrow.js.Vm = m
+        src = (cvm.page.dom.attr(sid, "src") ?? "").trim().clone()
+        if src.is_empty() { inline_src = cvm.page.dom.text_of(sid) }
+        use_creds = marrow.vault.ascii_lower(cvm.page.dom.attr(sid, "crossorigin") ?? "") == "use-credentials"
+        t.frames[idx].child_vm = .Some(cvm)
+    }
+    if !src.is_empty() {
+        if src.starts_with("data:") {
+            return t.fetch_cross_module_url(frame_id, src, use_creds)
+        }
+        if (try std.url.resolve(base, src)).ok() is .Some(u) {
+            return t.fetch_cross_module_url(frame_id, u.text, use_creds)
+        }
+        if t.frame_index(frame_id) is .Some(i2) {
+            if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+                let cvm2: marrow.js.Vm = m2
+                let mid: u32 = cvm2.alloc_inline_module(base, "")
+                cvm2.fail_module_load(mid, marrow.js.E_TYPE, "Invalid module URL: $src")
+                t.frames[i2].child_vm = .Some(cvm2)
+                return mid
+            }
+        }
+        return marrow.js.NONE
+    }
+    let mod_id: u32 = marrow.js.NONE
+    if t.frame_index(frame_id) is .Some(i2) {
+        if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+            let cvm2: marrow.js.Vm = m2
+            mod_id = cvm2.alloc_inline_module(base, inline_src)
+            t.frames[i2].child_vm = .Some(cvm2)
+        }
+    }
+    if mod_id != marrow.js.NONE { t.fetch_cross_module_deps(frame_id, mod_id, use_creds) }
+    mod_id
+}
+
+priv fn Tab.fetch_cross_module_url(mut t: Tab, frame_id: u32, url: str, use_creds: bool) -> u32 needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.frame_index(frame_id) else { return marrow.js.NONE }
+    let forig: str = t.frames[idx].origin.clone()
+    let opaque: bool = t.frames[idx].opaque_origin
+    let mod_id: u32 = marrow.js.NONE
+    let already: bool = false
+    let over: bool = false
+    if std.mem.replace(mut t.frames[idx].child_vm, .None) is .Some(m) {
+        let cvm: marrow.js.Vm = m
+        let key: str = marrow.js.mod_cache_key(0u32, url)
+        if cvm.mod_by_url.lookup(key) is .Some(existing) {
+            mod_id = existing
+            already = true
+        } else {
+            over = cvm.modules.len() >= marrow.js.MAX_MODULES
+            mod_id = cvm.alloc_fetching_module(url.clone())
+            if over { cvm.fail_module_load(mod_id, marrow.js.E_RANGE, "Module graph limit exceeded") }
+        }
+        t.frames[idx].child_vm = .Some(cvm)
+    }
+    if already || over || mod_id == marrow.js.NONE { return mod_id }
+    if url.starts_with("data:") {
+        let parsed_ok: bool = false
+        if t.frame_index(frame_id) is .Some(i2) {
+            if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+                let cvm2: marrow.js.Vm = m2
+                if marrow.js.decode_data_module(url) is .Some(src) {
+                    cvm2.finish_module_source(mod_id, url, src)
+                    parsed_ok = true
+                } else {
+                    cvm2.fail_module_load(mod_id, marrow.js.E_TYPE, "Failed to load data: module URL")
+                }
+                t.frames[i2].child_vm = .Some(cvm2)
+            }
+        }
+        if parsed_ok { t.fetch_cross_module_deps(frame_id, mod_id, use_creds) }
+        return mod_id
+    }
+    if t.check_guard_subreq_chan("GET", url, false, "iframe") is .Some(msg) {
+        if t.frame_index(frame_id) is .Some(i2) {
+            if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+                let cvm2: marrow.js.Vm = m2
+                cvm2.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                t.frames[i2].child_vm = .Some(cvm2)
+            }
+        }
+        return mod_id
+    }
+    let same: bool = !opaque && origin_of(url) == forig
+    let creds: bool = (same || use_creds) && !opaque
+    let req: marrow.net.Request = marrow.net.Request { method: "GET", url: url.clone(), headers: [], body: [] }
+    if !same && forig != "null" { req.headers.push(("Origin", forig.clone())) }
+    t.apply_extra_headers(mut req)
+    let now_s: i64 = marrow.net.Sys.det_unix_ms() / 1000
+    marrow.net.dress_for(mut req, t.who, t.vm.page.jar, now_s, if same { .Same } else { .CrossResource }, creds)
+    let cdp_req_id: str = ""
+    let cdp_lid: str = ""
+    if t.cdp_active {
+        cdp_req_id = "req-${t.next_req_id}"
+        t.next_req_id += 1
+        cdp_lid = if t.frame_index(frame_id) is .Some(fi) { "loader-${t.frames[fi].loader_seq}" } else { "loader-${t.loader_seq}" }
+        t.emit_net_req_for_frame(cdp_req_id, req, "Script", frame_id, cdp_lid)
+    }
+    let net_id: u64 = t.send_client_req_cdp(req.clone(), t.subresource_timeout(), frame_id, cdp_req_id, "Script", "") catch { e => {
+        if !cdp_req_id.is_empty() { t.emit_net_fail(cdp_req_id, "Script", cdp_net_err_text(e)) }
+        let msg: str = if e is .PolicyBlocked(rule, pm, pu) {
+            t.record_subreq_policy_block(rule, pm, pu, "private/internal IP address blocked by SSRF policy")
+            "PolicyBlocked: $rule blocked $pm ${scrub_origin_path(pu)}"
+        } else {
+            t.vm.page.effects.record_net("GET", url, 0, true)
+            "Failed to fetch iframe module: $e"
+        }
+        if t.frame_index(frame_id) is .Some(i2) {
+            if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+                let cvm2: marrow.js.Vm = m2
+                cvm2.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                t.frames[i2].child_vm = .Some(cvm2)
+            }
+        }
+        return mod_id
+    } }
+    let call: Call = Call { id: 0, method: "GET", url: url.clone(), headers: [], body: [], credentials: creds, mode: if same { 0 } else { 1 }, preflight: "" }
+    t.frame_flights.push(FrameFlight {
+        net_id, frame_id, kind: FF_CROSS_MOD, call, req, hops: 0, script_node: NIL, crossed: !same, mod_id, mod_creds: use_creds, cdp_req_id, cdp_loader_id: cdp_lid,
+    })
+    mod_id
+}
+
+priv fn Tab.fetch_cross_module_deps(mut t: Tab, frame_id: u32, mod_id: u32, use_creds: bool) needs { marrow.js.Host, marrow.net.Sys } {
+    let .Some(idx) = t.frame_index(frame_id) else { return }
+    let base: str = ""
+    let reqs: Vec<str> = []
+    if t.frames[idx].child_vm is .Some(cvm) {
+        if mod_id.to_u64() >= cvm.modules.len() || cvm.modules[mod_id.to_u64()].state != marrow.js.MOD_PARSED { return }
+        base = cvm.modules[mod_id.to_u64()].url.clone()
+        reqs = cvm.modules[mod_id.to_u64()].requests.clone()
+    } else { return }
+    let imap: marrow.js.ImportMap = t.frame_import_map_of(frame_id)
+    for i in 0..reqs.len() {
+        match marrow.js.resolve_module_specifier(reqs[i], base, imap) {
+            .Ok(dep_url) => {
+                let dep_id: u32 = t.fetch_cross_module_url(frame_id, dep_url, use_creds)
+                if t.frame_index(frame_id) is .Some(i2) {
+                    if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+                        let cvm2: marrow.js.Vm = m2
+                        if mod_id.to_u64() < cvm2.modules.len() && i < cvm2.modules[mod_id.to_u64()].deps.len() {
+                            cvm2.modules[mod_id.to_u64()].deps[i] = dep_id
+                        }
+                        t.frames[i2].child_vm = .Some(cvm2)
+                    }
+                }
+            },
+            .Err(msg) => {
+                if t.frame_index(frame_id) is .Some(i2) {
+                    if std.mem.replace(mut t.frames[i2].child_vm, .None) is .Some(m2) {
+                        let cvm2: marrow.js.Vm = m2
+                        cvm2.fail_module_load(mod_id, marrow.js.E_TYPE, msg)
+                        t.frames[i2].child_vm = .Some(cvm2)
+                    }
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn Tab.cross_origin_scripts_ready(t: Tab, frame_id: u32) -> bool {
+    if t.has_frame_script_flights(frame_id, FF_CROSS_SCRIPT) || t.has_frame_script_flights(frame_id, FF_CROSS_MOD) || t.has_frame_script_flights(frame_id, FF_CROSS_CSS) { return false }
+    let .Some(idx) = t.frame_index(frame_id) else { return true }
+    if t.frames[idx].pending_mod_scripts.is_empty() { return true }
+    if t.frames[idx].child_vm is .Some(cvm) {
+        for pair in t.frames[idx].pending_mod_scripts {
+            if cvm.module_graph_ready(pair.1) == 0 { return false }
+        }
+    }
+    true
+}
+
 priv fn Tab.same_origin_scripts_ready(t: Tab, frame_id: u32) -> bool {
     if t.has_frame_script_flights(frame_id, FF_SAME_SCRIPT) || t.has_frame_script_flights(frame_id, FF_SAME_MOD) || t.has_frame_script_flights(frame_id, FF_SAME_CSS) { return false }
     let .Some(idx) = t.frame_index(frame_id) else { return true }
@@ -1903,6 +2229,7 @@ priv fn Tab.finish_cross_origin_scripts(mut t: Tab, frame_id: u32) needs { marro
     let fdepth: u32 = t.frames[idx].depth
     let furl: str = t.frames[idx].url.clone()
     let scripts: Vec<u32> = std.mem.take(mut t.frames[idx].pending_scripts)
+    let mod_scripts: Vec<(u32, u32)> = std.mem.take(mut t.frames[idx].pending_mod_scripts)
     let bodies: Map<u32, str> = std.mem.replace(mut t.frames[idx].script_bodies, Map.new())
     let hooks: marrow.js.Val = t.frames[idx].child_hooks
     let halted: bool = t.frames[idx].child_halted
@@ -1935,6 +2262,39 @@ priv fn Tab.finish_cross_origin_scripts(mut t: Tab, frame_id: u32) needs { marro
             }
             if cvm.page.nav.is_some() { break }
         }
+        for pair in mod_scripts {
+            if halted || cvm.page.nav.is_some() { break }
+            let msid: u32 = pair.0
+            let mid: u32 = pair.1
+            let external: bool = !(cvm.page.dom.attr(msid, "src") ?? "").is_empty()
+            let ready: u8 = cvm.module_graph_ready(mid)
+            if ready != 1 {
+                let (_k, msg) = if ready == 2 { cvm.module_graph_error(mid) } else { (marrow.js.E_TYPE, "Module fetch timed out") }
+                t.vm.log.push("Uncaught (iframe module) $msg")
+                if external { let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "scriptEvent", [marrow.js.Val.int(msid.to_i64()), marrow.js.FALSE]) }
+                continue
+            }
+            cvm.arm_budget(fuel, t.limits.script_timeout_ms)
+            let mok: bool = true
+            try {
+                cvm.link_module(mid)?
+                let res: marrow.js.Val = cvm.evaluate_module(mid)?
+                cvm.roots.push(res)
+                cvm.drain()?
+                let _ = try cvm.roots.pop()
+            } catch {
+                e => {
+                    if e.fatal {
+                        halted = true
+                        t.vm.log.push("Iframe scripts stopped: ${cvm.fatal}")
+                    } else {
+                        t.vm.log.push("Uncaught (iframe module) ${cvm.error_text(cvm.exc)}")
+                    }
+                    mok = false
+                }
+            }
+            if external { let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "scriptEvent", [marrow.js.Val.int(msid.to_i64()), marrow.js.Val.of_bool(mok)]) }
+        }
         if !halted && cvm.page.nav.is_none() {
             let s1: marrow.js.Val = cvm.h.str("interactive")
             let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "ready", [s1])
@@ -1958,7 +2318,7 @@ priv fn Tab.finish_cross_origin_scripts(mut t: Tab, frame_id: u32) needs { marro
     t.emit_frame_stopped_loading(frame_id)
 }
 
-priv fn Tab.sync_child_state_to_parent(mut t: Tab, mut cpage: Page) needs { marrow.net.Sys } {
+pub fn Tab.sync_child_state_to_parent(mut t: Tab, mut cpage: Page) needs { marrow.net.Sys } {
     // Merge CDP bindings and network effects even for opaque origins, never storage/cookies!
     if !cpage.cdp_bindings_out.is_empty() {
         for cb in move std.mem.take(mut cpage.cdp_bindings_out) {
@@ -1992,7 +2352,7 @@ priv fn Tab.sync_child_state_to_parent(mut t: Tab, mut cpage: Page) needs { marr
         for sdn in move std.mem.take(mut cpage.same_doc_navs) {
             if t.vm.page.same_doc_navs.len() < 128 {
                 let fid_sd: u32 = if sdn.0 == 0 { cpage.frame_id } else { sdn.0 }
-                t.vm.page.same_doc_navs.push((fid_sd, sdn.1))
+                t.vm.page.same_doc_navs.push((fid_sd, sdn.1, sdn.2))
             }
         }
     }
@@ -2099,10 +2459,22 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
                 if t.same_origin_scripts_ready(ff.frame_id) { t.finish_same_origin_scripts(ff.frame_id) }
             } else if ff.kind == FF_CROSS_CSS {
                 if !ff.cdp_req_id.is_empty() { t.emit_net_fail(ff.cdp_req_id, "Stylesheet", err_s) }
-                if !t.has_frame_script_flights(ff.frame_id, FF_CROSS_SCRIPT) && !t.has_frame_script_flights(ff.frame_id, FF_CROSS_CSS) { t.finish_cross_origin_scripts(ff.frame_id) }
+                if t.cross_origin_scripts_ready(ff.frame_id) { t.finish_cross_origin_scripts(ff.frame_id) }
             } else if ff.kind == FF_CROSS_SCRIPT {
                 if !ff.cdp_req_id.is_empty() { t.emit_net_fail(ff.cdp_req_id, "Script", err_s) }
-                if !t.has_frame_script_flights(ff.frame_id, FF_CROSS_SCRIPT) && !t.has_frame_script_flights(ff.frame_id, FF_CROSS_CSS) { t.finish_cross_origin_scripts(ff.frame_id) }
+                if t.cross_origin_scripts_ready(ff.frame_id) { t.finish_cross_origin_scripts(ff.frame_id) }
+            } else if ff.kind == FF_CROSS_MOD {
+                if !ff.cdp_req_id.is_empty() { t.emit_net_fail(ff.cdp_req_id, "Script", err_s) }
+                if t.frame_index(ff.frame_id) is .Some(idx) {
+                    if std.mem.replace(mut t.frames[idx].child_vm, .None) is .Some(m) {
+                        let cvm: marrow.js.Vm = m
+                        cvm.fail_module_load(ff.mod_id, marrow.js.E_TYPE, "Failed to fetch iframe module: $e")
+                        t.frames[idx].child_vm = .Some(cvm)
+                    }
+                    if !t.frames[idx].ready_fired && t.cross_origin_scripts_ready(ff.frame_id) {
+                        t.finish_cross_origin_scripts(ff.frame_id)
+                    }
+                }
             } else if ff.kind == FF_CROSS_FETCH || ff.kind == FF_CROSS_PREFLIGHT {
                 if !ff.cdp_req_id.is_empty() { t.emit_net_fail(ff.cdp_req_id, "Fetch", err_s) }
                 t.deliver_child_fetch_err(ff.frame_id, ff.call.id, "network error")
@@ -2197,12 +2569,31 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
             if t.frame_index(ff.frame_id) is .Some(idx) {
                 if r.status >= 200 && r.status < 300 && t.frames[idx].ext_sheets.len() < MAX_CSS_SHEETS_PER_PAGE {
                     let css_txt: str = std.text.from_utf8_lossy(r.body)
-                    t.frames[idx].ext_sheets.push(ExtStylesheet { owner_node: ff.script_node, url: r.url.clone(), media_chain: [], css_text: css_txt })
+                    let es: ExtStylesheet = ExtStylesheet { owner_node: ff.script_node, url: r.url.clone(), media_chain: [], css_text: css_txt.clone() }
+                    t.frames[idx].ext_sheets.push(es)
+                    let f_sd: u32 = t.frames[idx].sub_doc
+                    let f_oh: u32 = t.frames[idx].owner_host_frame_id
+                    if ff.kind == FF_SAME_CSS && f_sd > 0 {
+                        let si_c: u64 = (f_sd - 1u32).to_u64()
+                        if f_oh == 0 {
+                            while t.vm.page.sub_ext_sheets.len() <= si_c { t.vm.page.sub_ext_sheets.push([]) }
+                            t.vm.page.sub_ext_sheets[si_c].push(ExtStylesheet { owner_node: ff.script_node, url: r.url.clone(), media_chain: [], css_text: css_txt })
+                            if si_c < t.vm.page.sub_layouts.len() { t.vm.page.sub_layouts[si_c] = .None }
+                        } else if t.frame_index(f_oh) is .Some(hi) {
+                            if std.mem.replace(mut t.frames[hi].child_vm, .None) is .Some(hv0) {
+                                let hvm: marrow.js.Vm = hv0
+                                while hvm.page.sub_ext_sheets.len() <= si_c { hvm.page.sub_ext_sheets.push([]) }
+                                hvm.page.sub_ext_sheets[si_c].push(ExtStylesheet { owner_node: ff.script_node, url: r.url.clone(), media_chain: [], css_text: css_txt })
+                                if si_c < hvm.page.sub_layouts.len() { hvm.page.sub_layouts[si_c] = .None }
+                                t.frames[hi].child_vm = .Some(hvm)
+                            }
+                        }
+                    }
                 }
                 if !t.frames[idx].ready_fired {
                     if ff.kind == FF_SAME_CSS && t.same_origin_scripts_ready(ff.frame_id) {
                         t.finish_same_origin_scripts(ff.frame_id)
-                    } else if ff.kind == FF_CROSS_CSS && !t.has_frame_script_flights(ff.frame_id, FF_CROSS_SCRIPT) && !t.has_frame_script_flights(ff.frame_id, FF_CROSS_CSS) {
+                    } else if ff.kind == FF_CROSS_CSS && t.cross_origin_scripts_ready(ff.frame_id) {
                         t.finish_cross_origin_scripts(ff.frame_id)
                     }
                 }
@@ -2227,7 +2618,7 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
                     } else {
                         t.run_dynamic_cross_script(ff.frame_id, ff.script_node)
                     }
-                } else if (ff.kind == FF_SAME_SCRIPT && t.same_origin_scripts_ready(ff.frame_id)) || (ff.kind == FF_CROSS_SCRIPT && !t.has_frame_script_flights(ff.frame_id, FF_CROSS_SCRIPT) && !t.has_frame_script_flights(ff.frame_id, FF_CROSS_CSS)) {
+                } else if (ff.kind == FF_SAME_SCRIPT && t.same_origin_scripts_ready(ff.frame_id)) || (ff.kind == FF_CROSS_SCRIPT && t.cross_origin_scripts_ready(ff.frame_id)) {
                     if ff.kind == FF_SAME_SCRIPT { t.finish_same_origin_scripts(ff.frame_id) } else { t.finish_cross_origin_scripts(ff.frame_id) }
                 }
             }
@@ -2251,6 +2642,35 @@ pub fn Tab.land_frame_flights(mut t: Tab) needs { marrow.js.Host, marrow.net.Sys
             if t.frame_index(ff.frame_id) is .Some(idx) {
                 if !t.frames[idx].ready_fired && t.same_origin_scripts_ready(ff.frame_id) {
                     t.finish_same_origin_scripts(ff.frame_id)
+                }
+            }
+            continue
+        }
+        if ff.kind == FF_CROSS_MOD {
+            t.vm.page.effects.record_net(ff.req.method, ff.req.url, r.status, false)
+            if ff.call.credentials { t.absorb_cookies(r, now_s) }
+            let forig: str = if t.frame_index(ff.frame_id) is .Some(fi) { t.frames[fi].origin.clone() } else { "null" }
+            let readable: bool = !ff.crossed || allowed(r, forig, ff.call.credentials)
+            marrow.net.decompress(mut r) catch { _ => r.body.clear() }
+            if !ff.cdp_req_id.is_empty() { t.emit_net_resp_for_frame(ff.cdp_req_id, r, "Script", ff.frame_id, ff.cdp_loader_id) }
+            let ct: str = marrow.net.header(r.headers, "content-type") ?? ""
+            let mod_ok: bool = readable && r.status >= 200 && r.status < 300 && marrow.js.is_js_mime(ct)
+            if t.frame_index(ff.frame_id) is .Some(idx) {
+                if std.mem.replace(mut t.frames[idx].child_vm, .None) is .Some(m) {
+                    let cvm: marrow.js.Vm = m
+                    if mod_ok {
+                        let src: str = dom_decode_module(r.body)
+                        cvm.finish_module_source(ff.mod_id, r.url.clone(), src)
+                    } else {
+                        cvm.fail_module_load(ff.mod_id, marrow.js.E_TYPE, "Failed to load iframe module: ${ff.req.url}")
+                    }
+                    t.frames[idx].child_vm = .Some(cvm)
+                }
+                if mod_ok { t.fetch_cross_module_deps(ff.frame_id, ff.mod_id, ff.mod_creds) }
+                if t.frame_index(ff.frame_id) is .Some(i2) {
+                    if !t.frames[i2].ready_fired && t.cross_origin_scripts_ready(ff.frame_id) {
+                        t.finish_cross_origin_scripts(ff.frame_id)
+                    }
                 }
             }
             continue
@@ -2670,6 +3090,44 @@ priv fn Tab.pump_frames_ex(mut t: Tab, fire_timers: bool) -> bool needs { marrow
                 let u: marrow.js.Val = marrow.js.UNDEF
                 let _ = child_hook_call(mut cvm, hooks, fuel, mut halted, mut t.vm.log, "onFetch", [marrow.js.Val.size(bf.0), u, u, u, u, u, why, u])
             }
+            let child_dyn_urls: Vec<(u64, str)> = []
+            for di in 0..cvm.pending_imports.len() {
+                if !cvm.pending_imports[di].started {
+                    cvm.pending_imports[di].started = true
+                    worked = true
+                    if cvm.pending_imports[di].mod_id == marrow.js.NONE {
+                        child_dyn_urls.push((di, cvm.pending_imports[di].url.clone()))
+                    }
+                }
+            }
+            if !cvm.pending_imports.is_empty() && child_dyn_urls.is_empty() {
+                let keep: Vec<marrow.js.DynImport> = []
+                let done: Vec<marrow.js.DynImport> = []
+                for imp in move std.mem.take(mut cvm.pending_imports) {
+                    if imp.mod_id == marrow.js.NONE || cvm.module_graph_ready(imp.mod_id) == 0 { keep.push(move imp) } else { done.push(move imp) }
+                }
+                cvm.pending_imports = keep
+                if !done.is_empty() {
+                    worked = true
+                    let kr: u64 = cvm.roots.len()
+                    for d_i in 0..done.len() { cvm.roots.push(done[d_i].promise) }
+                    for imp in move done {
+                        if halted { break }
+                        cvm.arm_budget(fuel, t.limits.script_timeout_ms)
+                        cvm.settle_dynamic_import(imp.promise, imp.mod_id) catch { e => {
+                            if e.fatal { halted = true; t.vm.log.push("Iframe scripts stopped: ${cvm.fatal}") }
+                            else { t.vm.log.push("Uncaught (iframe import) ${cvm.error_text(cvm.exc)}") }
+                        } }
+                        if !halted {
+                            cvm.drain() catch { e2 => {
+                                if e2.fatal { halted = true; t.vm.log.push("Iframe scripts stopped: ${cvm.fatal}") }
+                                else { t.vm.log.push("Uncaught (iframe import) ${cvm.error_text(cvm.exc)}") }
+                            } }
+                        }
+                    }
+                    cvm.roots.truncate(kr)
+                }
+            }
             // Due timers in child VM (skipped during synchronous command-only draining).
             if fire_timers {
                 let best: Option<u64> = .None
@@ -2710,6 +3168,16 @@ priv fn Tab.pump_frames_ex(mut t: Tab, fire_timers: bool) -> bool needs { marrow
             if t.frame_index(fid) is .Some(i2) {
                 t.frames[i2].child_vm = .Some(cvm)
                 t.frames[i2].child_halted = halted
+            }
+            for pair in child_dyn_urls {
+                let mid: u32 = t.fetch_cross_module_url(fid, pair.1, false)
+                if t.frame_index(fid) is .Some(i3) {
+                    if std.mem.replace(mut t.frames[i3].child_vm, .None) is .Some(m3) {
+                        let c3: marrow.js.Vm = m3
+                        if pair.0 < c3.pending_imports.len() { c3.pending_imports[pair.0].mod_id = mid }
+                        t.frames[i3].child_vm = .Some(c3)
+                    }
+                }
             }
         }
         for cmd in move child_cmds {
@@ -2765,7 +3233,7 @@ pub fn Tab.frame_work_status(t: Tab, now: i64) -> (bool, i64) {
         if fr.pending_inline_commit || !fr.child_blocked_fetches.is_empty() || !fr.pending_mod_scripts.is_empty() { busy = true }
         if fr.child_awake && !fr.child_halted {
             if fr.child_vm is .Some(cvm) {
-                if !cvm.page.frame_cmds.is_empty() || !cvm.page.calls.is_empty() || !cvm.page.scripts.is_empty() || cvm.page.nav.is_some() {
+                if !cvm.page.frame_cmds.is_empty() || !cvm.page.worker_cmds.is_empty() || !cvm.page.calls.is_empty() || !cvm.page.scripts.is_empty() || !cvm.pending_imports.is_empty() || cvm.page.nav.is_some() {
                     busy = true
                 }
                 for tm in cvm.page.timers { next = std.num.min(next, tm.1 - now) }
@@ -3699,7 +4167,32 @@ pub fn Tab.emit_frame_attached(mut t: Tab, fid: u32) {
     t.push_cdp(CDP_PAGE, "Page.frameAttached", "{\"frameId\":\"frame-$fid\",\"parentFrameId\":\"$pfid_s\"}")
 }
 
+/// Releases CDP remote object handles and isolated-world global pins owned by a navigated or detached frame
+/// so old same-origin `FrameWindow`s, `Document`s, and Playwright injected scripts can be garbage-collected.
+priv fn Tab.release_frame_cdp_handles(mut t: Tab, fid: u32, old_worlds: Vec<(u64, str)>) {
+    if fid == 0 { return }
+    for w in old_worlds {
+        let pin_key: u64 = 0x8000_0000_0000_0000u64 | w.0
+        let _ = t.vm.cdp_handles.remove(pin_key)
+        let _ = t.isolated_world_globals.remove(w.0)
+    }
+    if !t.obj_frames.is_empty() {
+        let doomed_seqs: Vec<u64> = []
+        for k in t.obj_frames.keys_view() {
+            if t.obj_frames.lookup(k) is .Some(ofid) && ofid == fid {
+                doomed_seqs.push(k)
+            }
+        }
+        for seq in doomed_seqs {
+            let _ = t.vm.cdp_handles.remove(seq)
+            let _ = t.obj_frames.remove(seq)
+            let _ = t.obj_worlds.remove(seq)
+        }
+    }
+}
+
 pub fn Tab.emit_frame_detached(mut t: Tab, fid: u32, old_ctx: u64, old_worlds: Vec<(u64, str)>, was_attached: bool) {
+    t.release_frame_cdp_handles(fid, old_worlds.clone())
     if !t.cdp_active || fid == 0 { return }
     if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":$old_ctx}") }
     for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
@@ -3869,6 +4362,7 @@ pub fn Tab.emit_frame_navigated(mut t: Tab, fid: u32) needs { marrow.js.Host, ma
     let .Some(idx) = t.frame_index(fid) else { return }
     let old_ctx: u64 = t.frames[idx].ctx_id
     let old_worlds: Vec<(u64, str)> = std.mem.take(mut t.frames[idx].isolated_worlds)
+    t.release_frame_cdp_handles(fid, old_worlds.clone())
     if old_ctx != 0 { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":$old_ctx}") }
     for w in old_worlds { t.push_cdp(CDP_RUNTIME, "Runtime.executionContextDestroyed", "{\"executionContextId\":${w.0}}") }
     if t.frames[idx].pending_loader_seq != 0 {
@@ -4120,8 +4614,8 @@ pub fn Tab.frame_id_for_owner(t: Tab, parent_fid: u32, local_owner: u32) -> u32 
     0
 }
 
-/// Reads the viewport-relative `BoxGeo` of `local_id` inside frame `fid` at viewport `(vw, vh)` without copying `LayoutCache`.
-priv fn Tab.frame_box_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) -> Option<BoxGeo> {
+/// Reads the viewport-relative `BoxGeo` and optional CSS `transform` matrix of `local_id` inside frame `fid` at viewport `(vw, vh)`.
+priv fn Tab.frame_box_xform_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) -> Option<(BoxGeo, Option<marrow_raster.Affine2D>)> {
     if fid == 0 {
         t.vm.page.ensure_layout()
         let .Some(cache) = t.vm.page.layout else { return .None }
@@ -4130,7 +4624,8 @@ priv fn Tab.frame_box_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) 
         let (vx, vy) = viewport_box_xy(t.vm.page.dom, cache, local_id, t.vm.page.scroll_x, t.vm.page.scroll_y)
         b.x = vx
         b.y = vy
-        return .Some(b)
+        let xm: Option<marrow_raster.Affine2D> = node_transform_matrix_on(t.vm.page.dom, cache, local_id, t.vm.page.scroll_x, t.vm.page.scroll_y)
+        return .Some((b, xm))
     }
     let .Some(idx) = t.frame_index(fid) else { return .None }
     let cvw: u32 = std.num.max(vw, 1u32)
@@ -4142,29 +4637,42 @@ priv fn Tab.frame_box_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) 
         let si: u64 = (sd - 1).to_u64()
         if oh == 0 {
             if si >= t.vm.page.sub_doms.len() { return .None }
-            let cache: LayoutCache = compute_layout(t.vm.page.sub_doms[si], (cvw, cvh))
-            if local_id.to_u64() >= cache.boxes.len() { return .None }
-            let b: BoxGeo = cache.boxes[local_id.to_u64()]
-            let (vx, vy) = viewport_box_xy(t.vm.page.sub_doms[si], cache, local_id, 0.0, 0.0)
-            b.x = vx
-            b.y = vy
-            return .Some(b)
+            if t.vm.page.ensure_sub_layout(sd) {
+                if t.vm.page.sub_layouts[si] is .Some(cache) {
+                    if local_id.to_u64() >= cache.boxes.len() { return .None }
+                    let (sx, sy) = t.vm.page.sub_scroll_of(sd)
+                    let b: BoxGeo = cache.boxes[local_id.to_u64()]
+                    let (vx, vy) = viewport_box_xy(t.vm.page.sub_doms[si], cache, local_id, sx, sy)
+                    b.x = vx
+                    b.y = vy
+                    let xm: Option<marrow_raster.Affine2D> = node_transform_matrix_on(t.vm.page.sub_doms[si], cache, local_id, sx, sy)
+                    return .Some((b, xm))
+                }
+            }
+            return .None
         }
         let .Some(hidx) = t.frame_index(oh) else { return .None }
-        if t.frames[hidx].child_vm is .Some(hvm) {
-            if si < hvm.page.sub_doms.len() {
-                let cache: LayoutCache = compute_layout(hvm.page.sub_doms[si], (cvw, cvh))
-                if local_id.to_u64() >= cache.boxes.len() { return .None }
-                let b: BoxGeo = cache.boxes[local_id.to_u64()]
-                let (vx, vy) = viewport_box_xy(hvm.page.sub_doms[si], cache, local_id, 0.0, 0.0)
-                b.x = vx
-                b.y = vy
-                return .Some(b)
+        let out_so: Option<(BoxGeo, Option<marrow_raster.Affine2D>)> = .None
+        if std.mem.replace(mut t.frames[hidx].child_vm, .None) is .Some(hm) {
+            let hvm: marrow.js.Vm = hm
+            if si < hvm.page.sub_doms.len() && hvm.page.ensure_sub_layout(sd) {
+                if hvm.page.sub_layouts[si] is .Some(cache) {
+                    if local_id.to_u64() < cache.boxes.len() {
+                        let (sx, sy) = hvm.page.sub_scroll_of(sd)
+                        let b: BoxGeo = cache.boxes[local_id.to_u64()]
+                        let (vx, vy) = viewport_box_xy(hvm.page.sub_doms[si], cache, local_id, sx, sy)
+                        b.x = vx
+                        b.y = vy
+                        let xm: Option<marrow_raster.Affine2D> = node_transform_matrix_on(hvm.page.sub_doms[si], cache, local_id, sx, sy)
+                        out_so = .Some((b, xm))
+                    }
+                }
             }
+            t.frames[hidx].child_vm = .Some(hvm)
         }
-        return .None
+        return out_so
     }
-    let out: Option<BoxGeo> = .None
+    let out: Option<(BoxGeo, Option<marrow_raster.Affine2D>)> = .None
     if std.mem.replace(mut t.frames[idx].child_vm, .None) is .Some(m) {
         let cvm: marrow.js.Vm = m
         cvm.page.viewport = (cvw, cvh)
@@ -4175,7 +4683,8 @@ priv fn Tab.frame_box_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) 
                 let (vx, vy) = viewport_box_xy(cvm.page.dom, cache, local_id, cvm.page.scroll_x, cvm.page.scroll_y)
                 b.x = vx
                 b.y = vy
-                out = .Some(b)
+                let xm: Option<marrow_raster.Affine2D> = node_transform_matrix_on(cvm.page.dom, cache, local_id, cvm.page.scroll_x, cvm.page.scroll_y)
+                out = .Some((b, xm))
             }
         }
         t.frames[idx].child_vm = .Some(cvm)
@@ -4183,60 +4692,87 @@ priv fn Tab.frame_box_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) 
     out
 }
 
-/// Hit-tests `(lx, ly)` inside frame `fid` at viewport `(vw, vh)`, returning `(hit_local_id, viewport_hit_box)` without copying `LayoutCache`.
-priv fn Tab.frame_hit_at(mut t: Tab, fid: u32, lx: f64, ly: f64, vw: u32, vh: u32) -> (u32, Option<BoxGeo>) {
+priv fn Tab.frame_box_at(mut t: Tab, fid: u32, local_id: u32, vw: u32, vh: u32) -> Option<BoxGeo> {
+    match t.frame_box_xform_at(fid, local_id, vw, vh) {
+        .Some((b, _)) => .Some(b),
+        .None => .None,
+    }
+}
+
+/// Hit-tests `(lx, ly)` inside frame `fid` at viewport `(vw, vh)`, returning `(hit_local_id, viewport_hit_box, hit_transform)` without copying `LayoutCache`.
+priv fn Tab.frame_hit_at(mut t: Tab, fid: u32, lx: f64, ly: f64, vw: u32, vh: u32) -> (u32, Option<BoxGeo>, Option<marrow_raster.Affine2D>) {
     if fid == 0 {
         t.vm.page.ensure_layout()
-        let .Some(cache) = t.vm.page.layout else { return (NIL, .None) }
+        let .Some(cache) = t.vm.page.layout else { return (NIL, .None, .None) }
         let hit: u32 = hit_test_layout(t.vm.page.dom, cache, lx, ly, t.vm.page.scroll_x, t.vm.page.scroll_y)
-        let bx: Option<BoxGeo> = if hit != NIL && hit.to_u64() < cache.boxes.len() {
+        let bx: Option<BoxGeo> = .None
+        let xm: Option<marrow_raster.Affine2D> = .None
+        if hit != NIL && hit.to_u64() < cache.boxes.len() {
             let b: BoxGeo = cache.boxes[hit.to_u64()]
             let (vx, vy) = viewport_box_xy(t.vm.page.dom, cache, hit, t.vm.page.scroll_x, t.vm.page.scroll_y)
             b.x = vx; b.y = vy
-            .Some(b)
-        } else { .None }
-        return (hit, bx)
+            bx = .Some(b)
+            xm = node_transform_matrix_on(t.vm.page.dom, cache, hit, t.vm.page.scroll_x, t.vm.page.scroll_y)
+        }
+        return (hit, bx, xm)
     }
-    let .Some(idx) = t.frame_index(fid) else { return (NIL, .None) }
+    let .Some(idx) = t.frame_index(fid) else { return (NIL, .None, .None) }
     let cvw: u32 = std.num.max(vw, 1u32)
     let cvh: u32 = std.num.max(vh, 1u32)
     if t.frames[idx].same_origin {
         let sd: u32 = t.frames[idx].sub_doc
         let oh: u32 = t.frames[idx].owner_host_frame_id
-        if sd == 0 { return (NIL, .None) }
+        if sd == 0 { return (NIL, .None, .None) }
         let si: u64 = (sd - 1).to_u64()
         if oh == 0 && si < t.vm.page.sub_doms.len() {
-            let cache: LayoutCache = compute_layout(t.vm.page.sub_doms[si], (cvw, cvh))
-            let hit: u32 = hit_test_layout(t.vm.page.sub_doms[si], cache, lx, ly, 0.0, 0.0)
-            let bx: Option<BoxGeo> = if hit != NIL && hit.to_u64() < cache.boxes.len() {
-                let b: BoxGeo = cache.boxes[hit.to_u64()]
-                let (vx, vy) = viewport_box_xy(t.vm.page.sub_doms[si], cache, hit, 0.0, 0.0)
-                b.x = vx; b.y = vy
-                .Some(b)
-            } else { .None }
-            return (hit, bx)
+            if t.vm.page.ensure_sub_layout(sd) {
+                if t.vm.page.sub_layouts[si] is .Some(cache) {
+                    let (sx, sy) = t.vm.page.sub_scroll_of(sd)
+                    let hit: u32 = hit_test_layout(t.vm.page.sub_doms[si], cache, lx, ly, sx, sy)
+                    let bx: Option<BoxGeo> = .None
+                    let xm: Option<marrow_raster.Affine2D> = .None
+                    if hit != NIL && hit.to_u64() < cache.boxes.len() {
+                        let b: BoxGeo = cache.boxes[hit.to_u64()]
+                        let (vx, vy) = viewport_box_xy(t.vm.page.sub_doms[si], cache, hit, sx, sy)
+                        b.x = vx; b.y = vy
+                        bx = .Some(b)
+                        xm = node_transform_matrix_on(t.vm.page.sub_doms[si], cache, hit, sx, sy)
+                    }
+                    return (hit, bx, xm)
+                }
+            }
+            return (NIL, .None, .None)
         }
         if oh > 0 {
             if t.frame_index(oh) is .Some(hidx) {
-                if t.frames[hidx].child_vm is .Some(hvm) {
-                    if si < hvm.page.sub_doms.len() {
-                        let cache: LayoutCache = compute_layout(hvm.page.sub_doms[si], (cvw, cvh))
-                        let hit: u32 = hit_test_layout(hvm.page.sub_doms[si], cache, lx, ly, 0.0, 0.0)
-                        let bx: Option<BoxGeo> = if hit != NIL && hit.to_u64() < cache.boxes.len() {
-                            let b: BoxGeo = cache.boxes[hit.to_u64()]
-                            let (vx, vy) = viewport_box_xy(hvm.page.sub_doms[si], cache, hit, 0.0, 0.0)
-                            b.x = vx; b.y = vy
-                            .Some(b)
-                        } else { .None }
-                        return (hit, bx)
+                let h_hit: u32 = NIL
+                let h_bx: Option<BoxGeo> = .None
+                let h_xm: Option<marrow_raster.Affine2D> = .None
+                if std.mem.replace(mut t.frames[hidx].child_vm, .None) is .Some(hm) {
+                    let hvm: marrow.js.Vm = hm
+                    if si < hvm.page.sub_doms.len() && hvm.page.ensure_sub_layout(sd) {
+                        if hvm.page.sub_layouts[si] is .Some(cache) {
+                            let (sx, sy) = hvm.page.sub_scroll_of(sd)
+                            h_hit = hit_test_layout(hvm.page.sub_doms[si], cache, lx, ly, sx, sy)
+                            if h_hit != NIL && h_hit.to_u64() < cache.boxes.len() {
+                                let b: BoxGeo = cache.boxes[h_hit.to_u64()]
+                                let (vx, vy) = viewport_box_xy(hvm.page.sub_doms[si], cache, h_hit, sx, sy)
+                                b.x = vx; b.y = vy
+                                h_bx = .Some(b)
+                                h_xm = node_transform_matrix_on(hvm.page.sub_doms[si], cache, h_hit, sx, sy)
+                            }
+                        }
                     }
+                    t.frames[hidx].child_vm = .Some(hvm)
                 }
+                return (h_hit, h_bx, h_xm)
             }
         }
-        return (NIL, .None)
+        return (NIL, .None, .None)
     }
     let out_hit: u32 = NIL
     let out_bx: Option<BoxGeo> = .None
+    let out_xm: Option<marrow_raster.Affine2D> = .None
     if std.mem.replace(mut t.frames[idx].child_vm, .None) is .Some(m) {
         let cvm: marrow.js.Vm = m
         cvm.page.viewport = (cvw, cvh)
@@ -4248,19 +4784,19 @@ priv fn Tab.frame_hit_at(mut t: Tab, fid: u32, lx: f64, ly: f64, vw: u32, vh: u3
                 let (vx, vy) = viewport_box_xy(cvm.page.dom, cache, out_hit, cvm.page.scroll_x, cvm.page.scroll_y)
                 b.x = vx; b.y = vy
                 out_bx = .Some(b)
+                out_xm = node_transform_matrix_on(cvm.page.dom, cache, out_hit, cvm.page.scroll_x, cvm.page.scroll_y)
             }
         }
         t.frames[idx].child_vm = .Some(cvm)
     }
-    (out_hit, out_bx)
+    (out_hit, out_bx, out_xm)
 }
 
-/// Returns `(content_x, content_y, content_w, content_h)` of frame `fid`'s content box in main viewport coordinates.
-pub fn Tab.frame_viewport_box(mut t: Tab, fid: u32) -> Option<(f64, f64, f64, f64)> {
+/// Computes cumulative `(transform_from_frame_to_main_viewport, content_w, content_h)` for frame `fid`.
+priv fn Tab.frame_viewport_transform(mut t: Tab, fid: u32) -> Option<(marrow_raster.Affine2D, f64, f64)> {
     if fid == 0 {
-        return .Some((0.0, 0.0, t.vm.page.viewport.0.to_f64(), t.vm.page.viewport.1.to_f64()))
+        return .Some((marrow_raster.Affine2D.identity(), t.vm.page.viewport.0.to_f64(), t.vm.page.viewport.1.to_f64()))
     }
-    // Walk ancestors into a chain [root_child, ..., fid].
     let chain: Vec<u32> = []
     let cur: u32 = fid
     for _step in 0..8u32 {
@@ -4269,8 +4805,7 @@ pub fn Tab.frame_viewport_box(mut t: Tab, fid: u32) -> Option<(f64, f64, f64, f6
         chain.push(cur)
         cur = t.frames[idx].parent_frame_id
     }
-    let ox: f64 = 0.0
-    let oy: f64 = 0.0
+    let total: marrow_raster.Affine2D = marrow_raster.Affine2D.identity()
     let pw: f64 = t.vm.page.viewport.0.to_f64()
     let ph: f64 = t.vm.page.viewport.1.to_f64()
     let pfid: u32 = 0
@@ -4280,19 +4815,41 @@ pub fn Tab.frame_viewport_box(mut t: Tab, fid: u32) -> Option<(f64, f64, f64, f6
         let cfid: u32 = chain[ci]
         let .Some(cidx) = t.frame_index(cfid) else { return .None }
         let owner_local: u32 = node_local(t.frames[cidx].owner_node)
-        let .Some(b) = t.frame_box_at(pfid, owner_local, std.num.max(pw.round().to_u32(), 1u32), std.num.max(ph.round().to_u32(), 1u32)) else { return .None }
+        let .Some((b, xm_opt)) = t.frame_box_xform_at(pfid, owner_local, std.num.max(pw.round().to_u32(), 1u32), std.num.max(ph.round().to_u32(), 1u32)) else { return .None }
         if !b.rendered { return .None }
         let cx: f64 = b.x + b.border_left + b.pad_left
         let cy: f64 = b.y + b.border_top + b.pad_top
         let cw: f64 = std.num.max(b.width - b.border_left - b.border_right - b.pad_left - b.pad_right, 0.0)
         let ch: f64 = std.num.max(b.height - b.border_top - b.border_bottom - b.pad_top - b.pad_bottom, 0.0)
-        ox += cx
-        oy += cy
+        let step_m: marrow_raster.Affine2D = match xm_opt {
+            .Some(xm) => xm.mul(marrow_raster.Affine2D.translate(cx, cy)),
+            .None => marrow_raster.Affine2D.translate(cx, cy),
+        }
+        total = total.mul(step_m)
         pw = cw
         ph = ch
         pfid = cfid
     }
-    .Some((ox, oy, pw, ph))
+    .Some((total, pw, ph))
+}
+
+/// Returns `(content_w, content_h)` for frame `fid` (falling back to `(300, 150)` if unlaid out).
+pub fn Tab.frame_content_viewport(mut t: Tab, fid: u32) -> (u32, u32) {
+    if fid == 0 { return t.vm.page.viewport }
+    if t.frame_viewport_transform(fid) is .Some((_, cw, ch)) {
+        if cw >= 1.0 && ch >= 1.0 {
+            return (cw.round().to_u32(), ch.round().to_u32())
+        }
+    }
+    (300u32, 150u32)
+}
+
+/// Returns `(content_x, content_y, content_w, content_h)` of frame `fid`'s content box in main viewport coordinates.
+pub fn Tab.frame_viewport_box(mut t: Tab, fid: u32) -> Option<(f64, f64, f64, f64)> {
+    let .Some((m, cw, ch)) = t.frame_viewport_transform(fid) else { return .None }
+    let (x0, y0) = m.apply(0.0, 0.0)
+    let (x1, y1) = m.apply(cw, ch)
+    .Some((std.num.min(x0, x1), std.num.min(y0, y1), (x1 - x0).abs(), (y1 - y0).abs()))
 }
 
 /// Returns `(box_geo_in_frame, frame_offset_x, frame_offset_y)` for element `(fid, local_id)`.
@@ -4301,6 +4858,19 @@ pub fn Tab.frame_node_box(mut t: Tab, fid: u32, local_id: u32) -> Option<(BoxGeo
     let .Some(b) = t.frame_box_at(fid, local_id, std.num.max(cw.round().to_u32(), 1u32), std.num.max(ch.round().to_u32(), 1u32)) else { return .None }
     if !b.rendered { return .None }
     .Some((b, ox, oy))
+}
+
+/// Returns `(box_geo_in_frame, (a, b, c, d, e, f))` mapping element's frame-local coordinates to main viewport coordinates
+/// (including both the element's own/ancestor CSS transforms AND any parent iframe CSS transforms).
+pub fn Tab.frame_node_box_xform(mut t: Tab, fid: u32, local_id: u32) -> Option<(BoxGeo, (f64, f64, f64, f64, f64, f64))> {
+    let .Some((fm, cw, ch)) = t.frame_viewport_transform(fid) else { return .None }
+    let .Some((b, xm_opt)) = t.frame_box_xform_at(fid, local_id, std.num.max(cw.round().to_u32(), 1u32), std.num.max(ch.round().to_u32(), 1u32)) else { return .None }
+    if !b.rendered { return .None }
+    let full: marrow_raster.Affine2D = match xm_opt {
+        .Some(xm) => fm.mul(xm),
+        .None => fm,
+    }
+    .Some((b, (full.a, full.b, full.c, full.d, full.e, full.f)))
 }
 
 /// Recursively hit-tests viewport point `(x, y)` through any nested `<iframe>`/`<frame>` elements,
@@ -4315,17 +4885,21 @@ pub fn Tab.hit_test_frames(mut t: Tab, x: f64, y: f64) -> (u32, u32, f64, f64) {
     let vw: u32 = t.vm.page.viewport.0
     let vh: u32 = t.vm.page.viewport.1
     for _depth in 0..8u32 {
-        let (hit, bx_opt) = t.frame_hit_at(cur_fid, lx, ly, vw, vh)
+        let (hit, bx_opt, xm_opt) = t.frame_hit_at(cur_fid, lx, ly, vw, vh)
         if hit == NIL { return (cur_fid, NIL, lx, ly) }
         let child_fid: u32 = t.frame_id_for_owner(cur_fid, hit)
         if child_fid == 0 { return (cur_fid, hit, lx, ly) }
         let .Some(b) = bx_opt else { return (cur_fid, hit, lx, ly) }
+        let (ux, uy) = match xm_opt {
+            .Some(xm) => match xm.invert() { .Some(inv) => inv.apply(lx, ly), .None => return (cur_fid, hit, lx, ly) },
+            .None => (lx, ly),
+        }
         let cx: f64 = b.x + b.border_left + b.pad_left
         let cy: f64 = b.y + b.border_top + b.pad_top
         let cw: f64 = std.num.max(b.width - b.border_left - b.border_right - b.pad_left - b.pad_right, 1.0)
         let ch: f64 = std.num.max(b.height - b.border_top - b.border_bottom - b.pad_top - b.pad_bottom, 1.0)
-        lx -= cx
-        ly -= cy
+        lx = ux - cx
+        ly = uy - cy
         vw = cw.round().to_u32()
         vh = ch.round().to_u32()
         cur_fid = child_fid
@@ -4336,18 +4910,21 @@ pub fn Tab.hit_test_frames(mut t: Tab, x: f64, y: f64) -> (u32, u32, f64, f64) {
 /// Fast O(1) check whether a mounted CDP tab has background iframe document/script loads or routed fetches in flight.
 pub fn Tab.has_pending_frame_bg(t: Tab) -> bool {
     if !t.cdp_active { return false }
-    if t.doc_close_pending_load { return true }
+    if t.doc_close_pending_load || !t.cross_sw_out.is_empty() || !t.cross_sw_done.is_empty() { return true }
     if !t.paused_fetches.is_empty() || !t.flights.is_empty() || !t.vm.page.calls.is_empty() || !t.vm.page.aborted.is_empty() || !t.blocked_fetches.is_empty() { return true }
+    if !t.vm.page.scripts.is_empty() || !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() { return true }
     if !t.css_flights.is_empty() || !t.img_flights.is_empty() || !t.pending_img_events.is_empty() { return true }
     if !t.vm.page.ws_cmds.is_empty() || !t.vm.page.sse_cmds.is_empty() || !t.ws_list.is_empty() || !t.sse_list.is_empty() { return true }
-    if !t.vm.page.download_reqs.is_empty() || !t.vm.page.same_doc_navs.is_empty() || !t.cdp_pending_downloads.is_empty() { return true }
-    if t.img_scan_gen != t.page_gen || t.img_scan_ver != t.vm.page.dom.version { return true }
+    if !t.vm.page.download_reqs.is_empty() || !t.vm.page.same_doc_navs.is_empty() || !t.vm.page.cross_tab_msgs.is_empty() || !t.cdp_pending_downloads.is_empty() { return true }
+    if t.img_scan_gen != t.page_gen || t.img_scan_ver != t.vm.page.dom.version || t.img_scan_ext != t.img_scan_sig() { return true }
+    if t.vm.page.dom.nodes_added != t.css_scan_nodes || t.vm.page.dom.attrs_changed != t.css_scan_attrs || t.vm.page.dom.text_changed != t.css_scan_text { return true }
+    if t.cdp_screencast_active && t.cdp_screencast_inflight < 5 && (t.cdp_screencast_last_gen != t.page_gen || t.cdp_screencast_last_ver != t.vm.page.dom.version) { return true }
     if t.frames.is_empty() && t.frame_flights.is_empty() && t.vm.page.frame_cmds.is_empty() { return false }
     if !t.frame_flights.is_empty() || !t.vm.page.frame_cmds.is_empty() { return true }
     for fr in t.frames {
         if fr.pending_inline_commit || !fr.pending_mod_scripts.is_empty() { return true }
         if fr.child_vm is .Some(cvm) {
-            if cvm.page.nav.is_some() || !cvm.page.frame_cmds.is_empty() { return true }
+            if cvm.page.nav.is_some() || !cvm.page.frame_cmds.is_empty() || !cvm.page.worker_cmds.is_empty() || !cvm.page.calls.is_empty() || !cvm.pending_imports.is_empty() { return true }
         }
     }
     false
@@ -4355,6 +4932,7 @@ pub fn Tab.has_pending_frame_bg(t: Tab) -> bool {
 
 /// True when an idle CDP tab has background iframe work, due JS timers, or active Web Workers ready to step.
 pub fn Tab.has_due_bg_work(t: Tab, now: i64) -> bool {
+    if t.vm.time_sliced { return false }
     if t.has_pending_frame_bg() { return true }
     if !t.cdp_active || t.halted { return false }
     for tm in t.vm.page.timers {
@@ -4362,11 +4940,14 @@ pub fn Tab.has_due_bg_work(t: Tab, now: i64) -> bool {
     }
     let (wbusy, wnext) = t.worker_work_status(now)
     if wbusy || wnext <= 0 { return true }
+    let (fbusy, fnext) = t.frame_work_status(now)
+    if fbusy || fnext <= 0 { return true }
     false
 }
 
 /// Advances background iframe fetches, routed subresources, due JS timers, Web Workers & frame commands on a mounted CDP tab when idle.
 pub fn Tab.pump_frame_bg(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.Sys } {
+    if t.vm.time_sliced { return false }
     let now: i64 = marrow.net.Sys.det_now_ms()
     if !t.has_due_bg_work(now) { return false }
     // Fire up to 16 due JS timers so async `setTimeout` callbacks emit pageerror/console/fetch while CDP is idle.
@@ -4386,12 +4967,18 @@ pub fn Tab.pump_frame_bg(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.
             fired += 1
         }
     }
-    if !t.workers.is_empty() || !t.vm.page.worker_cmds.is_empty() || !t.worker_flights.is_empty() {
+    if !t.workers.is_empty() || !t.vm.page.worker_cmds.is_empty() || t.has_frame_worker_cmds() || !t.worker_flights.is_empty() {
         t.land_worker_flights()
         let _ = t.pump_workers()
     }
     if !t.vm.page.calls.is_empty() || !t.blocked_fetches.is_empty() || !t.vm.page.aborted.is_empty() {
         t.drain_page_fetches()
+    }
+    if !t.vm.page.scripts.is_empty() {
+        for sid in std.mem.take(mut t.vm.page.scripts) { t.inserted(sid) }
+    }
+    if !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() {
+        t.pump_modules()
     }
     if !t.flights.is_empty() {
         let bodies: Map<u32, str> = Map.new()
@@ -4401,6 +4988,10 @@ pub fn Tab.pump_frame_bg(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.
         }
         t.microtasks()
     }
+    if !t.vm.pending_imports.is_empty() || !t.pending_mod_scripts.is_empty() {
+        t.pump_modules()
+    }
+    t.maybe_scan_dynamic_css()
     if !t.css_flights.is_empty() { let _ = t.land_css_flights() }
     t.scan_and_fetch_images()
     if !t.img_flights.is_empty() { t.land_img_flights() }
@@ -4411,13 +5002,18 @@ pub fn Tab.pump_frame_bg(mut t: Tab) -> bool needs { marrow.js.Host, marrow.net.
     if !t.cdp_pending_downloads.is_empty() { t.pump_cdp_downloads() }
     t.land_frame_flights()
     t.finish_deferred_iframes()
-    let _ = t.pump_frames_cmds_only()
+    let _ = t.pump_frames()
+    if !t.workers.is_empty() || !t.vm.page.worker_cmds.is_empty() || t.has_frame_worker_cmds() || !t.worker_flights.is_empty() {
+        t.land_worker_flights()
+        let _ = t.pump_workers()
+    }
     if t.doc_close_pending_load && t.css_flights.is_empty() && t.img_flights.is_empty() && t.frame_flights.is_empty() {
         t.complete_doc_close_load()
     }
     if !t.vm.page.calls.is_empty() || !t.blocked_fetches.is_empty() || !t.vm.page.aborted.is_empty() {
         t.drain_page_fetches()
     }
+    if t.cdp_screencast_active { t.maybe_emit_screencast_frame(false) }
     true
 }
 

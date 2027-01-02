@@ -178,6 +178,7 @@ pub struct Page {
     pub languages: Vec<str>
     pub timezone: str
     pub user_agent: str
+    pub platform: str = ""
     pub viewport: (u32, u32)
     /// `(id, due)` in milliseconds on the monotonic clock.
     pub timers: Vec<(u64, i64)>
@@ -190,6 +191,12 @@ pub struct Page {
     pub worker_cmds: Vec<WorkerCmd>
     pub worker_id: u32
     pub worker_net: Vec<WorkerNetCtx>
+    /// Active clients `(clientId, url)` synced into Service Worker VMs before `FetchEvent` / `clients.*` (empty on normal pages).
+    pub sw_clients: Vec<(str, str)> = []
+    /// Live Service Worker registrations `(scope, url, state, wid)` visible to `navigator.serviceWorker.getRegistrations()` (empty at rest).
+    pub sw_regs: Vec<(str, str, str, u32)> = []
+    /// Pre-fetched `importScripts` sources cached when CDP `Fetch` interception is active on a Service Worker.
+    pub sw_import_cache: Vec<(str, str)> = []
     pub nav: Option<Nav>
     /// Script elements that already ran or were queued, and those a script just inserted.
     pub ran: Set<u32>
@@ -202,6 +209,10 @@ pub struct Page {
     pub layout: Option<LayoutCache>
     /// Lazily computed layout caches for same-origin `sub_doms` (empty when unused -> 0 heap allocs).
     pub sub_layouts: Vec<Option<LayoutCache>> = []
+    /// Per-subdocument viewport scroll offsets `(scroll_x, scroll_y)` (empty when unused).
+    pub sub_scrolls: Vec<(f64, f64)> = []
+    /// Loaded external `<link rel=stylesheet>` sheets per same-origin `sub_doms` slot (empty when unused).
+    pub sub_ext_sheets: Vec<Vec<ExtStylesheet>> = []
     /// Per-action state effect accumulator (preserved across document commits; empty on clean reads).
     pub effects: EffectLog
     /// Normalized MIME type of the committed document response (e.g. `text/html`, `application/pdf`).
@@ -247,6 +258,8 @@ pub struct Page {
     pub popup_reqs: Vec<PopupRequest> = []
     pub popup_seq: u32 = 0
     pub popup_close_seqs: Vec<u32> = []
+    /// Pending cross-tab `postMessage` deliveries `(popup_seq_or_0, payload_json, target_origin, sender_origin)` (empty at rest).
+    pub cross_tab_msgs: Vec<(u32, str, str, str)> = []
     /// True when this page was opened via `window.open` / `<a target="_blank" rel="opener">` with a live opener.
     pub has_opener: bool = false
     /// Set by `window.close()` so CDP closes this target cleanly after the turn completes.
@@ -264,6 +277,10 @@ pub struct Page {
     pub images: Vec<PageImage> = []
     /// Monotonic image registry mutation counter (invalidates `Page.layout` when intrinsic image sizes land).
     pub img_epoch: u64 = 0
+    /// Detached / dynamically-assigned `<img>` nodes `(packed_node_id, resolved_url)` queued via JS `img.src = ...`.
+    pub pending_img_nodes: Vec<(u32, str)> = []
+    /// Monotonic counter bumped whenever JS assigns `img.src` (triggers image scan even for detached `new Image()`).
+    pub img_req_ver: u64 = 0
     /// Set by `document.close()` after `document.open()` so CDP/Tab runs scripts & emits `DOMContentLoaded`/`load`.
     pub doc_closed: bool = false
     /// Same-origin child iframe `sub_doc` indices closed via `document.open()/write()/close()` (empty at rest -> 0 alloc).
@@ -272,8 +289,8 @@ pub struct Page {
     pub cdp_bindings_out: Vec<(u32, str, str)> = []
     /// Pending `Page.fileChooserOpened` events `(frame_id_or_0, doc_idx, local_node_id, multiple)` (empty at rest).
     pub file_chooser_reqs: Vec<(u32, u32, u32, bool)> = []
-    /// Pending same-document navigations (`history.pushState`/`replaceState`/hash) `(frame_id_or_0, url)` for CDP.
-    pub same_doc_navs: Vec<(u32, str)> = []
+    /// Pending same-document navigations (`history.pushState`/`replaceState`/hash/traverse) `(frame_id_or_0, url, mode: 0=replace, 1=push, 2=traverse)` for CDP.
+    pub same_doc_navs: Vec<(u32, str, u8)> = []
     /// True when CDP `Input.setInterceptDrags` is enabled on this page.
     pub intercept_drags: bool = false
     /// Pending `Input.dragIntercepted` JSON `data` objects queued by JS `dragstart` (empty at rest).
@@ -301,6 +318,8 @@ pub struct Page {
     pub cdp_dialogs_open: Vec<(str, str, str)> = []
     /// Buffered CDP `Runtime.exceptionThrown` payloads queued by uncaught JS `report(e)`.
     pub cdp_exceptions: Vec<str> = []
+    /// Set by CDP `Emulation.setScriptExecutionDisabled`; controls `<noscript>` parsing & script execution.
+    pub js_disabled: bool = false
 }
 
 pub fn Page.is_long_timer(p: Page, id: u64) -> bool {
@@ -1257,6 +1276,83 @@ pub fn set_inner(mut d: Dom, id: u32, html_text: str) {
     for c in d.children(frag) { d.append(into, c) }
 }
 
+priv fn is_block_styled(d: Dom, id: u32, styles: Vec<CompStyle>) -> bool {
+    if id == NIL || id.to_u64() >= d.nodes.len() || d.at(id).kind != ELEMENT { return false }
+    if !styles.is_empty() && id.to_u64() < styles.len() {
+        let disp: u8 = styles[id.to_u64()].display
+        if disp == D_BLOCK || disp == D_FLEX || disp == D_GRID || disp == D_LIST_ITEM || disp == D_TABLE || disp == D_TABLE_ROW || disp == D_TABLE_CAPTION || disp == D_FLOW_ROOT {
+            return true
+        }
+        let pid: u32 = d.at(id).parent
+        if pid != NIL && pid.to_u64() < styles.len() {
+            let pd: u8 = styles[pid.to_u64()].display
+            return pd == D_FLEX || pd == D_INLINE_FLEX || pd == D_GRID || pd == D_INLINE_GRID
+        }
+        return false
+    }
+    is_block(d.at(id).name)
+}
+
+/// CSS-aware `innerText` helper: skips `display: none` / `visibility: hidden`, and separates
+/// block-level elements AND blockified flex/grid items (CSS Display §2.7) onto their own lines.
+priv fn dom_inner_text_styled(d: Dom, root: u32, styles: Vec<CompStyle>) -> str {
+    let out: str = ""
+    let has_st: bool = !styles.is_empty()
+    let n: u32 = d.following(root, root)
+    while n != NIL {
+        let x: view Node = d.at(n)
+        if x.kind == ELEMENT {
+            if !d.visible(n) || (has_st && n.to_u64() < styles.len() && styles[n.to_u64()].display == D_NONE) {
+                n = d.skip(n, root)
+                continue
+            }
+            if (is_block_styled(d, n, styles) || x.name == "br") && !out.is_empty() && !out.ends_with("\n") {
+                while out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+                out.push("\n")
+            }
+        } else if x.kind == TEXT {
+            let vis_ok: bool = true
+            if has_st && x.parent != NIL && x.parent.to_u64() < styles.len() {
+                if styles[x.parent.to_u64()].visibility != V_VISIBLE { vis_ok = false }
+            }
+            if vis_ok { push_flow(mut out, x.text) }
+        }
+        let next: u32 = d.following(n, root)
+        if next != NIL && !out.is_empty() && !out.ends_with("\n") {
+            let up: u32 = n
+            while up != NIL && up != root && !d.within(next, up) {
+                if d.at(up).kind == ELEMENT && is_block_styled(d, up, styles) { out.push("\n") }
+                up = d.at(up).parent
+                if out.ends_with("\n") { break }
+            }
+        }
+        n = next
+    }
+    out.trim().clone()
+}
+
+pub fn Page.inner_text_in(mut p: Page, di: u32, root: u32) -> str {
+    if di == 0 {
+        if p.dom.connected(root) {
+            p.ensure_layout()
+            if p.layout is .Some(cache) {
+                return dom_inner_text_styled(p.dom, root, cache.styles)
+            }
+        }
+        return p.dom.inner_text(root)
+    }
+    let si: u64 = (di - 1u32).to_u64()
+    if si < p.sub_doms.len() {
+        if p.sub_doms[si].connected(root) && p.ensure_sub_layout(di) {
+            if p.sub_layouts[si] is .Some(cache) {
+                return dom_inner_text_styled(p.sub_doms[si], root, cache.styles)
+            }
+        }
+        return p.sub_doms[si].inner_text(root)
+    }
+    ""
+}
+
 /// Rendered-text approximation: hidden parts dropped, blocks on their own lines.
 pub fn Dom.inner_text(d: Dom, root: u32) -> str {
     let out: str = ""
@@ -1655,7 +1751,7 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         },
         N_DOM_INNER_TEXT => {
             let (di, li) = node_at_doc(mut vm, args, 0)?
-            let t: str = dom_view(vm.page, di).inner_text(li)
+            let t: str = vm.page.inner_text_in(di, li)
             vm.h.str(t)
         },
         N_DOM_ATTR => {
@@ -1924,11 +2020,12 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
         },
         N_DOM_SET_URL => {
             let next: str = text_at(mut vm, args, 0)
-            if next != vm.page.url {
+            let mode: u8 = if args.n >= 2 && vm.arg(args, 1).is_num() { num_at(vm, args, 1).to_u8() } else { 0u8 }
+            if next != vm.page.url || mode == 1u8 {
                 vm.page.url = next.clone()
                 vm.page.dirty = true
                 if vm.page.same_doc_navs.len() < 128 {
-                    vm.page.same_doc_navs.push((vm.page.frame_id, next))
+                    vm.page.same_doc_navs.push((vm.page.frame_id, next, mode))
                 }
             }
             marrow.js.UNDEF
@@ -2815,6 +2912,111 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                     }
                     marrow.js.UNDEF
                 },
+                10 => {
+                    // Page -> Tab: navigator.serviceWorker.register(url, scope, is_module)
+                    let req_id: u32 = num_at(vm, args, 1).to_u32()
+                    let url: str = text_at(mut vm, args, 2)
+                    let scope: str = text_at(mut vm, args, 3)
+                    let is_module: bool = vm.truthy(vm.arg(args, 4))
+                    vm.page.worker_cmds.push(.SwRegister { req_id, url, scope, is_module })
+                    marrow.js.UNDEF
+                },
+                11 => {
+                    // Page/SW -> Tab: registration.update(scope)
+                    let req_id: u32 = num_at(vm, args, 1).to_u32()
+                    let scope: str = text_at(mut vm, args, 2)
+                    vm.page.worker_cmds.push(.SwUpdate { req_id, scope })
+                    marrow.js.UNDEF
+                },
+                12 => {
+                    // Page/SW -> Tab: registration.unregister(scope)
+                    let req_id: u32 = num_at(vm, args, 1).to_u32()
+                    let scope: str = text_at(mut vm, args, 2)
+                    vm.page.worker_cmds.push(.SwUnregister { req_id, scope })
+                    marrow.js.UNDEF
+                },
+                13 => {
+                    // Page -> SW: sw.postMessage(payloadJson)
+                    let wid: u32 = num_at(vm, args, 1).to_u32()
+                    let payload_json: str = text_at(mut vm, args, 2)
+                    vm.page.worker_cmds.push(.ToWorker { id: wid, payload_json })
+                    marrow.js.UNDEF
+                },
+                14 => {
+                    // SW -> Tab: self.skipWaiting()
+                    if vm.page.worker_id != 0 {
+                        vm.page.worker_cmds.push(.SwSkipWaiting { id: vm.page.worker_id })
+                    }
+                    marrow.js.UNDEF
+                },
+                15 => {
+                    // SW -> Tab: self.clients.claim()
+                    if vm.page.worker_id != 0 {
+                        vm.page.worker_cmds.push(.SwClaim { id: vm.page.worker_id })
+                    }
+                    marrow.js.UNDEF
+                },
+                16 => {
+                    // SW: self.clients.get(id) / matchAll() -> flat [id0, url0, id1, url1, ...]
+                    let flat: Vec<marrow.js.Val> = []
+                    for c in vm.page.sw_clients.clone() {
+                        flat.push(vm.h.str(c.0))
+                        flat.push(vm.h.str(c.1))
+                    }
+                    vm.new_array(flat)
+                },
+                17 => {
+                    // SW -> Page: client.postMessage(clientId, payloadJson)
+                    if vm.page.worker_id != 0 {
+                        let client_id: str = text_at(mut vm, args, 1)
+                        let payload_json: str = text_at(mut vm, args, 2)
+                        vm.page.worker_cmds.push(.SwClientMsg { id: vm.page.worker_id, client_id, payload_json })
+                    }
+                    marrow.js.UNDEF
+                },
+                18 => {
+                    // SW -> Tab: install/activate lifecycle event settled
+                    if vm.page.worker_id != 0 {
+                        let phase: u32 = num_at(vm, args, 1).to_u32()
+                        let ok: bool = vm.truthy(vm.arg(args, 2))
+                        vm.page.worker_cmds.push(.SwLifecycleDone { id: vm.page.worker_id, phase, ok })
+                    }
+                    marrow.js.UNDEF
+                },
+                19 => {
+                    // SW -> Tab: FetchEvent settled (kind: 0=fallthrough, 1=Response, 2=rejected)
+                    if vm.page.worker_id != 0 {
+                        let seq: u32 = num_at(vm, args, 1).to_u32()
+                        let kind: u32 = num_at(vm, args, 2).to_u32()
+                        let status: u32 = num_at(vm, args, 3).to_u32()
+                        let status_text: str = text_at(mut vm, args, 4)
+                        let headers_json: str = text_at(mut vm, args, 5)
+                        let body_v: marrow.js.Val = vm.arg(args, 6)
+                        let body: Vec<u8> = if buf_bytes_copy(vm, body_v) is .Some(bs) {
+                            bs
+                        } else if body_v.is_str() {
+                            std.bytes.of_str(vm.h.text(body_v.id()))
+                        } else { [] }
+                        vm.page.worker_cmds.push(.SwFetchDone {
+                            id: vm.page.worker_id, seq, kind, status, status_text, headers_json, body,
+                        })
+                    }
+                    marrow.js.UNDEF
+                },
+                20 => {
+                    // Page -> Tab: navigator.serviceWorker.getRegistrations() -> flat [scope, url, state, wid, ...]
+                    let flat: Vec<marrow.js.Val> = []
+                    let orig: str = vm.page.origin()
+                    for reg in vm.page.sw_regs.clone() {
+                        if origin_of(reg.0) == orig {
+                            flat.push(vm.h.str(reg.0))
+                            flat.push(vm.h.str(reg.1))
+                            flat.push(vm.h.str(reg.2))
+                            flat.push(marrow.js.Val.int(reg.3.to_i64()))
+                        }
+                    }
+                    vm.new_array(flat)
+                },
                 _ => marrow.js.UNDEF,
             }
         },
@@ -2970,14 +3172,15 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                 canvas_draw_dom_image_native(mut vm, args)?
             } else if raw_op == 450 {
                 let di: u32 = if vm.arg(args, 1).is_num() { num_at(vm, args, 1).to_u32() } else { 0 }
+                let scr: bool = !vm.page.js_disabled
                 if di > 0 && (di - 1).to_u64() < vm.page.sub_doms.len() {
                     let si: u64 = (di - 1).to_u64()
                     clear_ran_for_subdoc(vm.page.sub_doms[si], di, mut vm.page.ran)
-                    vm.page.sub_doms[si] = parse("<html><head></head><body></body></html>", true)
+                    vm.page.sub_doms[si].replace_content_preserve_ids("<html><head></head><body></body></html>", scr)
                     if si < vm.page.sub_layouts.len() { vm.page.sub_layouts[si] = .None }
                     vm.page.dirty = true
                 } else {
-                    vm.page.dom = parse("", true)
+                    vm.page.dom.replace_content_preserve_ids("", scr)
                     vm.page.layout = .None
                     vm.page.selectors = Map.new()
                     vm.page.cssom = []
@@ -2991,13 +3194,14 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             } else if raw_op == 451 {
                 let buf: str = text_at(mut vm, args, 1)
                 let di: u32 = if vm.arg(args, 2).is_num() { num_at(vm, args, 2).to_u32() } else { 0 }
+                let scr: bool = !vm.page.js_disabled
                 if di > 0 && (di - 1).to_u64() < vm.page.sub_doms.len() {
                     let si: u64 = (di - 1).to_u64()
-                    vm.page.sub_doms[si] = parse(buf, true)
+                    vm.page.sub_doms[si].replace_content_preserve_ids(buf, scr)
                     if si < vm.page.sub_layouts.len() { vm.page.sub_layouts[si] = .None }
                     vm.page.dirty = true
                 } else {
-                    vm.page.dom = parse(buf, true)
+                    vm.page.dom.replace_content_preserve_ids(buf, scr)
                     vm.page.layout = .None
                     vm.page.selectors = Map.new()
                     vm.page.dirty = true
@@ -3006,16 +3210,22 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
             } else if raw_op == 452 {
                 let buf: str = text_at(mut vm, args, 1)
                 let di: u32 = if vm.arg(args, 2).is_num() { num_at(vm, args, 2).to_u32() } else { 0 }
+                let skip_parse: bool = vm.truthy(vm.arg(args, 3))
+                let scr: bool = !vm.page.js_disabled
                 if di > 0 && (di - 1).to_u64() < vm.page.sub_doms.len() {
                     let si: u64 = (di - 1).to_u64()
-                    vm.page.sub_doms[si] = parse(buf, true)
-                    if si < vm.page.sub_layouts.len() { vm.page.sub_layouts[si] = .None }
+                    if !skip_parse {
+                        vm.page.sub_doms[si].replace_content_preserve_ids(buf, scr)
+                        if si < vm.page.sub_layouts.len() { vm.page.sub_layouts[si] = .None }
+                    }
                     vm.page.dirty = true
                     if !vm.page.sub_docs_closed.contains(di) { vm.page.sub_docs_closed.push(di) }
                 } else {
-                    vm.page.dom = parse(buf, true)
-                    vm.page.layout = .None
-                    vm.page.selectors = Map.new()
+                    if !skip_parse {
+                        vm.page.dom.replace_content_preserve_ids(buf, scr)
+                        vm.page.layout = .None
+                        vm.page.selectors = Map.new()
+                    }
                     vm.page.dirty = true
                     vm.page.doc_closed = true
                 }
@@ -3026,6 +3236,24 @@ priv fn dom_native(mut vm: marrow.js.Vm, id: u32, _this_val: marrow.js.Val, args
                 let bfid: u32 = if vm.arg(args, 3).is_num() { num_at(vm, args, 3).to_u32() } else { vm.page.frame_id }
                 if vm.page.cdp_bindings_out.len() < 1000 {
                     vm.page.cdp_bindings_out.push((bfid, bname, bpayload))
+                }
+                marrow.js.UNDEF
+            } else if raw_op == 454 {
+                let pid_n: u32 = num_at(vm, args, 1).to_u32()
+                let resolved_u: str = text_at(mut vm, args, 2).trim().clone()
+                if !resolved_u.is_empty() {
+                    let replaced: bool = false
+                    for pi in 0u64..vm.page.pending_img_nodes.len() {
+                        if vm.page.pending_img_nodes[pi].0 == pid_n {
+                            vm.page.pending_img_nodes[pi] = (pid_n, resolved_u.clone())
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced && vm.page.pending_img_nodes.len() < IMG_MAX_PER_PAGE {
+                        vm.page.pending_img_nodes.push((pid_n, resolved_u))
+                    }
+                    vm.page.img_req_ver += 1
                 }
                 marrow.js.UNDEF
             } else if raw_op == 430 {
@@ -3319,10 +3547,16 @@ priv fn action_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -> m
             while vm.page.dialogs.len() > MAX_DIALOG_RECORDS { let _ = try vm.page.dialogs.remove(0) }
             marrow.js.NULL
         },
-        // 1: scroll get (sub: 0=scrollX, 1=scrollY)
+        // 1: scroll & viewport get (sub: 0=scrollX, 1=scrollY, 2=innerWidth, 3=innerHeight; optional arg2: doc_idx)
         1 => {
             let sub: u32 = num_at(vm, args, 1).to_u32()
-            marrow.js.Val.num(if sub == 0 { vm.page.scroll_x } else { vm.page.scroll_y })
+            let di: u32 = if args.n >= 3 && vm.arg(args, 2).is_num() { num_at(vm, args, 2).to_u32() } else { 0u32 }
+            if sub == 2 || sub == 3 {
+                let vp: (u32, u32) = if di == 0 { vm.page.viewport } else { vm.page.sub_viewport(di) }
+                return marrow.js.Val.num(if sub == 2 { vp.0.to_f64() } else { vp.1.to_f64() })
+            }
+            let (sx, sy) = vm.page.sub_scroll_of(di)
+            marrow.js.Val.num(if sub == 0 { sx } else { sy })
         },
         // 2: queue popup request (arg1=url, arg2=target, arg3=features, arg4=flags: bit0=no_opener, bits1..=opener_frame_id)
         2 => {
@@ -3414,10 +3648,12 @@ priv fn action_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -> m
             }
             let a: f64 = num_at(vm, args, 2)
             let b: f64 = num_at(vm, args, 3)
+            let di: u32 = if args.n >= 5 && vm.arg(args, 4).is_num() { num_at(vm, args, 4).to_u32() } else { 0u32 }
             let changed: bool = if sub == 0 {
-                vm.page.set_scroll(a, b)
+                vm.page.set_scroll_in(di, a, b)
             } else {
-                vm.page.set_scroll(vm.page.scroll_x + a, vm.page.scroll_y + b)
+                let (cx, cy) = vm.page.sub_scroll_of(di)
+                vm.page.set_scroll_in(di, cx + a, cy + b)
             }
             marrow.js.Val.of_bool(changed)
         },
@@ -3537,7 +3773,7 @@ priv fn action_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -> m
             ]
             vm.new_array(items)
         },
-        // 16: emulated environment getters (0=onLine, 1=maxTouchPoints, 2=devicePixelRatio, 3=touchEnabled)
+        // 16: emulated environment getters (0=onLine, 1=maxTouchPoints, 2=devicePixelRatio, 3=touchEnabled, 4=platform)
         16 => {
             let sub: u32 = num_at(vm, args, 1).to_u32()
             match sub {
@@ -3545,6 +3781,7 @@ priv fn action_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -> m
                 1 => marrow.js.Val.int(vm.page.max_touch_points),
                 2 => marrow.js.Val.num(if vm.page.device_scale_factor > 0.0 { vm.page.device_scale_factor } else { 1.0 }),
                 3 => marrow.js.Val.of_bool(vm.page.touch_enabled),
+                4 => vm.h.str(if !vm.page.platform.is_empty() { vm.page.platform.clone() } else { "Linux x86_64" }),
                 _ => marrow.js.UNDEF,
             }
         },
@@ -3600,6 +3837,17 @@ priv fn action_native(mut vm: marrow.js.Vm, _id: u32, args: marrow.js.Args) -> m
         },
         // 19: handled in Host.call (microtask checkpoint for trusted UI events)
         19 => marrow.js.UNDEF,
+        // 20: queue cross-tab `postMessage` (arg1=popup_seq or 0 for opener, arg2=payload_json, arg3=target_origin)
+        20 => {
+            let seq: u32 = num_at(vm, args, 1).to_u32()
+            let payload: str = text_at(mut vm, args, 2)
+            let target_orig: str = text_at(mut vm, args, 3)
+            let sender_orig: str = vm.page.origin()
+            if vm.page.cross_tab_msgs.len() < 64 {
+                vm.page.cross_tab_msgs.push((seq, payload, target_orig, sender_orig))
+            }
+            marrow.js.UNDEF
+        },
         _ => fail vm.abort("unknown action builtin"),
     }
 }

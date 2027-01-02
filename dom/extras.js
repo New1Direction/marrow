@@ -768,12 +768,37 @@ class ReadableStream {
   _cancel(r) { this._q.length = 0; this._close(); return Promise.resolve(this._src.cancel ? this._src.cancel(r) : undefined); }
   cancel(r) { if (this.locked) return Promise.reject(new TypeError('ReadableStream is locked')); return this._cancel(r); }
   getReader() { return new ReadableStreamDefaultReader(this); }
-  pipeThrough(t) { this.pipeTo(t.writable).catch(() => {}); return t.readable; }
-  async pipeTo(dest) {
+  pipeThrough(t, opts) { this.pipeTo(t.writable, opts).catch(() => {}); return t.readable; }
+  async pipeTo(dest, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const sig = o.signal;
+    if (sig && sig.aborted) {
+      if (!o.preventAbort) await dest.abort(sig.reason).catch(() => {});
+      if (!o.preventCancel) await this.cancel(sig.reason).catch(() => {});
+      throw sig.reason;
+    }
     const r = this.getReader(), w = dest.getWriter();
-    try { for (;;) { const { value, done } = await r.read(); if (done) break; await w.write(value); } await w.close(); }
-    catch (e) { await w.abort(e).catch(() => {}); throw e; }
-    finally { r.releaseLock(); w.releaseLock(); }
+    let aborted = false, abortReason;
+    const onAbort = () => { aborted = true; abortReason = sig.reason; };
+    if (sig && typeof sig.addEventListener === 'function') sig.addEventListener('abort', onAbort, { once: true });
+    try {
+      for (;;) {
+        if (aborted) throw abortReason;
+        const { value, done } = await r.read();
+        if (aborted) throw abortReason;
+        if (done) break;
+        await w.write(value);
+      }
+      if (!o.preventClose) await w.close();
+    } catch (e) {
+      if (!o.preventAbort) await w.abort(e).catch(() => {});
+      if (!o.preventCancel) await r.cancel(e).catch(() => {});
+      throw e;
+    } finally {
+      if (sig && typeof sig.removeEventListener === 'function') sig.removeEventListener('abort', onAbort);
+      r.releaseLock();
+      w.releaseLock();
+    }
   }
   tee() {
     const r = this.getReader(); let c1, c2, reading = false;
@@ -832,8 +857,8 @@ class WritableStream {
 class TransformStream {
   constructor(tr = {}) {
     let ctrl;
-    this.readable = new ReadableStream({ start(c) { ctrl = c; } });
-    this.writable = new WritableStream({
+    const readable = new ReadableStream({ start(c) { ctrl = c; } });
+    const writable = new WritableStream({
       write(chunk) {
         try {
           if (tr && tr.transform) {
@@ -851,7 +876,16 @@ class TransformStream {
       },
       abort(e) { ctrl.error(e); }
     });
+    def(this, { _readable: readable, _writable: writable });
+    if (tr && tr.start) {
+      try {
+        const sr = tr.start(ctrl);
+        if (sr && typeof sr.then === 'function') sr.catch(e => ctrl.error(e));
+      } catch (e) { ctrl.error(e); }
+    }
   }
+  get readable() { return this._readable; }
+  get writable() { return this._writable; }
   get [Symbol.toStringTag]() { return 'TransformStream'; }
 }
 
@@ -1002,7 +1036,7 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
   if (!e) return;
   const di = e[ID] !== undefined ? (e[ID] >>> 22) : 0;
   const viewW = di > 0 ? subWin(di) : W;
-  const sx = di === 0 ? $.actOp(1, 0) : 0, sy = di === 0 ? $.actOp(1, 1) : 0;
+  const sx = $.actOp(1, 0, di), sy = $.actOp(1, 1, di);
   const r = e[ID] !== undefined ? $.layoutRect(e[ID]) : null;
   const ox = r ? Math.round(x - r[0] - (e.clientLeft || 0)) : x;
   const oy = r ? Math.round(y - r[1] - (e.clientTop || 0)) : y;
@@ -1018,9 +1052,11 @@ const cdpMouse = (id, kind, rx, ry, btn, btns, clicks, mods, dx = 0, dy = 0) => 
     _downEl = e;
     _dragDownX = x; _dragDownY = y; _dragging = false; _dragAccepted = false; _dragOverFired = false;
     _dragSrc = btn === 0 ? _findDraggable(e) : null;
+    const _doc = e.ownerDocument || document;
+    const prevAe = _doc.activeElement;
     fire(e, trust(new W.PointerEvent('pointerdown', o)));
     const mdOk = fire(e, trust(new W.MouseEvent('mousedown', o)));
-    if (mdOk) {
+    if (mdOk && _doc.activeElement === prevAe) {
       const f = e.closest ? e.closest('a[href],button,input,select,textarea,[tabindex],[contenteditable]') : null;
       if (f && !f.disabled) focusTo(f); else if (e.isContentEditable) focusTo(e); else focusTo(null);
       if (btn === 0 && clicks >= 3 && (e.localName === 'textarea' || e.localName === 'input') && typeof e.select === 'function') {
@@ -1131,7 +1167,7 @@ const cdpTouch = (id, kind, ptsJson, mods) => {
   if (!e) return;
   const di = e[ID] !== undefined ? (e[ID] >>> 22) : 0;
   const viewW = di > 0 ? subWin(di) : W;
-  const sx = di === 0 ? $.actOp(1, 0) : 0, sy = di === 0 ? $.actOp(1, 1) : 0;
+  const sx = $.actOp(1, 0, di), sy = $.actOp(1, 1, di);
   const modFlags = { altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8) };
   const mkTouch = (pt, tgt) => new Touch({
     identifier: pt.id ?? 0, target: tgt,
@@ -2152,6 +2188,16 @@ const pmUnwrap = v => {
 };
 const pmEncode = v => JSON.stringify(pmWrap(v, new Set()));
 const pmDecode = s => { try { const parsed = JSON.parse(s); return typeof s === 'string' && s.includes('"__pm"') ? pmUnwrap(parsed) : parsed; } catch { return null; } };
+const postMessageCrossTab = (popupSeq, data, targetOrigin, transfer) => {
+  void transfer;
+  let to = targetOrigin === undefined ? '/' : (typeof targetOrigin === 'string' ? targetOrigin : ((targetOrigin && targetOrigin.targetOrigin) || '/'));
+  if (to === '') throw new DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '' in a call to 'postMessage'.", 'SyntaxError');
+  if (to === '/') to = location.origin;
+  else if (to !== '*') {
+    try { to = new _URL(to).origin; } catch { throw new DOMException(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${to}' in a call to 'postMessage'.`, 'SyntaxError'); }
+  }
+  $.actOp(20, popupSeq, pmEncode(data), to);
+};
 const pmAllows = (to, senderOrig, recvOrig) => {
   if (to === '*') return true;
   if (to === '/') return senderOrig !== 'null' && senderOrig === recvOrig;
@@ -2264,23 +2310,28 @@ class FrameWindow extends EventTarget {
   get localStorage() { return W.localStorage; } get sessionStorage() { return W.sessionStorage; } get indexedDB() { return W.indexedDB; }
   get history() { return W.history; } get customElements() { return W.customElements; }
   get navigator() { return W.navigator; } get screen() { return W.screen; } get performance() { return W.performance; } get crypto() { return W.crypto; }
-  get console() { return W.console; } get innerWidth() { return W.innerWidth; } get innerHeight() { return W.innerHeight; }
+  get console() { return W.console; } get innerWidth() { return $.actOp(1, 2, this._sd) || W.innerWidth; } get innerHeight() { return $.actOp(1, 3, this._sd) || W.innerHeight; }
   get outerWidth() { return W.outerWidth; } get outerHeight() { return W.outerHeight; }
-  get devicePixelRatio() { return W.devicePixelRatio; } get scrollX() { return 0; } get scrollY() { return 0; } get pageXOffset() { return 0; } get pageYOffset() { return 0; }
+  get devicePixelRatio() { return W.devicePixelRatio; }
+  get scrollX() { return $.actOp(1, 0, this._sd); } get scrollY() { return $.actOp(1, 1, this._sd); }
+  get pageXOffset() { return this.scrollX; } get pageYOffset() { return this.scrollY; }
   get isSecureContext() { return W.isSecureContext; }
   getComputedStyle(e) { return W.getComputedStyle(e); }
   matchMedia(q) { return W.matchMedia(q); }
   getSelection() { return W.getSelection(); }
-  requestAnimationFrame(f) { return W.requestAnimationFrame(f); }
-  cancelAnimationFrame(id) { W.cancelAnimationFrame(id); }
+  requestAnimationFrame(f) { const fw = this; const id = W.requestAnimationFrame(ts => { if (fw._rfs) fw._rfs.delete(id); const p = activeFrameWin; activeFrameWin = fw; try { f.call(fw, ts); } finally { activeFrameWin = p; } }); (fw._rfs || (fw._rfs = new Set())).add(id); return id; }
+  cancelAnimationFrame(id) { if (this._rfs) this._rfs.delete(id); W.cancelAnimationFrame(id); }
   requestIdleCallback(f, o) { return W.requestIdleCallback(f, o); }
   cancelIdleCallback(id) { W.cancelIdleCallback(id); }
-  scrollTo() {} scrollBy() {} scroll() {} focus() {} blur() {} close() {} stop() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
+  scrollTo(x, y) { const o = typeof x === 'object' && x !== null ? x : { left: x, top: y }; const nx = o.left !== undefined ? Number(o.left) : this.scrollX, ny = o.top !== undefined ? Number(o.top) : this.scrollY; if ($.actOp(5, 0, nx, ny, this._sd)) { fire(this._doc, new Event('scroll')); fire(this, new Event('scroll')); } }
+  scroll(x, y) { this.scrollTo(x, y); }
+  scrollBy(x, y) { const o = typeof x === 'object' && x !== null ? x : { left: x, top: y }; const dx = Number(o.left || 0), dy = Number(o.top || 0); if ($.actOp(5, 1, dx, dy, this._sd)) { fire(this._doc, new Event('scroll')); fire(this, new Event('scroll')); } }
+  focus() {} blur() {} close() {} stop() {} print() {} alert(m) { W.alert(m); } confirm(m) { return W.confirm(m); } prompt() { return null; }
   open(u, t, f) { return W._openFrom(u, t, f, this._fid, this._doc.baseURI); }
   reportError(e) { report(e); }
-  setTimeout(f, ms, ...a) { const fw = this; return setTimeout(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
-  setInterval(f, ms, ...a) { const fw = this; return setInterval(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); }
-  clearTimeout(id) { clearTimeout(id); } clearInterval(id) { clearInterval(id); }
+  setTimeout(f, ms, ...a) { const fw = this; const id = setTimeout(() => { if (fw._ts) fw._ts.delete(id); const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); (fw._ts || (fw._ts = new Set())).add(id); return id; }
+  setInterval(f, ms, ...a) { const fw = this; const id = setInterval(() => { const p = activeFrameWin; activeFrameWin = fw; try { typeof f === 'function' ? f.apply(fw, a) : new Function('__fw', 'with(__fw){\n' + String(f) + '\n}').call(fw, fw); } finally { activeFrameWin = p; } }, ms); (fw._is || (fw._is = new Set())).add(id); return id; }
+  clearTimeout(id) { if (this._ts) this._ts.delete(id); clearTimeout(id); } clearInterval(id) { if (this._is) this._is.delete(id); clearInterval(id); }
   fetch(i, o) { const u = typeof i === 'string' ? new _URL(i, this._doc.baseURI).href : i; return W.fetch(u, o); }
   postMessage(d, o, transfer) {
     const to = checkTargetOrigin(o), data = structuredClone(d), ports = extractPorts(o, transfer);
@@ -2350,6 +2401,7 @@ const ensureSameOriginFrame = (el, fid, subDocIdx) => {
       setInterval: (f, ms, ...a) => FrameWindow.prototype.setInterval.call(fw, f, ms, ...a),
       clearTimeout: id => clearTimeout(id),
       clearInterval: id => clearInterval(id),
+      Image: function Image(w, h) { const i = fw._doc.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; },
     });
     frameWins.set(fid, fw);
   } else {
@@ -2553,9 +2605,346 @@ class WorkerGlobalScope extends EventTarget {
 class DedicatedWorkerGlobalScope extends WorkerGlobalScope {
   get [Symbol.toStringTag]() { return 'DedicatedWorkerGlobalScope'; }
 }
+class ServiceWorkerGlobalScope extends WorkerGlobalScope {
+  get [Symbol.toStringTag]() { return 'ServiceWorkerGlobalScope'; }
+}
 class WorkerNavigator extends W.Navigator {
   get [Symbol.toStringTag]() { return 'WorkerNavigator'; }
 }
+class SharedWorker extends EventTarget {
+  constructor(url, opts) {
+    super();
+    const mc = new MessageChannel();
+    def(this, { _url: String(url || ''), _opts: opts, port: mc.port1 });
+    mc.port1.start();
+    mc.port2.start();
+  }
+  get [Symbol.toStringTag]() { return 'SharedWorker'; }
+}
+handlers(SharedWorker.prototype, ['error']);
+
+// ---- Cache Storage API (`caches`, `CacheStorage`, `Cache`) ----
+const _cacheStores = new Map();
+const _cacheKey = req => {
+  const u = req instanceof Request ? req.url : new URL(String(req), $.url()).href;
+  return u;
+};
+class Cache {
+  constructor(name, map) { def(this, { _name: name, _m: map }); }
+  put(req, res) {
+    const key = _cacheKey(req);
+    const cloned = res && typeof res.clone === 'function' ? res.clone() : res;
+    if (!cloned || typeof cloned.arrayBuffer !== 'function') return Promise.reject(new TypeError('Invalid Response'));
+    const hdrs = [];
+    if (cloned.headers && typeof cloned.headers.forEach === 'function') cloned.headers.forEach((v, k) => hdrs.push([k, v]));
+    const st = cloned.status, stt = cloned.statusText || '', u = cloned.url || key;
+    return cloned.arrayBuffer().then(ab => {
+      this._m.set(key, { status: st, statusText: stt, headers: hdrs, ab: ab.slice(0), url: u });
+    });
+  }
+  add(req) {
+    const r = req instanceof Request ? req : new Request(req);
+    return fetch(r).then(res => {
+      if (!res.ok) throw new TypeError(`Request failed (${res.status})`);
+      return this.put(r, res);
+    });
+  }
+  addAll(reqs) { return Promise.all([...reqs].map(r => this.add(r))); }
+  match(req, opts) {
+    const key = _cacheKey(req);
+    let e = this._m.get(key);
+    if (!e && opts && opts.ignoreSearch) {
+      const base = key.split('?')[0];
+      for (const [k, v] of this._m) if (k.split('?')[0] === base) { e = v; break; }
+    }
+    if (!e) return Promise.resolve(undefined);
+    const r = new Response(e.ab.slice(0), { status: e.status, statusText: e.statusText, headers: e.headers });
+    def(r, { _url: e.url });
+    return Promise.resolve(r);
+  }
+  matchAll(req, opts) {
+    if (req === undefined) {
+      const out = [];
+      for (const e of this._m.values()) {
+        const r = new Response(e.ab.slice(0), { status: e.status, statusText: e.statusText, headers: e.headers });
+        def(r, { _url: e.url });
+        out.push(r);
+      }
+      return Promise.resolve(out);
+    }
+    return this.match(req, opts).then(r => r ? [r] : []);
+  }
+  delete(req) { return Promise.resolve(this._m.delete(_cacheKey(req))); }
+  keys() { return Promise.resolve([...this._m.keys()].map(u => new Request(u))); }
+  get [Symbol.toStringTag]() { return 'Cache'; }
+}
+class CacheStorage {
+  open(name) {
+    const k = String(name);
+    let m = _cacheStores.get(k);
+    if (!m) { m = new Map(); _cacheStores.set(k, m); }
+    return Promise.resolve(new Cache(k, m));
+  }
+  has(name) { return Promise.resolve(_cacheStores.has(String(name))); }
+  delete(name) { return Promise.resolve(_cacheStores.delete(String(name))); }
+  keys() { return Promise.resolve([..._cacheStores.keys()]); }
+  match(req, opts) {
+    if (opts && opts.cacheName) {
+      const m = _cacheStores.get(String(opts.cacheName));
+      return m ? new Cache(String(opts.cacheName), m).match(req, opts) : Promise.resolve(undefined);
+    }
+    const iter = [..._cacheStores.entries()];
+    const step = i => i >= iter.length ? Promise.resolve(undefined) : new Cache(iter[i][0], iter[i][1]).match(req, opts).then(r => r !== undefined ? r : step(i + 1));
+    return step(0);
+  }
+  get [Symbol.toStringTag]() { return 'CacheStorage'; }
+}
+const _cachesInst = new CacheStorage();
+
+// ---- Service Worker Events & Scope ----
+class ExtendableEvent extends Event {
+  constructor(type, init) { super(type, init); def(this, { _wait: [] }); }
+  waitUntil(p) { this._wait.push(Promise.resolve(p)); }
+  get [Symbol.toStringTag]() { return 'ExtendableEvent'; }
+}
+class FetchEvent extends ExtendableEvent {
+  constructor(type, init = {}) {
+    super(type, init);
+    def(this, {
+      request: init.request,
+      clientId: init.clientId || '',
+      resultingClientId: init.resultingClientId || '',
+      preloadResponse: Promise.resolve(undefined),
+      handled: Promise.resolve(undefined),
+      _responded: false,
+      _respPromise: null,
+    });
+  }
+  respondWith(p) {
+    if (this._responded) throw new DOMException("Failed to execute 'respondWith' on 'FetchEvent': The fetch event has already been responded to.", 'InvalidStateError');
+    this._responded = true;
+    this._respPromise = Promise.resolve(p);
+  }
+  get [Symbol.toStringTag]() { return 'FetchEvent'; }
+}
+class ServiceWorker extends EventTarget {
+  constructor(wid, scriptURL, state) {
+    super();
+    def(this, { _wid: wid, scriptURL: String(scriptURL || ''), state: String(state || 'activated') });
+  }
+  postMessage(data, transfer) { void transfer; $.worker(13, this._wid, pmEncode(data)); }
+  get [Symbol.toStringTag]() { return 'ServiceWorker'; }
+}
+handlers(ServiceWorker.prototype, ['statechange', 'error']);
+
+const _swPendingReqs = new Map();
+let _swReqSeq = 1;
+const _swRegsByScope = new Map();
+let _swContainerInst = null;
+
+class ServiceWorkerRegistration extends EventTarget {
+  constructor(scope, sw) {
+    super();
+    def(this, {
+      scope: String(scope || ''),
+      installing: null,
+      waiting: null,
+      active: sw || null,
+      updateViaCache: 'imports',
+      navigationPreload: {
+        enable: () => Promise.resolve(),
+        disable: () => Promise.resolve(),
+        setHeaderValue: () => Promise.resolve(),
+        getState: () => Promise.resolve({ enabled: false, headerValue: 'true' }),
+      },
+    });
+  }
+  update() {
+    const id = _swReqSeq++;
+    return new Promise((resolve, reject) => {
+      _swPendingReqs.set(id, { resolve, reject, kind: 'update', scope: this.scope, reg: this });
+      $.worker(11, id, this.scope);
+    });
+  }
+  unregister() {
+    const id = _swReqSeq++;
+    return new Promise((resolve, reject) => {
+      _swPendingReqs.set(id, { resolve, reject, kind: 'unregister', scope: this.scope, reg: this });
+      $.worker(12, id, this.scope);
+    });
+  }
+  get [Symbol.toStringTag]() { return 'ServiceWorkerRegistration'; }
+}
+handlers(ServiceWorkerRegistration.prototype, ['updatefound']);
+
+const _swMakeClient = (id, url) => ({
+  id: String(id),
+  url: String(url),
+  type: 'window',
+  frameType: 'top-level',
+  visibilityState: 'visible',
+  focused: false,
+  postMessage(data, transfer) { void transfer; $.worker(17, String(id), pmEncode(data)); },
+});
+
+const initSwScope = (wid, scope, orig) => {
+  initWorkerScope(wid, '', false, orig);
+  Object.setPrototypeOf(W, ServiceWorkerGlobalScope.prototype);
+  const swObj = new ServiceWorker(wid, $.url(), 'parsed');
+  const reg = new ServiceWorkerRegistration(scope, null);
+  def(W, {
+    ServiceWorkerGlobalScope, ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, FetchEvent, CacheStorage, Cache,
+    caches: _cachesInst,
+    registration: reg,
+    _swSelfObj: swObj,
+    skipWaiting() { $.worker(14); return Promise.resolve(); },
+    clients: {
+      claim() { $.worker(15); return Promise.resolve(); },
+      get(id) {
+        const flat = $.worker(16);
+        const want = String(id || '');
+        for (let i = 0; i + 1 < flat.length; i += 2) {
+          if (flat[i] === want) return Promise.resolve(_swMakeClient(flat[i], flat[i + 1]));
+        }
+        return Promise.resolve(undefined);
+      },
+      matchAll(opts) {
+        void opts;
+        const flat = $.worker(16);
+        const out = [];
+        for (let i = 0; i + 1 < flat.length; i += 2) out.push(_swMakeClient(flat[i], flat[i + 1]));
+        return Promise.resolve(out);
+      },
+      openWindow() { return Promise.resolve(null); },
+    },
+  });
+  handlers(W, ['install', 'activate', 'fetch', 'message', 'messageerror', 'error', 'rejectionhandled', 'unhandledrejection']);
+};
+
+const swSetRegState = stateStr => {
+  const reg = W.registration, sw = W._swSelfObj;
+  if (!reg || !sw) return;
+  sw.state = String(stateStr || '');
+  reg.installing = stateStr === 'installing' ? sw : null;
+  reg.waiting = stateStr === 'installed' ? sw : null;
+  reg.active = (stateStr === 'activating' || stateStr === 'activated') ? sw : null;
+};
+
+const swDispatchLifecycle = phase => {
+  const evName = phase === 1 ? 'install' : 'activate';
+  const ev = new ExtendableEvent(evName);
+  try { fire(W, ev); } catch (e) { report(e); $.worker(18, phase, 0); return; }
+  if (!ev._wait.length) { $.worker(18, phase, 1); return; }
+  Promise.all(ev._wait).then(() => $.worker(18, phase, 1), e => { report(e); $.worker(18, phase, 0); });
+};
+
+const swDispatchFetch = (seq, metaJson, bodyB64) => {
+  let meta;
+  try { meta = JSON.parse(String(metaJson || '{}')); } catch { $.worker(19, seq, 0, 0, '', '[]', null); return; }
+  const init = { method: meta.m || 'GET', headers: meta.h || [], mode: meta.mode || 'cors', _dest: meta.dest || '' };
+  if (bodyB64 && !/^(GET|HEAD)$/.test(init.method)) {
+    const raw = atob(String(bodyB64));
+    const u8 = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
+    init.body = u8.buffer;
+  }
+  const req = new Request(meta.u, init);
+  const ev = new FetchEvent('fetch', { request: req, clientId: meta.cid || '', resultingClientId: meta.rcid || '' });
+  try { fire(W, ev); } catch (e) { report(e); $.worker(19, seq, 0, 0, '', '[]', null); return; }
+  if (!ev._responded) { $.worker(19, seq, 0, 0, '', '[]', null); return; }
+  ev._respPromise.then(res => {
+    if (!res || !(res instanceof Response)) {
+      $.worker(19, seq, 2, 0, 'ServiceWorker respondWith did not resolve to a Response', '[]', null);
+      return;
+    }
+    const st = res.status || 200;
+    const stt = res.statusText || '';
+    const hdrs = [];
+    if (res.headers && typeof res.headers.forEach === 'function') res.headers.forEach((v, k) => hdrs.push([k, v]));
+    const hj = JSON.stringify(hdrs);
+    res.arrayBuffer().then(ab => {
+      $.worker(19, seq, 1, st, stt, hj, ab);
+    }, err => {
+      $.worker(19, seq, 2, 0, String(err || 'Failed to read Response body'), '[]', null);
+    });
+  }, err => {
+    $.worker(19, seq, 2, 0, String(err || 'ServiceWorker fetch rejected'), '[]', null);
+  });
+};
+
+const swOnRegResult = (reqId, ok, payloadJson) => {
+  let info = {};
+  try { info = JSON.parse(String(payloadJson || '{}')); } catch {}
+  const pending = reqId > 0 ? _swPendingReqs.get(reqId) : null;
+  if (pending) _swPendingReqs.delete(reqId);
+  if (!ok) {
+    if (pending) pending.reject(new TypeError(info.error || 'ServiceWorker registration failed'));
+    return;
+  }
+  if (pending && pending.kind === 'unregister') {
+    _swRegsByScope.delete(pending.scope);
+    pending.resolve(true);
+    return;
+  }
+  const scope = info.scope || (pending ? pending.scope : '');
+  let reg = _swRegsByScope.get(scope);
+  const sw = new ServiceWorker(info.wid || 0, info.url || '', info.state || 'installing');
+  if (!reg) {
+    reg = new ServiceWorkerRegistration(scope, null);
+    _swRegsByScope.set(scope, reg);
+  }
+  reg.installing = info.state === 'installing' ? sw : null;
+  reg.waiting = info.state === 'installed' ? sw : null;
+  reg.active = (info.state === 'activating' || info.state === 'activated') ? sw : reg.active;
+  if (pending) pending.resolve(reg);
+  if (info.state === 'activated' && _swContainerInst && _swContainerInst._rdyRes) {
+    const fn = _swContainerInst._rdyRes;
+    _swContainerInst._rdyRes = null;
+    fn(reg);
+  }
+};
+
+const _swSyncFromHost = () => {
+  const flat = $.worker(20);
+  if (!Array.isArray(flat)) return;
+  const seen = new Set();
+  for (let i = 0; i + 3 < flat.length; i += 4) {
+    const sc = String(flat[i] || ''), url = String(flat[i + 1] || ''), st = String(flat[i + 2] || 'installing'), wid = +flat[i + 3] || 0;
+    if (!sc) continue;
+    seen.add(sc);
+    let reg = _swRegsByScope.get(sc);
+    const eff = st === 'parsed' ? 'installing' : st;
+    const sw = new ServiceWorker(wid, url, eff);
+    if (!reg) { reg = new ServiceWorkerRegistration(sc, null); _swRegsByScope.set(sc, reg); }
+    reg.installing = eff === 'installing' ? sw : null;
+    reg.waiting = eff === 'installed' ? sw : null;
+    reg.active = (eff === 'activating' || eff === 'activated') ? sw : null;
+  }
+  for (const sc of [..._swRegsByScope.keys()]) {
+    if (!seen.has(sc)) _swRegsByScope.delete(sc);
+  }
+};
+
+const swSetController = (wid, scriptUrl, scope, fireEv) => {
+  const c = _swContainerInst || (W.navigator && W.navigator.serviceWorker);
+  if (!c) return;
+  const sw = wid > 0 ? new ServiceWorker(wid, scriptUrl, 'activated') : null;
+  c.controller = sw;
+  if (scope && sw) {
+    let reg = _swRegsByScope.get(scope);
+    if (!reg) { reg = new ServiceWorkerRegistration(scope, sw); _swRegsByScope.set(scope, reg); }
+    else { reg.installing = null; reg.waiting = null; reg.active = sw; }
+    if (c._rdyRes) { const fn = c._rdyRes; c._rdyRes = null; fn(reg); }
+  }
+  if (fireEv) fire(c, new Event('controllerchange'));
+};
+
+const swOnClientMsg = payloadJson => {
+  const c = _swContainerInst || (W.navigator && W.navigator.serviceWorker);
+  if (!c) return;
+  const data = pmDecode(payloadJson);
+  fire(c, new MessageEvent('message', { data, origin: location.origin, source: c.controller }));
+};
 const WORKER_WINDOW_EXPORTS = [
   'ReadableStream', 'WritableStream', 'TransformStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
   'XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload', 'CloseEvent', 'FileList', 'Lock', 'LockManager',
@@ -2767,7 +3156,40 @@ const ext = (op, a, b, c, d, e, f) => {
       activeFrameWin = null;
     }
     return prevFid;
-  }
+  } else if (op === 15) {
+    const oldFw = (frameWins && frameWins.get(a)) || (subWins && subWins.get(b));
+    if (oldFw) {
+      if (oldFw._ts) { for (const tid of oldFw._ts) clearTimeout(tid); oldFw._ts.clear(); }
+      if (oldFw._is) { for (const tid of oldFw._is) clearInterval(tid); oldFw._is.clear(); }
+      if (oldFw._rfs) { for (const tid of oldFw._rfs) W.cancelAnimationFrame(tid); oldFw._rfs.clear(); }
+      if (activeFrameWin === oldFw) activeFrameWin = null;
+    }
+    if (obsSet.size > 0) {
+      for (const mo of [...obsSet]) {
+        mo._t = mo._t.filter(x => (x[0][ID] >>> 22) !== b);
+        if (mo._t.length === 0) mo.disconnect();
+      }
+    }
+    if (_activeROs.size > 0) {
+      for (const ro of [..._activeROs]) {
+        for (const el of [...ro._t]) {
+          if ((el[ID] >>> 22) === b) { ro._t.delete(el); ro._p.delete(el); ro._last.delete(el); }
+        }
+        if (ro._t.size === 0) _activeROs.delete(ro);
+      }
+    }
+    if (document.activeElement && (document.activeElement[ID] >>> 22) === b) focusTo(null);
+    if (subDocs) subDocs.delete(b);
+    if (subWins) subWins.delete(b);
+    if (frameWins) frameWins.delete(a);
+    for (const k of [...nodes.keys()]) if ((k >>> 22) === b) nodes.delete(k);
+  } else if (op === 20) initSwScope(a, b, c);
+  else if (op === 21) swDispatchLifecycle(a);
+  else if (op === 22) swDispatchFetch(a, b, c);
+  else if (op === 23) swSetRegState(a);
+  else if (op === 24) swOnRegResult(a, b, c);
+  else if (op === 25) swSetController(a, b, c, d);
+  else if (op === 26) swOnClientMsg(a);
 };
 
 // ---- Lazy Form Submission, XHR & Observers ----
@@ -2944,31 +3366,46 @@ class ResizeObserverEntry {
   get devicePixelContentBoxSize() { return this._e.devicePixelContentBoxSize; }
   get [Symbol.toStringTag]() { return 'ResizeObserverEntry'; }
 }
-class ResizeObserver {
-  constructor(f) {
-    if (typeof f !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
-    def(this, { _f: f, _t: new Set(), _p: new Set(), _tm: 0 });
-  }
-  observe(e, opts) {
-    void opts;
-    if (!(e instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
-    this._t.add(e); this._p.add(e);
-    if (!this._tm) this._tm = setTimeout(() => {
-      this._tm = 0; const out = [];
-      for (const el of this._p) if (this._t.has(el) && el.isConnected) {
-        const bs = $.plat(410, el[ID]);
-        const bw = bs ? bs[0] : 0, bh = bs ? bs[1] : 0, cw = bs ? bs[2] : 0, ch = bs ? bs[3] : 0, pl = bs ? bs[4] : 0, pt = bs ? bs[5] : 0;
+const _activeROs = new Set();
+let _roTm = 0;
+const _flushROs = () => {
+  _roTm = 0;
+  for (const ro of [..._activeROs]) {
+    const out = [];
+    for (const el of ro._t) {
+      if (!el.isConnected) continue;
+      const bs = $.plat(410, el[ID]);
+      const bw = bs ? bs[0] : 0, bh = bs ? bs[1] : 0, cw = bs ? bs[2] : 0, ch = bs ? bs[3] : 0, pl = bs ? bs[4] : 0, pt = bs ? bs[5] : 0;
+      const prev = ro._last.get(el);
+      if (ro._p.has(el) || !prev || prev[0] !== bw || prev[1] !== bh || prev[2] !== cw || prev[3] !== ch) {
+        ro._last.set(el, [bw, bh, cw, ch]);
         const borderBox = Object.freeze([{ inlineSize: bw, blockSize: bh }]);
         const contentBox = Object.freeze([{ inlineSize: cw, blockSize: ch }]);
         const contentRect = new DOMRectReadOnly(pl, pt, cw, ch);
         out.push(new ResizeObserverEntry(ENTRY_TOK, { target: el, contentRect, borderBoxSize: borderBox, contentBoxSize: contentBox, devicePixelContentBoxSize: contentBox }));
       }
-      this._p.clear();
-      if (out.length) try { this._f(out, this); } catch (x) { report(x); }
-    }, 0);
+    }
+    ro._p.clear();
+    if (out.length) try { ro._f(out, ro); } catch (x) { report(x); }
   }
-  unobserve(e) { this._t.delete(e); this._p.delete(e); }
-  disconnect() { this._t.clear(); this._p.clear(); if (this._tm) { clear(this._tm, 0); this._tm = 0; } }
+};
+const _scheduleRO = () => {
+  if (_activeROs.size > 0 && !_roTm) _roTm = setTimeout(_flushROs, 0);
+};
+W.addEventListener('resize', _scheduleRO);
+class ResizeObserver {
+  constructor(f) {
+    if (typeof f !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
+    def(this, { _f: f, _t: new Set(), _p: new Set(), _last: new Map() });
+  }
+  observe(e, opts) {
+    void opts;
+    if (!(e instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+    this._t.add(e); this._p.add(e); _activeROs.add(this);
+    _scheduleRO();
+  }
+  unobserve(e) { this._t.delete(e); this._p.delete(e); this._last.delete(e); if (this._t.size === 0) _activeROs.delete(this); }
+  disconnect() { this._t.clear(); this._p.clear(); this._last.clear(); _activeROs.delete(this); }
 }
 
 // ---- FileList, DataTransfer, DragEvent & ClipboardEvent ----
@@ -3385,12 +3822,14 @@ const dialogShow = (el, modal) => {
     if ($.topLayer(3, el[ID])) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is already open as a Popover, and therefore cannot be opened modally.", 'InvalidStateError');
     el.setAttribute('open', '');
     $.topLayer(0, el[ID], true);
+    _scheduleRO();
     const af = el.querySelector('[autofocus]');
     focusTo(af || el);
   } else {
     if (el.hasAttribute('open')) return;
     el.setAttribute('open', '');
     $.topLayer(0, el[ID], false);
+    _scheduleRO();
   }
 };
 const dialogClose = (el, rv, hasArg) => {
@@ -3398,6 +3837,7 @@ const dialogClose = (el, rv, hasArg) => {
   if (hasArg && rv !== undefined) def(el, { _rv: String(rv) });
   $.topLayer(0, el[ID], false);
   el.removeAttribute('open');
+  _scheduleRO();
   fire(el, new Event('close'));
 };
 const dialogRequestClose = (el, rv, hasArg) => {
@@ -3749,16 +4189,56 @@ class Navigation extends EventTarget {
 }
 handlers(Navigation.prototype, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']);
 class ServiceWorkerContainer extends EventTarget {
-  constructor() { super(); this.controller = null; }
-  get ready() { return this._rdy || (def(this, { _rdy: new Promise(() => {}) }), this._rdy); }
-  register(url, o) {
-    const scope = new URL((o && o.scope) || '/', document.baseURI).href;
-    const reg = Object.assign(new EventTarget(), { scope, active: null, installing: null, waiting: null, updateViaCache: 'imports', update: () => Promise.resolve(), unregister: () => Promise.resolve(true) });
-    void url;
-    return Promise.resolve(reg);
+  constructor() {
+    super();
+    this.controller = null;
+    _swContainerInst = this;
   }
-  getRegistration() { return Promise.resolve(undefined); }
-  getRegistrations() { return Promise.resolve([]); }
+  get ready() {
+    if (!this._rdy) {
+      let res;
+      const p = new Promise(r => { res = r; });
+      def(this, { _rdy: p, _rdyRes: res });
+      for (const reg of _swRegsByScope.values()) {
+        if (reg.active && location.href.startsWith(reg.scope)) {
+          this._rdyRes = null;
+          res(reg);
+          break;
+        }
+      }
+    }
+    return this._rdy;
+  }
+  register(url, o) {
+    if (arguments.length === 0) return Promise.reject(new TypeError("Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required."));
+    let su, sc;
+    try {
+      su = new URL(String(url), document.baseURI);
+      sc = new URL((o && o.scope) ? String(o.scope) : './', su);
+    } catch (e) { return Promise.reject(new TypeError(String(e))); }
+    if (!/^https?:$/.test(su.protocol) || su.origin !== location.origin || sc.origin !== location.origin) {
+      return Promise.reject(new DOMException(`Failed to register a ServiceWorker for scope ('${sc.href}') with script ('${su.href}'): The origin of the provided scriptURL does not match the current origin.`, 'SecurityError'));
+    }
+    const isMod = !!(o && o.type === 'module');
+    const id = _swReqSeq++;
+    return new Promise((resolve, reject) => {
+      _swPendingReqs.set(id, { resolve, reject, kind: 'register', scope: sc.href, url: su.href });
+      $.worker(10, id, su.href, sc.href, isMod ? 1 : 0);
+    });
+  }
+  getRegistration(clientURL) {
+    _swSyncFromHost();
+    const u = clientURL !== undefined ? new URL(String(clientURL), document.baseURI).href : location.href;
+    let best = undefined;
+    for (const [sc, reg] of _swRegsByScope) {
+      if (u.startsWith(sc) && (!best || sc.length > best.scope.length)) best = reg;
+    }
+    return Promise.resolve(best);
+  }
+  getRegistrations() {
+    _swSyncFromHost();
+    return Promise.resolve([..._swRegsByScope.values()]);
+  }
   startMessages() {}
   get [Symbol.toStringTag]() { return 'ServiceWorkerContainer'; }
 }
@@ -4077,7 +4557,8 @@ const makeIsolatedWorld = (targetWin, wKeysStr, core, lazyMap, _vw, _vh) => {
     dp(g, k, { get() { return tw === W ? fn() : tw[k]; }, set(v) { dp(g, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
   }
   for (const k of c.fnNames) {
-    const fn = c.funcs[k] || tw[k];
+    const useTw = tw !== W && (k === 'setTimeout' || k === 'clearTimeout' || k === 'setInterval' || k === 'clearInterval' || k === 'requestAnimationFrame' || k === 'cancelAnimationFrame');
+    const fn = useTw ? (tw[k] || c.funcs[k]) : (c.funcs[k] || tw[k]);
     if (typeof fn === 'function') {
       dp(g, k, { value(...a) { return fn.apply(tw, a); }, writable: true, enumerable: false, configurable: true });
     }
@@ -4086,10 +4567,10 @@ const makeIsolatedWorld = (targetWin, wKeysStr, core, lazyMap, _vw, _vh) => {
 };
 
 const wEnum = (...cs) => { for (const C of cs) { const p = C && C.prototype; if (!p) continue; if (C.name && !Object.prototype.hasOwnProperty.call(p, Symbol.toStringTag)) Object.defineProperty(p, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true }); for (const k of Object.getOwnPropertyNames(p)) { if (k === 'constructor' || k[0] === '_') continue; const d = Object.getOwnPropertyDescriptor(p, k); if (d && d.configurable && !d.enumerable) { d.enumerable = true; Object.defineProperty(p, k, d); } } } };
-wEnum(Touch, TouchList, TouchEvent, DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
+wEnum(Touch, TouchList, TouchEvent, DOMImplementation, DOMParser, XMLSerializer, Range, Selection, TreeWalker, NodeIterator, MathMLElement, XPathEvaluator, XPathResult, XPathExpression, ReadableStream, WritableStream, TransformStream, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, MutationObserver, MutationRecord, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry, MediaQueryList, FileReader, FileList, DataTransfer, DataTransferItem, DataTransferItemList, Lock, LockManager, Attr, NamedNodeMap, WebSocket, EventSource, Worker, SharedWorker, WorkerGlobalScope, DedicatedWorkerGlobalScope, ServiceWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, FetchEvent, CacheStorage, Cache, DocumentTimeline, TextTrackList, PerformanceNavigation, ...Object.values(svgExport));
 
 return {
-  ...svgExport, svgCtor, FileReader, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, DocumentTimeline, TextTrackList, PerformanceNavigation, getPerfTiming, SecurityPolicyViolationEvent, navProp,
+  ...svgExport, svgCtor, FileReader, ScreenOrientation, VisualViewport, Navigation, ServiceWorkerContainer, ServiceWorkerRegistration, ServiceWorker, ServiceWorkerGlobalScope, ExtendableEvent, FetchEvent, CacheStorage, Cache, caches: _cachesInst, SharedWorker, DocumentTimeline, TextTrackList, PerformanceNavigation, getPerfTiming, SecurityPolicyViolationEvent, navProp,
   get navigation() { return _navInst || (_navInst = new Navigation()); },
   get visualViewport() { return _vvInst || (_vvInst = new VisualViewport()); },
   DOMImplementation, DOMParser, XMLSerializer, Range, Selection, getSelection, TreeWalker, NodeIterator, createTreeWalker, createNodeIterator, MathMLElement,
@@ -4100,7 +4581,7 @@ return {
   FileList, makeFileList, DataTransfer, DataTransferItem, DataTransferItemList, DragEvent, ClipboardEvent, Lock, LockManager, getLocks,
   CloseEvent, ToggleEvent, Attr, NamedNodeMap, WebSocket, EventSource, Worker, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerNavigator, BroadcastChannel, MessageChannel, MessagePort, ext,
   attachShadow, fireShadow, composedPath, slotAssigned, assignedSlot, signalSlots, notifySlotTree, slotAttrChanged,
-  iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW,
+  iframeWin, iframeDoc, getFramesProxy, getParentProxy, subDoc, subWin, subLoc, fidOfSubDoc, navSubDoc, frameAllowsForm, inlineFrame, invokeFramed, postMessageW, pmDecode, postMessageCrossTab,
   cdpMouse, cdpTouch, cdpDrag, cdpSetFiles, cdpEmitScroll, cdpKey, cdpInsertText, cdpMediaChanged, cdpGeoUpdate, cdpPermChanged, execCommand, queryCommandSupported,
   dialogShow, dialogClose, dialogRequestClose, popoverShow, popoverHide, popoverToggle, popoverInvoke, lightDismiss, hasPopovers,
   Touch, TouchList, TouchEvent, notifyStyleLink, ariaSelect, makeIsolatedWorld,
