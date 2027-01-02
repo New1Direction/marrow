@@ -150,10 +150,10 @@ void mw_net_init(void) {
     if (arenas < 4) arenas = 4;
     if (arenas > 12) arenas = 12;
     mallopt(M_ARENA_MAX, arenas);
-    /* Keep M_TRIM_THRESHOLD above one single-tab VM clone (~2 MiB) so rapid N=1 navigations
-     * reuse warm brk pages without per-nav sbrk()/page-fault storms; idle & over-RSS relief
-     * still returns pages promptly via rate-limited mw_trim() -> malloc_trim(0). */
-    mallopt(M_TRIM_THRESHOLD, 4 * 1024 * 1024);
+    /* Keep M_TRIM_THRESHOLD above one single-tab VM clone (~1.2 MiB) so rapid N=1 navigations
+     * reuse warm brk pages without per-nav sbrk()/page-fault storms, while bounding untrimmed
+     * arena retention to 2 MiB; idle & over-RSS relief also returns pages via mw_trim(). */
+    mallopt(M_TRIM_THRESHOLD, 2 * 1024 * 1024);
     mallopt(M_MMAP_THRESHOLD, 2 * 1024 * 1024);
 #endif
 }
