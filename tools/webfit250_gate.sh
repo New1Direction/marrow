@@ -105,6 +105,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ ok: true, msg: 'hello-webfit250' }));
   }
+  if (urlPath === '/sw.js') {
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+    return res.end("self.addEventListener('install', () => self.skipWaiting());\n");
+  }
   if (urlPath === '/hang') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     return res.end(`<!doctype html><html><body><div id="ticks">0</div><script>
